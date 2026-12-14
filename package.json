@@ -1,0 +1,20 @@
+{
+  "name": "movie-platform",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/api",
+    "workers/media-sync"
+  ],
+  "scripts": {
+    "check": "npm run check --workspace=apps/api && npm run check --workspace=workers/media-sync && node --check scripts/serve-flutter-web.js",
+    "web:build": "node -e \"import('node:child_process').then(cp=>cp.execSync('flutter build web --release',{cwd:'apps/client-app',stdio:'inherit'}))\"",
+    "web:start": "node scripts/serve-flutter-web.js",
+    "build": "npm run check && npm run web:build",
+    "test": "npm test --workspace=apps/api && npm test --workspace=workers/media-sync",
+    "api:start": "npm run start --workspace=apps/api",
+    "worker:sync": "npm run sync:once --workspace=workers/media-sync",
+    "worker:maintain": "npm run maintain:once --workspace=workers/media-sync"
+  }
+}

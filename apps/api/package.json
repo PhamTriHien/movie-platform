@@ -1,0 +1,26 @@
+{
+  "name": "@movie-platform/api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "check": "node scripts/check-syntax.js",
+    "sync:ratings": "node scripts/sync-ratings-datasets.js",
+    "test": "node --test src/modules/auth/auth.service.test.js src/modules/auth/oauth-relay.service.test.js src/modules/billing/billing.service.test.js src/modules/billing/payos.provider.test.js src/modules/playback/playback-token.service.test.js src/modules/playback/subtitle-ai-dub.service.test.js src/integrations/video-provider/phimapi.live.test.js src/integrations/video-provider/providers.live.test.js src/integrations/video-provider/multi-source.aggregator.test.js src/integrations/ratings/ratings-dataset.test.js src/modules/reviews/reviews.service.test.js src/modules/playback/playback.service.test.js src/modules/offline/offline.service.test.js src/modules/coins/coins.service.test.js src/modules/activity/activity.service.test.js src/modules/catalog/trailer-embed.service.test.js src/modules/commercial-platform.test.js"
+  },
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "ioredis": "^6.1.0",
+    "jose": "^6.2.18",
+    "js-yaml": "^4.1.0",
+    "meilisearch": "^0.63.0",
+    "pg": "^8.23.1",
+    "swagger-ui-express": "^5.0.1",
+    "ws": "^8.23.1"
+  }
+}

@@ -1,0 +1,102 @@
+const bucketsByLimiter = new Map();
+
+export function resetRateLimitersForTests() {
+  for (const map of bucketsByLimiter.values()) {
+    map.clear();
+  }
+}
+
+export function securityHeadersMiddleware(req, res, next) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+  if (req.secure || req.get('x-forwarded-proto') === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+
+  if (req.path.startsWith('/docs')) {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self' 'unsafe-inline' data:; img-src 'self' data: https:;"
+    );
+  } else if (req.path.startsWith('/v1/auth/oauth/callback/')) {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none';"
+    );
+  } else {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'none'; frame-ancestors 'self';"
+    );
+  }
+
+  next();
+}
+
+function defaultKeyGenerator(req) {
+  if (req.user?.id) {
+    return `u:${req.user.id}`;
+  }
+  if (Boolean(req.app?.get?.('trust proxy'))) {
+    const forwarded = req.get?.('x-forwarded-for');
+    if (typeof forwarded === 'string' && forwarded.trim()) {
+      return `ip:${forwarded.split(',')[0].trim()}`;
+    }
+  }
+  return `ip:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+}
+
+export function createRateLimiter({
+  windowMs = 60_000,
+  max = 60,
+  keyPrefix = 'global',
+  keyGenerator = defaultKeyGenerator,
+  skip = null,
+} = {}) {
+  const store = new Map();
+  bucketsByLimiter.set(keyPrefix, store);
+
+  return function rateLimitMiddleware(req, res, next) {
+    if (typeof skip === 'function' && skip(req)) {
+      return next();
+    }
+
+    const now = Date.now();
+    if (store.size > 5000) {
+      for (const [k, entry] of store.entries()) {
+        if (entry.resetAt <= now) {
+          store.delete(k);
+        }
+      }
+    }
+
+    const rawKey = `${keyPrefix}:${keyGenerator(req)}`;
+    let entry = store.get(rawKey);
+    if (!entry || entry.resetAt <= now) {
+      entry = { count: 0, resetAt: now + windowMs };
+      store.set(rawKey, entry);
+    }
+
+    entry.count += 1;
+    const remaining = Math.max(0, max - entry.count);
+    const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+
+    res.setHeader('RateLimit-Limit', String(max));
+    res.setHeader('RateLimit-Remaining', String(remaining));
+    res.setHeader('RateLimit-Reset', String(retryAfterSec));
+
+    if (entry.count > max) {
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        statusCode: 429,
+        message: 'Too many requests. Please slow down and try again shortly.',
+        error: 'Too Many Requests',
+      });
+    }
+
+    return next();
+  };
+}

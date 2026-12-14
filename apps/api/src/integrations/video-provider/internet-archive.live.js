@@ -1,0 +1,371 @@
+import { HttpError } from '../../common/errors.js';
+import { env } from '../../config/env.js';
+import {
+  createBoundedMap,
+  createTtlCache,
+  deterministicUuid,
+  fetchSafeJson,
+  formatReleaseLabel,
+  normalizeSynopsis,
+  parseReleaseYear,
+} from './provider-utils.js';
+
+const ARCHIVE_BASE_QUERY =
+  'collection:feature_films AND mediatype:movies AND format:MPEG4 AND num_reviews:[10 TO *] AND avg_rating:[4 TO 5] AND NOT subject:exploitation';
+const LIST_CACHE_TTL_MS = 10 * 60 * 1000;
+const DETAIL_CACHE_TTL_MS = 10 * 60 * 1000;
+
+const responseCache = createTtlCache(200);
+const episodeIndex = createBoundedMap(1000);
+const reviewsCache = createBoundedMap(300);
+const statsCache = createBoundedMap(500);
+
+function getBaseUrl() {
+  if (!env.archiveBaseUrl) {
+    throw new HttpError(503, 'ARCHIVE_BASE_URL is not configured', 'Service Unavailable');
+  }
+  return env.archiveBaseUrl;
+}
+
+function inferMaxResolution(heightValue) {
+  const height = Number.parseInt(String(heightValue ?? ''), 10);
+  if (!Number.isInteger(height) || height <= 0) {
+    return '720p';
+  }
+  if (height >= 2160) return '2160p';
+  if (height >= 1080) return '1080p';
+  if (height >= 720) return '720p';
+  return '480p';
+}
+
+function selectBestMp4File(files) {
+  if (!Array.isArray(files)) {
+    return null;
+  }
+  const mp4Files = files.filter(
+    (file) => file && typeof file.name === 'string' && file.name.toLowerCase().endsWith('.mp4')
+  );
+  if (mp4Files.length === 0) {
+    return null;
+  }
+
+  mp4Files.sort((a, b) => {
+    const heightDiff = (Number(b.height) || 0) - (Number(a.height) || 0);
+    if (heightDiff !== 0) {
+      return heightDiff;
+    }
+    return (Number(b.size) || 0) - (Number(a.size) || 0);
+  });
+
+  return mp4Files[0];
+}
+
+function buildDownloadUrl(identifier, fileName) {
+  const encodedId = encodeURIComponent(identifier);
+  const encodedPath = String(fileName)
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  return `${getBaseUrl()}/download/${encodedId}/${encodedPath}`;
+}
+
+function mapDocToSummary(doc) {
+  const identifier = String(doc.identifier).trim();
+  const slug = `ia:${identifier}`;
+  const title = Array.isArray(doc.title)
+    ? String(doc.title[0] || identifier).trim()
+    : String(doc.title || identifier).trim();
+  const rawDesc = Array.isArray(doc.description) ? doc.description[0] : doc.description;
+  const posterUrl = `${getBaseUrl()}/services/img/${encodeURIComponent(identifier)}`;
+
+  const avgRatingRaw = Number(doc.avg_rating);
+  const rating =
+    Number.isFinite(avgRatingRaw) && avgRatingRaw > 0
+      ? Number((avgRatingRaw * 2).toFixed(1))
+      : null;
+  const numReviewsRaw = Number(doc.num_reviews);
+  const voteCount = Number.isFinite(numReviewsRaw) && numReviewsRaw >= 0 ? numReviewsRaw : null;
+
+  if (rating !== null || voteCount !== null) {
+    statsCache.set(identifier, { rating, voteCount });
+  }
+
+  const releaseYear = parseReleaseYear(Array.isArray(doc.year) ? doc.year[0] : doc.year);
+
+  return {
+    id: deterministicUuid(`ia:title:${identifier}`),
+    slug,
+    type: 'movie',
+    title,
+    originalTitle: title,
+    synopsis: normalizeSynopsis(rawDesc),
+    releaseYear,
+    releaseDate: null,
+    releaseMonth: null,
+    releaseLabel: formatReleaseLabel({ releaseYear, releaseMonth: null }),
+    durationText: null,
+    durationMinutes: null,
+    status: 'completed',
+    statusLabel: 'Hoàn tất',
+    isUpcoming: false,
+    isTheatrical: false,
+    countryCode: 'us',
+    countryName: 'Quốc tế',
+    ageRating: null,
+    posterUrl,
+    backdropUrl: posterUrl,
+    quality: 'HD',
+    lang: 'Original',
+    episodeCurrent: 'Full',
+    rating,
+    voteCount,
+    imdbId: null,
+    tmdbId: null,
+    modifiedAt: null,
+    source: 'archive',
+    sourceLabel: 'Kinh điển quốc tế',
+    drmProtected: false,
+    genres: [{ id: deterministicUuid('genre:co-dien'), slug: 'co-dien', name: 'Cổ Điển' }],
+  };
+}
+
+function normalizeArchiveReviews(rawReviews) {
+  if (!Array.isArray(rawReviews)) {
+    return [];
+  }
+  return rawReviews
+    .filter((entry) => entry && typeof entry === 'object' && (entry.reviewbody || entry.reviewtitle))
+    .map((entry) => ({
+      reviewer: typeof entry.reviewer === 'string' && entry.reviewer.trim() ? entry.reviewer.trim() : 'Archive User',
+      stars: Math.min(5, Math.max(1, Number.parseInt(String(entry.stars ?? '5'), 10) || 5)),
+      reviewtitle: typeof entry.reviewtitle === 'string' ? entry.reviewtitle.trim() : '',
+      reviewbody: typeof entry.reviewbody === 'string' ? entry.reviewbody.trim() : '',
+      reviewdate: typeof entry.reviewdate === 'string' ? entry.reviewdate.trim() : null,
+    }));
+}
+
+export async function getArchiveFeatureFilms({ q = '', page = 1, limit = 12 } = {}) {
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 12;
+  const keyword = typeof q === 'string' ? q.trim() : '';
+  const sanitizedKeyword = keyword.replace(/[()[\]{}"~*^?:\\]/g, ' ').replace(/\s+/g, ' ').trim();
+
+  const queryExpr = sanitizedKeyword
+    ? `(${ARCHIVE_BASE_QUERY}) AND (title:(${sanitizedKeyword}) OR description:(${sanitizedKeyword}))`
+    : ARCHIVE_BASE_QUERY;
+
+  const params = new URLSearchParams({
+    q: queryExpr,
+    rows: String(safeLimit),
+    page: String(safePage),
+    output: 'json',
+  });
+  for (const field of ['identifier', 'title', 'year', 'description', 'avg_rating', 'num_reviews']) {
+    params.append('fl[]', field);
+  }
+  params.append('sort[]', 'num_reviews desc');
+
+  const url = `${getBaseUrl()}/advancedsearch.php?${params.toString()}`;
+  const payload = await fetchSafeJson(url, {
+    cache: responseCache,
+    cacheKey: `ia:search:${params.toString()}`,
+    ttlMs: LIST_CACHE_TTL_MS,
+    providerLabel: 'Internet Archive',
+  });
+
+  const docs = Array.isArray(payload?.response?.docs) ? payload.response.docs : [];
+  const total = Number(payload?.response?.numFound) || docs.length;
+
+  return {
+    items: docs.filter((doc) => typeof doc?.identifier === 'string' && doc.identifier.trim()).map(mapDocToSummary),
+    total,
+    page: safePage,
+    limit: safeLimit,
+  };
+}
+
+export async function getArchiveTitleBySlug(slug) {
+  if (!slug || typeof slug !== 'string') {
+    throw new HttpError(400, 'Title slug is required');
+  }
+  const identifier = slug.trim().replace(/^ia:/i, '').trim();
+  if (!identifier) {
+    throw new HttpError(400, 'Archive identifier is required');
+  }
+
+  const url = `${getBaseUrl()}/metadata/${encodeURIComponent(identifier)}`;
+  const payload = await fetchSafeJson(url, {
+    cache: responseCache,
+    cacheKey: `ia:meta:${identifier}`,
+    ttlMs: DETAIL_CACHE_TTL_MS,
+    providerLabel: 'Internet Archive',
+  });
+
+  if (!payload || (!payload.metadata && !Array.isArray(payload.files))) {
+    throw new HttpError(404, 'Archive title not found');
+  }
+
+  const mp4File = selectBestMp4File(payload.files);
+  if (!mp4File) {
+    throw new HttpError(404, 'No playable MP4 stream found on Internet Archive');
+  }
+
+  const reviews = normalizeArchiveReviews(payload.reviews);
+  const fullSlug = `ia:${identifier}`;
+  reviewsCache.set(fullSlug, reviews);
+  reviewsCache.set(identifier, reviews);
+
+  const meta = payload.metadata && typeof payload.metadata === 'object' ? payload.metadata : {};
+  const cachedStats = statsCache.get(identifier);
+  let rating = cachedStats?.rating ?? null;
+  let voteCount = cachedStats?.voteCount ?? null;
+
+  if (rating === null && reviews.length > 0) {
+    const avgStars = reviews.reduce((sum, item) => sum + item.stars, 0) / reviews.length;
+    rating = Number((avgStars * 2).toFixed(1));
+    voteCount = reviews.length;
+    statsCache.set(identifier, { rating, voteCount });
+  }
+
+  const rawTitle = Array.isArray(meta.title) ? meta.title[0] : meta.title;
+  const title = String(rawTitle || identifier).trim();
+  const rawDesc = Array.isArray(meta.description) ? meta.description[0] : meta.description;
+  const synopsis = normalizeSynopsis(rawDesc);
+  const releaseYear = parseReleaseYear(Array.isArray(meta.year) ? meta.year[0] : meta.year);
+  const posterUrl = `${getBaseUrl()}/services/img/${encodeURIComponent(identifier)}`;
+  const mp4Url = buildDownloadUrl(identifier, mp4File.name);
+  const durationSeconds = Math.max(0, Math.round(Number.parseFloat(String(mp4File.length || '0')) || 0));
+  const durationMinutes = durationSeconds > 0 ? Math.max(1, Math.round(durationSeconds / 60)) : null;
+  const durationText = durationMinutes ? `${durationMinutes} phút` : null;
+  const maxResolution = inferMaxResolution(mp4File.height);
+
+  const titleId = deterministicUuid(`ia:title:${identifier}`);
+  const episodeId = deterministicUuid(`ia:episode:${identifier}:full`);
+  const sourceId = deterministicUuid(`ia:source:${identifier}:mp4`);
+
+  const sources = [
+    {
+      id: sourceId,
+      serverName: 'Internet Archive MP4',
+      label: 'Internet Archive MP4',
+      manifestUrl: mp4Url,
+      streamType: 'mp4',
+      isDefault: true,
+    },
+  ];
+
+  episodeIndex.set(episodeId, {
+    episodeId,
+    titleId,
+    titleSlug: fullSlug,
+    titleType: 'movie',
+    episodeSlug: `${fullSlug}-full`,
+    episodeNumber: 1,
+    manifestUrl: mp4Url,
+    sources,
+    streamType: 'mp4',
+    durationSeconds,
+    isFreePreview: true,
+    maxResolution,
+    headers: {},
+  });
+
+  const directors = (Array.isArray(meta.director) ? meta.director : meta.director ? [meta.director] : [])
+    .map((d) => String(d).trim())
+    .filter(Boolean);
+
+  return {
+    id: titleId,
+    slug: fullSlug,
+    type: 'movie',
+    title,
+    originalTitle: title,
+    synopsis,
+    releaseYear,
+    releaseDate: null,
+    releaseMonth: null,
+    releaseLabel: formatReleaseLabel({ releaseYear, releaseMonth: null }),
+    durationText,
+    durationMinutes,
+    status: 'completed',
+    statusLabel: 'Hoàn tất',
+    isUpcoming: false,
+    isTheatrical: false,
+    countryCode: 'us',
+    countryName: 'Quốc tế',
+    ageRating: null,
+    posterUrl,
+    backdropUrl: posterUrl,
+    quality: maxResolution === '1080p' || maxResolution === '2160p' ? 'FHD' : 'HD',
+    lang: 'Original',
+    episodeCurrent: 'Full',
+    rating,
+    voteCount,
+    imdbId: null,
+    tmdbId: null,
+    modifiedAt: null,
+    source: 'archive',
+    sourceLabel: 'Kinh điển quốc tế',
+    drmProtected: false,
+    genres: [{ id: deterministicUuid('genre:co-dien'), slug: 'co-dien', name: 'Cổ Điển' }],
+    trailerUrl: null,
+    actors: [],
+    directors,
+    countries: [{ id: deterministicUuid('country:us'), slug: 'us', name: 'Quốc tế' }],
+    episodeTotal: '1',
+    showtimes: null,
+    notify: null,
+    alternativeNames: [],
+    awards: null,
+    writers: [],
+    viewCount: null,
+    relatedTitles: [],
+    seoMeta: {
+      source: 'archive',
+      identifier,
+      reviewsCount: reviews.length,
+      status: 'completed',
+      statusLabel: 'Hoàn tất',
+      isUpcoming: false,
+      durationText,
+    },
+    seasons: [],
+    episodes: [
+      {
+        id: episodeId,
+        slug: `${fullSlug}-full`,
+        seasonNumber: null,
+        episodeNumber: 1,
+        title,
+        synopsis,
+        durationSeconds,
+        stillUrl: posterUrl,
+        isFreePreview: true,
+        drmProtected: false,
+        availableServers: ['Internet Archive MP4'],
+      },
+    ],
+  };
+}
+
+export function getArchiveCachedReviews(slug) {
+  if (!slug || typeof slug !== 'string') {
+    return [];
+  }
+  const clean = slug.trim();
+  return reviewsCache.get(clean) || reviewsCache.get(clean.replace(/^ia:/i, '')) || [];
+}
+
+export function resolveArchiveEpisodeById(episodeId) {
+  if (!episodeId || typeof episodeId !== 'string') {
+    return null;
+  }
+  return episodeIndex.get(episodeId) || null;
+}
+
+export function clearArchiveCache() {
+  responseCache.clear();
+  episodeIndex.clear();
+  reviewsCache.clear();
+  statsCache.clear();
+}

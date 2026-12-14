@@ -1,0 +1,95 @@
+import crypto from 'node:crypto';
+import { HttpError } from '../../common/errors.js';
+import { requirePlaybackSigningSecret } from '../../config/env.js';
+
+function signToken(typ, claims, { secret, ttlSeconds }) {
+  const signingSecret = secret ?? requirePlaybackSigningSecret();
+  if (!signingSecret) {
+    throw new HttpError(503, 'PLAYBACK_SIGNING_SECRET is not configured', 'Service Unavailable');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = {
+    ...claims,
+    typ,
+    iat: nowSec,
+    exp: nowSec + ttlSeconds,
+  };
+
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto.createHmac('sha256', signingSecret).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifyToken(expectedType, token, { secret } = {}) {
+  const signingSecret = secret ?? requirePlaybackSigningSecret();
+  if (!signingSecret) {
+    throw new HttpError(503, 'PLAYBACK_SIGNING_SECRET is not configured', 'Service Unavailable');
+  }
+
+  if (typeof token !== 'string' || !token.includes('.')) {
+    throw new HttpError(401, 'Malformed playback token', 'Unauthorized');
+  }
+
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new HttpError(401, 'Malformed playback token', 'Unauthorized');
+  }
+
+  const [payloadB64, providedSigB64] = parts;
+  const expectedSigB64 = crypto
+    .createHmac('sha256', signingSecret)
+    .update(payloadB64)
+    .digest('base64url');
+
+  const providedBuf = Buffer.from(providedSigB64, 'utf8');
+  const expectedBuf = Buffer.from(expectedSigB64, 'utf8');
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    throw new HttpError(401, 'Invalid playback token signature', 'Unauthorized');
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    throw new HttpError(401, 'Corrupted playback token payload', 'Unauthorized');
+  }
+
+  if (!payload || payload.typ !== expectedType) {
+    throw new HttpError(401, 'Invalid playback token type', 'Unauthorized');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new HttpError(401, 'Playback token expired', 'Unauthorized');
+  }
+
+  return payload;
+}
+
+export function signHlsProxyToken(claims, options = {}) {
+  const ttlSeconds = options.ttlSeconds ?? 1800;
+  return signToken('hls', claims, { secret: options.secret, ttlSeconds });
+}
+
+export function verifyHlsProxyToken(token, options = {}) {
+  return verifyToken('hls', token, options);
+}
+
+export function signDrmToken(claims, options = {}) {
+  const ttlSeconds = options.ttlSeconds ?? 300;
+  return signToken('drm', claims, { secret: options.secret, ttlSeconds });
+}
+
+export function verifyDrmToken(token, options = {}) {
+  return verifyToken('drm', token, options);
+}
+
+export function signSubtitleProxyToken(claims, options = {}) {
+  const ttlSeconds = options.ttlSeconds ?? 7200;
+  return signToken('subtitle-vtt', claims, { secret: options.secret, ttlSeconds });
+}
+
+export function verifySubtitleProxyToken(token, options = {}) {
+  return verifyToken('subtitle-vtt', token, options);
+}

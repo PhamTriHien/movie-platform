@@ -1,0 +1,121 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import cookieParser from 'cookie-parser';
+import cors from 'cors';
+import express from 'express';
+import yaml from 'js-yaml';
+import swaggerUi from 'swagger-ui-express';
+import { errorHandler, notFoundHandler } from './common/errors.js';
+import { createRateLimiter, securityHeadersMiddleware } from './common/security.middleware.js';
+import { env } from './config/env.js';
+import { activityRouter } from './modules/activity/activity.routes.js';
+import { adsRouter } from './modules/ads/ads.routes.js';
+import { authRouter } from './modules/auth/auth.routes.js';
+import { devicesRouter } from './modules/auth/devices.routes.js';
+import { billingRouter } from './modules/billing/billing.routes.js';
+import { catalogRouter } from './modules/catalog/catalog.routes.js';
+import { coinsRouter } from './modules/coins/coins.routes.js';
+import { notificationsRouter } from './modules/notifications/notifications.routes.js';
+import { offlineRouter } from './modules/offline/offline.routes.js';
+import { drmLicenseHandler, playbackRouter } from './modules/playback/playback.routes.js';
+import { reportsRouter } from './modules/reports/reports.routes.js';
+import { reviewsRouter } from './modules/reviews/reviews.routes.js';
+import { searchRouter } from './modules/search/search.routes.js';
+import { telemetryRouter } from './modules/telemetry/telemetry.routes.js';
+import { watchPartyRouter } from './modules/watch-party/watch-party.routes.js';
+import { healthRouter } from './routes/health.routes.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const openApiPath = path.resolve(__dirname, '../../../contracts/openapi.yaml');
+
+function loadOpenApiSpec() {
+  const raw = fs.readFileSync(openApiPath, 'utf8');
+  return yaml.load(raw);
+}
+
+export function createApp() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(securityHeadersMiddleware);
+
+  const authRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 35,
+    keyPrefix: 'auth',
+    skip: (req) =>
+      req.path.startsWith('/oauth/callback/') ||
+      (req.method === 'GET' && req.path.startsWith('/oauth/sessions/')) ||
+      (req.method === 'DELETE' && req.path.startsWith('/oauth/sessions/')),
+  });
+  const writeRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 45,
+    keyPrefix: 'write',
+    skip: (req) => req.method === 'GET' || req.method === 'HEAD',
+  });
+  const generalApiLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 240,
+    keyPrefix: 'api',
+    skip: (req) => {
+      const pathOnly = req.path || '';
+      const original = req.originalUrl || '';
+      return (
+        pathOnly.startsWith('/health') ||
+        pathOnly.startsWith('/billing/webhooks') ||
+        pathOnly.startsWith('/catalog/image-proxy') ||
+        pathOnly.startsWith('/playback/hls-proxy') ||
+        original.startsWith('/v1/health') ||
+        original.startsWith('/v1/billing/webhooks') ||
+        original.startsWith('/v1/catalog/image-proxy') ||
+        original.startsWith('/v1/playback/hls-proxy')
+      );
+    },
+  });
+
+  const corsOrigin = env.corsOrigins.includes('*') ? true : env.corsOrigins;
+  app.use(
+    cors({
+      origin: corsOrigin,
+      credentials: true,
+    })
+  );
+
+  app.use(cookieParser());
+  app.use('/v1', generalApiLimiter);
+
+  // Widevine license challenges arrive as binary octet-stream payloads and must stay a raw Buffer.
+  app.post(
+    '/v1/playback/drm/license',
+    express.raw({ type: '*/*', limit: '2mb' }),
+    drmLicenseHandler
+  );
+
+  app.use(express.json({ limit: '1mb' }));
+
+  const openApiDocument = loadOpenApiSpec();
+  app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiDocument));
+
+  app.use('/v1/health', healthRouter);
+  app.use('/v1/auth', authRateLimiter, authRouter);
+  app.use('/v1/devices', authRateLimiter, devicesRouter);
+  app.use('/v1/catalog', catalogRouter);
+  app.use('/v1/search', searchRouter);
+  app.use('/v1/playback', playbackRouter);
+  app.use('/v1/billing', writeRateLimiter, billingRouter);
+  app.use('/v1/coins', writeRateLimiter, coinsRouter);
+  app.use('/v1/activity', activityRouter);
+  app.use('/v1/offline', offlineRouter);
+  app.use('/v1/reviews', writeRateLimiter, reviewsRouter);
+  app.use('/v1/reports', writeRateLimiter, reportsRouter);
+  app.use('/v1/notifications', notificationsRouter);
+  app.use('/v1/watch-party', watchPartyRouter);
+  app.use('/v1/telemetry', telemetryRouter);
+  app.use('/v1/ads', adsRouter);
+
+  app.use(notFoundHandler);
+  app.use(errorHandler);
+
+  return app;
+}

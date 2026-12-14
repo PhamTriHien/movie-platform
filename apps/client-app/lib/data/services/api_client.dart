@@ -1,0 +1,278 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../../core/config/app_config.dart';
+import '../../core/platform/platform_info.dart';
+import '../../domain/models/api_error.dart';
+
+class ApiException implements DomainApiException {
+  const ApiException({
+    required this.statusCode,
+    required this.message,
+    this.error,
+    this.code,
+    this.details,
+  });
+
+  @override
+  final int statusCode;
+  @override
+  final String message;
+  @override
+  final String? error;
+  @override
+  final String? code;
+  @override
+  final Map<String, dynamic>? details;
+
+  @override
+  bool get isUnauthorized => statusCode == 401;
+  @override
+  bool get isPaymentRequired => statusCode == 402;
+
+  @override
+  String toString() => 'ApiException($statusCode): $message';
+}
+
+typedef AccessTokenProvider = Future<String?> Function();
+
+class ApiClient {
+  ApiClient({
+    String? baseUrl,
+    this._baseUrlProvider,
+    http.Client? httpClient,
+    this._tokenProvider,
+    this._timeout = const Duration(seconds: 20),
+  })  : _staticBaseUrl = baseUrl != null ? _normalizeBaseUrl(baseUrl) : null,
+        _httpClient = httpClient ?? http.Client();
+
+  final String? _staticBaseUrl;
+  final String Function()? _baseUrlProvider;
+  final http.Client _httpClient;
+  final AccessTokenProvider? _tokenProvider;
+  final Duration _timeout;
+
+  String get currentBaseUrl {
+    if (_staticBaseUrl != null) return _staticBaseUrl;
+    if (_baseUrlProvider != null) {
+      return _normalizeBaseUrl(_baseUrlProvider());
+    }
+    return _normalizeBaseUrl(AppConfig.defaultApiBaseUrl);
+  }
+
+  static String _normalizeBaseUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.endsWith('/')) {
+      return trimmed.substring(0, trimmed.length - 1);
+    }
+    return trimmed;
+  }
+
+  Uri buildUri(String path, [Map<String, String>? queryParameters]) {
+    final normalizedPath = path.startsWith('/') ? path : '/$path';
+    final uri = Uri.parse('$currentBaseUrl$normalizedPath');
+    if (queryParameters == null || queryParameters.isEmpty) {
+      return uri;
+    }
+    return uri.replace(queryParameters: queryParameters);
+  }
+
+  Future<dynamic> getJson(
+    String path, {
+    Map<String, String>? queryParameters,
+    Map<String, String>? headers,
+    bool authenticated = true,
+  }) async {
+    return _sendJson(
+      method: 'GET',
+      path: path,
+      queryParameters: queryParameters,
+      headers: headers,
+      authenticated: authenticated,
+    );
+  }
+
+  Future<dynamic> postJson(
+    String path, {
+    Object? body,
+    Map<String, String>? queryParameters,
+    Map<String, String>? headers,
+    bool authenticated = true,
+  }) async {
+    return _sendJson(
+      method: 'POST',
+      path: path,
+      body: body,
+      queryParameters: queryParameters,
+      headers: headers,
+      authenticated: authenticated,
+    );
+  }
+
+  Future<dynamic> putJson(
+    String path, {
+    Object? body,
+    Map<String, String>? queryParameters,
+    Map<String, String>? headers,
+    bool authenticated = true,
+  }) async {
+    return _sendJson(
+      method: 'PUT',
+      path: path,
+      body: body,
+      queryParameters: queryParameters,
+      headers: headers,
+      authenticated: authenticated,
+    );
+  }
+
+  Future<dynamic> patchJson(
+    String path, {
+    Object? body,
+    Map<String, String>? queryParameters,
+    Map<String, String>? headers,
+    bool authenticated = true,
+  }) async {
+    return _sendJson(
+      method: 'PATCH',
+      path: path,
+      body: body,
+      queryParameters: queryParameters,
+      headers: headers,
+      authenticated: authenticated,
+    );
+  }
+
+  Future<dynamic> deleteJson(
+    String path, {
+    Object? body,
+    Map<String, String>? queryParameters,
+    Map<String, String>? headers,
+    bool authenticated = true,
+  }) async {
+    return _sendJson(
+      method: 'DELETE',
+      path: path,
+      body: body,
+      queryParameters: queryParameters,
+      headers: headers,
+      authenticated: authenticated,
+    );
+  }
+
+  Future<dynamic> _sendJson({
+    required String method,
+    required String path,
+    Map<String, String>? queryParameters,
+    Map<String, String>? headers,
+    Object? body,
+    required bool authenticated,
+  }) async {
+    final uri = buildUri(path, queryParameters);
+    final requestHeaders = <String, String>{
+      'Accept': 'application/json',
+      if (body != null) 'Content-Type': 'application/json',
+      ...?headers,
+    };
+
+    if (authenticated && _tokenProvider != null) {
+      final token = await _tokenProvider();
+      if (token != null && token.isNotEmpty) {
+        requestHeaders['Authorization'] = 'Bearer $token';
+      }
+    }
+
+    late http.Response response;
+    try {
+      final encodedBody = body != null ? jsonEncode(body) : null;
+      switch (method) {
+        case 'GET':
+          response = await _httpClient
+              .get(uri, headers: requestHeaders)
+              .timeout(_timeout);
+        case 'POST':
+          response = await _httpClient
+              .post(uri, headers: requestHeaders, body: encodedBody)
+              .timeout(_timeout);
+        case 'PUT':
+          response = await _httpClient
+              .put(uri, headers: requestHeaders, body: encodedBody)
+              .timeout(_timeout);
+        case 'PATCH':
+          response = await _httpClient
+              .patch(uri, headers: requestHeaders, body: encodedBody)
+              .timeout(_timeout);
+        case 'DELETE':
+          response = await _httpClient
+              .delete(uri, headers: requestHeaders, body: encodedBody)
+              .timeout(_timeout);
+        default:
+          throw ApiException(
+            statusCode: 0,
+            message: 'Phương thức HTTP không được hỗ trợ: $method',
+          );
+      }
+    } on TimeoutException {
+      throw const ApiException(
+        statusCode: 408,
+        message: 'Hết thời gian kết nối tới máy chủ.',
+      );
+    } on http.ClientException catch (e) {
+      throw ApiException(
+        statusCode: 0,
+        message: 'Lỗi kết nối mạng (${e.message}).',
+      );
+    } catch (e) {
+      if (PlatformInfo.isNetworkSocketError(e)) {
+        throw ApiException(
+          statusCode: 0,
+          message: 'Không thể kết nối tới máy chủ ($e).',
+        );
+      }
+      rethrow;
+    }
+
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      if (response.body.isEmpty) {
+        return null;
+      }
+      return jsonDecode(response.body);
+    }
+
+    throw _parseError(response);
+  }
+
+  ApiException _parseError(http.Response response) {
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic>) {
+        final message = decoded['message']?.toString();
+        final error = decoded['error']?.toString();
+        final status = (decoded['statusCode'] as num?)?.toInt() ?? response.statusCode;
+        final rawDetails = decoded['details'];
+        final details = rawDetails is Map<String, dynamic>
+            ? rawDetails
+            : (rawDetails is Map ? Map<String, dynamic>.from(rawDetails) : null);
+        final code = decoded['code']?.toString() ?? details?['code']?.toString();
+        return ApiException(
+          statusCode: status,
+          message: (message != null && message.isNotEmpty)
+              ? message
+              : 'Yêu cầu thất bại (mã $status).',
+          error: error,
+          code: code,
+          details: details,
+        );
+      }
+    } catch (_) {
+      // Fallback to HTTP status below if body is not JSON.
+    }
+
+    return ApiException(
+      statusCode: response.statusCode,
+      message: 'Yêu cầu thất bại (mã ${response.statusCode}).',
+    );
+  }
+}

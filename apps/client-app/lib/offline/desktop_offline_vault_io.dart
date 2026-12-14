@@ -1,0 +1,826 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:cryptography/cryptography.dart';
+import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
+
+import '../data/services/secure_key_value_store.dart';
+
+class VaultCryptoException implements Exception {
+  const VaultCryptoException(this.message);
+  final String message;
+
+  @override
+  String toString() => 'VaultCryptoException: $message';
+}
+
+class VaultLicenseExpiredException implements Exception {
+  const VaultLicenseExpiredException(this.message);
+  final String message;
+
+  @override
+  String toString() => 'VaultLicenseExpiredException: $message';
+}
+
+class DownloadCancelledException implements Exception {
+  const DownloadCancelledException([this.message = 'Đã hủy tải xuống.']);
+  final String message;
+
+  @override
+  String toString() => 'DownloadCancelledException: $message';
+}
+
+class VaultProxySession {
+  const VaultProxySession({
+    required this.playlistUrl,
+    required this.token,
+    required this.server,
+  });
+
+  final String playlistUrl;
+  final String token;
+  final HttpServer server;
+
+  Future<void> close() => server.close(force: true);
+}
+
+class DesktopOfflineVault {
+  DesktopOfflineVault({
+    SecureKeyValueStore? secureStorage,
+    SecretKey? secretKey,
+    http.Client? httpClient,
+    this._vaultRootProvider,
+  })  : _secureStorage = secureStorage ?? createPlatformSecureStore(),
+        _injectedSecretKey = secretKey,
+        _httpClient = httpClient ?? http.Client();
+
+  static const int nonceLength = 12;
+  static const int macLength = 16;
+  static const int keyLengthBytes = 32;
+  static const int mp4ChunkSizeBytes = 512 * 1024;
+  static const String _keyStorageName = 'movie_platform_desktop_vault_key_v1';
+
+  final SecureKeyValueStore _secureStorage;
+  final SecretKey? _injectedSecretKey;
+  final http.Client _httpClient;
+  final Future<Directory> Function()? _vaultRootProvider;
+  final AesGcm _aesGcm = AesGcm.with256bits();
+  final Uuid _uuid = const Uuid();
+
+  SecretKey? _cachedKey;
+
+  Future<SecretKey> getOrCreateKey() async {
+    if (_injectedSecretKey != null) {
+      return _injectedSecretKey;
+    }
+    if (_cachedKey != null) {
+      return _cachedKey!;
+    }
+
+    final existingBase64 = await _secureStorage.read(key: _keyStorageName);
+    if (existingBase64 != null && existingBase64.isNotEmpty) {
+      final raw = base64Decode(existingBase64);
+      if (raw.length == keyLengthBytes) {
+        _cachedKey = SecretKey(raw);
+        return _cachedKey!;
+      }
+    }
+
+    final generated = SecretKeyData.random(length: keyLengthBytes);
+    final rawBytes = await generated.extractBytes();
+    await _secureStorage.write(
+      key: _keyStorageName,
+      value: base64Encode(rawBytes),
+    );
+    _cachedKey = SecretKey(rawBytes);
+    return _cachedKey!;
+  }
+
+  /// Encrypts bytes with AES-256-GCM and packs `[nonce(12) | mac(16) | ciphertext]`.
+  Future<Uint8List> encryptBytes(Uint8List plainBytes) async {
+    final key = await getOrCreateKey();
+    final nonce = _aesGcm.newNonce();
+    final secretBox = await _aesGcm.encrypt(
+      plainBytes,
+      secretKey: key,
+      nonce: nonce,
+    );
+
+    final packed = BytesBuilder(copy: false)
+      ..add(secretBox.nonce)
+      ..add(secretBox.mac.bytes)
+      ..add(secretBox.cipherText);
+    return packed.toBytes();
+  }
+
+  /// Decrypts `[nonce(12) | mac(16) | ciphertext]` packed bytes using AES-256-GCM.
+  Future<Uint8List> decryptBytes(Uint8List packedBytes) async {
+    if (packedBytes.length < nonceLength + macLength) {
+      throw const VaultCryptoException(
+        'Độ dài dữ liệu mã hóa không đủ để giải mã.',
+      );
+    }
+
+    final key = await getOrCreateKey();
+    final nonce = packedBytes.sublist(0, nonceLength);
+    final mac = Mac(packedBytes.sublist(nonceLength, nonceLength + macLength));
+    final cipherText = packedBytes.sublist(nonceLength + macLength);
+
+    try {
+      final clear = await _aesGcm.decrypt(
+        SecretBox(cipherText, nonce: nonce, mac: mac),
+        secretKey: key,
+      );
+      return Uint8List.fromList(clear);
+    } on SecretBoxAuthenticationError {
+      throw const VaultCryptoException(
+        'Dữ liệu phân đoạn đã bị thay đổi hoặc khóa giải mã không khớp.',
+      );
+    }
+  }
+
+  Future<Directory> getVaultRoot() async {
+    if (_vaultRootProvider != null) {
+      final dir = await _vaultRootProvider();
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      return dir;
+    }
+
+    final supportDir = await getApplicationSupportDirectory();
+    final vaultDir = Directory(p.join(supportDir.path, 'offline_vault'));
+    if (!await vaultDir.exists()) {
+      await vaultDir.create(recursive: true);
+    }
+    return vaultDir;
+  }
+
+  Future<Directory> getEpisodeDirectory(String episodeId) async {
+    final root = await getVaultRoot();
+    final safeEpisodeId = p.basename(episodeId);
+    final dir = Directory(p.join(root.path, safeEpisodeId));
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  /// Downloads HLS playlist and segments, encrypts each segment on disk, and rewrites playlist.m3u8.
+  Future<String> downloadAndEncryptHls({
+    required String episodeId,
+    required String manifestUrl,
+    Map<String, String> headers = const {},
+    void Function(int completed, int total)? onProgress,
+    bool Function()? isCancelled,
+    Future<void> Function()? waitIfPaused,
+  }) async {
+    final episodeDir = await getEpisodeDirectory(episodeId);
+    if (isCancelled?.call() == true) {
+      await _deletePartialDir(episodeDir);
+      throw const DownloadCancelledException();
+    }
+
+    final initialUri = Uri.parse(manifestUrl);
+    final initialPlaylist = await _fetchText(initialUri, headers);
+
+    final mediaResolution = await _resolveMediaPlaylist(
+      baseUri: initialUri,
+      content: initialPlaylist,
+      headers: headers,
+    );
+
+    final mediaUri = mediaResolution.uri;
+    final lines = const LineSplitter().convert(mediaResolution.content);
+
+    final segmentEntries = <_PlaylistSegmentTarget>[];
+    final rewrittenLines = <String>[];
+    var segmentIndex = 0;
+    var initIndex = 0;
+
+    for (final line in lines) {
+      final trimmed = line.trim();
+      if (trimmed.isEmpty) {
+        rewrittenLines.add(line);
+        continue;
+      }
+
+      if (trimmed.startsWith('#EXT-X-MAP:')) {
+        final match = RegExp(r'URI="([^"]+)"').firstMatch(trimmed);
+        if (match != null) {
+          final remoteMapUri = mediaUri.resolve(match.group(1)!);
+          final localName = 'init_${initIndex.toString().padLeft(4, '0')}.enc';
+          initIndex++;
+          segmentEntries.add(_PlaylistSegmentTarget(
+            remoteUri: remoteMapUri,
+            localFileName: localName,
+          ));
+          rewrittenLines.add(
+            trimmed.replaceFirst(match.group(0)!, 'URI="$localName"'),
+          );
+          continue;
+        }
+      }
+
+      if (trimmed.startsWith('#')) {
+        rewrittenLines.add(line);
+        continue;
+      }
+
+      final remoteSegmentUri = mediaUri.resolve(trimmed);
+      final localName = 'seg_${segmentIndex.toString().padLeft(5, '0')}.enc';
+      segmentIndex++;
+      segmentEntries.add(_PlaylistSegmentTarget(
+        remoteUri: remoteSegmentUri,
+        localFileName: localName,
+      ));
+      rewrittenLines.add(localName);
+    }
+
+    if (segmentEntries.isEmpty) {
+      throw const FormatException('Danh sách phát HLS không có phân đoạn media.');
+    }
+
+    final total = segmentEntries.length;
+    var completed = 0;
+
+    for (final target in segmentEntries) {
+      if (waitIfPaused != null) {
+        await waitIfPaused();
+      }
+      if (isCancelled?.call() == true) {
+        await _deletePartialDir(episodeDir);
+        throw const DownloadCancelledException();
+      }
+      final rawBytes = await _fetchBytes(target.remoteUri, headers);
+      if (waitIfPaused != null) {
+        await waitIfPaused();
+      }
+      if (isCancelled?.call() == true) {
+        await _deletePartialDir(episodeDir);
+        throw const DownloadCancelledException();
+      }
+      final encrypted = await encryptBytes(rawBytes);
+      final outFile = File(p.join(episodeDir.path, target.localFileName));
+      await outFile.writeAsBytes(encrypted, flush: true);
+      completed++;
+      onProgress?.call(completed, total);
+    }
+
+    final playlistFile = File(p.join(episodeDir.path, 'playlist.m3u8'));
+    await playlistFile.writeAsString(rewrittenLines.join('\n'), flush: true);
+    return playlistFile.path;
+  }
+
+  Future<String> downloadAndEncryptMp4({
+    required String episodeId,
+    required String mediaUrl,
+    Map<String, String> headers = const {},
+    void Function(int completed, int total)? onProgress,
+    bool Function()? isCancelled,
+    Future<void> Function()? waitIfPaused,
+  }) async {
+    final episodeDir = await getEpisodeDirectory(episodeId);
+    if (isCancelled?.call() == true) {
+      await _deletePartialDir(episodeDir);
+      throw const DownloadCancelledException();
+    }
+
+    final uri = Uri.parse(mediaUrl);
+    final request = http.Request('GET', uri)..headers.addAll(headers);
+    final streamed = await _httpClient.send(request).timeout(
+          const Duration(seconds: 60),
+        );
+    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+      throw HttpException(
+        'Tải video thất bại (${streamed.statusCode})',
+        uri: uri,
+      );
+    }
+
+    final totalHeaderBytes = streamed.contentLength ?? 0;
+    final buffer = BytesBuilder(copy: false);
+    final chunkEntries = <Map<String, Object>>[];
+    var chunkIndex = 0;
+    var writtenOffset = 0;
+    var receivedBytes = 0;
+
+    Future<void> flushChunk(Uint8List plainChunk) async {
+      final encrypted = await encryptBytes(plainChunk);
+      final fileName = 'chunk_${chunkIndex.toString().padLeft(5, '0')}.enc';
+      chunkIndex++;
+      final outFile = File(p.join(episodeDir.path, fileName));
+      await outFile.writeAsBytes(encrypted, flush: true);
+      chunkEntries.add({
+        'file': fileName,
+        'offset': writtenOffset,
+        'length': plainChunk.length,
+      });
+      writtenOffset += plainChunk.length;
+    }
+
+    try {
+      await for (final part in streamed.stream) {
+        if (waitIfPaused != null) {
+          await waitIfPaused();
+        }
+        if (isCancelled?.call() == true) {
+          await _deletePartialDir(episodeDir);
+          throw const DownloadCancelledException();
+        }
+        if (part.isEmpty) continue;
+
+        buffer.add(part);
+        receivedBytes += part.length;
+
+        if (buffer.length >= mp4ChunkSizeBytes) {
+          final accumulated = buffer.takeBytes();
+          var pos = 0;
+          while (accumulated.length - pos >= mp4ChunkSizeBytes) {
+            if (waitIfPaused != null) {
+              await waitIfPaused();
+            }
+            if (isCancelled?.call() == true) {
+              await _deletePartialDir(episodeDir);
+              throw const DownloadCancelledException();
+            }
+            await flushChunk(
+              Uint8List.sublistView(accumulated, pos, pos + mp4ChunkSizeBytes),
+            );
+            pos += mp4ChunkSizeBytes;
+          }
+          if (pos < accumulated.length) {
+            buffer.add(Uint8List.sublistView(accumulated, pos));
+          }
+        }
+
+        if (totalHeaderBytes > 0) {
+          onProgress?.call(receivedBytes, totalHeaderBytes);
+        } else {
+          onProgress?.call(receivedBytes, receivedBytes);
+        }
+      }
+
+      if (waitIfPaused != null) {
+        await waitIfPaused();
+      }
+      if (isCancelled?.call() == true) {
+        await _deletePartialDir(episodeDir);
+        throw const DownloadCancelledException();
+      }
+
+      if (buffer.length > 0) {
+        await flushChunk(buffer.takeBytes());
+      }
+
+      if (writtenOffset <= 0 || chunkEntries.isEmpty) {
+        await _deletePartialDir(episodeDir);
+        throw const FormatException('Tệp video tải xuống rỗng.');
+      }
+
+      final manifestFile = File(p.join(episodeDir.path, 'mp4_vault.json'));
+      await manifestFile.writeAsString(
+        jsonEncode({
+          'totalBytes': writtenOffset,
+          'chunkSize': mp4ChunkSizeBytes,
+          'contentType': 'video/mp4',
+          'chunks': chunkEntries,
+        }),
+        flush: true,
+      );
+
+      onProgress?.call(writtenOffset, writtenOffset);
+      return manifestFile.path;
+    } on DownloadCancelledException {
+      rethrow;
+    } catch (_) {
+      if (isCancelled?.call() == true) {
+        await _deletePartialDir(episodeDir);
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _deletePartialDir(Directory episodeDir) async {
+    if (await episodeDir.exists()) {
+      await episodeDir.delete(recursive: true);
+    }
+  }
+
+  /// Starts a loopback HTTP server that checks token + expiry and decrypts segments on the fly.
+  Future<VaultProxySession> startProxy({
+    required String episodeId,
+    required DateTime licenseExpiresAt,
+    String? manifestPathOverride,
+  }) async {
+    if (!DateTime.now().toUtc().isBefore(licenseExpiresAt.toUtc())) {
+      throw const VaultLicenseExpiredException(
+        'Giấy phép phát ngoại tuyến đã hết hạn.',
+      );
+    }
+
+    final Directory episodeDir;
+    String playlistName;
+    if (manifestPathOverride != null && manifestPathOverride.isNotEmpty) {
+      final manifestFile = File(manifestPathOverride);
+      episodeDir = manifestFile.parent;
+      playlistName = p.basename(manifestFile.path);
+    } else {
+      episodeDir = await getEpisodeDirectory(episodeId);
+      playlistName = 'playlist.m3u8';
+    }
+
+    final mp4VaultFile = File(p.join(episodeDir.path, 'mp4_vault.json'));
+    if (playlistName == 'mp4_vault.json' || await mp4VaultFile.exists()) {
+      playlistName = 'video.mp4';
+    }
+
+    final token = _uuid.v4().replaceAll('-', '');
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+
+    server.listen((request) async {
+      try {
+        await _handleProxyRequest(
+          request: request,
+          expectedToken: token,
+          expectedEpisodeId: episodeId,
+          episodeDir: episodeDir,
+          licenseExpiresAt: licenseExpiresAt,
+        );
+      } catch (_) {
+        try {
+          request.response.statusCode = HttpStatus.internalServerError;
+          await request.response.close();
+        } catch (_) {}
+      }
+    });
+
+    final playlistUrl =
+        'http://127.0.0.1:${server.port}/$token/$episodeId/$playlistName';
+
+    return VaultProxySession(
+      playlistUrl: playlistUrl,
+      token: token,
+      server: server,
+    );
+  }
+
+  Future<void> deleteEpisodeVault(String episodeId) async {
+    final root = await getVaultRoot();
+    final safeEpisodeId = p.basename(episodeId);
+    final dir = Directory(p.join(root.path, safeEpisodeId));
+    if (await dir.exists()) {
+      await dir.delete(recursive: true);
+    }
+  }
+
+  Future<int> calculateTotalVaultSizeBytes() async {
+    try {
+      final root = await _resolveVaultRootIfExists();
+      if (root == null) return 0;
+      return await _sumDirectorySizeBytes(root);
+    } on FileSystemException {
+      return 0;
+    }
+  }
+
+  Future<int> calculateEpisodeSizeBytes(String episodeId) async {
+    try {
+      final root = await _resolveVaultRootIfExists();
+      if (root == null) return 0;
+      final safeEpisodeId = p.basename(episodeId);
+      final dir = Directory(p.join(root.path, safeEpisodeId));
+      return await _sumDirectorySizeBytes(dir);
+    } on FileSystemException {
+      return 0;
+    }
+  }
+
+  Future<Directory?> _resolveVaultRootIfExists() async {
+    if (_vaultRootProvider != null) {
+      final dir = await _vaultRootProvider();
+      return await dir.exists() ? dir : null;
+    }
+    final supportDir = await getApplicationSupportDirectory();
+    final vaultDir = Directory(p.join(supportDir.path, 'offline_vault'));
+    return await vaultDir.exists() ? vaultDir : null;
+  }
+
+  Future<int> _sumDirectorySizeBytes(Directory dir) async {
+    try {
+      if (!await dir.exists()) return 0;
+      var total = 0;
+      await for (final entity in dir.list(recursive: true, followLinks: false)) {
+        if (entity is File) {
+          try {
+            final stat = await entity.stat();
+            if (stat.size > 0) {
+              total += stat.size;
+            }
+          } on FileSystemException {
+            // Skip transient or unreadable files.
+          }
+        }
+      }
+      return total;
+    } on FileSystemException {
+      return 0;
+    }
+  }
+
+  Future<void> _handleProxyRequest({
+    required HttpRequest request,
+    required String expectedToken,
+    required String expectedEpisodeId,
+    required Directory episodeDir,
+    required DateTime licenseExpiresAt,
+  }) async {
+    final segments = request.uri.pathSegments;
+    if (segments.length != 3) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    final reqToken = segments[0];
+    final reqEpisodeId = segments[1];
+    final fileName = segments[2];
+
+    if (reqToken != expectedToken ||
+        reqEpisodeId != expectedEpisodeId ||
+        p.basename(fileName) != fileName) {
+      request.response.statusCode = HttpStatus.forbidden;
+      await request.response.close();
+      return;
+    }
+
+    if (!DateTime.now().toUtc().isBefore(licenseExpiresAt.toUtc())) {
+      request.response.statusCode = HttpStatus.forbidden;
+      request.response.write('Offline license expired');
+      await request.response.close();
+      return;
+    }
+
+    if (fileName == 'video.mp4') {
+      final mp4VaultFile = File(p.join(episodeDir.path, 'mp4_vault.json'));
+      if (await mp4VaultFile.exists()) {
+        await _handleMp4ProxyRequest(
+          request: request,
+          episodeDir: episodeDir,
+          mp4VaultFile: mp4VaultFile,
+        );
+        return;
+      }
+    }
+
+    final targetFile = File(p.join(episodeDir.path, fileName));
+    if (!await targetFile.exists()) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    if (fileName.endsWith('.m3u8')) {
+      final playlistBytes = await targetFile.readAsBytes();
+      request.response.statusCode = HttpStatus.ok;
+      request.response.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'application/vnd.apple.mpegurl',
+      );
+      request.response.add(playlistBytes);
+      await request.response.close();
+      return;
+    }
+
+    final encryptedBytes = await targetFile.readAsBytes();
+    final decrypted = await decryptBytes(encryptedBytes);
+
+    request.response.statusCode = HttpStatus.ok;
+    request.response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      fileName.startsWith('init_') ? 'video/mp4' : 'video/mp2t',
+    );
+    request.response.contentLength = decrypted.length;
+    request.response.add(decrypted);
+    await request.response.close();
+  }
+
+  Future<void> _handleMp4ProxyRequest({
+    required HttpRequest request,
+    required Directory episodeDir,
+    required File mp4VaultFile,
+  }) async {
+    final decoded =
+        jsonDecode(await mp4VaultFile.readAsString()) as Map<String, dynamic>;
+    final totalBytes = (decoded['totalBytes'] as num).toInt();
+    final contentType = (decoded['contentType'] as String?) ?? 'video/mp4';
+    final rawChunks = decoded['chunks'] as List<dynamic>;
+    final chunks = rawChunks
+        .map((c) => _Mp4VaultChunk.fromJson(c as Map<String, dynamic>))
+        .toList(growable: false);
+
+    request.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    request.response.headers.set(HttpHeaders.contentTypeHeader, contentType);
+
+    if (totalBytes <= 0) {
+      request.response.statusCode = HttpStatus.ok;
+      request.response.contentLength = 0;
+      await request.response.close();
+      return;
+    }
+
+    final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+    var start = 0;
+    var end = totalBytes - 1;
+
+    if (rangeHeader != null && rangeHeader.trim().isNotEmpty) {
+      final parsedRange = _parseByteRange(rangeHeader, totalBytes);
+      if (parsedRange == null) {
+        request.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        request.response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes */$totalBytes',
+        );
+        await request.response.close();
+        return;
+      }
+      start = parsedRange.$1;
+      end = parsedRange.$2;
+      request.response.statusCode = HttpStatus.partialContent;
+      request.response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes $start-$end/$totalBytes',
+      );
+      request.response.contentLength = end - start + 1;
+    } else {
+      request.response.statusCode = HttpStatus.ok;
+      request.response.contentLength = totalBytes;
+    }
+
+    if (request.method.toUpperCase() == 'HEAD') {
+      await request.response.close();
+      return;
+    }
+
+    for (final chunk in chunks) {
+      final chunkStart = chunk.offset;
+      final chunkEnd = chunkStart + chunk.length - 1;
+      if (chunkEnd < start || chunkStart > end) {
+        continue;
+      }
+
+      final chunkFile = File(p.join(episodeDir.path, chunk.file));
+      if (!await chunkFile.exists()) {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+        return;
+      }
+
+      final decrypted = await decryptBytes(await chunkFile.readAsBytes());
+      final sliceStart = start > chunkStart ? start - chunkStart : 0;
+      final sliceEnd = end < chunkEnd ? (end - chunkStart + 1) : decrypted.length;
+      if (sliceEnd > sliceStart) {
+        request.response.add(
+          Uint8List.sublistView(decrypted, sliceStart, sliceEnd),
+        );
+      }
+    }
+
+    await request.response.close();
+  }
+
+  (int, int)? _parseByteRange(String header, int totalBytes) {
+    final trimmed = header.trim().toLowerCase();
+    if (!trimmed.startsWith('bytes=')) return null;
+    final spec = trimmed.substring(6).split(',').first.trim();
+    final dashIndex = spec.indexOf('-');
+    if (dashIndex < 0) return null;
+
+    final startPart = spec.substring(0, dashIndex).trim();
+    final endPart = spec.substring(dashIndex + 1).trim();
+
+    if (startPart.isEmpty) {
+      final suffixLen = int.tryParse(endPart);
+      if (suffixLen == null || suffixLen <= 0) return null;
+      final start = (totalBytes - suffixLen).clamp(0, totalBytes - 1);
+      return (start, totalBytes - 1);
+    }
+
+    final start = int.tryParse(startPart);
+    if (start == null || start < 0 || start >= totalBytes) return null;
+
+    final end = endPart.isEmpty
+        ? totalBytes - 1
+        : (int.tryParse(endPart) ?? -1).clamp(0, totalBytes - 1);
+    if (endPart.isNotEmpty && int.tryParse(endPart) == null) return null;
+    if (end < start) return null;
+    return (start, end);
+  }
+
+  Future<_ResolvedPlaylist> _resolveMediaPlaylist({
+    required Uri baseUri,
+    required String content,
+    required Map<String, String> headers,
+  }) async {
+    final lines = const LineSplitter().convert(content);
+    String? bestVariantUri;
+    var bestBandwidth = -1;
+
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i].trim();
+      if (line.startsWith('#EXT-X-STREAM-INF:')) {
+        final bwMatch = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
+        final bw = bwMatch != null ? int.tryParse(bwMatch.group(1)!) ?? 0 : 0;
+
+        for (var j = i + 1; j < lines.length; j++) {
+          final nextLine = lines[j].trim();
+          if (nextLine.isEmpty || nextLine.startsWith('#')) continue;
+          if (bw >= bestBandwidth) {
+            bestBandwidth = bw;
+            bestVariantUri = nextLine;
+          }
+          break;
+        }
+      }
+    }
+
+    if (bestVariantUri != null) {
+      final variantUri = baseUri.resolve(bestVariantUri);
+      final variantContent = await _fetchText(variantUri, headers);
+      return _ResolvedPlaylist(uri: variantUri, content: variantContent);
+    }
+
+    return _ResolvedPlaylist(uri: baseUri, content: content);
+  }
+
+  Future<String> _fetchText(Uri uri, Map<String, String> headers) async {
+    final response = await _httpClient
+        .get(uri, headers: headers)
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw HttpException(
+        'Tải playlist thất bại (${response.statusCode})',
+        uri: uri,
+      );
+    }
+    return utf8.decode(response.bodyBytes);
+  }
+
+  Future<Uint8List> _fetchBytes(Uri uri, Map<String, String> headers) async {
+    final response = await _httpClient
+        .get(uri, headers: headers)
+        .timeout(const Duration(seconds: 60));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw HttpException(
+        'Tải phân đoạn thất bại (${response.statusCode})',
+        uri: uri,
+      );
+    }
+    return response.bodyBytes;
+  }
+}
+
+class _PlaylistSegmentTarget {
+  const _PlaylistSegmentTarget({
+    required this.remoteUri,
+    required this.localFileName,
+  });
+
+  final Uri remoteUri;
+  final String localFileName;
+}
+
+class _ResolvedPlaylist {
+  const _ResolvedPlaylist({
+    required this.uri,
+    required this.content,
+  });
+
+  final Uri uri;
+  final String content;
+}
+
+class _Mp4VaultChunk {
+  const _Mp4VaultChunk({
+    required this.file,
+    required this.offset,
+    required this.length,
+  });
+
+  final String file;
+  final int offset;
+  final int length;
+
+  factory _Mp4VaultChunk.fromJson(Map<String, dynamic> json) {
+    return _Mp4VaultChunk(
+      file: json['file'] as String,
+      offset: (json['offset'] as num).toInt(),
+      length: (json['length'] as num).toInt(),
+    );
+  }
+}

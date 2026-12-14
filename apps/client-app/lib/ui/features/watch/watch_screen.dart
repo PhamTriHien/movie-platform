@@ -1,0 +1,4324 @@
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:go_router/go_router.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../../../core/platform/platform_info.dart';
+
+import '../../../data/repositories/catalog_repository.dart';
+import '../../../data/repositories/coin_repository.dart';
+import '../../../data/repositories/commercial_repository.dart';
+import '../../../data/repositories/offline_repository.dart';
+import '../../../data/repositories/playback_repository.dart';
+import '../../../data/repositories/review_repository.dart';
+import '../../../data/repositories/settings_repository.dart';
+import '../../../data/repositories/watch_party_repository.dart';
+import '../../../domain/models/coin_models.dart';
+import '../../../domain/models/commercial_models.dart';
+import '../../../domain/models/playback_models.dart';
+import '../../../domain/models/title_models.dart';
+import '../../../domain/ports/auth_session_port.dart';
+import '../../../domain/ports/window_control_port.dart';
+import '../../../player/ai_dubbing_models.dart';
+import '../../../player/app_player_engine.dart';
+import '../../app_router.dart';
+import '../../core/app_theme.dart';
+import '../../core/proxied_image_url.dart';
+import 'watch_community_section.dart';
+import 'watch_view_model.dart';
+
+enum _WatchOverlayPanel {
+  none,
+  episodes,
+  community,
+  watchParty,
+  subtitles,
+  aiDub,
+  settings,
+}
+
+class WatchScreen extends StatefulWidget {
+  const WatchScreen({
+    super.key,
+    required this.slug,
+    this.episodeId,
+    this.offlineId,
+    required this.catalogRepository,
+    required this.playbackRepository,
+    required this.offlineRepository,
+    required this.authSession,
+    required this.windowControl,
+    required this.playerEngineFactory,
+    this.settingsRepository,
+    this.reviewRepository,
+    this.commercialRepository,
+    this.watchPartyRepository,
+    this.coinRepository,
+  });
+
+  final String slug;
+  final String? episodeId;
+  final String? offlineId;
+  final CatalogRepository catalogRepository;
+  final PlaybackRepository playbackRepository;
+  final OfflineRepository offlineRepository;
+  final AuthSessionPort authSession;
+  final WindowControlPort windowControl;
+  final AppPlayerEngine Function() playerEngineFactory;
+  final SettingsRepository? settingsRepository;
+  final ReviewRepository? reviewRepository;
+  final CommercialRepository? commercialRepository;
+  final WatchPartyRepository? watchPartyRepository;
+  final CoinRepository? coinRepository;
+
+  @override
+  State<WatchScreen> createState() => _WatchScreenState();
+}
+
+class _WatchScreenState extends State<WatchScreen> {
+  late final WatchViewModel _viewModel;
+  _WatchOverlayPanel _activePanel = _WatchOverlayPanel.none;
+  IconData? _centerFlashIcon;
+  Timer? _centerFlashTimer;
+  Offset? _doubleTapPosition;
+  bool _dragIsLeftHalf = true;
+  String _episodeFilter = '';
+  int _selectedEpisodeRangeIndex = 0;
+  static const int _episodeRangeSize = 50;
+  bool _episodesHubExpanded = false;
+  bool _synopsisExpanded = false;
+  final ScrollController _hubScrollController = ScrollController();
+  final TextEditingController _partyCodeController = TextEditingController();
+  final TextEditingController _partyChatController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _viewModel = WatchViewModel(
+      slug: widget.slug,
+      initialEpisodeId: widget.episodeId,
+      offlineId: widget.offlineId,
+      catalogRepository: widget.catalogRepository,
+      playbackRepository: widget.playbackRepository,
+      offlineRepository: widget.offlineRepository,
+      authSession: widget.authSession,
+      windowControl: widget.windowControl,
+      playerEngine: widget.playerEngineFactory(),
+      settingsRepository: widget.settingsRepository,
+      reviewRepository: widget.reviewRepository,
+      commercialRepository: widget.commercialRepository,
+      watchPartyRepository: widget.watchPartyRepository,
+      coinRepository: widget.coinRepository,
+    )..initialize();
+  }
+
+  @override
+  void dispose() {
+    _centerFlashTimer?.cancel();
+    _hubScrollController.dispose();
+    _partyCodeController.dispose();
+    _partyChatController.dispose();
+    _viewModel.dispose();
+    super.dispose();
+  }
+
+  bool get _isTouchPlatform => PlatformInfo.isTouchDevice;
+
+  String _primaryTitle() {
+    if (_viewModel.offlineRecord != null) {
+      return _viewModel.offlineRecord!.titleName;
+    }
+    return _viewModel.detail?.title ?? 'Trình phát';
+  }
+
+  String? _secondarySubtitle() {
+    final offline = _viewModel.offlineRecord;
+    if (offline != null) {
+      return offline.episodeTitle.trim().isNotEmpty
+          ? offline.episodeTitle.trim()
+          : null;
+    }
+    final episodesCount = _viewModel.detail?.allEpisodes.length ?? 0;
+    final episode = _viewModel.currentEpisode;
+    if (episode == null) return null;
+
+    final genericLabel = 'Tập ${episode.episodeNumber}';
+    final epTitle = episode.title.trim();
+    final hasMeaningfulTitle = epTitle.isNotEmpty &&
+        epTitle.toLowerCase() != genericLabel.toLowerCase() &&
+        epTitle.toLowerCase() != 'full';
+
+    if (episodesCount <= 1 && !hasMeaningfulTitle) {
+      return null;
+    }
+    if (hasMeaningfulTitle) {
+      return '$genericLabel · $epTitle';
+    }
+    return genericLabel;
+  }
+
+  void _handleBack() {
+    if (_activePanel != _WatchOverlayPanel.none) {
+      setState(() => _activePanel = _WatchOverlayPanel.none);
+      return;
+    }
+    if (_viewModel.isFullscreen) {
+      _viewModel.toggleFullscreen();
+      return;
+    }
+    if (context.canPop()) {
+      context.pop();
+    } else {
+      context.go('/');
+    }
+  }
+
+  void _togglePanel(_WatchOverlayPanel panel) {
+    _viewModel.onUserInteraction();
+    setState(() {
+      _activePanel = _activePanel == panel ? _WatchOverlayPanel.none : panel;
+    });
+  }
+
+  void _closePanel() {
+    if (_activePanel == _WatchOverlayPanel.none) return;
+    _viewModel.onUserInteraction();
+    setState(() => _activePanel = _WatchOverlayPanel.none);
+  }
+
+  Future<void> _onDesktopCanvasTap() async {
+    final willPlay = !_viewModel.playerSnapshot.isPlaying;
+    await _viewModel.togglePlayPause();
+    if (!mounted) return;
+    _centerFlashTimer?.cancel();
+    setState(() {
+      _centerFlashIcon =
+          willPlay ? Icons.play_arrow_rounded : Icons.pause_rounded;
+    });
+    _centerFlashTimer = Timer(const Duration(milliseconds: 450), () {
+      if (!mounted) return;
+      setState(() => _centerFlashIcon = null);
+    });
+  }
+
+  Future<void> _openEmbedUrl(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!launched && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Không thể mở liên kết nguồn phát.')),
+      );
+    }
+  }
+
+  Future<void> _showShortcutsDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (context) {
+        const shortcuts = [
+          ('Space / K', 'Phát hoặc tạm dừng'),
+          ('← / J', 'Tua lại 10 giây'),
+          ('→ / L', 'Tua tới 10 giây'),
+          ('↑ / ↓', 'Tăng / giảm âm lượng'),
+          ('0 – 9', 'Nhảy tới 0% – 90% thời lượng'),
+          ('M', 'Tắt / bật tiếng'),
+          ('F', 'Bật / tắt toàn màn hình'),
+          ('E', 'Mở / đóng danh sách tập'),
+          ('C', 'Mở / đóng bình luận & đánh giá'),
+          ('N', 'Chuyển tập tiếp theo'),
+          ('Esc', 'Đóng bảng nổi / thoát toàn màn hình'),
+          ('?', 'Mở bảng phím tắt'),
+        ];
+
+        return AlertDialog(
+          title: const Text('Phím tắt trình phát'),
+          content: SizedBox(
+            width: 380,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final item in shortcuts)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 5),
+                    child: Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppTheme.surfaceElevated,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: AppTheme.borderSubtle),
+                          ),
+                          child: Text(
+                            item.$1,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.primary,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(child: Text(item.$2)),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Đóng'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Future<void> _showExternalSubtitleDialog({bool autoEnableDub = false}) async {
+    final pathController = TextEditingController();
+    final contentController = TextEditingController();
+    final labelController = TextEditingController(text: 'Vietsub ngoài');
+    var translateToVi = true;
+    var isSubmitting = false;
+    String? validationError;
+
+    await showDialog<void>(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              title: const Text('Nạp & dịch phụ đề Vietsub'),
+              content: SizedBox(
+                width: 440,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      TextField(
+                        controller: pathController,
+                        decoration: const InputDecoration(
+                          labelText: 'Liên kết tệp phụ đề (.srt / .vtt)',
+                          hintText: 'https://... (hoặc bỏ trống nếu dán bên dưới)',
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: contentController,
+                        minLines: 3,
+                        maxLines: 5,
+                        decoration: const InputDecoration(
+                          labelText: 'Hoặc dán nội dung phụ đề (.srt / .vtt)',
+                          hintText: '1\n00:00:01,000 --> 00:00:04,000\nHello world',
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: labelController,
+                        decoration: const InputDecoration(
+                          labelText: 'Tên hiển thị',
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        value: translateToVi,
+                        onChanged: isSubmitting
+                            ? null
+                            : (val) => setDialogState(() {
+                                  translateToVi = val ?? true;
+                                }),
+                        title: const Text('Tự động dịch sang tiếng Việt'),
+                        controlAffinity: ListTileControlAffinity.leading,
+                      ),
+                      if (validationError != null) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          validationError!,
+                          style: const TextStyle(
+                            color: Colors.redAccent,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: isSubmitting ? null : () => Navigator.of(context).pop(),
+                  child: const Text('Hủy'),
+                ),
+                FilledButton(
+                  onPressed: isSubmitting
+                      ? null
+                      : () async {
+                          final rawPath = pathController.text.trim();
+                          final rawContent = contentController.text.trim();
+                          if (rawPath.isEmpty && rawContent.isEmpty) {
+                            setDialogState(() {
+                              validationError =
+                                  'Vui lòng nhập liên kết hoặc dán nội dung phụ đề.';
+                            });
+                            return;
+                          }
+                          setDialogState(() {
+                            isSubmitting = true;
+                            validationError = null;
+                          });
+                          try {
+                            final isHttp = rawPath.startsWith('http://') ||
+                                rawPath.startsWith('https://');
+                            if (rawContent.isNotEmpty ||
+                                isHttp ||
+                                translateToVi) {
+                              await _viewModel.importAndTranslateVietsub(
+                                url: rawContent.isEmpty && isHttp
+                                    ? rawPath
+                                    : null,
+                                content:
+                                    rawContent.isNotEmpty ? rawContent : null,
+                                label: labelController.text.trim(),
+                                translateToVi: translateToVi,
+                              );
+                            } else {
+                              await _viewModel.loadExternalSubtitle(
+                                pathOrUrl: rawPath,
+                                label: labelController.text,
+                              );
+                            }
+                            if (autoEnableDub) {
+                              await _viewModel.toggleAiDubbing(true);
+                            }
+                            if (context.mounted) {
+                              Navigator.of(context).pop();
+                            }
+                          } catch (e) {
+                            setDialogState(() {
+                              isSubmitting = false;
+                              validationError = e.toString();
+                            });
+                          }
+                        },
+                  child: Text(isSubmitting ? 'Đang xử lý...' : 'Nạp phụ đề'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    pathController.dispose();
+    contentController.dispose();
+    labelController.dispose();
+  }
+
+  String _formatSubtitleDelay(double delaySeconds) {
+    if (delaySeconds.abs() < 0.05) return '0.0s';
+    final prefix = delaySeconds > 0 ? '+' : '';
+    return '$prefix${delaySeconds.toStringAsFixed(1)}s';
+  }
+
+  Widget _buildSideOverlayPanel(BuildContext context, Size screenSize) {
+    final panelWidth = (_activePanel == _WatchOverlayPanel.community ||
+            _activePanel == _WatchOverlayPanel.watchParty)
+        ? math.min(410.0, screenSize.width * 0.9)
+        : math.min(350.0, screenSize.width * 0.86);
+    final Widget body = switch (_activePanel) {
+      _WatchOverlayPanel.episodes => _buildEpisodesPanelContent(),
+      _WatchOverlayPanel.community => _buildCommunityPanelContent(),
+      _WatchOverlayPanel.watchParty => _buildWatchPartyPanelContent(),
+      _WatchOverlayPanel.subtitles => _buildSubtitlesPanelContent(),
+      _WatchOverlayPanel.aiDub => _buildAiDubPanelContent(),
+      _WatchOverlayPanel.settings => _buildSettingsPanelContent(),
+      _WatchOverlayPanel.none => const SizedBox.shrink(),
+    };
+
+    return Positioned(
+      top: 0,
+      bottom: 0,
+      right: 0,
+      width: panelWidth,
+      child: ClipRect(
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: Material(
+            color: const Color(0xDD0C1018),
+            child: DecoratedBox(
+              decoration: const BoxDecoration(
+                border: Border(left: BorderSide(color: Colors.white12)),
+              ),
+              child: SafeArea(
+                left: false,
+                child: body,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPanelHeader({required String title, String? badge}) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      color: AppTheme.textPrimary,
+                    ),
+                  ),
+                ),
+                if (badge != null) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppTheme.navIndicator,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      badge,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.primary,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Đóng',
+            onPressed: _closePanel,
+            icon: const Icon(Icons.close, size: 20, color: AppTheme.textSecondary),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEpisodesPanelContent() {
+    final episodes = _viewModel.detail?.allEpisodes ?? const <EpisodeItem>[];
+    final currentEp = _viewModel.currentEpisode;
+    final trimmedFilter = _episodeFilter.trim().toLowerCase();
+    final filtered = trimmedFilter.isEmpty
+        ? episodes
+        : episodes
+            .where(
+              (ep) =>
+                  '${ep.episodeNumber}'.contains(trimmedFilter) ||
+                  ep.title.toLowerCase().contains(trimmedFilter),
+            )
+            .toList(growable: false);
+
+    final useRanges =
+        trimmedFilter.isEmpty && episodes.length > _episodeRangeSize;
+    final rangeCount =
+        useRanges ? (episodes.length / _episodeRangeSize).ceil() : 1;
+    final safeRangeIndex =
+        _selectedEpisodeRangeIndex.clamp(0, rangeCount > 0 ? rangeCount - 1 : 0);
+
+    final visibleEpisodes = useRanges
+        ? filtered.sublist(
+            safeRangeIndex * _episodeRangeSize,
+            ((safeRangeIndex + 1) * _episodeRangeSize).clamp(0, filtered.length),
+          )
+        : filtered;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildPanelHeader(
+          title: 'Danh sách tập',
+          badge: currentEp != null
+              ? '${currentEp.episodeNumber}/${episodes.length}'
+              : '${episodes.length}',
+        ),
+        const Divider(height: 1, color: Colors.white12),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              if (episodes.length > 15) ...[
+                TextField(
+                  onChanged: (value) {
+                    setState(() => _episodeFilter = value);
+                  },
+                  decoration: const InputDecoration(
+                    hintText: 'Tìm nhanh số tập...',
+                    isDense: true,
+                    prefixIcon: Icon(Icons.search, size: 18),
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 9,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (useRanges) ...[
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (var i = 0; i < rangeCount; i++)
+                      ChoiceChip(
+                        label: Text(
+                          '${i * _episodeRangeSize + 1}–${((i + 1) * _episodeRangeSize).clamp(0, episodes.length)}',
+                        ),
+                        selected: safeRangeIndex == i,
+                        onSelected: (_) {
+                          setState(() => _selectedEpisodeRangeIndex = i);
+                        },
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+              ],
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  const columns = 4;
+                  const spacing = 8.0;
+                  final tileWidth =
+                      ((constraints.maxWidth - spacing * (columns - 1)) /
+                              columns)
+                          .clamp(56.0, 120.0);
+
+                  return Wrap(
+                    spacing: spacing,
+                    runSpacing: spacing,
+                    children: [
+                      for (final ep in visibleEpisodes)
+                        _EpisodeTileButton(
+                          width: tileWidth,
+                          episodeNumber: ep.episodeNumber,
+                          selected: ep.id == currentEp?.id,
+                          isLocked: _viewModel.isEpisodeLockedInList(ep),
+                          isUnlockedByCoins:
+                              _viewModel.isEpisodeUnlockedByCoins(ep),
+                          onTap: () {
+                            _viewModel.switchEpisode(ep);
+                            _closePanel();
+                          },
+                        ),
+                    ],
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildCommunityPanelContent() {
+    final total =
+        (_viewModel.episodeCommentsResponse?.total ?? 0) +
+        (_viewModel.reviewsResponse?.total ?? 0);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildPanelHeader(
+          title: 'Bình luận & Đánh giá',
+          badge: total > 0 ? '$total' : null,
+        ),
+        const Divider(height: 1, color: Colors.white12),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.all(14),
+            children: [
+              WatchCommunitySection(
+                viewModel: _viewModel,
+                compact: true,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildWatchPartyPanelContent() {
+    final room = _viewModel.watchPartyRoom;
+    final participants = _viewModel.watchPartyParticipants;
+    final messages = _viewModel.watchPartyMessages;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildPanelHeader(
+          title: 'Xem chung',
+          badge: room != null ? '${participants.length} người' : null,
+        ),
+        const Divider(height: 1, color: Colors.white12),
+        if (room == null)
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                const Text(
+                  'Tạo phòng xem chung hoặc nhập mã phòng từ bạn bè để đồng bộ phát phim và trò chuyện trực tiếp.',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: AppTheme.textSecondary,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                FilledButton.icon(
+                  onPressed: _viewModel.isWatchPartyConnecting
+                      ? null
+                      : () => _viewModel.createWatchParty(),
+                  icon: _viewModel.isWatchPartyConnecting
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.add_circle_outline, size: 18),
+                  label: const Text('Tạo phòng xem chung'),
+                ),
+                const Divider(height: 28, color: Colors.white12),
+                TextField(
+                  controller: _partyCodeController,
+                  textCapitalization: TextCapitalization.characters,
+                  decoration: const InputDecoration(
+                    labelText: 'Mã phòng (6 ký tự)',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: _viewModel.isWatchPartyConnecting
+                      ? null
+                      : () => _viewModel.joinWatchParty(
+                            code: _partyCodeController.text,
+                          ),
+                  icon: const Icon(Icons.login_rounded, size: 18),
+                  label: const Text('Tham gia phòng'),
+                ),
+                if (_viewModel.watchPartyErrorMessage != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    _viewModel.watchPartyErrorMessage!,
+                    style: const TextStyle(color: Colors.redAccent, fontSize: 13),
+                  ),
+                ],
+              ],
+            ),
+          )
+        else ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surfaceElevated,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: AppTheme.borderSubtle),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Mã phòng: ${room.code}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w800,
+                                color: AppTheme.primary,
+                              ),
+                            ),
+                            Text(
+                              _viewModel.watchPartyIsHost
+                                  ? 'Vai trò: Chủ phòng'
+                                  : 'Vai trò: Thành viên',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppTheme.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Sao chép mã phòng',
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: room.code));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Đã sao chép mã phòng xem chung.'),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.copy, size: 18),
+                      ),
+                      TextButton(
+                        onPressed: _viewModel.leaveWatchParty,
+                        child: const Text(
+                          'Rời phòng',
+                          style: TextStyle(color: Colors.redAccent),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                        title: const Text(
+                          'Đồng bộ phát',
+                          style: TextStyle(fontSize: 13),
+                        ),
+                        value: _viewModel.watchPartySyncEnabled,
+                        onChanged: _viewModel.setWatchPartySyncEnabled,
+                      ),
+                    ),
+                    if (_viewModel.watchPartyIsHost)
+                      OutlinedButton(
+                        onPressed: _viewModel.syncWatchPartyPlaybackNow,
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        child: const Text('Đồng bộ ngay'),
+                      ),
+                  ],
+                ),
+                if (participants.isNotEmpty)
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      for (final p in participants)
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(
+                            p.isHost ? '${p.name} (Chủ)' : p.name,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+          const Divider(height: 1, color: Colors.white12),
+          Expanded(
+            child: messages.isEmpty
+                ? const Center(
+                    child: Text(
+                      'Chưa có tin nhắn. Hãy gửi lời chào!',
+                      style: TextStyle(color: AppTheme.textSecondary),
+                    ),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.all(14),
+                    itemCount: messages.length,
+                    itemBuilder: (context, index) {
+                      final m = messages[index];
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppTheme.surfaceElevated,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: RichText(
+                            text: TextSpan(
+                              style: const TextStyle(
+                                fontSize: 13,
+                                color: AppTheme.textPrimary,
+                              ),
+                              children: [
+                                TextSpan(
+                                  text: '${m.senderName}: ',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    color: AppTheme.primary,
+                                  ),
+                                ),
+                                TextSpan(text: m.text),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _partyChatController,
+                    onSubmitted: (text) {
+                      _viewModel.sendWatchPartyChat(text);
+                      _partyChatController.clear();
+                    },
+                    decoration: const InputDecoration(
+                      hintText: 'Nhắn tin trong phòng...',
+                      isDense: true,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filled(
+                  tooltip: 'Gửi',
+                  onPressed: () {
+                    _viewModel.sendWatchPartyChat(_partyChatController.text);
+                    _partyChatController.clear();
+                  },
+                  icon: const Icon(Icons.send_rounded, size: 18),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildSubtitlesPanelContent() {
+    final subtitles = _viewModel.allSubtitles;
+    final style = _viewModel.subtitleStyle;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildPanelHeader(title: 'Phụ đề & Kiểu chữ'),
+        const Divider(height: 1, color: Colors.white12),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Tắt phụ đề'),
+                    selected: _viewModel.selectedSubtitle == null,
+                    onSelected: (_) => _viewModel.selectSubtitle(null),
+                  ),
+                  for (final sub in subtitles)
+                    ChoiceChip(
+                      label: Text(sub.label),
+                      selected: _viewModel.selectedSubtitle?.id == sub.id,
+                      onSelected: (_) => _viewModel.selectSubtitle(sub),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (_viewModel.offlineRecord == null)
+                    OutlinedButton.icon(
+                      onPressed: _viewModel.isSearchingSubtitles
+                          ? null
+                          : () async {
+                              final tracks =
+                                  await _viewModel.refreshAutoVietsub();
+                              if (!mounted) return;
+                              if (tracks.isEmpty) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Chưa tìm thấy phụ đề có sẵn cho tập này. Bạn có thể nạp tệp hoặc liên kết ngoài.',
+                                    ),
+                                  ),
+                                );
+                              }
+                            },
+                      icon: Icon(
+                        _viewModel.isSearchingSubtitles
+                            ? Icons.hourglass_top_rounded
+                            : Icons.auto_awesome_outlined,
+                        size: 16,
+                      ),
+                      label: Text(
+                        _viewModel.isSearchingSubtitles
+                            ? 'Đang tìm Vietsub...'
+                            : 'Tìm Vietsub tự động',
+                      ),
+                    ),
+                  OutlinedButton.icon(
+                    onPressed: _showExternalSubtitleDialog,
+                    icon: const Icon(Icons.add_circle_outline, size: 16),
+                    label: const Text('Nạp / dịch phụ đề'),
+                  ),
+                  if (_viewModel.offlineRecord == null &&
+                      _viewModel.activeEmbedUrl == null)
+                    OutlinedButton.icon(
+                      onPressed: _viewModel.isGeneratingAiSubtitles
+                          ? null
+                          : () => _viewModel.generateAutoVietsubFromAudio(),
+                      icon: Icon(
+                        _viewModel.isGeneratingAiSubtitles
+                            ? Icons.graphic_eq_rounded
+                            : Icons.record_voice_over_outlined,
+                        size: 16,
+                      ),
+                      label: Text(
+                        _viewModel.isGeneratingAiSubtitles
+                            ? 'Đang tạo Vietsub AI...'
+                            : 'Tạo Vietsub AI từ âm thanh',
+                      ),
+                    ),
+                ],
+              ),
+              if (_viewModel.isGeneratingAiSubtitles ||
+                  _viewModel.aiSubtitleStatusMessage != null) ...[
+                const SizedBox(height: 10),
+                if (_viewModel.isGeneratingAiSubtitles) ...[
+                  LinearProgressIndicator(
+                    minHeight: 3,
+                    value: _viewModel.aiSubtitleProgress,
+                  ),
+                  const SizedBox(height: 6),
+                ],
+                if (_viewModel.aiSubtitleStatusMessage != null)
+                  Text(
+                    _viewModel.aiSubtitleStatusMessage!,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                if (!_viewModel.isAiDubbingEnabled &&
+                    (_viewModel.isGeneratingAiSubtitles ||
+                        _viewModel.selectedSubtitle != null)) ...[
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: FilledButton.tonalIcon(
+                      onPressed: () => _viewModel.toggleAiDubbing(true),
+                      icon: const Icon(Icons.record_voice_over_outlined, size: 16),
+                      label: const Text('Bật kèm lồng tiếng AI'),
+                    ),
+                  ),
+                ],
+              ],
+              const Divider(height: 28, color: Colors.white12),
+              const _PanelSectionLabel('Đồng bộ phụ đề'),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  OutlinedButton(
+                    onPressed: _viewModel.selectedSubtitle == null
+                        ? null
+                        : () => _viewModel.adjustSubtitleDelay(-0.5),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                    ),
+                    child: const Text('-0.5s'),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: _viewModel.selectedSubtitle == null ||
+                              _viewModel.subtitleDelaySeconds.abs() < 0.01
+                          ? null
+                          : _viewModel.resetSubtitleDelay,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: AppTheme.surfaceElevated,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: AppTheme.borderSubtle),
+                        ),
+                        child: Text(
+                          _formatSubtitleDelay(_viewModel.subtitleDelaySeconds),
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    onPressed: _viewModel.selectedSubtitle == null
+                        ? null
+                        : () => _viewModel.adjustSubtitleDelay(0.5),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                    ),
+                    child: const Text('+0.5s'),
+                  ),
+                ],
+              ),
+              const Divider(height: 28, color: Colors.white12),
+              Text(
+                'Cỡ chữ: ${style.fontSize.round()}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+              Slider(
+                value: style.fontSize.clamp(14.0, 36.0),
+                min: 14,
+                max: 36,
+                divisions: 11,
+                onChanged: (value) {
+                  _viewModel.updateSubtitleStyle(
+                    SubtitleStyleConfig(
+                      fontSize: value,
+                      colorHex: style.colorHex,
+                      backgroundOpacity: style.backgroundOpacity,
+                    ),
+                  );
+                },
+              ),
+              Text(
+                'Độ mờ nền: ${(style.backgroundOpacity * 100).round()}%',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+              Slider(
+                value: style.backgroundOpacity.clamp(0.0, 1.0),
+                min: 0,
+                max: 1,
+                divisions: 10,
+                onChanged: (value) {
+                  _viewModel.updateSubtitleStyle(
+                    SubtitleStyleConfig(
+                      fontSize: style.fontSize,
+                      colorHex: style.colorHex,
+                      backgroundOpacity: value,
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                children: [
+                  for (final swatch in const [
+                    (hex: 0xFFFFFFFF, label: 'Trắng'),
+                    (hex: 0xFFEAB308, label: 'Vàng'),
+                    (hex: 0xFF38BDF8, label: 'Xanh'),
+                  ])
+                    ChoiceChip(
+                      label: Text(swatch.label),
+                      selected: style.colorHex == swatch.hex,
+                      onSelected: (_) {
+                        _viewModel.updateSubtitleStyle(
+                          SubtitleStyleConfig(
+                            fontSize: style.fontSize,
+                            colorHex: swatch.hex,
+                            backgroundOpacity: style.backgroundOpacity,
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAiDubPanelContent() {
+    final dubEnabled = _viewModel.isAiDubbingEnabled;
+    final dubState = _viewModel.aiDubState;
+    final activeText = _viewModel.aiDubActiveCueText;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildPanelHeader(
+          title: 'Lồng tiếng AI',
+          badge: dubEnabled && _viewModel.aiDubCueCount > 0
+              ? '${_viewModel.aiDubCueCount} câu'
+              : null,
+        ),
+        const Divider(height: 1, color: Colors.white12),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
+                  'Bật lồng tiếng AI tiếng Việt',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                  dubState == AiDubState.loading ||
+                          _viewModel.isGeneratingAiSubtitles
+                      ? (_viewModel.aiSubtitleStatusMessage ??
+                          'Đang đồng bộ lời thoại...')
+                      : dubEnabled && !_viewModel.playerSnapshot.isPlaying && _viewModel.aiDubCueCount > 0
+                          ? 'Phim đang tạm dừng · bấm Phát để nghe lồng tiếng'
+                          : dubEnabled && _viewModel.aiDubCueCount > 0
+                              ? 'Đang đọc theo phụ đề (${_viewModel.aiDubCueCount} câu thoại)'
+                              : 'Tự động đọc phụ đề tiếng Việt và giảm âm thanh gốc khi nói',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
+                value: dubEnabled,
+                onChanged: (val) => _viewModel.toggleAiDubbing(val),
+              ),
+              if (dubState == AiDubState.loading ||
+                  _viewModel.isGeneratingAiSubtitles)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: LinearProgressIndicator(
+                    minHeight: 3,
+                    value: _viewModel.aiSubtitleProgress,
+                  ),
+                ),
+              if (_viewModel.aiDubAutoplayBlocked) ...[
+                const SizedBox(height: 8),
+                FilledButton.tonalIcon(
+                  onPressed: _viewModel.unlockAiDubAudio,
+                  icon: const Icon(Icons.volume_up_rounded, size: 18),
+                  label: const Text('Bấm để bật âm thanh lồng tiếng'),
+                ),
+              ],
+              if (activeText != null && activeText.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surfaceElevated,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: AppTheme.primary.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Text(
+                    activeText,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: AppTheme.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+              if (_viewModel.aiDubError != null) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0x33F59E0B),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0x66F59E0B)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        _viewModel.aiDubError!,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      if (_viewModel.activeEmbedUrl == null &&
+                          _viewModel.offlineRecord == null) ...[
+                        FilledButton.tonalIcon(
+                          onPressed: _viewModel.isGeneratingAiSubtitles
+                              ? null
+                              : () => _viewModel.generateAutoVietsubFromAudio(
+                                    autoEnableDub: true,
+                                  ),
+                          icon: const Icon(Icons.graphic_eq_rounded, size: 16),
+                          label: const Text('Tạo Vietsub AI từ âm thanh'),
+                        ),
+                        const SizedBox(height: 6),
+                      ],
+                      OutlinedButton.icon(
+                        onPressed: () =>
+                            _showExternalSubtitleDialog(autoEnableDub: true),
+                        icon: const Icon(Icons.subtitles_outlined, size: 16),
+                        label: const Text('Nạp phụ đề ngoài'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const Divider(height: 28, color: Colors.white12),
+              const _PanelSectionLabel('Giọng đọc'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final voice in AiDubVoiceProfile.values)
+                    ChoiceChip(
+                      label: Text(voice.label),
+                      selected: _viewModel.aiDubVoice == voice,
+                      onSelected: (_) => _viewModel.setAiDubVoice(voice),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              const _PanelSectionLabel('Tốc độ đọc'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final speed in kAiDubSpeechRatePresets)
+                    ChoiceChip(
+                      label: Text(
+                        '${speed == speed.roundToDouble() ? speed.toInt() : speed}x',
+                      ),
+                      selected: (_viewModel.aiDubSpeechRate - speed).abs() < 0.01,
+                      onSelected: (_) => _viewModel.setAiDubSpeechRate(speed),
+                    ),
+                ],
+              ),
+              const Divider(height: 28, color: Colors.white12),
+              Text(
+                'Âm lượng giọng đọc: ${(_viewModel.aiDubVolume * 100).round()}%',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  color: AppTheme.textSecondary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              Slider(
+                min: 0.2,
+                max: 1.0,
+                divisions: 8,
+                value: _viewModel.aiDubVolume.clamp(0.2, 1.0),
+                onChanged: _viewModel.setAiDubVolume,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Âm lượng gốc khi đọc: ${(_viewModel.aiDubOriginalDuckRatio * 100).round()}%',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  color: AppTheme.textSecondary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              Slider(
+                min: 0.0,
+                max: 0.6,
+                divisions: 6,
+                value: _viewModel.aiDubOriginalDuckRatio.clamp(0.0, 0.6),
+                onChanged: _viewModel.setAiDubOriginalDuckRatio,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _showQualityUpgradePrompt(String label) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Chất lượng dành cho gói nâng cấp'),
+        content: Text(
+          'Tài khoản miễn phí hỗ trợ tối đa 720p. Nâng cấp gói Tiêu chuẩn hoặc Premium để mở khóa $label.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Đóng'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.of(dialogContext).pop();
+              context.push('/plans');
+            },
+            child: const Text('Xem gói cước'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSettingsPanelContent() {
+    final snapshot = _viewModel.playerSnapshot;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildPanelHeader(title: 'Cài đặt phát'),
+        const Divider(height: 1, color: Colors.white12),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              if (_viewModel.videoQualities.length > 1) ...[
+                const _PanelSectionLabel('Chất lượng video'),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final q in _viewModel.videoQualities)
+                      ChoiceChip(
+                        avatar: _viewModel.isQualityLocked(q)
+                            ? const Icon(
+                                Icons.lock_outline,
+                                size: 15,
+                                color: AppTheme.primary,
+                              )
+                            : null,
+                        label: Text(
+                          _viewModel.isQualityLocked(q)
+                              ? '${q.label} · VIP'
+                              : q.label,
+                        ),
+                        selected: q.id == _viewModel.selectedQualityId,
+                        onSelected: (_) async {
+                          final applied =
+                              await _viewModel.selectVideoQuality(q.id);
+                          if (!applied && mounted) {
+                            _closePanel();
+                            await _showQualityUpgradePrompt(q.label);
+                          }
+                        },
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+              ],
+              if (_viewModel.audioTracks.length > 1) ...[
+                const _PanelSectionLabel('Âm thanh'),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final track in _viewModel.audioTracks)
+                      ChoiceChip(
+                        label: Text(track.label),
+                        selected: track.id == _viewModel.selectedAudioTrackId,
+                        onSelected: (_) => _viewModel.selectAudioTrack(track.id),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+              ],
+              const _PanelSectionLabel('Tốc độ phát'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final speed in const [0.75, 1.0, 1.25, 1.5, 2.0])
+                    ChoiceChip(
+                      label: Text('${speed}x'),
+                      selected: (snapshot.playbackSpeed - speed).abs() < 0.01,
+                      onSelected: (_) => _viewModel.setSpeed(speed),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              const _PanelSectionLabel('Tỷ lệ khung hình'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final mode in VideoFitMode.values)
+                    ChoiceChip(
+                      label: Text(mode.label),
+                      selected: _viewModel.fitMode == mode,
+                      onSelected: (_) => _viewModel.setFitMode(mode),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              const _PanelSectionLabel('Hẹn giờ tắt'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final preset in SleepTimerPreset.values)
+                    ChoiceChip(
+                      label: Text(preset.label),
+                      selected: _viewModel.sleepTimerPreset == preset,
+                      onSelected: (_) => _viewModel.setSleepTimer(preset),
+                    ),
+                ],
+              ),
+              if (_viewModel.hasNextEpisode) ...[
+                const SizedBox(height: 14),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Tự động chuyển tập tiếp theo'),
+                  value: _viewModel.autoNextEnabled,
+                  onChanged: _viewModel.setAutoNextEnabled,
+                ),
+              ],
+              const Divider(height: 28, color: Colors.white12),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.keyboard_outlined),
+                title: const Text('Phím tắt trình phát'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  _closePanel();
+                  _showShortcutsDialog();
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPlayerCanvas(BuildContext context, Size screenSize) {
+    final snapshot = _viewModel.playerSnapshot;
+    final embedUrl = _viewModel.activeEmbedUrl;
+    final isFullscreen = _viewModel.isFullscreen;
+    final isTouch = _isTouchPlatform;
+    final hasPanelOpen = _activePanel != _WatchOverlayPanel.none;
+    final showHud = _viewModel.areControlsVisible || hasPanelOpen;
+    final showUnlock = _viewModel.isUnlockChipVisible;
+    final episodeCount = _viewModel.detail?.allEpisodes.length ?? 0;
+    final hasMultipleEpisodes = episodeCount > 1;
+    final shouldHideCursor =
+        !isTouch && !showHud && !hasPanelOpen && snapshot.isPlaying && embedUrl == null;
+
+    return MouseRegion(
+      cursor: shouldHideCursor ? SystemMouseCursors.none : MouseCursor.defer,
+      onHover: isTouch ? null : (_) => _viewModel.onUserInteraction(),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          return Container(
+            color: Colors.black,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _viewModel.playerEngine.buildVideoView(
+                  fit: _viewModel.fitMode.boxFit,
+                  subtitleStyle: _viewModel.subtitleStyle,
+                ),
+                if (embedUrl == null || !PlatformInfo.isWeb)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: isTouch
+                          ? _viewModel.toggleControlsVisibility
+                          : _onDesktopCanvasTap,
+                      onDoubleTapDown: (details) {
+                        _doubleTapPosition = details.localPosition;
+                      },
+                      onDoubleTap: _viewModel.isTouchLocked
+                          ? null
+                          : isTouch
+                              ? () {
+                                  final dx =
+                                      _doubleTapPosition?.dx ??
+                                      constraints.maxWidth / 2;
+                                  final isLeftHalf = dx < constraints.maxWidth / 2;
+                                  _viewModel.seekBySeconds(isLeftHalf ? -10 : 10);
+                                }
+                              : _viewModel.toggleFullscreen,
+                      onVerticalDragStart: isTouch && !_viewModel.isTouchLocked
+                          ? (details) {
+                              _dragIsLeftHalf =
+                                  details.localPosition.dx <
+                                  constraints.maxWidth / 2;
+                            }
+                          : null,
+                      onVerticalDragUpdate: isTouch && !_viewModel.isTouchLocked
+                          ? (details) {
+                              final delta = -details.delta.dy / 220.0;
+                              if (delta.abs() < 0.002) return;
+                              if (_dragIsLeftHalf) {
+                                _viewModel.adjustBrightnessByDelta(delta);
+                              } else {
+                                _viewModel.adjustVolumeByDelta(delta);
+                              }
+                            }
+                          : null,
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+                if (isTouch &&
+                    showHud &&
+                    embedUrl == null &&
+                    !_viewModel.isLoading &&
+                    !snapshot.isBuffering &&
+                    _viewModel.errorMessage == null &&
+                    _viewModel.lockedEpisodeDetails == null &&
+                    snapshot.status != PlayerStatus.error &&
+                    !_viewModel.isAutoNextCountdownActive)
+                  Center(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _GlassCircleButton(
+                          tooltip: 'Tua lại 10 giây',
+                          icon: Icons.replay_10,
+                          size: 26,
+                          padding: 12,
+                          onPressed: () => _viewModel.seekBySeconds(-10),
+                        ),
+                        const SizedBox(width: 24),
+                        _GlassCircleButton(
+                          tooltip: snapshot.isPlaying ? 'Tạm dừng' : 'Phát',
+                          icon: snapshot.isPlaying
+                              ? Icons.pause_rounded
+                              : Icons.play_arrow_rounded,
+                          iconColor: AppTheme.primary,
+                          size: 34,
+                          padding: 14,
+                          onPressed: _viewModel.togglePlayPause,
+                        ),
+                        const SizedBox(width: 24),
+                        _GlassCircleButton(
+                          tooltip: 'Tua tới 10 giây',
+                          icon: Icons.forward_10,
+                          size: 26,
+                          padding: 12,
+                          onPressed: () => _viewModel.seekBySeconds(10),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (_centerFlashIcon != null)
+                  Center(
+                    child: IgnorePointer(
+                      child: Container(
+                        width: 68,
+                        height: 68,
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.62),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.2),
+                          ),
+                        ),
+                        child: Icon(
+                          _centerFlashIcon,
+                          size: 36,
+                          color: AppTheme.primary,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (_viewModel.seekFeedbackLabel != null)
+                  Align(
+                    alignment: _viewModel.seekFeedbackIsForward
+                        ? const Alignment(0.55, 0)
+                        : const Alignment(-0.55, 0),
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.72),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: AppTheme.borderSubtle),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 8,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _viewModel.seekFeedbackIsForward
+                                    ? Icons.forward_10
+                                    : Icons.replay_10,
+                                color: AppTheme.primary,
+                                size: 20,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                _viewModel.seekFeedbackLabel!,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: AppTheme.textPrimary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (_viewModel.gestureFeedbackLabel != null)
+                  Center(
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.78),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: AppTheme.borderSubtle),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 10,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _viewModel.gestureFeedbackKind ==
+                                        GestureFeedbackKind.brightness
+                                    ? Icons.brightness_6_outlined
+                                    : Icons.volume_up,
+                                color: AppTheme.primary,
+                                size: 20,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                _viewModel.gestureFeedbackLabel!,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: AppTheme.textPrimary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (_viewModel.isLoading || snapshot.isBuffering)
+                  const IgnorePointer(
+                    child: Center(child: CircularProgressIndicator()),
+                  ),
+                if (_viewModel.errorMessage != null ||
+                    snapshot.status == PlayerStatus.error)
+                  Container(
+                    color: Colors.black.withValues(alpha: 0.78),
+                    padding: const EdgeInsets.all(20),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 440),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.error_outline,
+                              size: 40,
+                              color: Colors.redAccent,
+                            ),
+                            const SizedBox(height: 10),
+                            Text(
+                              _viewModel.errorMessage ??
+                                  snapshot.errorMessage ??
+                                  'Không thể phát video.',
+                              textAlign: TextAlign.center,
+                            ),
+                            const SizedBox(height: 16),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 8,
+                              alignment: WrapAlignment.center,
+                              children: [
+                                FilledButton.tonalIcon(
+                                  onPressed: _viewModel.retryCurrentPlayback,
+                                  icon: const Icon(Icons.refresh_rounded, size: 18),
+                                  label: const Text('Thử lại'),
+                                ),
+                                OutlinedButton.icon(
+                                  onPressed:
+                                      _viewModel.availableSources.length > 1
+                                          ? _showSourceSwitcherDialog
+                                          : null,
+                                  icon: const Icon(Icons.dns_outlined, size: 18),
+                                  label: const Text('Đổi nguồn phát'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                if (_viewModel.lockedEpisodeDetails != null &&
+                    !_viewModel.isLoading)
+                  _EpisodeUnlockGateOverlay(
+                    details: _viewModel.lockedEpisodeDetails!,
+                    currentBalance: _viewModel.coinBalance ??
+                        _viewModel.lockedEpisodeDetails!.currentBalance,
+                    isUnlockingWithCoins: _viewModel.isUnlockingWithCoins,
+                    isStartingAd: _viewModel.isStartingUnlockAd,
+                    isClaimingAd: _viewModel.isClaimingUnlockAd,
+                    activeAdSession: _viewModel.activeUnlockAdSession,
+                    adCountdownSeconds: _viewModel.adCountdownSeconds,
+                    errorMessage: _viewModel.unlockErrorMessage,
+                    hasMultipleEpisodes: hasMultipleEpisodes,
+                    onUnlockWithCoins:
+                        _viewModel.unlockCurrentEpisodeWithCoins,
+                    onStartRewardAd: _viewModel.startRewardAdForUnlock,
+                    onCompleteRewardAd: _viewModel.completeRewardAdForUnlock,
+                    onCancelRewardAd: _viewModel.cancelRewardAdForUnlock,
+                    onOpenPlans: () => context.push('/plans'),
+                    onOpenEpisodes: () =>
+                        _togglePanel(_WatchOverlayPanel.episodes),
+                  ),
+                if (embedUrl != null &&
+                    !PlatformInfo.isWeb &&
+                    !_viewModel.isLoading &&
+                    _viewModel.errorMessage == null &&
+                    _viewModel.lockedEpisodeDetails == null)
+                  Container(
+                    color: Colors.black.withValues(alpha: 0.88),
+                    padding: const EdgeInsets.fromLTRB(20, 64, 20, 20),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 420),
+                        child: Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(20),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.open_in_browser,
+                                  size: 36,
+                                  color: AppTheme.primary,
+                                ),
+                                const SizedBox(height: 12),
+                                const Text(
+                                  'Nguồn phát này mở qua trình duyệt ngoài',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppTheme.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 8,
+                                  alignment: WrapAlignment.center,
+                                  children: [
+                                    FilledButton.icon(
+                                      onPressed: () => _openEmbedUrl(embedUrl),
+                                      icon: const Icon(Icons.open_in_new),
+                                      label: const Text('Mở nguồn phát'),
+                                    ),
+                                    if (hasMultipleEpisodes)
+                                      OutlinedButton(
+                                        onPressed: () => _togglePanel(
+                                          _WatchOverlayPanel.episodes,
+                                        ),
+                                        child: const Text('Chọn tập khác'),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (_viewModel.isAutoNextCountdownActive &&
+                    _viewModel.nextEpisode != null)
+                  Positioned(
+                    right: 18,
+                    bottom: 96,
+                    child: Card(
+                      color: AppTheme.surface.withValues(alpha: 0.94),
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'Tập tiếp theo sau ${_viewModel.autoNextCountdownSeconds}s',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                                color: AppTheme.primary,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Tập ${_viewModel.nextEpisode!.episodeNumber}: ${_viewModel.nextEpisode!.title}',
+                              style: const TextStyle(
+                                fontSize: 13,
+                                color: AppTheme.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                FilledButton.tonal(
+                                  onPressed: _viewModel.playNextNow,
+                                  child: const Text('Phát ngay'),
+                                ),
+                                const SizedBox(width: 8),
+                                OutlinedButton(
+                                  onPressed: _viewModel.cancelAutoNext,
+                                  child: const Text('Hủy'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                if (_viewModel.isInIntroWindow &&
+                    !_viewModel.isAutoNextCountdownActive)
+                  Positioned(
+                    right: 18,
+                    bottom: 96,
+                    child: FilledButton.tonalIcon(
+                      onPressed: _viewModel.skipIntro,
+                      icon: const Icon(Icons.fast_forward_rounded, size: 18),
+                      label: const Text('Bỏ qua giới thiệu'),
+                    ),
+                  )
+                else if (_viewModel.isInOutroWindow)
+                  Positioned(
+                    right: 18,
+                    bottom: 96,
+                    child: FilledButton.tonalIcon(
+                      onPressed: _viewModel.playNextNow,
+                      icon: const Icon(Icons.skip_next_rounded, size: 18),
+                      label: const Text('Bỏ qua phần kết · Tập tiếp'),
+                    ),
+                  ),
+                if (_viewModel.activeAdSlot != null)
+                  _PreRollAdOverlay(
+                    slot: _viewModel.activeAdSlot!,
+                    secondsRemaining: _viewModel.adSecondsRemaining,
+                    canSkip: _viewModel.canSkipAd,
+                    skipRemainingSeconds: math.max(
+                      0,
+                      _viewModel.activeAdSlot!.skipAfterSeconds -
+                          _viewModel.adElapsedSeconds,
+                    ),
+                    onSkip: _viewModel.skipAd,
+                    onTapAd: () async {
+                      final url = _viewModel.recordAdClick();
+                      if (url != null && url.isNotEmpty) {
+                        final uri = Uri.tryParse(url);
+                        if (uri != null) {
+                          await launchUrl(
+                            uri,
+                            mode: LaunchMode.externalApplication,
+                          );
+                        }
+                      }
+                    },
+                  ),
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    ignoring: !showHud,
+                    child: AnimatedOpacity(
+                      opacity: showHud ? 1.0 : 0.0,
+                      duration: const Duration(milliseconds: 200),
+                      child: _TopCinemaBar(
+                        title: _primaryTitle(),
+                        subtitle: _secondarySubtitle(),
+                        sleepTimerRemaining: _viewModel.sleepTimerRemaining,
+                        isDesktop: !isTouch && !PlatformInfo.isWeb,
+                        isWeb: PlatformInfo.isWeb,
+                        isTouch: isTouch,
+                        showPip: (isTouch || PlatformInfo.isWeb) &&
+                            embedUrl == null,
+                        isAlwaysOnTop: _viewModel.isAlwaysOnTop,
+                        onOpenEmbedSource:
+                            embedUrl != null && PlatformInfo.isWeb
+                                ? () => _openEmbedUrl(embedUrl)
+                                : null,
+                        onBack: _handleBack,
+                        onToggleAlwaysOnTop: _viewModel.toggleAlwaysOnTop,
+                        onEnterPip: _viewModel.enterPictureInPicture,
+                        onLockTouch: () => _viewModel.setTouchLocked(true),
+                      ),
+                    ),
+                  ),
+                ),
+                if (embedUrl == null)
+                  Positioned(
+                    bottom: 0,
+                    left: 0,
+                    right: 0,
+                    child: IgnorePointer(
+                      ignoring: !showHud,
+                      child: AnimatedOpacity(
+                        opacity: showHud ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 200),
+                        child: _BottomCinemaBar(
+                          snapshot: snapshot,
+                          sources: _viewModel.availableSources,
+                          selectedSourceId: _viewModel.selectedSourceId,
+                          hasEpisodes: hasMultipleEpisodes,
+                          currentEpisodeNumber:
+                              _viewModel.currentEpisode?.episodeNumber,
+                          totalEpisodes: episodeCount,
+                          isEpisodesOpen:
+                              _activePanel == _WatchOverlayPanel.episodes,
+                          hasCommunity: _viewModel.offlineRecord == null,
+                          isCommunityOpen:
+                              _activePanel == _WatchOverlayPanel.community,
+                          communityCount:
+                              _viewModel.episodeCommentsResponse?.total ?? 0,
+                          hasWatchParty: _viewModel.offlineRecord == null &&
+                              widget.watchPartyRepository != null,
+                          isWatchPartyOpen:
+                              _activePanel == _WatchOverlayPanel.watchParty,
+                          watchPartyCount:
+                              _viewModel.watchPartyParticipants.length,
+                          isSubtitlesOpen:
+                              _activePanel == _WatchOverlayPanel.subtitles,
+                          isSubtitleActive: _viewModel.selectedSubtitle != null,
+                          isAiDubOpen: _activePanel == _WatchOverlayPanel.aiDub,
+                          isAiDubActive: _viewModel.isAiDubbingEnabled,
+                          isSettingsOpen:
+                              _activePanel == _WatchOverlayPanel.settings,
+                          isMuted: _viewModel.isMuted,
+                          volume: _viewModel.volume,
+                          isFullscreen: isFullscreen,
+                          hasNextEpisode: _viewModel.hasNextEpisode,
+                          isDesktop: !isTouch,
+                          onTogglePlayPause: _viewModel.togglePlayPause,
+                          onSeek: _viewModel.seekTo,
+                          onSeekBackward: () => _viewModel.seekBySeconds(-10),
+                          onSeekForward: () => _viewModel.seekBySeconds(10),
+                          onToggleMute: _viewModel.toggleMute,
+                          onVolumeChanged: _viewModel.setVolume,
+                          onSourceChanged: _viewModel.switchServer,
+                          onToggleEpisodes: () =>
+                              _togglePanel(_WatchOverlayPanel.episodes),
+                          onToggleCommunity: () =>
+                              _togglePanel(_WatchOverlayPanel.community),
+                          onToggleWatchParty: () =>
+                              _togglePanel(_WatchOverlayPanel.watchParty),
+                          onToggleSubtitles: () =>
+                              _togglePanel(_WatchOverlayPanel.subtitles),
+                          onToggleAiDub: () =>
+                              _togglePanel(_WatchOverlayPanel.aiDub),
+                          onToggleSettings: () =>
+                              _togglePanel(_WatchOverlayPanel.settings),
+                          onToggleFullscreen: _viewModel.toggleFullscreen,
+                          onNextEpisode: _viewModel.playNextEpisode,
+                          onInteract: _viewModel.onUserInteraction,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (hasPanelOpen) ...[
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: _closePanel,
+                      child: const ColoredBox(color: Color(0x4D000000)),
+                    ),
+                  ),
+                  _buildSideOverlayPanel(context, screenSize),
+                ],
+                if (embedUrl == null && _viewModel.isTouchLocked)
+                  Positioned(
+                    bottom: 20,
+                    left: 0,
+                    right: 0,
+                    child: Center(
+                      child: IgnorePointer(
+                        ignoring: !showUnlock,
+                        child: AnimatedOpacity(
+                          opacity: showUnlock ? 1.0 : 0.0,
+                          duration: const Duration(milliseconds: 200),
+                          child: ActionChip(
+                            avatar: const Icon(
+                              Icons.lock_open,
+                              size: 18,
+                              color: AppTheme.primary,
+                            ),
+                            label: const Text('Mở khóa cảm ứng'),
+                            backgroundColor:
+                                Colors.black.withValues(alpha: 0.78),
+                            side: BorderSide(
+                              color: AppTheme.primary.withValues(alpha: 0.6),
+                            ),
+                            onPressed: () => _viewModel.setTouchLocked(false),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  bool get _isTypingInTextField {
+    final focusContext = FocusManager.instance.primaryFocus?.context;
+    if (focusContext == null) return false;
+    if (focusContext.widget is EditableText) return true;
+    return focusContext.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  KeyEventResult _handleWatchKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+
+    if (event.logicalKey == LogicalKeyboardKey.escape) {
+      if (_activePanel != _WatchOverlayPanel.none) {
+        _closePanel();
+        return KeyEventResult.handled;
+      }
+      if (_viewModel.isFullscreen) {
+        _viewModel.toggleFullscreen();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    if (_isTypingInTextField || _viewModel.isTouchLocked) {
+      return KeyEventResult.ignored;
+    }
+
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.space || key == LogicalKeyboardKey.keyK) {
+      _viewModel.togglePlayPause();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.keyJ) {
+      _viewModel.seekBySeconds(-10);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.keyL) {
+      _viewModel.seekBySeconds(10);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp) {
+      _viewModel.setVolume(_viewModel.volume + 0.1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown) {
+      _viewModel.setVolume(_viewModel.volume - 0.1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyM) {
+      _viewModel.toggleMute();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyF) {
+      _viewModel.toggleFullscreen();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyE) {
+      if ((_viewModel.detail?.allEpisodes.length ?? 0) > 1) {
+        _togglePanel(_WatchOverlayPanel.episodes);
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyC && _viewModel.offlineRecord == null) {
+      _togglePanel(_WatchOverlayPanel.community);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyN) {
+      if (_viewModel.hasNextEpisode) {
+        _viewModel.playNextEpisode();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.slash &&
+        HardwareKeyboard.instance.isShiftPressed) {
+      _showShortcutsDialog();
+      return KeyEventResult.handled;
+    }
+
+    final digitPercents = <LogicalKeyboardKey, double>{
+      LogicalKeyboardKey.digit0: 0.0,
+      LogicalKeyboardKey.digit1: 0.1,
+      LogicalKeyboardKey.digit2: 0.2,
+      LogicalKeyboardKey.digit3: 0.3,
+      LogicalKeyboardKey.digit4: 0.4,
+      LogicalKeyboardKey.digit5: 0.5,
+      LogicalKeyboardKey.digit6: 0.6,
+      LogicalKeyboardKey.digit7: 0.7,
+      LogicalKeyboardKey.digit8: 0.8,
+      LogicalKeyboardKey.digit9: 0.9,
+    };
+    final pct = digitPercents[key];
+    if (pct != null) {
+      _viewModel.seekToPercent(pct);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  Future<void> _showSourceSwitcherDialog() async {
+    final sources = _viewModel.availableSources;
+    if (sources.length <= 1) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Đổi nguồn phát'),
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final src in sources)
+                ListTile(
+                  leading: Icon(
+                    src.id == _viewModel.selectedSourceId
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_off,
+                    color: src.id == _viewModel.selectedSourceId
+                        ? AppTheme.primary
+                        : AppTheme.textSecondary,
+                  ),
+                  title: Text(
+                    src.label.isNotEmpty ? src.label : src.serverName,
+                  ),
+                  onTap: () {
+                    Navigator.of(dialogContext).pop();
+                    _viewModel.switchServer(src.id);
+                  },
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Đóng'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _copyShareLink() async {
+    final ep = _viewModel.currentEpisode;
+    final encodedSlug = Uri.encodeComponent(widget.slug);
+    final query = ep != null
+        ? '?episodeId=${Uri.encodeQueryComponent(ep.id)}'
+        : '';
+    final link = PlatformInfo.isWeb
+        ? '${Uri.base.origin}/watch/$encodedSlug$query'
+        : 'movieplatform://watch/$encodedSlug$query';
+    await Clipboard.setData(ClipboardData(text: link));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Đã sao chép liên kết xem phim.')),
+    );
+  }
+
+  Future<void> _handleDownloadCurrentEpisode() async {
+    final err = await _viewModel.downloadCurrentEpisode();
+    if (!mounted) return;
+    if (err != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Không thể tải tập này: $err')),
+      );
+    } else if (_viewModel.isCurrentEpisodeDownloaded) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Đã lưu tập phim để xem ngoại tuyến.')),
+      );
+    }
+  }
+
+  Future<void> _openBrokenStreamReportDialog() async {
+    final reasonController = TextEditingController();
+    final detailsController = TextEditingController();
+    var selectedType = 'broken_stream';
+    var isSubmitting = false;
+    final messenger = ScaffoldMessenger.of(context);
+
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) {
+          return StatefulBuilder(
+            builder: (dialogContext, setDialogState) {
+              return AlertDialog(
+                title: const Text('Báo lỗi nguồn phát'),
+                content: SizedBox(
+                  width: 400,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          ChoiceChip(
+                            label: const Text('Không phát được / Giật lag'),
+                            selected: selectedType == 'broken_stream',
+                            onSelected: (_) => setDialogState(
+                              () => selectedType = 'broken_stream',
+                            ),
+                          ),
+                          ChoiceChip(
+                            label: const Text('Sai / Thiếu phụ đề'),
+                            selected: selectedType == 'subtitle_issue',
+                            onSelected: (_) => setDialogState(
+                              () => selectedType = 'subtitle_issue',
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: reasonController,
+                        decoration: const InputDecoration(
+                          labelText: 'Tóm tắt lỗi',
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: detailsController,
+                        minLines: 2,
+                        maxLines: 4,
+                        decoration: const InputDecoration(
+                          labelText: 'Mô tả thêm (tùy chọn)',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: isSubmitting
+                        ? null
+                        : () => Navigator.of(dialogContext).pop(),
+                    child: const Text('Hủy'),
+                  ),
+                  FilledButton(
+                    onPressed: isSubmitting
+                        ? null
+                        : () async {
+                            if (reasonController.text.trim().length < 2) {
+                              messenger.showSnackBar(
+                                const SnackBar(
+                                  content: Text('Vui lòng nhập tóm tắt lỗi.'),
+                                ),
+                              );
+                              return;
+                            }
+                            setDialogState(() => isSubmitting = true);
+                            final err = await _viewModel.reportBrokenStream(
+                              reportType: selectedType,
+                              reason: reasonController.text,
+                              details: detailsController.text,
+                            );
+                            if (!dialogContext.mounted) return;
+                            setDialogState(() => isSubmitting = false);
+                            if (err != null) {
+                              messenger.showSnackBar(SnackBar(content: Text(err)));
+                              return;
+                            }
+                            Navigator.of(dialogContext).pop();
+                            messenger.showSnackBar(
+                              const SnackBar(
+                                content: Text('Đã gửi báo lỗi nguồn phát.'),
+                              ),
+                            );
+                          },
+                    child: Text(isSubmitting ? 'Đang gửi...' : 'Gửi báo lỗi'),
+                  ),
+                ],
+              );
+            },
+          );
+        },
+      );
+    } finally {
+      reasonController.dispose();
+      detailsController.dispose();
+    }
+  }
+
+  Widget _buildWatchHubTitleCard(TitleDetail detail) {
+    final currentEp = _viewModel.currentEpisode;
+    final avgRating = _viewModel.reviewsResponse?.userSummary.averageRating ??
+        detail.rating;
+    final synopsis = detail.synopsis?.trim() ?? '';
+    final canExpandSynopsis = synopsis.length > 180;
+    final sources = _viewModel.availableSources;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppTheme.borderSubtle),
+      ),
+      padding: const EdgeInsets.all(18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      detail.title,
+                      style: const TextStyle(
+                        fontSize: 21,
+                        fontWeight: FontWeight.w800,
+                        color: AppTheme.textPrimary,
+                      ),
+                    ),
+                    if (detail.originalTitle != null &&
+                        detail.originalTitle!.trim().isNotEmpty &&
+                        detail.originalTitle!.trim().toLowerCase() !=
+                            detail.title.trim().toLowerCase()) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        detail.originalTitle!,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (avgRating != null && avgRating > 0) ...[
+                const SizedBox(width: 12),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppTheme.navIndicator,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: AppTheme.primary.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.star_rounded,
+                        size: 16,
+                        color: AppTheme.primary,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        avgRating.toStringAsFixed(1),
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          color: AppTheme.primary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              if (currentEp != null)
+                _MetaBadge('Đang phát: Tập ${currentEp.episodeNumber}'),
+              if (detail.releaseYear != null)
+                _MetaBadge('${detail.releaseYear}'),
+              if (detail.quality != null && detail.quality!.isNotEmpty)
+                _MetaBadge(detail.quality!),
+              if (detail.ageRating != null && detail.ageRating!.isNotEmpty)
+                _MetaBadge(detail.ageRating!),
+              for (final genre in detail.genres.take(4))
+                _MetaBadge(genre.name),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                onPressed: _viewModel.isTogglingWatchlist
+                    ? null
+                    : _viewModel.toggleWatchlist,
+                icon: Icon(
+                  _viewModel.isInWatchlist
+                      ? Icons.bookmark_rounded
+                      : Icons.bookmark_add_outlined,
+                  size: 18,
+                  color: _viewModel.isInWatchlist ? AppTheme.primary : null,
+                ),
+                label: Text(_viewModel.isInWatchlist ? 'Đã lưu' : 'Lưu phim'),
+              ),
+              if (!PlatformInfo.isWeb &&
+                  currentEp != null &&
+                  _viewModel.activeEmbedUrl == null)
+                OutlinedButton.icon(
+                  onPressed: _viewModel.isDownloadingCurrentEpisode ||
+                          _viewModel.isCurrentEpisodeDownloaded
+                      ? null
+                      : _handleDownloadCurrentEpisode,
+                  icon: _viewModel.isDownloadingCurrentEpisode
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Icon(
+                          _viewModel.isCurrentEpisodeDownloaded
+                              ? Icons.download_done_rounded
+                              : Icons.download_rounded,
+                          size: 18,
+                          color: _viewModel.isCurrentEpisodeDownloaded
+                              ? AppTheme.primary
+                              : null,
+                        ),
+                  label: Text(
+                    _viewModel.isDownloadingCurrentEpisode
+                        ? 'Đang tải ${((_viewModel.currentEpisodeDownloadProgress ?? 0) * 100).round()}%'
+                        : _viewModel.isCurrentEpisodeDownloaded
+                            ? 'Đã tải tập này'
+                            : 'Tải tập này',
+                  ),
+                ),
+              OutlinedButton.icon(
+                onPressed: _copyShareLink,
+                icon: const Icon(Icons.share_outlined, size: 18),
+                label: const Text('Chia sẻ'),
+              ),
+              if (widget.watchPartyRepository != null)
+                OutlinedButton.icon(
+                  onPressed: () => _togglePanel(_WatchOverlayPanel.watchParty),
+                  icon: const Icon(Icons.groups_outlined, size: 18),
+                  label: Text(
+                    _viewModel.watchPartyRoom != null
+                        ? 'Xem chung (${_viewModel.watchPartyParticipants.length})'
+                        : 'Xem chung',
+                  ),
+                ),
+              if (_viewModel.activeEmbedUrl == null) ...[
+                OutlinedButton.icon(
+                  onPressed: () => _togglePanel(_WatchOverlayPanel.subtitles),
+                  icon: const Icon(Icons.subtitles_outlined, size: 18),
+                  label: Text(
+                    _viewModel.selectedSubtitle != null
+                        ? 'Phụ đề · Bật'
+                        : 'Phụ đề',
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _togglePanel(_WatchOverlayPanel.aiDub),
+                  icon: const Icon(Icons.record_voice_over_outlined, size: 18),
+                  label: Text(
+                    _viewModel.isAiDubbingEnabled
+                        ? 'Lồng tiếng AI · Bật'
+                        : 'Lồng tiếng AI',
+                  ),
+                ),
+              ],
+              if (widget.commercialRepository != null)
+                OutlinedButton.icon(
+                  onPressed: _openBrokenStreamReportDialog,
+                  icon: const Icon(Icons.report_problem_outlined, size: 18),
+                  label: const Text('Báo lỗi'),
+                ),
+              TextButton.icon(
+                onPressed: () => context.push(buildTitleRoute(detail.slug)),
+                icon: const Icon(Icons.info_outline_rounded, size: 18),
+                label: const Text('Chi tiết phim'),
+              ),
+            ],
+          ),
+          if (sources.length > 1) ...[
+            const SizedBox(height: 14),
+            const _PanelSectionLabel('Nguồn phát'),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final src in sources)
+                  ChoiceChip(
+                    label: Text(
+                      src.label.isNotEmpty ? src.label : src.serverName,
+                    ),
+                    selected: src.id == _viewModel.selectedSourceId,
+                    onSelected: (_) => _viewModel.switchServer(src.id),
+                  ),
+              ],
+            ),
+          ],
+          if (synopsis.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Text(
+              synopsis,
+              maxLines: _synopsisExpanded ? null : 3,
+              overflow:
+                  _synopsisExpanded ? TextOverflow.visible : TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 13.5,
+                height: 1.5,
+                color: AppTheme.textSecondary,
+              ),
+            ),
+            if (canExpandSynopsis)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: () =>
+                      setState(() => _synopsisExpanded = !_synopsisExpanded),
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.only(top: 4),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: Text(_synopsisExpanded ? 'Thu gọn' : 'Xem thêm'),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWatchHubEpisodesCard(TitleDetail detail) {
+    final episodes = detail.allEpisodes;
+    final currentEp = _viewModel.currentEpisode;
+    final trimmedFilter = _episodeFilter.trim().toLowerCase();
+    final filtered = trimmedFilter.isEmpty
+        ? episodes
+        : episodes
+            .where(
+              (ep) =>
+                  '${ep.episodeNumber}'.contains(trimmedFilter) ||
+                  ep.title.toLowerCase().contains(trimmedFilter),
+            )
+            .toList(growable: false);
+
+    final useRanges =
+        trimmedFilter.isEmpty && episodes.length > _episodeRangeSize;
+    final rangeCount =
+        useRanges ? (episodes.length / _episodeRangeSize).ceil() : 1;
+    final safeRangeIndex =
+        _selectedEpisodeRangeIndex.clamp(0, rangeCount > 0 ? rangeCount - 1 : 0);
+
+    final rangeSlice = useRanges
+        ? filtered.sublist(
+            safeRangeIndex * _episodeRangeSize,
+            ((safeRangeIndex + 1) * _episodeRangeSize).clamp(0, filtered.length),
+          )
+        : filtered;
+
+    const previewLimit = 24;
+    final canExpand = !_episodesHubExpanded && rangeSlice.length > previewLimit;
+    final visibleEpisodes =
+        canExpand ? rangeSlice.take(previewLimit).toList(growable: false) : rangeSlice;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppTheme.borderSubtle),
+      ),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Chọn tập',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: AppTheme.textPrimary,
+                  ),
+                ),
+              ),
+              if (currentEp != null)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: AppTheme.navIndicator,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '${currentEp.episodeNumber}/${episodes.length}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: AppTheme.primary,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          if (episodes.length > 12) ...[
+            const SizedBox(height: 12),
+            TextField(
+              onChanged: (value) => setState(() => _episodeFilter = value),
+              decoration: const InputDecoration(
+                hintText: 'Tìm nhanh số tập...',
+                isDense: true,
+                prefixIcon: Icon(Icons.search, size: 18),
+                contentPadding:
+                    EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              ),
+            ),
+          ],
+          if (useRanges) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (var i = 0; i < rangeCount; i++)
+                  ChoiceChip(
+                    label: Text(
+                      '${i * _episodeRangeSize + 1}–${((i + 1) * _episodeRangeSize).clamp(0, episodes.length)}',
+                    ),
+                    selected: safeRangeIndex == i,
+                    onSelected: (_) =>
+                        setState(() => _selectedEpisodeRangeIndex = i),
+                  ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 12),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              const spacing = 8.0;
+              final columns = constraints.maxWidth >= 340 ? 4 : 3;
+              final tileWidth =
+                  ((constraints.maxWidth - spacing * (columns - 1)) / columns)
+                      .clamp(56.0, 120.0);
+
+              return Wrap(
+                spacing: spacing,
+                runSpacing: spacing,
+                children: [
+                  for (final ep in visibleEpisodes)
+                    _EpisodeTileButton(
+                      width: tileWidth,
+                      episodeNumber: ep.episodeNumber,
+                      selected: ep.id == currentEp?.id,
+                      isLocked: _viewModel.isEpisodeLockedInList(ep),
+                      isUnlockedByCoins:
+                          _viewModel.isEpisodeUnlockedByCoins(ep),
+                      onTap: () => _viewModel.switchEpisode(ep),
+                    ),
+                ],
+              );
+            },
+          ),
+          if (rangeSlice.length > previewLimit) ...[
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: () =>
+                  setState(() => _episodesHubExpanded = !_episodesHubExpanded),
+              icon: Icon(
+                _episodesHubExpanded
+                    ? Icons.expand_less_rounded
+                    : Icons.expand_more_rounded,
+              ),
+              label: Text(
+                _episodesHubExpanded
+                    ? 'Thu gọn danh sách tập'
+                    : 'Xem toàn bộ ${rangeSlice.length} tập',
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRelatedTitlesCard(TitleDetail detail) {
+    if (detail.relatedTitles.isEmpty) return const SizedBox.shrink();
+
+    return Container(
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppTheme.borderSubtle),
+      ),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            'Phim tương tự',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              color: AppTheme.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 12),
+          for (final item in detail.relatedTitles.take(6))
+            InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => context.push(buildTitleRoute(item.slug)),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Row(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: SizedBox(
+                        width: 52,
+                        height: 74,
+                        child: () {
+                          final posterUrl = resolveDisplayImageUrl(
+                            item.posterUrl,
+                            apiBaseUrl: widget.authSession.apiBaseUrl,
+                          );
+                          return posterUrl != null
+                              ? Image.network(
+                                  posterUrl,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, _, _) => const ColoredBox(
+                                    color: AppTheme.surfaceElevated,
+                                    child: Icon(
+                                      Icons.movie_outlined,
+                                      color: AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                )
+                              : const ColoredBox(
+                                  color: AppTheme.surfaceElevated,
+                                  child: Icon(
+                                    Icons.movie_outlined,
+                                    color: AppTheme.textSecondary,
+                                  ),
+                                );
+                        }(),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            [
+                              if (item.releaseYear != null) '${item.releaseYear}',
+                              if (item.quality != null &&
+                                  item.quality!.isNotEmpty)
+                                item.quality!,
+                              if (item.episodeCurrent != null &&
+                                  item.episodeCurrent!.isNotEmpty)
+                                item.episodeCurrent!,
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWindowedWatchHub(BuildContext context, Size screenSize) {
+    final playerHeight =
+        math.min(screenSize.height * 0.72, screenSize.width * 9 / 16).clamp(
+              240.0,
+              680.0,
+            );
+    final detail = _viewModel.detail;
+    final isWide = screenSize.width >= 1000;
+    final horizontalPadding = screenSize.width >= 900 ? 24.0 : 14.0;
+
+    return SingleChildScrollView(
+      controller: _hubScrollController,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            width: double.infinity,
+            height: playerHeight,
+            child: _buildPlayerCanvas(
+              context,
+              Size(screenSize.width, playerHeight),
+            ),
+          ),
+          if (detail != null)
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 1420),
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    horizontalPadding,
+                    18,
+                    horizontalPadding,
+                    32,
+                  ),
+                  child: isWide
+                      ? Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              flex: 7,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  _buildWatchHubTitleCard(detail),
+                                  const SizedBox(height: 18),
+                                  WatchCommunitySection(viewModel: _viewModel),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 22),
+                            SizedBox(
+                              width: 390,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  if (detail.allEpisodes.isNotEmpty) ...[
+                                    _buildWatchHubEpisodesCard(detail),
+                                    const SizedBox(height: 18),
+                                  ],
+                                  _buildRelatedTitlesCard(detail),
+                                ],
+                              ),
+                            ),
+                          ],
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _buildWatchHubTitleCard(detail),
+                            if (detail.allEpisodes.isNotEmpty) ...[
+                              const SizedBox(height: 16),
+                              _buildWatchHubEpisodesCard(detail),
+                            ],
+                            const SizedBox(height: 16),
+                            WatchCommunitySection(viewModel: _viewModel),
+                            if (detail.relatedTitles.isNotEmpty) ...[
+                              const SizedBox(height: 16),
+                              _buildRelatedTitlesCard(detail),
+                            ],
+                          ],
+                        ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: _viewModel,
+      builder: (context, _) {
+        final isFullscreen = _viewModel.isFullscreen;
+        final isOffline = _viewModel.offlineRecord != null;
+        final size = MediaQuery.sizeOf(context);
+
+        return Focus(
+          autofocus: true,
+          onKeyEvent: _handleWatchKeyEvent,
+          child: Scaffold(
+            backgroundColor:
+                isFullscreen || isOffline ? Colors.black : AppTheme.background,
+            body: isFullscreen || isOffline
+                ? _buildPlayerCanvas(context, size)
+                : _buildWindowedWatchHub(context, size),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _MetaBadge extends StatelessWidget {
+  const _MetaBadge(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceElevated,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: AppTheme.borderSubtle),
+      ),
+      child: Text(
+        text,
+        style: const TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          color: AppTheme.textSecondary,
+        ),
+      ),
+    );
+  }
+}
+
+class _EpisodeTileButton extends StatelessWidget {
+  const _EpisodeTileButton({
+    required this.width,
+    required this.episodeNumber,
+    required this.selected,
+    this.isLocked = false,
+    this.isUnlockedByCoins = false,
+    required this.onTap,
+  });
+
+  final double width;
+  final int episodeNumber;
+  final bool selected;
+  final bool isLocked;
+  final bool isUnlockedByCoins;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: width,
+      height: 40,
+      child: Material(
+        color: selected ? AppTheme.navIndicator : AppTheme.surfaceElevated,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: onTap,
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: selected ? AppTheme.primary : AppTheme.borderSubtle,
+                width: selected ? 1.4 : 1.0,
+              ),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (selected) ...[
+                  const Icon(
+                    Icons.play_arrow_rounded,
+                    size: 15,
+                    color: AppTheme.primary,
+                  ),
+                  const SizedBox(width: 2),
+                ] else if (isLocked) ...[
+                  const Icon(
+                    Icons.lock_outline,
+                    size: 13,
+                    color: AppTheme.primary,
+                  ),
+                  const SizedBox(width: 3),
+                ] else if (isUnlockedByCoins) ...[
+                  const Icon(
+                    Icons.check_circle_outline,
+                    size: 13,
+                    color: Colors.greenAccent,
+                  ),
+                  const SizedBox(width: 3),
+                ],
+                Flexible(
+                  child: Text(
+                    'Tập $episodeNumber',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                      color:
+                          selected ? AppTheme.primary : AppTheme.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EpisodeUnlockGateOverlay extends StatelessWidget {
+  const _EpisodeUnlockGateOverlay({
+    required this.details,
+    required this.currentBalance,
+    required this.isUnlockingWithCoins,
+    required this.isStartingAd,
+    required this.isClaimingAd,
+    required this.activeAdSession,
+    required this.adCountdownSeconds,
+    this.errorMessage,
+    required this.hasMultipleEpisodes,
+    required this.onUnlockWithCoins,
+    required this.onStartRewardAd,
+    required this.onCompleteRewardAd,
+    required this.onCancelRewardAd,
+    required this.onOpenPlans,
+    required this.onOpenEpisodes,
+  });
+
+  final LockedEpisodeDetails details;
+  final int currentBalance;
+  final bool isUnlockingWithCoins;
+  final bool isStartingAd;
+  final bool isClaimingAd;
+  final AdRewardSession? activeAdSession;
+  final int adCountdownSeconds;
+  final String? errorMessage;
+  final bool hasMultipleEpisodes;
+  final VoidCallback onUnlockWithCoins;
+  final VoidCallback onStartRewardAd;
+  final VoidCallback onCompleteRewardAd;
+  final VoidCallback onCancelRewardAd;
+  final VoidCallback onOpenPlans;
+  final VoidCallback onOpenEpisodes;
+
+  @override
+  Widget build(BuildContext context) {
+    final canAffordCoins = currentBalance >= details.requiredCoins;
+
+    return Container(
+      color: Colors.black.withValues(alpha: 0.9),
+      padding: const EdgeInsets.fromLTRB(20, 62, 20, 20),
+      child: Center(
+        child: SingleChildScrollView(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Card(
+              color: AppTheme.surface,
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: AppTheme.navIndicator,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Icon(
+                        Icons.lock_outline_rounded,
+                        color: AppTheme.primary,
+                        size: 26,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Mở khóa Tập ${details.episodeNumber}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                        color: AppTheme.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Miễn phí ${details.freeEpisodeLimit} tập đầu. Mở khóa tập này bằng ${details.requiredCoins} Xu (hiện có $currentBalance Xu) hoặc xem quảng cáo ngắn.',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: AppTheme.textSecondary,
+                        height: 1.4,
+                      ),
+                    ),
+                    if (errorMessage != null && errorMessage!.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        errorMessage!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Colors.redAccent,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ],
+                    if (activeAdSession != null) ...[
+                      const SizedBox(height: 14),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: AppTheme.surfaceElevated,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: AppTheme.borderSubtle),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              activeAdSession!.adSlot?.title ??
+                                  'Nhà tài trợ đồng hành',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            LinearProgressIndicator(
+                              value: activeAdSession!.minWatchSeconds > 0
+                                  ? ((activeAdSession!.minWatchSeconds -
+                                              adCountdownSeconds) /
+                                          activeAdSession!.minWatchSeconds)
+                                      .clamp(0.0, 1.0)
+                                  : 1.0,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              adCountdownSeconds > 0
+                                  ? 'Vui lòng xem thêm ${adCountdownSeconds}s để mở khóa'
+                                  : 'Đã hoàn tất! Nhấn nhận +${activeAdSession!.rewardCoins} Xu để phát ngay',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: adCountdownSeconds > 0
+                                    ? AppTheme.textSecondary
+                                    : Colors.greenAccent,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                TextButton(
+                                  onPressed:
+                                      isClaimingAd ? null : onCancelRewardAd,
+                                  child: const Text('Hủy'),
+                                ),
+                                const SizedBox(width: 8),
+                                FilledButton(
+                                  onPressed:
+                                      (adCountdownSeconds > 0 || isClaimingAd)
+                                          ? null
+                                          : onCompleteRewardAd,
+                                  child: Text(
+                                    isClaimingAd
+                                        ? 'Đang mở...'
+                                        : adCountdownSeconds > 0
+                                            ? 'Chờ ${adCountdownSeconds}s'
+                                            : 'Nhận +${activeAdSession!.rewardCoins} Xu & Mở tập',
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ] else ...[
+                      const SizedBox(height: 16),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          onPressed: (!canAffordCoins || isUnlockingWithCoins)
+                              ? null
+                              : onUnlockWithCoins,
+                          icon: const Icon(Icons.monetization_on_outlined),
+                          label: Text(
+                            isUnlockingWithCoins
+                                ? 'Đang mở khóa...'
+                                : 'Mở khóa bằng ${details.requiredCoins} Xu',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: isStartingAd ? null : onStartRewardAd,
+                          icon: const Icon(Icons.ondemand_video_outlined),
+                          label: Text(
+                            isStartingAd
+                                ? 'Đang chuẩn bị quảng cáo...'
+                                : 'Xem quảng cáo nhận +${details.adRewardCoins} Xu (${details.adMinWatchSeconds}s)',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          TextButton.icon(
+                            onPressed: onOpenPlans,
+                            icon: const Icon(
+                              Icons.workspace_premium_outlined,
+                              size: 18,
+                            ),
+                            label: const Text('Đăng ký Premium'),
+                          ),
+                          if (hasMultipleEpisodes)
+                            TextButton(
+                              onPressed: onOpenEpisodes,
+                              child: const Text('Chọn tập khác'),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PanelSectionLabel extends StatelessWidget {
+  const _PanelSectionLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      text,
+      style: const TextStyle(
+        fontSize: 13,
+        fontWeight: FontWeight.w700,
+        color: AppTheme.textPrimary,
+      ),
+    );
+  }
+}
+
+class _TopCinemaBar extends StatelessWidget {
+  const _TopCinemaBar({
+    required this.title,
+    this.subtitle,
+    required this.sleepTimerRemaining,
+    required this.isDesktop,
+    required this.isWeb,
+    required this.isTouch,
+    required this.showPip,
+    required this.isAlwaysOnTop,
+    this.onOpenEmbedSource,
+    required this.onBack,
+    required this.onToggleAlwaysOnTop,
+    required this.onEnterPip,
+    required this.onLockTouch,
+  });
+
+  final String title;
+  final String? subtitle;
+  final Duration? sleepTimerRemaining;
+  final bool isDesktop;
+  final bool isWeb;
+  final bool isTouch;
+  final bool showPip;
+  final bool isAlwaysOnTop;
+  final VoidCallback? onOpenEmbedSource;
+  final VoidCallback onBack;
+  final VoidCallback onToggleAlwaysOnTop;
+  final VoidCallback onEnterPip;
+  final VoidCallback onLockTouch;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          stops: const [0.0, 0.55, 1.0],
+          colors: [
+            Colors.black.withValues(alpha: 0.85),
+            Colors.black.withValues(alpha: 0.38),
+            Colors.transparent,
+          ],
+        ),
+      ),
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 26),
+          child: Row(
+            children: [
+              _GlassCircleButton(
+                tooltip: 'Quay lại',
+                icon: Icons.arrow_back_rounded,
+                onPressed: onBack,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.textPrimary,
+                        shadows: [Shadow(color: Colors.black54, blurRadius: 6)],
+                      ),
+                    ),
+                    if (subtitle != null) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: AppTheme.textPrimary.withValues(alpha: 0.72),
+                          shadows: const [
+                            Shadow(color: Colors.black54, blurRadius: 4),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (sleepTimerRemaining != null) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: AppTheme.primary.withValues(alpha: 0.7),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.bedtime_outlined,
+                        size: 13,
+                        color: AppTheme.primary,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        formatDurationShort(sleepTimerRemaining!.inSeconds),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.primary,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(width: 8),
+              if (onOpenEmbedSource != null) ...[
+                TextButton.icon(
+                  onPressed: onOpenEmbedSource,
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppTheme.textPrimary,
+                    backgroundColor: Colors.black.withValues(alpha: 0.48),
+                  ),
+                  icon: const Icon(Icons.open_in_new, size: 16),
+                  label: const Text('Mở nguồn gốc'),
+                ),
+                const SizedBox(width: 8),
+              ],
+              if (isDesktop && !isWeb)
+                _GlassCircleButton(
+                  tooltip: isAlwaysOnTop ? 'Bỏ ghim nổi' : 'Ghim cửa sổ nổi',
+                  icon: isAlwaysOnTop
+                      ? Icons.push_pin_rounded
+                      : Icons.push_pin_outlined,
+                  iconColor:
+                      isAlwaysOnTop ? AppTheme.primary : AppTheme.textPrimary,
+                  onPressed: onToggleAlwaysOnTop,
+                )
+              else ...[
+                if (showPip)
+                  _GlassCircleButton(
+                    tooltip: 'Cửa sổ nổi',
+                    icon: Icons.picture_in_picture_alt_outlined,
+                    onPressed: onEnterPip,
+                  ),
+                if (isTouch) ...[
+                  if (showPip) const SizedBox(width: 8),
+                  _GlassCircleButton(
+                    tooltip: 'Khóa cảm ứng',
+                    icon: Icons.lock_outline_rounded,
+                    onPressed: onLockTouch,
+                  ),
+                ],
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _GlassCircleButton extends StatelessWidget {
+  const _GlassCircleButton({
+    required this.tooltip,
+    required this.icon,
+    required this.onPressed,
+    this.iconColor = AppTheme.textPrimary,
+    this.size = 19,
+    this.padding = 8,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback onPressed;
+  final Color iconColor;
+  final double size;
+  final double padding;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: Colors.black.withValues(alpha: 0.44),
+        shape: CircleBorder(
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.14)),
+        ),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onPressed,
+          child: Padding(
+            padding: EdgeInsets.all(padding),
+            child: Icon(icon, size: size, color: iconColor),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PlayerPillButton extends StatelessWidget {
+  const _PlayerPillButton({
+    this.label,
+    this.icon,
+    this.highlighted = false,
+  });
+
+  final String? label;
+  final IconData? icon;
+  final bool highlighted;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: label == null ? 8 : 10,
+        vertical: 5,
+      ),
+      decoration: BoxDecoration(
+        color: highlighted
+            ? AppTheme.navIndicator
+            : Colors.white.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: highlighted
+              ? AppTheme.primary.withValues(alpha: 0.65)
+              : Colors.white.withValues(alpha: 0.14),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            Icon(
+              icon,
+              size: 16,
+              color: highlighted ? AppTheme.primary : AppTheme.textPrimary,
+            ),
+            if (label != null) const SizedBox(width: 5),
+          ],
+          if (label != null)
+            Text(
+              label!,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: highlighted ? AppTheme.primary : AppTheme.textPrimary,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CinemaScrubber extends StatefulWidget {
+  const _CinemaScrubber({
+    required this.position,
+    required this.buffered,
+    required this.duration,
+    required this.isDesktop,
+    required this.onSeek,
+    required this.onInteract,
+  });
+
+  final Duration position;
+  final Duration buffered;
+  final Duration duration;
+  final bool isDesktop;
+  final ValueChanged<Duration> onSeek;
+  final VoidCallback onInteract;
+
+  @override
+  State<_CinemaScrubber> createState() => _CinemaScrubberState();
+}
+
+class _CinemaScrubberState extends State<_CinemaScrubber> {
+  bool _isHovering = false;
+  bool _isDragging = false;
+  double? _hoverFraction;
+  double? _dragFraction;
+
+  double _fractionForDx(double dx, double width) {
+    if (width <= 0) return 0.0;
+    return (dx / width).clamp(0.0, 1.0);
+  }
+
+  void _seekFromFraction(double fraction) {
+    final totalMs = widget.duration.inMilliseconds;
+    if (totalMs <= 0) return;
+    final targetMs = (totalMs * fraction.clamp(0.0, 1.0)).round();
+    widget.onSeek(Duration(milliseconds: targetMs));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final totalMs = widget.duration.inMilliseconds;
+    final currentFraction = totalMs > 0
+        ? (widget.position.inMilliseconds / totalMs).clamp(0.0, 1.0)
+        : 0.0;
+    final bufferedFraction = totalMs > 0
+        ? (widget.buffered.inMilliseconds / totalMs).clamp(0.0, 1.0)
+        : 0.0;
+    final effectiveFraction =
+        _isDragging ? (_dragFraction ?? currentFraction) : currentFraction;
+    final isExpanded = _isHovering || _isDragging;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        final previewFraction =
+            _isDragging ? _dragFraction : (widget.isDesktop ? _hoverFraction : null);
+        final previewSeconds = totalMs > 0 && previewFraction != null
+            ? ((totalMs * previewFraction) / 1000).round()
+            : null;
+        final previewX = previewFraction != null
+            ? (previewFraction * width).clamp(24.0, math.max(24.0, width - 24.0))
+            : 0.0;
+
+        return MouseRegion(
+          cursor: totalMs > 0
+              ? SystemMouseCursors.click
+              : MouseCursor.defer,
+          onEnter: (_) => setState(() => _isHovering = true),
+          onExit: (_) => setState(() {
+            _isHovering = false;
+            _hoverFraction = null;
+          }),
+          onHover: (event) {
+            widget.onInteract();
+            setState(() {
+              _hoverFraction = _fractionForDx(event.localPosition.dx, width);
+            });
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: totalMs > 0
+                ? (details) {
+                    widget.onInteract();
+                    _seekFromFraction(
+                      _fractionForDx(details.localPosition.dx, width),
+                    );
+                  }
+                : null,
+            onHorizontalDragStart: totalMs > 0
+                ? (details) {
+                    widget.onInteract();
+                    setState(() {
+                      _isDragging = true;
+                      _dragFraction = _fractionForDx(
+                        details.localPosition.dx,
+                        width,
+                      );
+                    });
+                  }
+                : null,
+            onHorizontalDragUpdate: totalMs > 0
+                ? (details) {
+                    widget.onInteract();
+                    setState(() {
+                      _dragFraction = _fractionForDx(
+                        details.localPosition.dx,
+                        width,
+                      );
+                    });
+                  }
+                : null,
+            onHorizontalDragEnd: totalMs > 0
+                ? (_) {
+                    final target = _dragFraction;
+                    setState(() {
+                      _isDragging = false;
+                      _dragFraction = null;
+                    });
+                    if (target != null) {
+                      _seekFromFraction(target);
+                    }
+                  }
+                : null,
+            onHorizontalDragCancel: () {
+              setState(() {
+                _isDragging = false;
+                _dragFraction = null;
+              });
+            },
+            child: SizedBox(
+              height: 26,
+              child: Stack(
+                clipBehavior: Clip.none,
+                alignment: Alignment.centerLeft,
+                children: [
+                  if (previewSeconds != null && isExpanded)
+                    Positioned(
+                      left: previewX - 24,
+                      bottom: 24,
+                      child: IgnorePointer(
+                        child: Container(
+                          width: 48,
+                          padding: const EdgeInsets.symmetric(vertical: 3),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: const Color(0xE60B0D14),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: Colors.white24),
+                          ),
+                          child: Text(
+                            formatDurationShort(previewSeconds),
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.textPrimary,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 120),
+                    height: isExpanded ? 5.0 : 3.0,
+                    width: width,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Stack(
+                      children: [
+                        FractionallySizedBox(
+                          widthFactor: bufferedFraction,
+                          alignment: Alignment.centerLeft,
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.38),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                          ),
+                        ),
+                        FractionallySizedBox(
+                          widthFactor: effectiveFraction,
+                          alignment: Alignment.centerLeft,
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: AppTheme.primary,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (totalMs > 0)
+                    Positioned(
+                      left: (effectiveFraction * width - (isExpanded ? 6.5 : 0))
+                          .clamp(0.0, math.max(0.0, width - 13.0)),
+                      child: AnimatedScale(
+                        scale: isExpanded ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 120),
+                        child: Container(
+                          width: 13,
+                          height: 13,
+                          decoration: const BoxDecoration(
+                            color: AppTheme.primary,
+                            shape: BoxShape.circle,
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black54,
+                                blurRadius: 4,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _PreRollAdOverlay extends StatelessWidget {
+  const _PreRollAdOverlay({
+    required this.slot,
+    required this.secondsRemaining,
+    required this.canSkip,
+    required this.skipRemainingSeconds,
+    required this.onSkip,
+    required this.onTapAd,
+  });
+
+  final AdSlotItem slot;
+  final int secondsRemaining;
+  final bool canSkip;
+  final int skipRemainingSeconds;
+  final VoidCallback onSkip;
+  final VoidCallback onTapAd;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: Colors.black.withValues(alpha: 0.9),
+      padding: const EdgeInsets.all(24),
+      child: Stack(
+        children: [
+          Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.campaign_outlined,
+                        size: 38,
+                        color: AppTheme.primary,
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        slot.title,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'Phát phim sau ${secondsRemaining}s',
+                        style: const TextStyle(color: AppTheme.textSecondary),
+                      ),
+                      if (slot.clickUrl != null &&
+                          slot.clickUrl!.isNotEmpty) ...[
+                        const SizedBox(height: 14),
+                        OutlinedButton.icon(
+                          onPressed: onTapAd,
+                          icon: const Icon(Icons.open_in_new, size: 16),
+                          label: const Text('Tìm hiểu thêm'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            right: 12,
+            bottom: 12,
+            child: FilledButton(
+              onPressed: canSkip ? onSkip : null,
+              child: Text(
+                canSkip
+                    ? 'Bỏ qua quảng cáo'
+                    : 'Bỏ qua sau ${skipRemainingSeconds}s',
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _BottomCinemaBar extends StatelessWidget {
+  const _BottomCinemaBar({
+    required this.snapshot,
+    required this.sources,
+    required this.selectedSourceId,
+    required this.hasEpisodes,
+    this.currentEpisodeNumber,
+    required this.totalEpisodes,
+    required this.isEpisodesOpen,
+    required this.hasCommunity,
+    required this.isCommunityOpen,
+    required this.communityCount,
+    this.hasWatchParty = false,
+    this.isWatchPartyOpen = false,
+    this.watchPartyCount = 0,
+    required this.isSubtitlesOpen,
+    required this.isSubtitleActive,
+    required this.isAiDubOpen,
+    required this.isAiDubActive,
+    required this.isSettingsOpen,
+    required this.isMuted,
+    required this.volume,
+    required this.isFullscreen,
+    required this.hasNextEpisode,
+    required this.isDesktop,
+    required this.onTogglePlayPause,
+    required this.onSeek,
+    required this.onSeekBackward,
+    required this.onSeekForward,
+    required this.onToggleMute,
+    required this.onVolumeChanged,
+    required this.onSourceChanged,
+    required this.onToggleEpisodes,
+    required this.onToggleCommunity,
+    this.onToggleWatchParty,
+    required this.onToggleSubtitles,
+    required this.onToggleAiDub,
+    required this.onToggleSettings,
+    required this.onToggleFullscreen,
+    required this.onNextEpisode,
+    required this.onInteract,
+  });
+
+  final PlayerSnapshot snapshot;
+  final List<PlaybackSource> sources;
+  final String? selectedSourceId;
+  final bool hasEpisodes;
+  final int? currentEpisodeNumber;
+  final int totalEpisodes;
+  final bool isEpisodesOpen;
+  final bool hasCommunity;
+  final bool isCommunityOpen;
+  final int communityCount;
+  final bool hasWatchParty;
+  final bool isWatchPartyOpen;
+  final int watchPartyCount;
+  final bool isSubtitlesOpen;
+  final bool isSubtitleActive;
+  final bool isAiDubOpen;
+  final bool isAiDubActive;
+  final bool isSettingsOpen;
+  final bool isMuted;
+  final double volume;
+  final bool isFullscreen;
+  final bool hasNextEpisode;
+  final bool isDesktop;
+  final VoidCallback onTogglePlayPause;
+  final ValueChanged<Duration> onSeek;
+  final VoidCallback onSeekBackward;
+  final VoidCallback onSeekForward;
+  final VoidCallback onToggleMute;
+  final ValueChanged<double> onVolumeChanged;
+  final ValueChanged<String> onSourceChanged;
+  final VoidCallback onToggleEpisodes;
+  final VoidCallback onToggleCommunity;
+  final VoidCallback? onToggleWatchParty;
+  final VoidCallback onToggleSubtitles;
+  final VoidCallback onToggleAiDub;
+  final VoidCallback onToggleSettings;
+  final VoidCallback onToggleFullscreen;
+  final VoidCallback onNextEpisode;
+  final VoidCallback onInteract;
+
+  String _activeSourceLabel() {
+    final match = sources.cast<PlaybackSource?>().firstWhere(
+          (s) => s?.id == selectedSourceId,
+          orElse: () => null,
+        );
+    if (match == null) return 'Nguồn';
+    return match.label.isNotEmpty ? match.label : match.serverName;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final showVolumeSlider = width >= 640;
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.bottomCenter,
+          end: Alignment.topCenter,
+          stops: const [0.0, 0.52, 1.0],
+          colors: [
+            Colors.black.withValues(alpha: 0.92),
+            Colors.black.withValues(alpha: 0.56),
+            Colors.transparent,
+          ],
+        ),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 28, 16, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _CinemaScrubber(
+                position: snapshot.position,
+                buffered: snapshot.bufferedPosition,
+                duration: snapshot.duration,
+                isDesktop: isDesktop,
+                onSeek: onSeek,
+                onInteract: onInteract,
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          IconButton(
+                            tooltip: snapshot.isPlaying ? 'Tạm dừng' : 'Phát',
+                            onPressed: onTogglePlayPause,
+                            visualDensity: VisualDensity.compact,
+                            icon: Icon(
+                              snapshot.isPlaying
+                                  ? Icons.pause_rounded
+                                  : Icons.play_arrow_rounded,
+                              color: AppTheme.primary,
+                              size: 26,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Tua lại 10 giây',
+                            onPressed: onSeekBackward,
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.replay_10, size: 20),
+                          ),
+                          IconButton(
+                            tooltip: 'Tua tới 10 giây',
+                            onPressed: onSeekForward,
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.forward_10, size: 20),
+                          ),
+                          if (hasNextEpisode)
+                            IconButton(
+                              tooltip: 'Tập tiếp theo',
+                              onPressed: onNextEpisode,
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(
+                                Icons.skip_next_rounded,
+                                size: 24,
+                              ),
+                            ),
+                          IconButton(
+                            tooltip: isMuted ? 'Bật tiếng' : 'Tắt tiếng',
+                            onPressed: onToggleMute,
+                            visualDensity: VisualDensity.compact,
+                            icon: Icon(
+                              isMuted
+                                  ? Icons.volume_off_rounded
+                                  : Icons.volume_up_rounded,
+                              size: 20,
+                            ),
+                          ),
+                          if (showVolumeSlider)
+                            SizedBox(
+                              width: 72,
+                              child: SliderTheme(
+                                data: Theme.of(context).sliderTheme.copyWith(
+                                      trackHeight: 2.5,
+                                      thumbShape: const RoundSliderThumbShape(
+                                        enabledThumbRadius: 4.5,
+                                      ),
+                                      overlayShape: const RoundSliderOverlayShape(
+                                        overlayRadius: 10,
+                                      ),
+                                    ),
+                                child: Slider(
+                                  value: volume.clamp(0.0, 1.0),
+                                  onChanged: onVolumeChanged,
+                                ),
+                              ),
+                            ),
+                          const SizedBox(width: 6),
+                          Text.rich(
+                            TextSpan(
+                              children: [
+                                TextSpan(
+                                  text: formatDurationShort(
+                                    snapshot.position.inSeconds,
+                                  ),
+                                  style: const TextStyle(
+                                    color: AppTheme.textPrimary,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                TextSpan(
+                                  text:
+                                      ' / ${formatDurationShort(snapshot.duration.inSeconds)}',
+                                  style: TextStyle(
+                                    color: Colors.white.withValues(alpha: 0.56),
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  if (hasEpisodes) ...[
+                    Tooltip(
+                      message: 'Danh sách tập',
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: onToggleEpisodes,
+                        child: _PlayerPillButton(
+                          icon: Icons.view_list_rounded,
+                          label: currentEpisodeNumber != null
+                              ? 'Tập $currentEpisodeNumber/$totalEpisodes'
+                              : '$totalEpisodes tập',
+                          highlighted: isEpisodesOpen,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  if (hasCommunity) ...[
+                    Tooltip(
+                      message: 'Bình luận & Đánh giá',
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: onToggleCommunity,
+                        child: _PlayerPillButton(
+                          icon: Icons.forum_outlined,
+                          label: communityCount > 0 ? '$communityCount' : null,
+                          highlighted: isCommunityOpen,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  if (hasWatchParty && onToggleWatchParty != null) ...[
+                    Tooltip(
+                      message: 'Xem chung',
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: onToggleWatchParty,
+                        child: _PlayerPillButton(
+                          icon: Icons.groups_outlined,
+                          label: watchPartyCount > 0 ? '$watchPartyCount' : null,
+                          highlighted: isWatchPartyOpen,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  if (sources.length > 1) ...[
+                    PopupMenuButton<String>(
+                      tooltip: 'Nguồn phát',
+                      initialValue: selectedSourceId,
+                      onOpened: onInteract,
+                      onSelected: onSourceChanged,
+                      itemBuilder: (context) => [
+                        for (final src in sources)
+                          PopupMenuItem(
+                            value: src.id,
+                            child: Text(
+                              src.label.isNotEmpty ? src.label : src.serverName,
+                            ),
+                          ),
+                      ],
+                      child: _PlayerPillButton(
+                        icon: Icons.dns_outlined,
+                        label: _activeSourceLabel(),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  Tooltip(
+                    message: 'Phụ đề',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: onToggleSubtitles,
+                      child: _PlayerPillButton(
+                        icon: Icons.subtitles_outlined,
+                        highlighted: isSubtitlesOpen || isSubtitleActive,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Tooltip(
+                    message: 'Lồng tiếng AI',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: onToggleAiDub,
+                      child: _PlayerPillButton(
+                        icon: Icons.record_voice_over_outlined,
+                        highlighted: isAiDubOpen || isAiDubActive,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Tooltip(
+                    message: 'Cài đặt phát',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: onToggleSettings,
+                      child: _PlayerPillButton(
+                        icon: Icons.settings_rounded,
+                        highlighted: isSettingsOpen,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    tooltip: isFullscreen ? 'Thu nhỏ' : 'Toàn màn hình',
+                    onPressed: onToggleFullscreen,
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      isFullscreen
+                          ? Icons.fullscreen_exit_rounded
+                          : Icons.fullscreen_rounded,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

@@ -1,0 +1,7 @@
+import 'package:flutter_web_plugins/url_strategy.dart';
+import 'package:go_router/go_router.dart';
+
+void initializePlatformBindings() {
+  usePathUrlStrategy();
+  GoRouter.optionURLReflectsImperativeAPIs = true;
+}

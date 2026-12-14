@@ -1,0 +1,182 @@
+import 'package:flutter/widgets.dart';
+
+import '../domain/models/title_models.dart';
+import 'player_engine_factory_io.dart'
+    if (dart.library.js_interop) 'player_engine_factory_web.dart';
+
+enum PlayerStatus {
+  idle,
+  loading,
+  ready,
+  playing,
+  paused,
+  buffering,
+  completed,
+  error,
+}
+
+class VideoQualityOption {
+  const VideoQualityOption({
+    required this.id,
+    required this.label,
+    this.height,
+    this.bitrate,
+  });
+
+  final String id;
+  final String label;
+  final int? height;
+  final int? bitrate;
+}
+
+class AudioTrackOption {
+  const AudioTrackOption({
+    required this.id,
+    required this.label,
+    this.language,
+  });
+
+  final String id;
+  final String label;
+  final String? language;
+}
+
+enum VideoFitMode {
+  contain('Vừa khung', BoxFit.contain),
+  cover('Lấp đầy', BoxFit.cover),
+  fill('Kéo giãn', BoxFit.fill);
+
+  const VideoFitMode(this.label, this.boxFit);
+
+  final String label;
+  final BoxFit boxFit;
+}
+
+class SubtitleStyleConfig {
+  const SubtitleStyleConfig({
+    this.fontSize = 22.0,
+    this.colorHex = 0xFFFFFFFF,
+    this.backgroundOpacity = 0.65,
+  });
+
+  final double fontSize;
+  final int colorHex;
+  final double backgroundOpacity;
+}
+
+class PlayerSnapshot {
+  const PlayerSnapshot({
+    this.status = PlayerStatus.idle,
+    this.position = Duration.zero,
+    this.duration = Duration.zero,
+    this.bufferedPosition = Duration.zero,
+    this.playbackSpeed = 1.0,
+    this.volume = 1.0,
+    this.videoQualities = const [],
+    this.selectedQualityId = 'auto',
+    this.audioTracks = const [],
+    this.selectedAudioTrackId,
+    this.errorMessage,
+  });
+
+  final PlayerStatus status;
+  final Duration position;
+  final Duration duration;
+  final Duration bufferedPosition;
+  final double playbackSpeed;
+  final double volume;
+  final List<VideoQualityOption> videoQualities;
+  final String selectedQualityId;
+  final List<AudioTrackOption> audioTracks;
+  final String? selectedAudioTrackId;
+  final String? errorMessage;
+
+  bool get isPlaying => status == PlayerStatus.playing;
+  bool get isBuffering =>
+      status == PlayerStatus.buffering || status == PlayerStatus.loading;
+
+  PlayerSnapshot copyWith({
+    PlayerStatus? status,
+    Duration? position,
+    Duration? duration,
+    Duration? bufferedPosition,
+    double? playbackSpeed,
+    double? volume,
+    List<VideoQualityOption>? videoQualities,
+    String? selectedQualityId,
+    List<AudioTrackOption>? audioTracks,
+    String? selectedAudioTrackId,
+    bool clearAudioTrack = false,
+    String? errorMessage,
+    bool clearError = false,
+  }) {
+    return PlayerSnapshot(
+      status: status ?? this.status,
+      position: position ?? this.position,
+      duration: duration ?? this.duration,
+      bufferedPosition: bufferedPosition ?? this.bufferedPosition,
+      playbackSpeed: playbackSpeed ?? this.playbackSpeed,
+      volume: volume ?? this.volume,
+      videoQualities: videoQualities ?? this.videoQualities,
+      selectedQualityId: selectedQualityId ?? this.selectedQualityId,
+      audioTracks: audioTracks ?? this.audioTracks,
+      selectedAudioTrackId: clearAudioTrack
+          ? null
+          : (selectedAudioTrackId ?? this.selectedAudioTrackId),
+      errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+    );
+  }
+}
+
+class PlayerMediaSource {
+  const PlayerMediaSource({
+    required this.uri,
+    required this.streamType,
+    this.headers = const {},
+    this.drmLicenseUrl,
+    this.drmToken,
+    this.isOffline = false,
+    this.offlineKeySetId,
+    this.subtitles = const [],
+    this.initialPosition = Duration.zero,
+  });
+
+  final String uri;
+  final String streamType;
+  final Map<String, String> headers;
+  final String? drmLicenseUrl;
+  final String? drmToken;
+  final bool isOffline;
+  final String? offlineKeySetId;
+  final List<SubtitleTrack> subtitles;
+  final Duration initialPosition;
+}
+
+abstract class AppPlayerEngine {
+  Future<void> initialize();
+  Future<void> load(PlayerMediaSource source);
+  Future<void> play();
+  Future<void> pause();
+  Future<void> seekTo(Duration position);
+  Future<void> setPlaybackSpeed(double speed);
+  Future<void> setVolume(double volume);
+  Future<void> selectSubtitle(SubtitleTrack? track);
+  Future<void> addExternalSubtitle(SubtitleTrack track);
+  Future<void> setSubtitleStyle(SubtitleStyleConfig style);
+  Future<void> setSubtitleDelay(double delaySeconds);
+  Future<void> selectVideoQuality(String qualityId);
+  Future<void> selectAudioTrack(String trackId);
+  Future<void> setFitMode(VideoFitMode mode);
+  Future<void> dispose();
+
+  Stream<PlayerSnapshot> get snapshotStream;
+  PlayerSnapshot get currentSnapshot;
+
+  Widget buildVideoView({
+    Key? key,
+    BoxFit fit = BoxFit.contain,
+    SubtitleStyleConfig? subtitleStyle,
+  });
+}
+
+AppPlayerEngine createAppPlayerEngine() => createPlatformPlayerEngine();

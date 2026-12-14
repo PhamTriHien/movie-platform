@@ -1,0 +1,1163 @@
+import crypto from 'node:crypto';
+import * as redis from '../../cache/redis.js';
+import { HttpError } from '../../common/errors.js';
+import { env } from '../../config/env.js';
+import { query, withTransaction } from '../../database/db.js';
+import { getWatchProgressByEpisode, upsertWatchProgress } from '../activity/activity.service.js';
+import { isDeviceRevoked } from '../auth/devices.service.js';
+import {
+  getUserSubscriptionStatus,
+  hasActiveTitleRental,
+} from '../billing/billing.service.js';
+import {
+  AD_REWARD_COINS,
+  AD_REWARD_MIN_WATCH_SECONDS,
+  EPISODE_UNLOCK_COST_COINS,
+  FREE_EPISODE_LIMIT,
+  FREE_MAX_RESOLUTION,
+  getWalletBalance,
+  hasUnlockedEpisode,
+} from '../coins/coins.service.js';
+import {
+  forwardWidevineLicenseRequest,
+  normalizeDrmMediaAsset,
+} from '../../integrations/video-provider/drm-media.provider.js';
+import {
+  buildProxiedHlsUrl,
+  fetchWithSafeRedirects,
+  normalizeExternalHlsAsset,
+  parseResolutionHeight,
+  rewriteHlsManifest,
+} from '../../integrations/video-provider/external-hls.provider.js';
+import {
+  getAggregatedTitleBySlug,
+  getCachedTitleMeta,
+  resolveAnyLiveEpisodeById,
+} from '../../integrations/video-provider/multi-source.aggregator.js';
+import {
+  signDrmToken,
+  signHlsProxyToken,
+  verifyDrmToken,
+  verifyHlsProxyToken,
+} from './playback-token.service.js';
+import { resolveSubtitlesForEpisode } from './subtitle.service.js';
+
+const LEASE_TTL_SECONDS = 120;
+const MAX_LIVE_LEASES = 2000;
+const VALID_PLATFORMS = new Set(['android', 'windows', 'macos', 'linux', 'web']);
+const RESOLUTION_ORDER = {
+  '480p': 1,
+  '720p': 2,
+  '1080p': 3,
+  '2160p': 4,
+};
+
+const liveLeases = new Map();
+
+function pruneExpiredLiveLeases(nowMs = Date.now()) {
+  for (const [key, lease] of liveLeases.entries()) {
+    if (lease.expiresAtMs <= nowMs) {
+      liveLeases.delete(key);
+    }
+  }
+}
+
+function storeLiveLease(sessionId, leaseRecord) {
+  pruneExpiredLiveLeases();
+  if (liveLeases.has(sessionId)) {
+    liveLeases.delete(sessionId);
+  } else if (liveLeases.size >= MAX_LIVE_LEASES) {
+    const oldestKey = liveLeases.keys().next().value;
+    if (oldestKey !== undefined) {
+      liveLeases.delete(oldestKey);
+    }
+  }
+  liveLeases.set(sessionId, leaseRecord);
+}
+
+function capResolution(assetMax, planMax) {
+  const assetRank = RESOLUTION_ORDER[assetMax] ?? 3;
+  const planRank = RESOLUTION_ORDER[planMax] ?? 2;
+  return assetRank <= planRank ? assetMax : planMax;
+}
+
+function assertLeaseOwnership(ownerUserId, user) {
+  if (ownerUserId == null) {
+    return;
+  }
+  if (!user?.id) {
+    throw new HttpError(401, 'Authentication required', 'Unauthorized');
+  }
+  if (ownerUserId !== user.id) {
+    throw new HttpError(403, 'You do not own this playback session', 'Forbidden');
+  }
+}
+
+function sanitizeRangeHeader(rawRange) {
+  if (typeof rawRange !== 'string') {
+    return null;
+  }
+  const trimmed = rawRange.trim();
+  return /^bytes=(?:\d+-\d*|-\d+)$/i.test(trimmed) ? trimmed : null;
+}
+
+async function resolveUserEntitlement(userId) {
+  const subResult = await query(
+    `SELECT
+       s.id AS subscription_id,
+       p.code AS plan_code,
+       p.name AS plan_name,
+       p.max_concurrent_streams,
+       p.max_resolution
+     FROM movie.user_subscriptions s
+     JOIN movie.plans p ON p.id = s.plan_id
+     WHERE s.user_id = $1
+       AND s.status IN ('active', 'grace_period')
+       AND s.current_period_end > now()
+     ORDER BY s.current_period_end DESC
+     LIMIT 1`,
+    [userId]
+  );
+
+  if (subResult.rowCount > 0 && subResult.rows[0].plan_code !== 'free') {
+    const row = subResult.rows[0];
+    return {
+      hasPaidSubscription: true,
+      planCode: row.plan_code,
+      planName: row.plan_name,
+      maxConcurrentStreams: row.max_concurrent_streams,
+      maxResolution: row.max_resolution,
+    };
+  }
+
+  const freePlanResult = await query(
+    `SELECT code, name, max_concurrent_streams, max_resolution
+     FROM movie.plans
+     WHERE code = 'free' AND is_active = true
+     LIMIT 1`
+  );
+
+  const freePlan = freePlanResult.rows[0];
+  return {
+    hasPaidSubscription: false,
+    planCode: 'free',
+    planName: freePlan?.name ?? 'Miễn phí',
+    maxConcurrentStreams: freePlan?.max_concurrent_streams ?? 1,
+    maxResolution: FREE_MAX_RESOLUTION,
+  };
+}
+
+async function ensureActiveDevice({ userId, deviceFingerprint, platform, deviceName }) {
+  const existing = await query(
+    `SELECT id, revoked_at
+     FROM movie.user_devices
+     WHERE user_id = $1 AND device_fingerprint = $2`,
+    [userId, deviceFingerprint]
+  );
+
+  if (existing.rowCount > 0 && existing.rows[0].revoked_at !== null) {
+    throw new HttpError(403, 'Device has been revoked', 'Forbidden');
+  }
+
+  const resolvedName =
+    typeof deviceName === 'string' && deviceName.trim()
+      ? deviceName.trim()
+      : `${platform.toUpperCase()} Player`;
+
+  const upserted = await query(
+    `INSERT INTO movie.user_devices (
+       user_id, device_fingerprint, platform, device_name, last_active_at, revoked_at
+     )
+     VALUES ($1, $2, $3, $4, now(), NULL)
+     ON CONFLICT (user_id, device_fingerprint)
+     DO UPDATE SET
+       platform = EXCLUDED.platform,
+       device_name = COALESCE(NULLIF($4, ''), movie.user_devices.device_name),
+       last_active_at = now()
+     RETURNING id`,
+    [userId, deviceFingerprint, platform, resolvedName]
+  );
+
+  return upserted.rows[0].id;
+}
+
+async function acquirePlaybackLease({ userId, deviceId, episodeId, titleId, maxConcurrentStreams }) {
+  const sessionId = crypto.randomUUID();
+  const expiresAtDate = new Date(Date.now() + LEASE_TTL_SECONDS * 1000);
+  const expiresAt = expiresAtDate.toISOString();
+
+  if (redis.isConfigured()) {
+    const result = await redis.acquireLease({
+      userId,
+      sessionId,
+      maxConcurrentStreams,
+      ttlSeconds: LEASE_TTL_SECONDS,
+      sessionPayload: {
+        sessionId,
+        userId,
+        deviceId,
+        episodeId,
+        titleId,
+        expiresAt,
+      },
+    });
+    if (result && !result.acquired) {
+      throw new HttpError(
+        429,
+        `Concurrent stream limit (${maxConcurrentStreams}) reached`,
+        'Too Many Requests'
+      );
+    }
+    return { sessionId, expiresAt };
+  }
+
+  await withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [userId]);
+    await client.query(`DELETE FROM movie.playback_leases WHERE expires_at <= now()`);
+
+    const countResult = await client.query(
+      `SELECT count(*)::int AS active_count
+       FROM movie.playback_leases
+       WHERE user_id = $1 AND expires_at > now()`,
+      [userId]
+    );
+
+    const activeCount = countResult.rows[0]?.active_count ?? 0;
+    if (activeCount >= maxConcurrentStreams) {
+      throw new HttpError(
+        429,
+        `Concurrent stream limit (${maxConcurrentStreams}) reached`,
+        'Too Many Requests'
+      );
+    }
+
+    await client.query(
+      `INSERT INTO movie.playback_leases (session_id, user_id, device_id, episode_id, expires_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, now())`,
+      [sessionId, userId, deviceId, episodeId, expiresAt]
+    );
+  });
+
+  return { sessionId, expiresAt };
+}
+
+function validateLiveDirectUrl(rawUrl, { requireHttps = false, label = 'media' } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new HttpError(502, `Invalid ${label} stream URL`, 'Bad Gateway');
+  }
+  if (requireHttps && parsed.protocol !== 'https:') {
+    throw new HttpError(502, `${label} stream URL must use HTTPS`, 'Bad Gateway');
+  }
+  if (!requireHttps && parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new HttpError(502, `Invalid ${label} stream protocol`, 'Bad Gateway');
+  }
+  return parsed.toString();
+}
+
+function buildEpisodeLockedError({ episodeId, episodeNumber, currentBalance }) {
+  return new HttpError(
+    402,
+    `Tập ${episodeNumber} yêu cầu gói Premium hoặc mở khóa bằng ${EPISODE_UNLOCK_COST_COINS} Xu`,
+    'Payment Required',
+    {
+      code: 'EPISODE_LOCKED',
+      episodeId,
+      episodeNumber,
+      freeEpisodeLimit: FREE_EPISODE_LIMIT,
+      requiredCoins: EPISODE_UNLOCK_COST_COINS,
+      currentBalance,
+      adRewardCoins: AD_REWARD_COINS,
+      adMinWatchSeconds: AD_REWARD_MIN_WATCH_SECONDS,
+    }
+  );
+}
+
+async function createLivePlaybackSession({
+  user,
+  episodeId,
+  sourceId,
+  platform = 'windows',
+  deviceFingerprint = null,
+  profileId = 'default',
+  accessToken = null,
+}) {
+  const liveEpisode = resolveAnyLiveEpisodeById(episodeId);
+  if (!liveEpisode) {
+    throw new HttpError(404, 'Episode not found');
+  }
+
+  pruneExpiredLiveLeases();
+  let maxConcurrentStreams = 1;
+  let hasPaidSub = false;
+  let hasRental = false;
+  let planCode = 'free';
+  let planName = 'Miễn phí';
+  let planMaxResolution = FREE_MAX_RESOLUTION;
+
+  if (user?.id) {
+    const revoked = await isDeviceRevoked({
+      userId: user.id,
+      deviceFingerprint,
+      accessToken,
+    }).catch(() => false);
+    if (revoked) {
+      throw new HttpError(403, 'Device has been revoked', 'Forbidden');
+    }
+
+    try {
+      const subStatus = await getUserSubscriptionStatus(user.id, { accessToken });
+      if (subStatus?.active && subStatus?.plan?.code && subStatus.plan.code !== 'free') {
+        hasPaidSub = true;
+        planCode = subStatus.plan.code;
+        planName = subStatus.plan.name || 'Premium';
+        maxConcurrentStreams = Math.max(1, subStatus.plan.maxConcurrentStreams ?? 1);
+        planMaxResolution = subStatus.plan.maxResolution || '1080p';
+      } else if (subStatus?.plan) {
+        planName = subStatus.plan.name || 'Miễn phí';
+      }
+    } catch {
+      maxConcurrentStreams = 1;
+    }
+
+    if (!hasPaidSub && liveEpisode.titleSlug) {
+      hasRental = await hasActiveTitleRental(user.id, liveEpisode.titleSlug, { accessToken }).catch(
+        () => false
+      );
+      if (hasRental) {
+        planMaxResolution = liveEpisode.maxResolution || '1080p';
+      }
+    }
+  }
+
+  const epNum = liveEpisode.episodeNumber ?? 1;
+  const isMovie = liveEpisode.titleType === 'movie';
+  const isFreePreview =
+    liveEpisode.isFreePreview !== undefined
+      ? Boolean(liveEpisode.isFreePreview)
+      : isMovie || epNum <= FREE_EPISODE_LIMIT;
+
+  let unlockedByCoins = false;
+  if (!isFreePreview && !hasPaidSub && !hasRental) {
+    unlockedByCoins = await hasUnlockedEpisode({
+      userId: user?.id ?? null,
+      deviceFingerprint,
+      episodeId,
+      accessToken,
+    });
+    if (!unlockedByCoins) {
+      const currentBalance = await getWalletBalance({
+        userId: user?.id ?? null,
+        deviceFingerprint,
+        accessToken,
+      }).catch(() => 0);
+      throw buildEpisodeLockedError({
+        episodeId,
+        episodeNumber: epNum,
+        currentBalance,
+      });
+    }
+  }
+
+  if (user?.id) {
+    let activeForUser = 0;
+    for (const lease of liveLeases.values()) {
+      if (lease.userId === user.id) {
+        activeForUser += 1;
+      }
+    }
+    if (activeForUser >= maxConcurrentStreams) {
+      throw new HttpError(
+        429,
+        `Concurrent stream limit (${maxConcurrentStreams}) reached`,
+        'Too Many Requests'
+      );
+    }
+  }
+
+  const sessionId = crypto.randomUUID();
+  const expiresAtMs = Date.now() + LEASE_TTL_SECONDS * 1000;
+  const expiresAt = new Date(expiresAtMs).toISOString();
+  const effectiveMaxResolution = capResolution(liveEpisode.maxResolution || '1080p', planMaxResolution);
+
+  storeLiveLease(sessionId, {
+    sessionId,
+    userId: user?.id ?? null,
+    profileId,
+    episodeId,
+    titleId: liveEpisode.titleId,
+    titleSlug: liveEpisode.titleSlug || '',
+    episodeSlug: liveEpisode.episodeSlug || '',
+    durationSeconds: liveEpisode.durationSeconds || 0,
+    accessToken,
+    expiresAtMs,
+  });
+
+  const rawSources =
+    Array.isArray(liveEpisode.sources) && liveEpisode.sources.length > 0
+      ? liveEpisode.sources
+      : [
+          {
+            id: episodeId,
+            label: 'Default',
+            serverName: 'Default',
+            streamType: liveEpisode.streamType || 'hls',
+            manifestUrl: liveEpisode.manifestUrl,
+            isDefault: true,
+          },
+        ];
+
+  const sources = rawSources.map((src) => {
+    const streamType = src.streamType || liveEpisode.streamType || 'hls';
+    if (streamType === 'mp4') {
+      const validatedMp4 = validateLiveDirectUrl(src.manifestUrl, { requireHttps: true, label: 'MP4' });
+      const proxiedUrl =
+        platform === 'web'
+          ? buildProxiedHlsUrl({
+              apiPublicUrl: env.apiPublicUrl,
+              token: signHlsProxyToken({
+                url: validatedMp4,
+                headers: liveEpisode.headers || {},
+                sessionId,
+                episodeId,
+                maxResolution: effectiveMaxResolution,
+              }),
+            })
+          : validatedMp4;
+      return {
+        id: src.id,
+        label: src.label || src.serverName || 'MP4',
+        serverName: src.serverName || 'MP4',
+        streamType: 'mp4',
+        manifestUrl: proxiedUrl,
+        directManifestUrl: validatedMp4,
+        isDefault: Boolean(src.isDefault),
+      };
+    }
+
+    if (streamType === 'embed') {
+      const validatedEmbed = validateLiveDirectUrl(src.manifestUrl, { requireHttps: false, label: 'Embed' });
+      return {
+        id: src.id,
+        label: src.label || src.serverName || 'Embed',
+        serverName: src.serverName || 'Embed',
+        streamType: 'embed',
+        manifestUrl: validatedEmbed,
+        directManifestUrl: validatedEmbed,
+        isDefault: Boolean(src.isDefault),
+      };
+    }
+
+    const hlsToken = signHlsProxyToken({
+      url: src.manifestUrl,
+      headers: liveEpisode.headers || {},
+      sessionId,
+      episodeId,
+      maxResolution: effectiveMaxResolution,
+    });
+    const proxiedUrl = buildProxiedHlsUrl({
+      apiPublicUrl: env.apiPublicUrl,
+      token: hlsToken,
+    });
+    return {
+      id: src.id,
+      label: src.label || src.serverName || 'Default',
+      serverName: src.serverName || 'Default',
+      streamType: 'hls',
+      manifestUrl: proxiedUrl,
+      directManifestUrl: effectiveMaxResolution === '720p' ? proxiedUrl : src.manifestUrl,
+      isDefault: Boolean(src.isDefault),
+    };
+  });
+
+  const cleanSourceId = typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null;
+  const activeSource =
+    (cleanSourceId && sources.find((src) => src.id === cleanSourceId)) || sources[0];
+
+  let resumePositionSeconds = 0;
+  if (user?.id) {
+    const savedProgress = await getWatchProgressByEpisode({
+      userId: user.id,
+      profileId,
+      episodeId,
+      accessToken,
+    }).catch(() => null);
+    const pos = Number(savedProgress?.positionSeconds ?? 0);
+    const dur = Number(savedProgress?.durationSeconds ?? 0);
+    const completed = Boolean(savedProgress?.completed);
+    resumePositionSeconds = !completed && pos >= 5 && (dur <= 0 || pos < dur * 0.95) ? pos : 0;
+  }
+
+  const titleMeta = liveEpisode.titleSlug ? getCachedTitleMeta(liveEpisode.titleSlug) : null;
+  let subTimer = null;
+  const subtitles = await Promise.race([
+    resolveSubtitlesForEpisode({
+      episode: liveEpisode,
+      titleMeta,
+      apiPublicUrl: env.apiPublicUrl,
+    }).catch(() => []),
+    new Promise((resolve) => {
+      subTimer = setTimeout(() => resolve([]), 2500);
+      subTimer.unref?.();
+    }),
+  ]).finally(() => {
+    if (subTimer) {
+      clearTimeout(subTimer);
+    }
+  });
+
+  return {
+    sessionId,
+    episodeId,
+    streamType: activeSource.streamType,
+    activeSourceId: activeSource.id,
+    manifestUrl: activeSource.manifestUrl,
+    directManifestUrl: activeSource.directManifestUrl,
+    sources,
+    maxResolution: effectiveMaxResolution,
+    resumePositionSeconds,
+    drm: null,
+    subtitles,
+    skipMarkers: null,
+    expiresAt,
+    entitlement: {
+      planCode,
+      planName,
+      isPremium: hasPaidSub,
+      hasRental,
+      maxResolution: effectiveMaxResolution,
+      freeEpisodeLimit: FREE_EPISODE_LIMIT,
+      unlockedByCoins,
+    },
+  };
+}
+
+export async function createPlaybackSession({
+  user,
+  episodeId,
+  deviceFingerprint,
+  platform,
+  deviceName,
+  sourceId,
+  profileId = 'default',
+  accessToken = null,
+}) {
+  if (!episodeId || typeof episodeId !== 'string') {
+    throw new HttpError(400, 'episodeId is required');
+  }
+  if (!deviceFingerprint || typeof deviceFingerprint !== 'string' || deviceFingerprint.trim().length < 4) {
+    throw new HttpError(400, 'deviceFingerprint must be at least 4 characters');
+  }
+  if (!VALID_PLATFORMS.has(platform)) {
+    throw new HttpError(400, 'Invalid platform');
+  }
+
+  const trimmedFingerprint = deviceFingerprint.trim();
+
+  if (!env.hasDatabaseUrl) {
+    return createLivePlaybackSession({
+      user,
+      episodeId,
+      sourceId,
+      platform,
+      deviceFingerprint: trimmedFingerprint,
+      profileId,
+      accessToken,
+    });
+  }
+
+  const epResult = await query(
+    `SELECT
+       e.id,
+       e.title_id,
+       e.episode_number,
+       t.slug AS title_slug,
+       t.type AS title_type,
+       e.is_free_preview,
+       e.duration_seconds,
+       e.intro_start_seconds,
+       e.intro_end_seconds,
+       e.outro_start_seconds
+     FROM movie.episodes e
+     JOIN movie.titles t ON t.id = e.title_id
+     WHERE e.id = $1
+       AND e.status = 'published'
+       AND t.status = 'published'`,
+    [episodeId]
+  );
+
+  const episode = epResult.rows[0];
+  if (!episode) {
+    throw new HttpError(404, 'Episode not found');
+  }
+
+  const assetsResult = await query(
+    `SELECT
+       id,
+       provider_type,
+       provider_name,
+       manifest_url,
+       drm_protected,
+       drm_license_url,
+       drm_key_id,
+       max_resolution,
+       audio_language,
+       headers_json
+     FROM movie.media_assets
+     WHERE episode_id = $1 AND status = 'ready'
+     ORDER BY
+       CASE WHEN provider_type = 'widevine_cenc' THEN 0 ELSE 1 END,
+       created_at DESC`,
+    [episodeId]
+  );
+
+  if (assetsResult.rowCount === 0) {
+    throw new HttpError(404, 'No playable media asset available for this episode');
+  }
+
+  const defaultAsset =
+    platform === 'web'
+      ? assetsResult.rows[0]
+      : assetsResult.rows.find((row) => row.provider_type === 'widevine_cenc') || assetsResult.rows[0];
+  const cleanSourceId = typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null;
+  const rawAsset =
+    (cleanSourceId && assetsResult.rows.find((row) => row.id === cleanSourceId)) || defaultAsset;
+
+  let entitlement = {
+    hasPaidSubscription: false,
+    planCode: 'free',
+    planName: 'Miễn phí',
+    maxConcurrentStreams: 1,
+    maxResolution: FREE_MAX_RESOLUTION,
+  };
+
+  if (user) {
+    entitlement = await resolveUserEntitlement(user.id);
+  }
+
+  const epNum = episode.episode_number ?? 1;
+  const isFreePreview =
+    Boolean(episode.is_free_preview) || episode.title_type === 'movie' || epNum <= FREE_EPISODE_LIMIT;
+
+  let hasRental = false;
+  let unlockedByCoins = false;
+
+  if (!isFreePreview && !entitlement.hasPaidSubscription) {
+    if (user && episode.title_slug) {
+      hasRental = await hasActiveTitleRental(user.id, episode.title_slug, { accessToken });
+    }
+    if (!hasRental) {
+      unlockedByCoins = await hasUnlockedEpisode({
+        userId: user?.id ?? null,
+        deviceFingerprint: trimmedFingerprint,
+        episodeId,
+        accessToken,
+      });
+      if (!unlockedByCoins) {
+        const currentBalance = await getWalletBalance({
+          userId: user?.id ?? null,
+          deviceFingerprint: trimmedFingerprint,
+          accessToken,
+        }).catch(() => 0);
+        throw buildEpisodeLockedError({
+          episodeId,
+          episodeNumber: epNum,
+          currentBalance,
+        });
+      }
+    }
+  }
+
+  let sessionId = crypto.randomUUID();
+  let expiresAt = new Date(Date.now() + LEASE_TTL_SECONDS * 1000).toISOString();
+  let resumePositionSeconds = 0;
+
+  if (user) {
+    const deviceId = await ensureActiveDevice({
+      userId: user.id,
+      deviceFingerprint: deviceFingerprint.trim(),
+      platform,
+      deviceName,
+    });
+
+    const lease = await acquirePlaybackLease({
+      userId: user.id,
+      deviceId,
+      episodeId,
+      titleId: episode.title_id,
+      maxConcurrentStreams: entitlement.maxConcurrentStreams,
+    });
+    sessionId = lease.sessionId;
+    expiresAt = lease.expiresAt;
+
+    const progressResult = await query(
+      `SELECT position_seconds
+       FROM movie.watch_progress
+       WHERE user_id = $1 AND episode_id = $2`,
+      [user.id, episodeId]
+    );
+    resumePositionSeconds = progressResult.rows[0]?.position_seconds ?? 0;
+  }
+
+  const subtitlesResult = await query(
+    `SELECT id, language_code, label, format, url, is_default
+     FROM movie.subtitle_tracks
+     WHERE episode_id = $1
+     ORDER BY is_default DESC, label ASC`,
+    [episodeId]
+  );
+
+  const subtitles = subtitlesResult.rows.map((row) => ({
+    id: row.id,
+    languageCode: row.language_code,
+    label: row.label,
+    format: row.format,
+    url: row.url,
+    isDefault: Boolean(row.is_default),
+  }));
+
+  const isDash = rawAsset.provider_type === 'widevine_cenc';
+  const normalizedAsset = isDash
+    ? normalizeDrmMediaAsset(rawAsset)
+    : normalizeExternalHlsAsset(rawAsset);
+
+  const effectivePlanMaxResolution = hasRental
+    ? normalizedAsset.maxResolution
+    : entitlement.maxResolution;
+  const maxResolution = capResolution(normalizedAsset.maxResolution, effectivePlanMaxResolution);
+
+  const sources = assetsResult.rows.map((row) => {
+    const rowIsDash = row.provider_type === 'widevine_cenc';
+    const normalizedRow = rowIsDash ? normalizeDrmMediaAsset(row) : normalizeExternalHlsAsset(row);
+    const rowMaxResolution = capResolution(
+      normalizedRow.maxResolution,
+      hasRental ? normalizedRow.maxResolution : entitlement.maxResolution
+    );
+    const rowManifestUrl = rowIsDash
+      ? normalizedRow.manifestUrl
+      : buildProxiedHlsUrl({
+          apiPublicUrl: env.apiPublicUrl,
+          token: signHlsProxyToken({
+            url: normalizedRow.manifestUrl,
+            headers: normalizedRow.headers,
+            sessionId,
+            episodeId,
+            maxResolution: rowMaxResolution,
+          }),
+        });
+    const isCappedFreeHls = !rowIsDash && !normalizedRow.drmProtected && rowMaxResolution === '720p';
+    const serverName = normalizedRow.providerName || (rowIsDash ? 'Widevine DRM' : 'HLS');
+    return {
+      id: normalizedRow.id,
+      label: serverName,
+      serverName,
+      streamType: rowIsDash ? 'dash' : 'hls',
+      manifestUrl: rowManifestUrl,
+      directManifestUrl: isCappedFreeHls ? rowManifestUrl : normalizedRow.manifestUrl,
+      isDefault: normalizedRow.id === defaultAsset.id,
+    };
+  });
+
+  const activeSource = sources.find((src) => src.id === rawAsset.id) || sources[0];
+
+  let drm = null;
+  if (normalizedAsset.drmProtected && normalizedAsset.drmLicenseUrl) {
+    const drmToken = signDrmToken({
+      licenseUrl: normalizedAsset.drmLicenseUrl,
+      headers: normalizedAsset.headers,
+      sessionId,
+      episodeId,
+      userId: user?.id ?? null,
+      drmKeyId: normalizedAsset.drmKeyId ?? null,
+    });
+    drm = {
+      scheme: 'widevine',
+      licenseUrl: `${env.apiPublicUrl}/v1/playback/drm/license`,
+      drmToken,
+    };
+  }
+
+  const skipMarkers =
+    episode.intro_start_seconds != null ||
+    episode.intro_end_seconds != null ||
+    episode.outro_start_seconds != null
+      ? {
+          introStartSeconds: episode.intro_start_seconds ?? null,
+          introEndSeconds: episode.intro_end_seconds ?? null,
+          outroStartSeconds: episode.outro_start_seconds ?? null,
+        }
+      : null;
+
+  return {
+    sessionId,
+    episodeId,
+    streamType: isDash ? 'dash' : 'hls',
+    activeSourceId: activeSource.id,
+    manifestUrl: activeSource.manifestUrl,
+    directManifestUrl: activeSource.directManifestUrl,
+    sources,
+    maxResolution,
+    resumePositionSeconds,
+    drm,
+    subtitles,
+    skipMarkers,
+    expiresAt,
+    entitlement: {
+      planCode: entitlement.planCode,
+      planName: entitlement.planName,
+      isPremium: Boolean(entitlement.hasPaidSubscription),
+      hasRental,
+      maxResolution,
+      freeEpisodeLimit: FREE_EPISODE_LIMIT,
+      unlockedByCoins,
+    },
+  };
+}
+
+export async function renewPlaybackSession({
+  user,
+  sessionId,
+  positionSeconds,
+  durationSeconds,
+  accessToken = null,
+}) {
+  if (!sessionId || typeof sessionId !== 'string') {
+    throw new HttpError(400, 'sessionId is required');
+  }
+
+  if (!env.hasDatabaseUrl) {
+    pruneExpiredLiveLeases();
+    const existing = liveLeases.get(sessionId);
+    if (!existing) {
+      throw new HttpError(404, 'Playback session not found or expired');
+    }
+    assertLeaseOwnership(existing.userId, user);
+    const expiresAtMs = Date.now() + LEASE_TTL_SECONDS * 1000;
+    existing.expiresAtMs = expiresAtMs;
+
+    if (existing.userId && positionSeconds !== undefined) {
+      const pos = Math.max(0, Number.parseInt(String(positionSeconds), 10) || 0);
+      const dur = Math.max(
+        0,
+        Number.parseInt(String(durationSeconds ?? existing.durationSeconds ?? 0), 10) || 0
+      );
+      try {
+        await upsertWatchProgress({
+          userId: existing.userId,
+          profileId: existing.profileId || 'default',
+          episodeId: existing.episodeId,
+          titleId: existing.titleId,
+          titleSlug: existing.titleSlug,
+          episodeSlug: existing.episodeSlug,
+          positionSeconds: pos,
+          durationSeconds: dur,
+          accessToken: accessToken || existing.accessToken || null,
+        });
+      } catch {
+        // Non-fatal progress sync on live heartbeat
+      }
+    }
+
+    return { ok: true, expiresAt: new Date(expiresAtMs).toISOString() };
+  }
+
+  const expiresAt = new Date(Date.now() + LEASE_TTL_SECONDS * 1000).toISOString();
+  let resolvedUserId = user?.id ?? null;
+  let resolvedEpisodeId = null;
+  let resolvedTitleId = null;
+
+  if (redis.isConfigured()) {
+    const cachedSession = await redis.getJson(redis.sessionLeaseKey(sessionId));
+    if (!cachedSession) {
+      throw new HttpError(404, 'Playback session not found or expired');
+    }
+    assertLeaseOwnership(cachedSession.userId, user);
+    resolvedUserId = resolvedUserId || cachedSession.userId;
+    resolvedEpisodeId = cachedSession.episodeId;
+    resolvedTitleId = cachedSession.titleId;
+
+    const renewed = await redis.renewLease({
+      userId: cachedSession.userId,
+      sessionId,
+      ttlSeconds: LEASE_TTL_SECONDS,
+    });
+    if (!renewed) {
+      throw new HttpError(404, 'Playback session not found or expired');
+    }
+
+    if (resolvedUserId && resolvedEpisodeId && positionSeconds !== undefined) {
+      const dur = Number.isInteger(durationSeconds) && durationSeconds >= 0 ? durationSeconds : 0;
+      const pos = Number.isInteger(positionSeconds) && positionSeconds >= 0 ? positionSeconds : 0;
+      await redis.hsetJson('watch_progress:pending', `${resolvedUserId}:${resolvedEpisodeId}`, {
+        userId: resolvedUserId,
+        episodeId: resolvedEpisodeId,
+        titleId: resolvedTitleId,
+        positionSeconds: pos,
+        durationSeconds: dur,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  } else {
+    const checkResult = await query(
+      `SELECT user_id, episode_id
+       FROM movie.playback_leases
+       WHERE session_id = $1 AND expires_at > now()`,
+      [sessionId]
+    );
+    if (checkResult.rowCount === 0) {
+      throw new HttpError(404, 'Playback session not found or expired');
+    }
+    assertLeaseOwnership(checkResult.rows[0].user_id, user);
+
+    await query(
+      `UPDATE movie.playback_leases
+       SET expires_at = $2, updated_at = now()
+       WHERE session_id = $1`,
+      [sessionId, expiresAt]
+    );
+    resolvedUserId = checkResult.rows[0].user_id;
+    resolvedEpisodeId = checkResult.rows[0].episode_id;
+  }
+
+  if (resolvedUserId && resolvedEpisodeId && positionSeconds !== undefined) {
+    const pos = Math.max(0, Number.parseInt(String(positionSeconds), 10) || 0);
+    const dur = Math.max(0, Number.parseInt(String(durationSeconds ?? 0), 10) || 0);
+    const completed = dur > 0 && pos >= Math.floor(dur * 0.9);
+
+    if (!resolvedTitleId) {
+      const epRes = await query(`SELECT title_id FROM movie.episodes WHERE id = $1`, [resolvedEpisodeId]);
+      resolvedTitleId = epRes.rows[0]?.title_id ?? null;
+    }
+
+    if (resolvedTitleId) {
+      await query(
+        `INSERT INTO movie.watch_progress (
+           user_id, episode_id, title_id, position_seconds, duration_seconds, completed, updated_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, now())
+         ON CONFLICT (user_id, episode_id)
+         DO UPDATE SET
+           position_seconds = EXCLUDED.position_seconds,
+           duration_seconds = GREATEST(movie.watch_progress.duration_seconds, EXCLUDED.duration_seconds),
+           completed = movie.watch_progress.completed OR EXCLUDED.completed,
+           updated_at = now()`,
+        [resolvedUserId, resolvedEpisodeId, resolvedTitleId, pos, dur, completed]
+      );
+    }
+  }
+
+  return { ok: true, expiresAt };
+}
+
+export async function releasePlaybackSession({ user, sessionId }) {
+  if (!sessionId || typeof sessionId !== 'string') {
+    throw new HttpError(400, 'sessionId is required');
+  }
+
+  if (!env.hasDatabaseUrl) {
+    const existing = liveLeases.get(sessionId);
+    if (existing) {
+      assertLeaseOwnership(existing.userId, user);
+    }
+    liveLeases.delete(sessionId);
+    return { released: true };
+  }
+
+  if (redis.isConfigured()) {
+    const cachedSession = await redis.getJson(redis.sessionLeaseKey(sessionId));
+    if (cachedSession) {
+      assertLeaseOwnership(cachedSession.userId, user);
+    }
+    const targetUserId = cachedSession?.userId || user?.id;
+    if (targetUserId) {
+      await redis.releaseLease({ userId: targetUserId, sessionId });
+    } else {
+      await redis.del(redis.sessionLeaseKey(sessionId));
+    }
+    return { released: true };
+  }
+
+  const check = await query(
+    `SELECT user_id FROM movie.playback_leases WHERE session_id = $1`,
+    [sessionId]
+  );
+  if (check.rowCount > 0) {
+    assertLeaseOwnership(check.rows[0].user_id, user);
+  }
+
+  await query(`DELETE FROM movie.playback_leases WHERE session_id = $1`, [sessionId]);
+  return { released: true };
+}
+
+export async function proxyHlsRequest({
+  token,
+  rangeHeader = null,
+  stream = false,
+  signal = null,
+}) {
+  if (!token) {
+    throw new HttpError(400, 'Missing token query parameter');
+  }
+
+  const claims = verifyHlsProxyToken(token);
+  if (!claims.url || typeof claims.url !== 'string') {
+    throw new HttpError(401, 'Playback token missing target URL', 'Unauthorized');
+  }
+
+  const cleanRange = sanitizeRangeHeader(rangeHeader);
+  const upstreamHeaders = {
+    ...(claims.headers || {}),
+    ...(cleanRange ? { range: cleanRange } : {}),
+  };
+
+  const { response, finalUrl } = await fetchWithSafeRedirects(claims.url, upstreamHeaders, 3, {
+    signal,
+  });
+  if (!response.ok) {
+    throw new HttpError(502, `Upstream HLS origin returned HTTP ${response.status}`, 'Bad Gateway');
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  const isPlaylist =
+    contentType.toLowerCase().includes('mpegurl') ||
+    finalUrl.toLowerCase().split('?')[0].endsWith('.m3u8');
+
+  if (isPlaylist) {
+    const manifestText = await response.text();
+    const rewritten = rewriteHlsManifest({
+      manifestText,
+      baseUrl: finalUrl,
+      maxResolutionHeight: parseResolutionHeight(claims.maxResolution),
+      signUrl: (resolvedUrl) => {
+        const childToken = signHlsProxyToken({
+          url: resolvedUrl,
+          headers: claims.headers || {},
+          sessionId: claims.sessionId,
+          episodeId: claims.episodeId,
+          maxResolution: claims.maxResolution ?? null,
+        });
+        return buildProxiedHlsUrl({
+          apiPublicUrl: env.apiPublicUrl,
+          token: childToken,
+        });
+      },
+    });
+    return {
+      status: 200,
+      isPlaylist: true,
+      contentType: 'application/vnd.apple.mpegurl; charset=utf-8',
+      cacheControl: 'no-store',
+      contentRange: null,
+      acceptRanges: null,
+      body: rewritten,
+    };
+  }
+
+  const acceptRanges =
+    response.headers.get('accept-ranges') ||
+    (response.status === 206 || contentType.toLowerCase().includes('mp4') ? 'bytes' : null);
+
+  if (stream && response.body) {
+    return {
+      status: response.status === 206 ? 206 : 200,
+      isPlaylist: false,
+      contentType: contentType || 'application/octet-stream',
+      contentLength: response.headers.get('content-length') || null,
+      cacheControl: response.headers.get('cache-control') || null,
+      contentRange: response.headers.get('content-range') || null,
+      acceptRanges,
+      stream: response.body,
+    };
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  return {
+    status: response.status === 206 ? 206 : 200,
+    isPlaylist: false,
+    contentType: contentType || 'application/octet-stream',
+    contentLength: response.headers.get('content-length') || null,
+    cacheControl: response.headers.get('cache-control') || null,
+    contentRange: response.headers.get('content-range') || null,
+    acceptRanges,
+    body: Buffer.from(arrayBuffer),
+  };
+}
+
+export function clearLiveLeasesForUser(userId) {
+  if (!userId) {
+    return 0;
+  }
+  let removed = 0;
+  for (const [sessionId, lease] of liveLeases.entries()) {
+    if (lease.userId === userId) {
+      liveLeases.delete(sessionId);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+export async function proxyWidevineLicenseRequest({ drmToken, challengeBuffer }) {
+  if (!drmToken) {
+    throw new HttpError(401, 'Missing x-drm-token header', 'Unauthorized');
+  }
+
+  const claims = verifyDrmToken(drmToken);
+  if (!claims.licenseUrl || typeof claims.licenseUrl !== 'string') {
+    throw new HttpError(401, 'DRM token missing license URL', 'Unauthorized');
+  }
+
+  return forwardWidevineLicenseRequest({
+    licenseUrl: claims.licenseUrl,
+    challengeBuffer,
+    headers: claims.headers || {},
+  });
+}
+
+export async function getLiveEpisodeSubtitles(episodeId) {
+  if (!episodeId || typeof episodeId !== 'string') {
+    throw new HttpError(400, 'episodeId is required');
+  }
+
+  if (env.hasDatabaseUrl) {
+    const dbSubs = await query(
+      `SELECT id, language_code, label, format, url, is_default
+       FROM movie.subtitle_tracks
+       WHERE episode_id = $1
+       ORDER BY is_default DESC, label ASC`,
+      [episodeId]
+    );
+    if (dbSubs.rowCount > 0) {
+      return dbSubs.rows.map((row) => ({
+        id: row.id,
+        languageCode: row.language_code,
+        label: row.label,
+        format: row.format,
+        url: row.url,
+        isDefault: Boolean(row.is_default),
+      }));
+    }
+  }
+
+  const liveEpisode = resolveAnyLiveEpisodeById(episodeId);
+  if (!liveEpisode) {
+    throw new HttpError(404, 'Episode not found');
+  }
+
+  let titleMeta = liveEpisode.titleSlug ? getCachedTitleMeta(liveEpisode.titleSlug) : null;
+  if (
+    !titleMeta?.imdbId &&
+    liveEpisode.titleSlug &&
+    !/^(?:ia:|pt:|ai:)/i.test(liveEpisode.titleSlug)
+  ) {
+    titleMeta = await getAggregatedTitleBySlug(liveEpisode.titleSlug).catch(() => titleMeta);
+  }
+
+  return resolveSubtitlesForEpisode({
+    episode: liveEpisode,
+    titleMeta,
+    apiPublicUrl: env.apiPublicUrl,
+  });
+}

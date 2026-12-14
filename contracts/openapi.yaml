@@ -1,0 +1,3230 @@
+openapi: 3.1.0
+info:
+  title: Movie Platform API
+  version: 1.0.0
+  description: Cross-platform streaming backend supporting SEO catalog, Widevine DRM proxy, PayOS billing, and offline downloads.
+servers:
+  - url: http://localhost:4000
+    description: Local API server
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    CookieAuth:
+      type: apiKey
+      in: cookie
+      name: movie_access_token
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [statusCode, message]
+      properties:
+        statusCode:
+          type: integer
+        message:
+          type: string
+        error:
+          type: string
+    HealthResponse:
+      type: object
+      required: [status, mode, database, supabaseRest, redis, meilisearch, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        mode:
+          type: string
+          enum: [database, supabase_rest, live_only]
+        database:
+          type: boolean
+        supabaseRest:
+          type: boolean
+        redis:
+          type: boolean
+        meilisearch:
+          type: boolean
+        timestamp:
+          type: string
+          format: date-time
+    Genre:
+      type: object
+      required: [id, slug, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        name:
+          type: string
+    Country:
+      type: object
+      required: [id, slug, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        name:
+          type: string
+    TitleSummary:
+      type: object
+      required: [id, slug, type, title, genres]
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        type:
+          type: string
+          enum: [movie, series]
+        title:
+          type: string
+        originalTitle:
+          type: [string, "null"]
+        synopsis:
+          type: [string, "null"]
+        releaseYear:
+          type: [integer, "null"]
+        releaseDate:
+          type: [string, "null"]
+        releaseMonth:
+          type: [integer, "null"]
+        releaseLabel:
+          type: [string, "null"]
+        durationText:
+          type: [string, "null"]
+        durationMinutes:
+          type: [integer, "null"]
+        status:
+          type: [string, "null"]
+        statusLabel:
+          type: [string, "null"]
+        isUpcoming:
+          type: boolean
+        isTheatrical:
+          type: boolean
+        countryCode:
+          type: [string, "null"]
+        countryName:
+          type: [string, "null"]
+        ageRating:
+          type: [string, "null"]
+        posterUrl:
+          type: [string, "null"]
+        backdropUrl:
+          type: [string, "null"]
+        quality:
+          type: [string, "null"]
+        lang:
+          type: [string, "null"]
+        episodeCurrent:
+          type: [string, "null"]
+        rating:
+          type: [number, "null"]
+        voteCount:
+          type: [integer, "null"]
+        imdbId:
+          type: [string, "null"]
+        tmdbId:
+          type: [string, "null"]
+        modifiedAt:
+          type: [string, "null"]
+        source:
+          type: [string, "null"]
+        sourceLabel:
+          type: [string, "null"]
+        drmProtected:
+          type: boolean
+        genres:
+          type: array
+          items:
+            $ref: "#/components/schemas/Genre"
+    CatalogSource:
+      type: object
+      required: [key, label, available, titleCount]
+      properties:
+        key:
+          type: string
+        label:
+          type: string
+        available:
+          type: boolean
+        titleCount:
+          type: [integer, "null"]
+    ExternalRatingItem:
+      type: object
+      required: [source, label, rating, scale]
+      properties:
+        source:
+          type: string
+          enum: [tmdb, imdb, movielens, archive]
+        label:
+          type: string
+        rating:
+          type: number
+        scale:
+          type: integer
+        votes:
+          type: [integer, "null"]
+        imdbId:
+          type: [string, "null"]
+        histogram:
+          type: object
+          additionalProperties:
+            type: integer
+        tags:
+          type: array
+          items:
+            type: string
+    ReviewItem:
+      type: object
+      required: [id, titleSlug, authorName, rating, comment, origin, isMine, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        titleSlug:
+          type: string
+        authorName:
+          type: string
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+        title:
+          type: [string, "null"]
+        comment:
+          type: string
+        origin:
+          type: string
+          enum: [app, community]
+        isMine:
+          type: boolean
+        parentId:
+          type: string
+          nullable: true
+        isSpoiler:
+          type: boolean
+        likeCount:
+          type: integer
+        isLikedByMe:
+          type: boolean
+        replyCount:
+          type: integer
+        replies:
+          type: array
+          items:
+            type: object
+        createdAt:
+          type: string
+        updatedAt:
+          type: string
+    ReviewSummary:
+      type: object
+      required: [averageRating, totalReviews, distribution]
+      properties:
+        averageRating:
+          type: [number, "null"]
+        totalReviews:
+          type: integer
+        distribution:
+          type: object
+          additionalProperties:
+            type: integer
+    TitleReviewsResponse:
+      type: object
+      required: [titleSlug, userSummary, myReview, externalRatings, reviews, total]
+      properties:
+        titleSlug:
+          type: string
+        userSummary:
+          $ref: "#/components/schemas/ReviewSummary"
+        myReview:
+          oneOf:
+            - $ref: "#/components/schemas/ReviewItem"
+            - type: "null"
+        externalRatings:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExternalRatingItem"
+        reviews:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReviewItem"
+        total:
+          type: integer
+    UpsertReviewRequest:
+      type: object
+      required: [authorName, rating]
+      properties:
+        authorName:
+          type: string
+          minLength: 1
+          maxLength: 60
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+        comment:
+          type: string
+          maxLength: 1000
+        deviceFingerprint:
+          type: string
+    EpisodeCommentItem:
+      type: object
+      required: [id, titleSlug, episodeId, authorName, comment, createdAt, updatedAt, isMine]
+      properties:
+        id:
+          type: string
+        titleSlug:
+          type: string
+        episodeId:
+          type: string
+        episodeNumber:
+          type: integer
+          nullable: true
+        episodeTitle:
+          type: string
+          nullable: true
+        authorName:
+          type: string
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+          nullable: true
+        comment:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        isMine:
+          type: boolean
+        parentId:
+          type: string
+          nullable: true
+        isSpoiler:
+          type: boolean
+        likeCount:
+          type: integer
+        isLikedByMe:
+          type: boolean
+        replyCount:
+          type: integer
+        replies:
+          type: array
+          items:
+            type: object
+    EpisodeCommentsSummary:
+      type: object
+      required: [count, ratedCount, averageRating]
+      properties:
+        count:
+          type: integer
+        ratedCount:
+          type: integer
+        averageRating:
+          type: number
+          nullable: true
+    EpisodeCommentsResponse:
+      type: object
+      required: [titleSlug, episodeId, summary, comments, page, limit, total]
+      properties:
+        titleSlug:
+          type: string
+        episodeId:
+          type: string
+          nullable: true
+        summary:
+          $ref: "#/components/schemas/EpisodeCommentsSummary"
+        comments:
+          type: array
+          items:
+            $ref: "#/components/schemas/EpisodeCommentItem"
+        page:
+          type: integer
+        limit:
+          type: integer
+        total:
+          type: integer
+    CreateEpisodeCommentRequest:
+      type: object
+      required: [episodeId, authorName, comment]
+      properties:
+        titleId:
+          type: string
+          nullable: true
+        episodeId:
+          type: string
+        episodeNumber:
+          type: integer
+          nullable: true
+        episodeTitle:
+          type: string
+          nullable: true
+        authorName:
+          type: string
+          minLength: 1
+          maxLength: 60
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+          nullable: true
+        comment:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        parentId:
+          type: string
+          nullable: true
+        isSpoiler:
+          type: boolean
+        deviceFingerprint:
+          type: string
+    DatasetsStatusResponse:
+      type: object
+      required: [imdb, movielens]
+      properties:
+        imdb:
+          type: object
+          required: [loaded, loading, count, fileExists]
+          properties:
+            loaded:
+              type: boolean
+            loading:
+              type: boolean
+            count:
+              type: integer
+            fileExists:
+              type: boolean
+        movielens:
+          type: object
+          required: [loaded, loading, moviesCount, ratingsCount, fileExists]
+          properties:
+            loaded:
+              type: boolean
+            loading:
+              type: boolean
+            moviesCount:
+              type: integer
+            ratingsCount:
+              type: integer
+            fileExists:
+              type: boolean
+    SubtitleTrack:
+      type: object
+      required: [id, languageCode, label, format, url, isDefault]
+      properties:
+        id:
+          type: string
+          format: uuid
+        languageCode:
+          type: string
+        label:
+          type: string
+        format:
+          type: string
+          enum: [vtt, srt, ass]
+        url:
+          type: string
+        isDefault:
+          type: boolean
+    EpisodeItem:
+      type: object
+      required: [id, slug, episodeNumber, title, durationSeconds, isFreePreview, drmProtected]
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        seasonNumber:
+          type: [integer, "null"]
+        episodeNumber:
+          type: integer
+        title:
+          type: string
+        synopsis:
+          type: [string, "null"]
+        durationSeconds:
+          type: integer
+        stillUrl:
+          type: [string, "null"]
+        isFreePreview:
+          type: boolean
+        drmProtected:
+          type: boolean
+        availableServers:
+          type: array
+          items:
+            type: string
+    SeasonItem:
+      type: object
+      required: [id, seasonNumber, episodes]
+      properties:
+        id:
+          type: string
+          format: uuid
+        seasonNumber:
+          type: integer
+        name:
+          type: [string, "null"]
+        synopsis:
+          type: [string, "null"]
+        episodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/EpisodeItem"
+    TitleDetail:
+      allOf:
+        - $ref: "#/components/schemas/TitleSummary"
+        - type: object
+          required: [seasons, episodes]
+          properties:
+            trailerUrl:
+              type: [string, "null"]
+            actors:
+              type: array
+              items:
+                type: string
+            directors:
+              type: array
+              items:
+                type: string
+            countries:
+              type: array
+              items:
+                $ref: "#/components/schemas/Country"
+            episodeTotal:
+              type: [string, "null"]
+            showtimes:
+              type: [string, "null"]
+            notify:
+              type: [string, "null"]
+            alternativeNames:
+              type: array
+              items:
+                type: string
+            awards:
+              type: [string, "null"]
+            writers:
+              type: array
+              items:
+                type: string
+            viewCount:
+              type: [integer, "null"]
+            relatedTitles:
+              type: array
+              items:
+                $ref: "#/components/schemas/TitleSummary"
+            seoMeta:
+              type: object
+              additionalProperties: true
+            seasons:
+              type: array
+              items:
+                $ref: "#/components/schemas/SeasonItem"
+            episodes:
+              type: array
+              items:
+                $ref: "#/components/schemas/EpisodeItem"
+    HomeRail:
+      type: object
+      required: [key, title, items]
+      properties:
+        key:
+          type: string
+        title:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TitleSummary"
+    HomeCatalogResponse:
+      type: object
+      required: [featured, rails, genres]
+      properties:
+        featured:
+          oneOf:
+            - $ref: "#/components/schemas/TitleSummary"
+            - type: "null"
+        rails:
+          type: array
+          items:
+            $ref: "#/components/schemas/HomeRail"
+        genres:
+          type: array
+          items:
+            $ref: "#/components/schemas/Genre"
+        countries:
+          type: array
+          items:
+            $ref: "#/components/schemas/Country"
+    PagedTitlesResponse:
+      type: object
+      required: [items, total, page, limit]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TitleSummary"
+        total:
+          type: integer
+        page:
+          type: integer
+        limit:
+          type: integer
+    UpcomingMonthOption:
+      type: object
+      required: [key, year, label, count]
+      properties:
+        key:
+          type: string
+        year:
+          type: integer
+        month:
+          type: [integer, "null"]
+        label:
+          type: string
+        count:
+          type: integer
+    UpcomingMonthGroup:
+      type: object
+      required: [key, label, count, items]
+      properties:
+        key:
+          type: string
+        year:
+          type: [integer, "null"]
+        month:
+          type: [integer, "null"]
+        label:
+          type: string
+        count:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TitleSummary"
+    UpcomingCatalogResponse:
+      type: object
+      required: [items, total, page, limit, groups, availableYears, availableMonths]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TitleSummary"
+        total:
+          type: integer
+        page:
+          type: integer
+        limit:
+          type: integer
+        groups:
+          type: array
+          items:
+            $ref: "#/components/schemas/UpcomingMonthGroup"
+        availableYears:
+          type: array
+          items:
+            type: integer
+        availableMonths:
+          type: array
+          items:
+            $ref: "#/components/schemas/UpcomingMonthOption"
+    ReleaseScheduleDay:
+      type: object
+      required: [date, dayLabel, items]
+      properties:
+        date:
+          type: string
+        dayLabel:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TitleSummary"
+    ReleaseScheduleResponse:
+      type: object
+      required: [generatedAt, days, upcomingGroups, upcomingTotal, availableYears, availableMonths]
+      properties:
+        generatedAt:
+          type: string
+          format: date-time
+        days:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReleaseScheduleDay"
+        upcomingGroups:
+          type: array
+          items:
+            $ref: "#/components/schemas/UpcomingMonthGroup"
+        upcomingTotal:
+          type: integer
+        availableYears:
+          type: array
+          items:
+            type: integer
+        availableMonths:
+          type: array
+          items:
+            $ref: "#/components/schemas/UpcomingMonthOption"
+    RecommendationRequest:
+      type: object
+      properties:
+        preferredGenres:
+          type: array
+          items:
+            type: string
+        preferredCountries:
+          type: array
+          items:
+            type: string
+        excludeSlugs:
+          type: array
+          items:
+            type: string
+        limit:
+          type: integer
+          default: 16
+          minimum: 1
+          maximum: 50
+    RecommendationResponse:
+      type: object
+      required: [items, reasonGenres]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TitleSummary"
+        reasonGenres:
+          type: array
+          items:
+            type: string
+    WatchlistUpdateCheckEntry:
+      type: object
+      required: [slug]
+      properties:
+        slug:
+          type: string
+        knownEpisodeCurrent:
+          type: [string, "null"]
+    WatchlistUpdatesRequest:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 30
+          items:
+            $ref: "#/components/schemas/WatchlistUpdateCheckEntry"
+    WatchlistUpdateItem:
+      type: object
+      required: [slug, latestEpisodeCurrent, hasNewEpisode]
+      properties:
+        slug:
+          type: string
+        latestEpisodeCurrent:
+          type: [string, "null"]
+        hasNewEpisode:
+          type: boolean
+    WatchlistUpdatesResponse:
+      type: object
+      required: [updates]
+      properties:
+        updates:
+          type: array
+          items:
+            $ref: "#/components/schemas/WatchlistUpdateItem"
+    SitemapEntry:
+      type: object
+      required: [slug, type, updatedAt]
+      properties:
+        slug:
+          type: string
+        type:
+          type: string
+          enum: [movie, series]
+        updatedAt:
+          type: string
+          format: date-time
+    UpdateProfileRequest:
+      type: object
+      properties:
+        displayName:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 60
+        avatarUrl:
+          type: [string, "null"]
+    UserProfile:
+      type: object
+      required: [id, role]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: [string, "null"]
+        displayName:
+          type: [string, "null"]
+        avatarUrl:
+          type: [string, "null"]
+        role:
+          type: string
+          enum: [viewer, admin]
+    UserDevice:
+      type: object
+      required: [id, deviceFingerprint, platform, deviceName, lastActiveAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        deviceFingerprint:
+          type: string
+        platform:
+          type: string
+          enum: [android, windows, macos, linux, web]
+        deviceName:
+          type: string
+        lastActiveAt:
+          type: string
+          format: date-time
+        revokedAt:
+          type: [string, "null"]
+          format: date-time
+    RegisterDeviceRequest:
+      type: object
+      required: [deviceFingerprint, platform, deviceName]
+      properties:
+        deviceFingerprint:
+          type: string
+          minLength: 4
+        platform:
+          type: string
+          enum: [android, windows, macos, linux, web]
+        deviceName:
+          type: string
+          minLength: 1
+    CreatePlaybackSessionRequest:
+      type: object
+      required: [episodeId, deviceFingerprint, platform]
+      properties:
+        episodeId:
+          type: string
+          format: uuid
+        deviceFingerprint:
+          type: string
+        platform:
+          type: string
+          enum: [android, windows, macos, linux, web]
+        deviceName:
+          type: string
+        sourceId:
+          type: string
+          format: uuid
+        profileId:
+          type: string
+    PlaybackSource:
+      type: object
+      required: [id, label, serverName, streamType, manifestUrl, directManifestUrl, isDefault]
+      properties:
+        id:
+          type: string
+          format: uuid
+        label:
+          type: string
+        serverName:
+          type: string
+        streamType:
+          type: string
+          enum: [hls, dash, mp4, embed]
+        manifestUrl:
+          type: string
+        directManifestUrl:
+          type: string
+        isDefault:
+          type: boolean
+    DrmConfig:
+      type: object
+      required: [scheme, licenseUrl, drmToken]
+      properties:
+        scheme:
+          type: string
+          enum: [widevine]
+        licenseUrl:
+          type: string
+        drmToken:
+          type: string
+    PlaybackSessionResponse:
+      type: object
+      required: [sessionId, episodeId, streamType, manifestUrl, directManifestUrl, maxResolution, resumePositionSeconds, subtitles, expiresAt]
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+        episodeId:
+          type: string
+          format: uuid
+        streamType:
+          type: string
+          enum: [hls, dash, mp4, embed]
+        activeSourceId:
+          type: string
+          format: uuid
+        manifestUrl:
+          type: string
+        directManifestUrl:
+          type: string
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlaybackSource"
+        maxResolution:
+          type: string
+          enum: [480p, 720p, 1080p, 2160p]
+        resumePositionSeconds:
+          type: integer
+        drm:
+          oneOf:
+            - $ref: "#/components/schemas/DrmConfig"
+            - type: "null"
+        subtitles:
+          type: array
+          items:
+            $ref: "#/components/schemas/SubtitleTrack"
+        expiresAt:
+          type: string
+          format: date-time
+    PlaybackHeartbeatRequest:
+      type: object
+      required: [sessionId]
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+        positionSeconds:
+          type: integer
+          minimum: 0
+        durationSeconds:
+          type: integer
+          minimum: 0
+    PlanItem:
+      type: object
+      required: [id, code, name, priceVnd, billingCycleDays, maxConcurrentStreams, maxResolution, allowOfflineDownload, maxOfflineDownloads]
+      properties:
+        id:
+          type: string
+          format: uuid
+        code:
+          type: string
+        name:
+          type: string
+        description:
+          type: [string, "null"]
+        priceVnd:
+          type: integer
+        billingCycleDays:
+          type: integer
+        maxConcurrentStreams:
+          type: integer
+        maxResolution:
+          type: string
+          enum: [480p, 720p, 1080p, 2160p]
+        allowOfflineDownload:
+          type: boolean
+        maxOfflineDownloads:
+          type: integer
+        googlePlayProductId:
+          type: [string, "null"]
+    SubscriptionStatus:
+      type: object
+      required: [active, plan]
+      properties:
+        active:
+          type: boolean
+        subscriptionId:
+          type: [string, "null"]
+        provider:
+          type: [string, "null"]
+        status:
+          type: [string, "null"]
+        currentPeriodEnd:
+          type: [string, "null"]
+          format: date-time
+        plan:
+          $ref: "#/components/schemas/PlanItem"
+    PayOsCheckoutRequest:
+      type: object
+      required: [planCode]
+      properties:
+        planCode:
+          type: string
+        returnUrl:
+          type: string
+        cancelUrl:
+          type: string
+    PayOsCheckoutResponse:
+      type: object
+      required: [transactionId, orderCode, amountVnd, checkoutUrl]
+      properties:
+        transactionId:
+          type: string
+          format: uuid
+        orderCode:
+          type: integer
+        amountVnd:
+          type: integer
+        checkoutUrl:
+          type: string
+        qrCode:
+          type: [string, "null"]
+    PayOsOrderStatusResponse:
+      type: object
+      required: [orderCode, status, amountVnd]
+      properties:
+        orderCode:
+          type: integer
+        status:
+          type: string
+          enum: [pending, paid, failed, canceled, refunded]
+        amountVnd:
+          type: integer
+        paidAt:
+          type: [string, "null"]
+          format: date-time
+    PaymentTransactionItem:
+      type: object
+      required: [id, planCode, planName, provider, amountVnd, status, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        orderCode:
+          type: [integer, "null"]
+        planCode:
+          type: string
+        planName:
+          type: string
+        provider:
+          type: string
+          enum: [payos, google_play, system]
+        amountVnd:
+          type: integer
+        status:
+          type: string
+          enum: [pending, paid, failed, canceled, refunded]
+        createdAt:
+          type: string
+          format: date-time
+        paidAt:
+          type: [string, "null"]
+          format: date-time
+    AdminRecentReviewsResponse:
+      type: object
+      required: [reviews, total, datasets]
+      properties:
+        reviews:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReviewItem"
+        total:
+          type: integer
+        datasets:
+          $ref: "#/components/schemas/DatasetsStatusResponse"
+    GooglePlayVerifyRequest:
+      type: object
+      required: [planCode, purchaseToken, productId]
+      properties:
+        planCode:
+          type: string
+        purchaseToken:
+          type: string
+        productId:
+          type: string
+    WatchProgressRequest:
+      type: object
+      required: [episodeId, positionSeconds, durationSeconds]
+      properties:
+        profileId:
+          type: string
+        episodeId:
+          type: string
+        titleId:
+          type: string
+        titleSlug:
+          type: string
+        episodeSlug:
+          type: string
+        title:
+          type: string
+        episodeTitle:
+          type: string
+        posterUrl:
+          type: [string, "null"]
+        positionSeconds:
+          type: integer
+          minimum: 0
+        durationSeconds:
+          type: integer
+          minimum: 0
+        completed:
+          type: boolean
+        updatedAt:
+          type: string
+          format: date-time
+    ContinueWatchingItem:
+      type: object
+      required: [episodeId, titleId, titleSlug, episodeSlug, title, episodeTitle, positionSeconds, durationSeconds, completed, updatedAt]
+      properties:
+        profileId:
+          type: string
+        episodeId:
+          type: string
+        titleId:
+          type: string
+        titleSlug:
+          type: string
+        episodeSlug:
+          type: string
+        title:
+          type: string
+        episodeTitle:
+          type: string
+        posterUrl:
+          type: [string, "null"]
+        positionSeconds:
+          type: integer
+        durationSeconds:
+          type: integer
+        completed:
+          type: boolean
+        updatedAt:
+          type: string
+          format: date-time
+    OfflineAuthorizeRequest:
+      type: object
+      required: [episodeId, deviceFingerprint, platform, drmMode]
+      properties:
+        episodeId:
+          type: string
+          format: uuid
+        deviceFingerprint:
+          type: string
+        platform:
+          type: string
+          enum: [android, windows, macos, linux]
+        deviceName:
+          type: string
+        drmMode:
+          type: string
+          enum: [widevine_offline, desktop_aes256]
+    OfflineDownloadItem:
+      type: object
+      required: [id, episodeId, deviceId, drmMode, streamType, licenseExpiresAt, status, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        episodeId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          format: uuid
+        drmMode:
+          type: string
+          enum: [widevine_offline, desktop_aes256]
+        streamType:
+          type: string
+          enum: [hls, mp4, dash]
+        licenseExpiresAt:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum: [active, revoked, expired]
+        manifestUrl:
+          type: string
+        drmLicenseUrl:
+          type: [string, "null"]
+        drmToken:
+          type: [string, "null"]
+        createdAt:
+          type: string
+          format: date-time
+    TitleReminder:
+      type: object
+      required: [id, titleSlug, titleName, reminderType, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        userId:
+          type: [string, "null"]
+          format: uuid
+        deviceFingerprint:
+          type: [string, "null"]
+        titleSlug:
+          type: string
+        titleName:
+          type: string
+        posterUrl:
+          type: [string, "null"]
+        releaseDate:
+          type: [string, "null"]
+        releaseLabel:
+          type: [string, "null"]
+        reminderType:
+          type: string
+          enum: [upcoming_premiere, new_episode]
+        notifiedAt:
+          type: [string, "null"]
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    UpsertTitleReminderRequest:
+      type: object
+      properties:
+        titleName:
+          type: string
+        posterUrl:
+          type: [string, "null"]
+        releaseDate:
+          type: [string, "null"]
+        releaseLabel:
+          type: [string, "null"]
+        reminderType:
+          type: string
+          enum: [upcoming_premiere, new_episode]
+          default: upcoming_premiere
+    WatchPartyParticipant:
+      type: object
+      required: [id, name, isHost]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        isHost:
+          type: boolean
+    WatchPartyState:
+      type: object
+      required: [playing, positionSeconds, playbackRate, episodeId, updatedBy, serverTimeMs]
+      properties:
+        playing:
+          type: boolean
+        positionSeconds:
+          type: number
+        playbackRate:
+          type: number
+        episodeId:
+          type: string
+        updatedBy:
+          type: string
+        serverTimeMs:
+          type: integer
+    WatchPartyChatMessage:
+      type: object
+      required: [id, senderName, text, createdAt]
+      properties:
+        id:
+          type: string
+        senderName:
+          type: string
+        text:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    WatchPartyRoom:
+      type: object
+      required: [code, titleSlug, titleName, episodeId, hostName, participantCount, participants, state, messages]
+      properties:
+        code:
+          type: string
+        titleSlug:
+          type: string
+        titleName:
+          type: string
+        episodeId:
+          type: string
+        episodeNumber:
+          type: [integer, "null"]
+        hostName:
+          type: string
+        participantCount:
+          type: integer
+        participants:
+          type: array
+          items:
+            $ref: "#/components/schemas/WatchPartyParticipant"
+        state:
+          $ref: "#/components/schemas/WatchPartyState"
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/WatchPartyChatMessage"
+    WatchPartyCreateResponse:
+      allOf:
+        - $ref: "#/components/schemas/WatchPartyRoom"
+        - type: object
+          required: [hostToken]
+          properties:
+            hostToken:
+              type: string
+paths:
+  /v1/health:
+    get:
+      summary: Health check
+      responses:
+        "200":
+          description: Service health status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+  /v1/auth/me:
+    get:
+      summary: Current authenticated user profile
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: User profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfile"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update current authenticated user profile
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateProfileRequest"
+      responses:
+        "200":
+          description: Updated user profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfile"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Purge current authenticated user data and anonymize profile
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: boolean
+                  enum: [true]
+      responses:
+        "200":
+          description: Account data deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: boolean
+        "400":
+          description: Confirmation required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/devices/register:
+    post:
+      summary: Register or refresh a user device
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterDeviceRequest"
+      responses:
+        "200":
+          description: Registered device
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserDevice"
+  /v1/devices:
+    get:
+      summary: List user devices
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: User devices
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/UserDevice"
+  /v1/devices/{deviceId}:
+    delete:
+      summary: Revoke a device
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Device revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked:
+                    type: boolean
+  /v1/catalog/image-proxy:
+    get:
+      summary: SSRF-safe image proxy with CORS and CORP headers
+      parameters:
+        - name: url
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uri
+      responses:
+        "200":
+          description: Proxied image bytes
+          headers:
+            Access-Control-Allow-Origin:
+              schema:
+                type: string
+            Cross-Origin-Resource-Policy:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+          content:
+            image/*:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: Invalid or missing URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Target host or IP blocked by SSRF policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Image exceeds maximum size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "415":
+          description: Unsupported image media type
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/catalog/trailer-embed:
+    get:
+      summary: Render a safe full-bleed HTML embed wrapper for in-app trailer playback
+      parameters:
+        - name: url
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uri
+      responses:
+        "200":
+          description: Safe HTML iframe wrapper for supported trailer providers
+          content:
+            text/html:
+              schema:
+                type: string
+        "400":
+          description: Missing or unsupported trailer embed URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/catalog/sources:
+    get:
+      summary: List configured catalog providers and availability
+      responses:
+        "200":
+          description: Catalog sources status
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CatalogSource"
+  /v1/catalog/latest:
+    get:
+      summary: List latest/category titles across one or all sources
+      parameters:
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [all, phimapi, nguonc, vsmov, ffzy, ikun, archive, peertube, dailymotion, ai, ophim]
+            default: all
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [latest, top-rated, theaters, upcoming, movies, series, animation, tv-shows, archive]
+            default: latest
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 24
+      responses:
+        "200":
+          description: Paged latest titles
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PagedTitlesResponse"
+  /v1/catalog/top-rated:
+    get:
+      summary: List Bayesian top-rated titles across catalog sources
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 24
+      responses:
+        "200":
+          description: Paged top-rated titles
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PagedTitlesResponse"
+  /v1/catalog/recommendations:
+    post:
+      summary: Get personalized title recommendations based on preferred genres and countries
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecommendationRequest"
+      responses:
+        "200":
+          description: Personalized recommendations
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecommendationResponse"
+  /v1/catalog/watchlist-updates:
+    post:
+      summary: Check latest episode updates for up to 30 watchlist slugs
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WatchlistUpdatesRequest"
+      responses:
+        "200":
+          description: Episode update check results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WatchlistUpdatesResponse"
+  /v1/catalog/home:
+    get:
+      summary: Get home page rails and featured title
+      responses:
+        "200":
+          description: Home catalog
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HomeCatalogResponse"
+  /v1/catalog/titles:
+    get:
+      summary: List published titles
+      parameters:
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [movie, series]
+        - name: genre
+          in: query
+          schema:
+            type: string
+        - name: country
+          in: query
+          schema:
+            type: string
+        - name: year
+          in: query
+          schema:
+            type: integer
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [all, phimapi, nguonc, vsmov, ffzy, ikun, archive, peertube, dailymotion, ai, ophim]
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [latest, top-rated, theaters, upcoming, movies, series, animation, tv-shows, archive]
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [latest, rating, year]
+            default: latest
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+      responses:
+        "200":
+          description: Paged titles
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PagedTitlesResponse"
+  /v1/catalog/titles/{slug}:
+    get:
+      summary: Get full title details by SEO slug
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Title detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TitleDetail"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/catalog/sitemap:
+    get:
+      summary: Get published slugs for SEO sitemap generation
+      responses:
+        "200":
+          description: Sitemap entries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SitemapEntry"
+  /v1/search:
+    get:
+      summary: Search titles with Vietnamese accent-insensitive matching
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [movie, series]
+        - name: genre
+          in: query
+          schema:
+            type: string
+        - name: country
+          in: query
+          schema:
+            type: string
+        - name: year
+          in: query
+          schema:
+            type: integer
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [all, phimapi, nguonc, vsmov, ffzy, ikun, archive, peertube, dailymotion, ai, ophim]
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [latest, top-rated, theaters, upcoming, movies, series, animation, tv-shows, archive]
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [latest, rating, year]
+            default: latest
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+      responses:
+        "200":
+          description: Search results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PagedTitlesResponse"
+  /v1/playback/session:
+    post:
+      summary: Authorize and create a playback session
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePlaybackSessionRequest"
+      responses:
+        "200":
+          description: Playback session payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlaybackSessionResponse"
+  /v1/playback/heartbeat:
+    post:
+      summary: Extend playback lease and update watch progress
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PlaybackHeartbeatRequest"
+      responses:
+        "200":
+          description: Lease renewed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, expiresAt]
+                properties:
+                  ok:
+                    type: boolean
+                  expiresAt:
+                    type: string
+                    format: date-time
+  /v1/playback/session/{sessionId}:
+    delete:
+      summary: Release playback lease immediately
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Session released
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [released]
+                properties:
+                  released:
+                    type: boolean
+  /v1/playback/hls-proxy:
+    get:
+      summary: CORS-safe HLS manifest and segment proxy with signed token
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Proxied manifest or segment stream
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                type: string
+  /v1/playback/drm/license:
+    post:
+      summary: Widevine DRM license proxy
+      parameters:
+        - name: x-drm-token
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Raw Widevine license response
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+  /v1/billing/plans:
+    get:
+      summary: List active subscription plans
+      responses:
+        "200":
+          description: Active plans
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PlanItem"
+  /v1/billing/subscription:
+    get:
+      summary: Get current user active subscription and effective entitlements
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Subscription status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubscriptionStatus"
+  /v1/billing/transactions:
+    get:
+      summary: List recent payment transactions for the authenticated user
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: User payment transactions
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PaymentTransactionItem"
+  /v1/billing/checkout/payos:
+    post:
+      summary: Create a PayOS VietQR payment request
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PayOsCheckoutRequest"
+      responses:
+        "200":
+          description: PayOS checkout details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PayOsCheckoutResponse"
+  /v1/billing/checkout/payos/{orderCode}:
+    get:
+      summary: Get PayOS payment order status for the authenticated user
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: orderCode
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: PayOS order status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PayOsOrderStatusResponse"
+        "404":
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/billing/webhooks/payos:
+    post:
+      summary: PayOS webhook receiver with HMAC-SHA256 verification and idempotency
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Webhook acknowledged
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [received]
+                properties:
+                  received:
+                    type: boolean
+  /v1/billing/verify/google-play:
+    post:
+      summary: Verify Google Play subscription purchase token
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GooglePlayVerifyRequest"
+      responses:
+        "200":
+          description: Subscription verified
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubscriptionStatus"
+  /v1/activity/continue-watching:
+    get:
+      summary: List continue watching items for current user
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: profileId
+          in: query
+          schema:
+            type: string
+        - name: includeCompleted
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Continue watching list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ContinueWatchingItem"
+  /v1/activity/progress:
+    put:
+      summary: Upsert playback progress
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WatchProgressRequest"
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [saved]
+                properties:
+                  saved:
+                    type: boolean
+    delete:
+      summary: Clear all watch progress for active profile
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: profileId
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cleared
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cleared]
+                properties:
+                  cleared:
+                    type: boolean
+  /v1/activity/progress/{episodeId}:
+    delete:
+      summary: Remove a single episode watch progress entry
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: episodeId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: profileId
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Removed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [removed]
+                properties:
+                  removed:
+                    type: boolean
+  /v1/activity/watchlist:
+    get:
+      summary: List saved titles in watchlist
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: profileId
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Watchlist items
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TitleSummary"
+  /v1/activity/watchlist/{titleId}:
+    put:
+      summary: Add title to watchlist
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: titleId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                profileId:
+                  type: string
+                titleSlug:
+                  type: string
+                title:
+                  oneOf:
+                    - type: object
+                    - type: string
+                titleJson:
+                  type: object
+                type:
+                  type: string
+                posterUrl:
+                  type: [string, "null"]
+                savedAt:
+                  type: string
+                  format: date-time
+      responses:
+        "200":
+          description: Added
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [saved]
+                properties:
+                  saved:
+                    type: boolean
+    delete:
+      summary: Remove title from watchlist
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: titleId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: profileId
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Removed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [removed]
+                properties:
+                  removed:
+                    type: boolean
+  /v1/activity/profiles:
+    get:
+      summary: List viewer profiles for current account
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Viewer profiles list
+  /v1/activity/profiles/{profileId}:
+    put:
+      summary: Create or update a viewer profile
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: profileId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                avatarColorHex:
+                  type: integer
+                isKids:
+                  type: boolean
+      responses:
+        "200":
+          description: Saved viewer profile
+    delete:
+      summary: Delete a non-default viewer profile
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: profileId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Profile deleted
+  /v1/activity/settings:
+    get:
+      summary: Get cloud-synced app settings and Kids PIN metadata
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: App settings
+    put:
+      summary: Update cloud-synced app settings, active profile, or Kids PIN hash
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                settings:
+                  type: object
+                activeProfileId:
+                  type: string
+                kidsPinHash:
+                  type: [string, "null"]
+      responses:
+        "200":
+          description: Updated settings
+  /v1/activity/search-history:
+    get:
+      summary: List recent search history for active profile
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: profileId
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Search history items
+    post:
+      summary: Record a search query in cloud history
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                profileId:
+                  type: string
+                query:
+                  type: string
+      responses:
+        "200":
+          description: Search query saved
+    delete:
+      summary: Clear search history or delete a single query
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: profileId
+          in: query
+          schema:
+            type: string
+        - name: query
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Search history cleared
+  /v1/activity/sync/bootstrap:
+    post:
+      summary: Atomically merge local viewer state and guest coins with Supabase Cloud
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deviceFingerprint:
+                  type: [string, "null"]
+                activeProfileId:
+                  type: [string, "null"]
+                profiles:
+                  type: array
+                  items:
+                    type: object
+                settings:
+                  type: object
+                settingsUpdatedAt:
+                  type: [string, "null"]
+                kidsPinHash:
+                  type: [string, "null"]
+                watchProgress:
+                  type: array
+                  items:
+                    type: object
+                watchlist:
+                  type: array
+                  items:
+                    type: object
+                searchHistory:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        "200":
+          description: Merged cloud bootstrap snapshot
+  /v1/offline/authorize:
+    post:
+      summary: Authorize an offline download slot and return license/manifest info
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OfflineAuthorizeRequest"
+      responses:
+        "200":
+          description: Offline authorization
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OfflineDownloadItem"
+  /v1/offline/downloads:
+    get:
+      summary: List user offline download records
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      responses:
+        "200":
+          description: Offline downloads
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OfflineDownloadItem"
+  /v1/offline/revoke/{downloadId}:
+    post:
+      summary: Revoke an offline download license
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: downloadId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked:
+                    type: boolean
+  /v1/reviews/datasets/status:
+    get:
+      summary: Get IMDb and MovieLens ratings dataset load status
+      responses:
+        "200":
+          description: Dataset status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatasetsStatusResponse"
+  /v1/reviews/admin/recent:
+    get:
+      summary: List recent app reviews for admin moderation
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 30
+      responses:
+        "200":
+          description: Recent reviews for moderation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminRecentReviewsResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/reviews/titles/{slug}:
+    get:
+      summary: Get app user reviews, community reviews, and external ratings for a title
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: deviceFingerprint
+          in: query
+          schema:
+            type: string
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+      responses:
+        "200":
+          description: Title reviews and external ratings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TitleReviewsResponse"
+    post:
+      summary: Create or update a user review for a title
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertReviewRequest"
+      responses:
+        "200":
+          description: Saved review and updated summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [review, userSummary]
+                properties:
+                  review:
+                    $ref: "#/components/schemas/ReviewItem"
+                  userSummary:
+                    $ref: "#/components/schemas/ReviewSummary"
+  /v1/reviews/titles/{slug}/comments:
+    get:
+      summary: List per-episode or all-episode comments for a title
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: episodeId
+          in: query
+          schema:
+            type: string
+        - name: deviceFingerprint
+          in: query
+          schema:
+            type: string
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+      responses:
+        "200":
+          description: Episode comments and summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EpisodeCommentsResponse"
+    post:
+      summary: Create a comment (with optional star rating) for an episode
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateEpisodeCommentRequest"
+      responses:
+        "201":
+          description: Created comment and updated episode summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [comment, summary]
+                properties:
+                  comment:
+                    $ref: "#/components/schemas/EpisodeCommentItem"
+                  summary:
+                    $ref: "#/components/schemas/EpisodeCommentsSummary"
+  /v1/reviews/titles/{slug}/comments/{commentId}:
+    delete:
+      summary: Delete an episode comment owned by the caller
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: commentId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: deviceFingerprint
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: boolean
+  /v1/reviews/titles/{slug}/{reviewId}:
+    delete:
+      summary: Delete a user review owned by the caller
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: reviewId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: deviceFingerprint
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: boolean
+  /v1/catalog/upcoming:
+    get:
+      summary: List upcoming premieres grouped by release month and year
+      parameters:
+        - name: year
+          in: query
+          schema:
+            type: integer
+            minimum: 1888
+            maximum: 2100
+        - name: month
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 12
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 24
+      responses:
+        "200":
+          description: Upcoming premieres grouped by release month
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpcomingCatalogResponse"
+        "400":
+          description: Invalid year or month filter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/catalog/schedule:
+    get:
+      summary: Get 7-day release schedule for ongoing series and upcoming premieres grouped by month
+      responses:
+        "200":
+          description: Release schedule grouped by day and upcoming premieres grouped by month
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseScheduleResponse"
+  /v1/catalog/episodes/{episodeSlug}:
+    get:
+      summary: Resolve a single episode and its parent title detail by episode slug
+      parameters:
+        - name: episodeSlug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: title
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Title detail and matched episode
+  /v1/reviews/titles/{slug}/comments/{commentId}/like:
+    post:
+      summary: Toggle like on an episode comment
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: commentId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated like state
+  /v1/billing/vouchers/validate:
+    post:
+      summary: Validate a promo voucher code against a plan or rental amount
+      responses:
+        "200":
+          description: Calculated discount preview
+  /v1/billing/admin/vouchers:
+    get:
+      summary: List vouchers (admin)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Voucher list
+    post:
+      summary: Create a voucher (admin)
+      security:
+        - BearerAuth: []
+      responses:
+        "201":
+          description: Created voucher
+  /v1/billing/admin/vouchers/{id}:
+    patch:
+      summary: Toggle voucher active status (admin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated voucher
+  /v1/billing/subscriptions/cancel:
+    post:
+      summary: Cancel auto-renewal for current active subscription
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Updated subscription status
+  /v1/billing/rentals:
+    get:
+      summary: List TVOD title rentals owned by caller
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Rental list
+  /v1/billing/rentals/{slug}:
+    get:
+      summary: Check TVOD rental entitlement and pricing for a title
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Title rental status
+  /v1/billing/rentals/{slug}/checkout:
+    post:
+      summary: Create a PayOS checkout link for TVOD title rental
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: PayOS rental checkout payload
+  /v1/billing/referral:
+    get:
+      summary: Get or create referral code summary for caller
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Referral code summary
+  /v1/billing/referral/redeem:
+    post:
+      summary: Redeem a friend referral code
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Redemption result
+  /v1/reports:
+    post:
+      summary: Submit broken stream, abuse, DMCA, or support report
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      responses:
+        "201":
+          description: Created report
+  /v1/reports/mine:
+    get:
+      summary: List caller submitted reports
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: User reports
+  /v1/reports/admin:
+    get:
+      summary: List moderation reports (admin)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Moderation queue
+  /v1/reports/admin/{reportId}:
+    patch:
+      summary: Update report resolution status (admin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: reportId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Resolution result
+  /v1/reports/admin/audit-logs:
+    get:
+      summary: List recent admin audit logs (admin)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Audit logs
+  /v1/notifications:
+    get:
+      summary: List user or device notifications
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      responses:
+        "200":
+          description: Notifications and unread count
+  /v1/notifications/{id}/read:
+    patch:
+      summary: Mark a notification as read
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated
+  /v1/notifications/read-all:
+    post:
+      summary: Mark all notifications as read
+      responses:
+        "200":
+          description: Updated count
+  /v1/notifications/admin/broadcast:
+    post:
+      summary: Broadcast system notification (admin)
+      security:
+        - BearerAuth: []
+      responses:
+        "201":
+          description: Broadcasted notification
+  /v1/notifications/reminders:
+    get:
+      summary: List saved title release reminders for caller or device
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      responses:
+        "200":
+          description: Title reminders list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TitleReminder"
+  /v1/notifications/reminders/{slug}:
+    put:
+      summary: Create or update a title release reminder
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertTitleReminderRequest"
+      responses:
+        "200":
+          description: Saved title reminder
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TitleReminder"
+    delete:
+      summary: Delete a title release reminder
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Reminder deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: boolean
+  /v1/notifications/sync-alerts:
+    post:
+      summary: Trigger due title release reminder alerts into notifications
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      responses:
+        "200":
+          description: Triggered notifications summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [triggeredCount, notifications]
+                properties:
+                  triggeredCount:
+                    type: integer
+                  notifications:
+                    type: array
+                    items:
+                      type: object
+  /v1/watch-party/stats:
+    get:
+      summary: Get active watch party room stats
+      responses:
+        "200":
+          description: Room count and participants
+  /v1/watch-party/rooms:
+    post:
+      summary: Create a watch party room
+      responses:
+        "201":
+          description: Created room snapshot with hostToken
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WatchPartyCreateResponse"
+  /v1/watch-party/rooms/{code}:
+    get:
+      summary: Get watch party room state
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Room snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WatchPartyRoom"
+  /v1/telemetry/events:
+    post:
+      summary: Record playback QoE or product funnel event
+      responses:
+        "202":
+          description: Accepted
+  /v1/telemetry/admin/summary:
+    get:
+      summary: Get QoE and platform analytics summary (admin)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Analytics summary
+  /v1/ads/schedule:
+    get:
+      summary: Get ad schedule for playback (adFree=true for VIP/rented users)
+      responses:
+        "200":
+          description: Ad schedule
+  /v1/ads/impression:
+    post:
+      summary: Record AVOD ad quartile/skip/click impression
+      responses:
+        "200":
+          description: Recorded
+  /v1/ads/admin/campaigns:
+    get:
+      summary: List AVOD ad campaigns (admin)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Campaign list
+    post:
+      summary: Create AVOD ad campaign (admin)
+      security:
+        - BearerAuth: []
+      responses:
+        "201":
+          description: Created campaign
+  /v1/ads/admin/campaigns/{id}:
+    patch:
+      summary: Toggle AVOD campaign status (admin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated campaign
+  /v1/coins/policy:
+    get:
+      summary: Get Free vs Premium tier limits and coin economy policy
+      responses:
+        "200":
+          description: Tier limits and coin rules
+  /v1/coins/wallet:
+    get:
+      summary: Get coin wallet balance, streak, unlocked episodes and recent transactions
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Wallet summary
+  /v1/coins/checkin:
+    post:
+      summary: Claim daily check-in coin reward
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Check-in reward claimed
+  /v1/coins/ad-reward/start:
+    post:
+      summary: Start a server-verified rewarded video session
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Ad reward session started
+  /v1/coins/ad-reward/complete:
+    post:
+      summary: Verify watched duration and grant ad coins (and optionally unlock an episode)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Ad reward granted
+  /v1/coins/unlocks/{titleSlug}:
+    get:
+      summary: List episode IDs unlocked with coins for a title
+      parameters:
+        - name: titleSlug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Unlocked episodes list
+  /v1/coins/unlock-episode:
+    post:
+      summary: Spend 20 coins to unlock a series episode (episode 4+)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Episode unlocked
+  /v1/coins/rewards:
+    get:
+      summary: List redeemable coin rewards and redemption history
+      responses:
+        "200":
+          description: Reward catalog and history
+  /v1/coins/rewards/{code}/redeem:
+    post:
+      summary: Redeem coins for Premium days or discount voucher
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Reward redeemed
+  /v1/coins/merge-guest:
+    post:
+      summary: Merge guest device coin balance and unlocked episodes into authenticated account
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deviceFingerprint:
+                  type: string
+      responses:
+        "200":
+          description: Guest wallet merged into user account

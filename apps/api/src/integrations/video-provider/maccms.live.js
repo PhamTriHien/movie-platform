@@ -1,0 +1,765 @@
+import { HttpError } from '../../common/errors.js';
+import { env } from '../../config/env.js';
+import {
+  parseMacCmsPlaySources,
+  parseMacCmsTime,
+  splitPeopleList,
+} from './cn-ai-films.live.js';
+import {
+  createBoundedMap,
+  createTtlCache,
+  deterministicUuid,
+  fetchSafeJson,
+  formatReleaseLabel,
+  normalizeSynopsis,
+  parseReleaseYear,
+} from './provider-utils.js';
+
+const LIST_CACHE_TTL_MS = 5 * 60 * 1000;
+const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
+const VOD_ID_RE = /^\d{1,12}$/;
+
+const EXCLUDE_ADULT_RE =
+  /(?:伦理|福利|色情|情色|里番|擦边|成人|无码|porn|nsfw|adult|xxx|nude)/i;
+
+const PROVIDERS = {
+  ffzy: {
+    key: 'ffzy',
+    prefix: 'ff',
+    label: 'FeiFan',
+    envKey: 'ffzyBaseUrl',
+    blockedTypeIds: new Set([34]),
+    categories: {
+      theaters: [6, 7, 8, 9],
+      international: [14, 15, 16],
+      movies: [1, 6, 7, 8, 9, 10, 11, 12],
+      series: [2, 13, 14, 15, 16, 21, 22],
+      animation: [4, 29, 30, 31, 32, 33],
+    },
+  },
+  ikun: {
+    key: 'ikun',
+    prefix: 'ik',
+    label: 'iKun',
+    envKey: 'ikunBaseUrl',
+    blockedTypeIds: new Set([5, 56]),
+    categories: {
+      theaters: [6, 7, 8, 9],
+      international: [14, 15, 16, 18],
+      movies: [1, 6, 7, 8, 9, 10, 11, 12],
+      series: [2, 13, 14, 15, 16, 17, 18],
+      animation: [4, 22, 35, 36, 37],
+    },
+  },
+  suoni: {
+    key: 'suoni',
+    prefix: 'sn',
+    label: 'SuoNi 4K',
+    envKey: 'suoniBaseUrl',
+    supportsServerSearch: false,
+    fourKTypeIds: new Set([62]),
+    blockedTypeIds: new Set([47, 48, 49, 50, 52, 55, 56, 57, 58, 59, 60, 61, 73]),
+    categories: {
+      latest: [62, 71, 6, 14],
+      theaters: [62, 71],
+      international: [71, 72, 14, 15, 16, 23],
+      movies: [62, 71, 6, 7, 8, 9, 10, 11, 12],
+      series: [72, 14, 15, 16, 13, 17, 18, 19, 23],
+      animation: [30, 31, 29, 39, 44, 45],
+    },
+  },
+  zuid: {
+    key: 'zuid',
+    prefix: 'zd',
+    label: 'ZuiDa 4K',
+    envKey: 'zuidBaseUrl',
+    supportsServerSearch: false,
+    fourKTypeIds: new Set([62]),
+    blockedTypeIds: new Set([47, 48, 49, 50, 52, 55, 56, 57, 58, 59, 60, 61, 73]),
+    categories: {
+      latest: [62, 71, 6, 14],
+      theaters: [62, 71],
+      international: [71, 72, 14, 15, 16, 23],
+      movies: [62, 71, 6, 7, 8, 9, 10, 11, 12],
+      series: [72, 14, 15, 16, 13, 17, 18, 19, 23],
+      animation: [30, 31, 29, 39, 44, 45],
+    },
+  },
+  sdzy: {
+    key: 'sdzy',
+    prefix: 'sd',
+    label: 'ShanDian 4K',
+    envKey: 'sdzyBaseUrl',
+    supportsServerSearch: false,
+    fourKTypeIds: new Set([62]),
+    blockedTypeIds: new Set([47, 48, 49, 50, 52, 55, 56, 57, 58, 59, 60, 61, 74]),
+    categories: {
+      latest: [62, 71, 6, 14],
+      theaters: [62, 71],
+      international: [71, 72, 14, 15, 16, 23],
+      movies: [62, 71, 6, 7, 8, 9, 10, 11, 12],
+      series: [72, 14, 15, 16, 13, 17, 18, 19, 23],
+      animation: [30, 31, 29, 39, 44, 45],
+    },
+  },
+  rycj: {
+    key: 'rycj',
+    prefix: 'ry',
+    label: 'RuYi Cinema',
+    envKey: 'rycjBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([34, 36, 37, 38, 39, 40]),
+    categories: {
+      latest: [6, 9, 16, 15],
+      theaters: [6, 9, 7, 47],
+      international: [16, 15, 22, 23, 24],
+      movies: [6, 7, 8, 9, 10, 11, 12, 47],
+      series: [16, 15, 22, 13, 14, 21, 23, 24],
+      animation: [30, 31, 29, 47],
+    },
+  },
+  niuniu: {
+    key: 'niuniu',
+    prefix: 'nn',
+    label: 'NiuNiu 4K',
+    envKey: 'niuniuBaseUrl',
+    supportsServerSearch: false,
+    fourKTypeIds: new Set([62]),
+    blockedTypeIds: new Set([55, 56, 57, 58, 59, 60, 61, 73]),
+    categories: {
+      latest: [62, 71, 6, 14],
+      theaters: [62, 71],
+      international: [71, 72, 14, 15, 16, 19, 23],
+      movies: [62, 71, 1, 6, 7, 8, 9, 10, 11, 12],
+      series: [72, 2, 14, 15, 16, 13, 17, 18, 19, 23],
+      animation: [4, 30, 31, 29, 39, 44, 45],
+    },
+  },
+  wujin: {
+    key: 'wujin',
+    prefix: 'wj',
+    label: 'WuJin Netflix',
+    envKey: 'wujinBaseUrl',
+    supportsServerSearch: false,
+    blockedTypeIds: new Set([20, 47, 48, 49, 50, 51, 52, 62]),
+    categories: {
+      latest: [60, 61, 6, 16],
+      theaters: [60, 6, 9, 35],
+      international: [60, 61, 16, 22, 23, 24, 37],
+      movies: [60, 1, 6, 7, 8, 9, 10, 11, 12, 32, 34, 35],
+      series: [61, 2, 16, 22, 23, 24, 13, 14, 15, 37],
+      animation: [4, 30, 31, 29, 33, 42, 43],
+    },
+  },
+  bfzy: {
+    key: 'bfzy',
+    prefix: 'bf',
+    label: 'BaoFeng',
+    envKey: 'bfzyBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([29]),
+    categories: {
+      latest: [21, 24, 32, 34],
+      theaters: [21, 24, 22, 26],
+      international: [32, 34, 36, 37, 38],
+      movies: [20, 21, 22, 23, 24, 25, 26, 27],
+      series: [30, 31, 32, 33, 34, 35, 36, 37, 38],
+      animation: [39, 40, 41, 42, 43, 44, 50],
+    },
+  },
+  lzi: {
+    key: 'lzi',
+    prefix: 'lz',
+    label: 'LiangZi',
+    envKey: 'lziBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([34]),
+    categories: {
+      latest: [6, 9, 16, 15],
+      theaters: [6, 9, 7, 11],
+      international: [16, 15, 22, 23, 24],
+      movies: [1, 6, 7, 8, 9, 10, 11, 12],
+      series: [2, 13, 14, 15, 16, 21, 22, 23, 24],
+      animation: [4, 29, 30, 31, 32, 33, 49],
+    },
+  },
+  dytt: {
+    key: 'dytt',
+    prefix: 'dy',
+    label: 'DYTT Cinema',
+    envKey: 'dyttBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([34]),
+    categories: {
+      latest: [6, 9, 16, 15],
+      theaters: [6, 9, 7, 11],
+      international: [16, 15, 22, 23, 24],
+      movies: [1, 6, 7, 8, 9, 10, 11, 12],
+      series: [2, 13, 14, 15, 16, 21, 22, 23, 24],
+      animation: [4, 29, 30, 31, 32, 33, 37],
+    },
+  },
+  modu: {
+    key: 'modu',
+    prefix: 'md',
+    label: 'MoDu Anime',
+    envKey: 'moduBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([6, 39]),
+    categories: {
+      latest: [2, 1, 10, 29],
+      theaters: [10, 13, 11, 5],
+      international: [29, 28, 31, 32, 33],
+      movies: [7, 10, 11, 12, 13, 14, 15, 16, 17, 21, 22, 23],
+      series: [8, 26, 27, 28, 29, 30, 31, 32, 33],
+      animation: [2, 1, 3, 4, 5],
+    },
+  },
+  yzzy: {
+    key: 'yzzy',
+    prefix: 'yz',
+    label: 'YouZhi HD',
+    envKey: 'yzzyBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([19, 61, 118]),
+    categories: {
+      latest: [5, 8, 15, 14],
+      theaters: [5, 8, 6, 10],
+      international: [15, 14, 18, 54, 17],
+      movies: [1, 5, 6, 7, 8, 9, 10, 11],
+      series: [2, 12, 13, 14, 15, 16, 17, 18, 54],
+      animation: [4, 67, 66, 68, 69, 70, 41],
+    },
+  },
+  hongniu: {
+    key: 'hongniu',
+    prefix: 'hn',
+    label: 'HongNiu HD',
+    envKey: 'hongniuBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([21, 50]),
+    categories: {
+      latest: [5, 8, 15, 18],
+      theaters: [5, 8, 6, 10],
+      international: [15, 18, 14, 17],
+      movies: [1, 5, 6, 7, 8, 9, 10, 11],
+      series: [2, 12, 13, 14, 15, 16, 17, 18],
+      animation: [4, 37, 36, 38, 20],
+    },
+  },
+};
+
+export const MACCMS_PROVIDER_KEYS = Object.keys(PROVIDERS);
+
+export function isMacCmsSlug(slug) {
+  if (typeof slug !== 'string') {
+    return false;
+  }
+  const clean = slug.trim().toLowerCase();
+  return Object.values(PROVIDERS).some((cfg) => clean.startsWith(`${cfg.prefix}:`));
+}
+
+const responseCache = createTtlCache(300);
+const macCmsEpisodeIndex = createBoundedMap(4000);
+const summaryThumbCache = createBoundedMap(2000);
+
+function isHttpsUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') {
+    return false;
+  }
+  try {
+    return new URL(rawUrl.trim()).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function resolveHttpsImage(primary, fallback = null) {
+  if (isHttpsUrl(primary)) return primary.trim();
+  if (isHttpsUrl(fallback)) return fallback.trim();
+  return null;
+}
+
+const AREA_COUNTRY_RULES = [
+  [/中国|大陆|内地/, 'trung-quoc', 'Trung Quốc'],
+  [/香港/, 'hong-kong', 'Hồng Kông'],
+  [/台湾/, 'dai-loan', 'Đài Loan'],
+  [/日本/, 'nhat-ban', 'Nhật Bản'],
+  [/韩国/, 'han-quoc', 'Hàn Quốc'],
+  [/美国|欧美|英国|加拿大|法国|德国|澳洲/, 'au-my', 'Âu Mỹ'],
+  [/泰国/, 'thai-lan', 'Thái Lan'],
+  [/印度/, 'an-do', 'Ấn Độ'],
+  [/越南/, 'viet-nam', 'Việt Nam'],
+];
+
+function mapAreaToCountry(rawArea) {
+  const clean = typeof rawArea === 'string' ? rawArea.trim() : '';
+  if (!clean) {
+    return { countryCode: 'quoc-te', countryName: 'Quốc tế' };
+  }
+  for (const [pattern, countryCode, countryName] of AREA_COUNTRY_RULES) {
+    if (pattern.test(clean)) {
+      return { countryCode, countryName };
+    }
+  }
+  return { countryCode: 'quoc-te', countryName: clean };
+}
+
+const TYPE_GENRE_RULES = [
+  [/动作|武侠/, 'hanh-dong', 'Hành Động'],
+  [/喜剧/, 'hai-huoc', 'Hài Hước'],
+  [/爱情|伦理/, 'tinh-cam', 'Tình Cảm'],
+  [/科幻/, 'vien-tuong', 'Viễn Tưởng'],
+  [/恐怖|惊悚/, 'kinh-di', 'Kinh Dị'],
+  [/悬疑|犯罪/, 'hinh-su', 'Hình Sự'],
+  [/战争/, 'chien-tranh', 'Chiến Tranh'],
+  [/动漫|动画|漫剧/, 'hoat-hinh', 'Hoạt Hình'],
+  [/纪录|记录/, 'tai-lieu', 'Tài Liệu'],
+  [/奇幻|古装|仙侠/, 'co-trang', 'Cổ Trang'],
+];
+
+function mapMacCmsGenres(rawTypeName, providerKey) {
+  const clean = typeof rawTypeName === 'string' ? rawTypeName.trim() : '';
+  for (const [pattern, slug, name] of TYPE_GENRE_RULES) {
+    if (pattern.test(clean)) {
+      return [{ id: deterministicUuid(`genre:${providerKey}:${slug}`), slug, name }];
+    }
+  }
+  return [{ id: deterministicUuid(`genre:${providerKey}:phim-moi`), slug: 'phim-moi', name: 'Phim mới' }];
+}
+
+function getProviderConfig(providerKey) {
+  const cfg = PROVIDERS[providerKey];
+  if (!cfg) {
+    throw new HttpError(400, `Unsupported provider: ${providerKey}`);
+  }
+  const baseUrl = env[cfg.envKey];
+  if (!baseUrl) {
+    throw new HttpError(503, `${cfg.envKey} is not configured`, 'Service Unavailable');
+  }
+  return { cfg, baseUrl };
+}
+
+function isQualifiedItem(rawItem, cfg) {
+  const vodId = String(rawItem?.vod_id ?? '').trim();
+  const vodName = String(rawItem?.vod_name ?? '').trim();
+  if (!VOD_ID_RE.test(vodId) || !vodName) {
+    return false;
+  }
+  const typeId = Number(rawItem.type_id);
+  if (Number.isInteger(typeId) && cfg.blockedTypeIds.has(typeId)) {
+    return false;
+  }
+  const haystack = [
+    rawItem.type_name,
+    vodName,
+    rawItem.vod_remarks,
+    rawItem.vod_blurb,
+    rawItem.vod_content,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (EXCLUDE_ADULT_RE.test(haystack)) {
+    return false;
+  }
+  return Boolean(resolveHttpsImage(rawItem.vod_pic));
+}
+
+function buildSummaryItem(rawItem, cfg, forcedType = null) {
+  const vodId = String(rawItem.vod_id).trim();
+  const slug = `${cfg.prefix}:${vodId}`;
+  const episodes = parseMacCmsPlaySources(
+    rawItem.vod_play_from,
+    rawItem.vod_play_url,
+    cfg.label,
+    `${cfg.prefix}:${vodId}`,
+    { displayPrefix: cfg.label }
+  );
+  if (episodes.length === 0) {
+    return null;
+  }
+
+  const resolvedType = forcedType || (episodes.length > 1 ? 'series' : 'movie');
+  const remarks = String(rawItem.vod_remarks || '').trim();
+  const typeId = Number(rawItem.type_id);
+  const is4k =
+    (cfg.fourKTypeIds?.has(typeId) ?? false) ||
+    /4k/i.test(`${rawItem.type_name || ''} ${remarks}`);
+  const isTheatrical = cfg.categories.theaters?.includes(typeId) ?? false;
+  const isCompleted = /完结|全集|hd|full/i.test(remarks) || resolvedType === 'movie';
+  const modifiedAt = parseMacCmsTime(rawItem.vod_time);
+  const parsedYear =
+    parseReleaseYear(rawItem.vod_year) ??
+    (modifiedAt ? parseReleaseYear(modifiedAt.slice(0, 4)) : null);
+  const thumb = resolveHttpsImage(rawItem.vod_pic);
+  if (thumb) {
+    summaryThumbCache.set(slug, { posterUrl: thumb, backdropUrl: thumb });
+  }
+
+  const { countryCode, countryName } = mapAreaToCountry(rawItem.vod_area);
+  const genres = mapMacCmsGenres(rawItem.type_name, cfg.key);
+  const durationMinutes = Number.parseInt(String(rawItem.vod_duration ?? ''), 10);
+  const safeDurationMin =
+    Number.isInteger(durationMinutes) && durationMinutes > 0 && durationMinutes <= 600
+      ? durationMinutes
+      : null;
+
+  return {
+    id: deterministicUuid(`${cfg.key}:title:${vodId}`),
+    slug,
+    type: resolvedType,
+    title: String(rawItem.vod_name).trim(),
+    originalTitle:
+      typeof rawItem.vod_en === 'string' && rawItem.vod_en.trim()
+        ? rawItem.vod_en.trim()
+        : typeof rawItem.vod_sub === 'string' && rawItem.vod_sub.trim()
+          ? rawItem.vod_sub.trim()
+          : null,
+    synopsis: normalizeSynopsis(rawItem.vod_content || rawItem.vod_blurb),
+    releaseYear: parsedYear,
+    releaseDate: null,
+    releaseMonth: null,
+    releaseLabel: formatReleaseLabel({ releaseYear: parsedYear }),
+    durationText: safeDurationMin ? `${safeDurationMin} phút` : null,
+    durationMinutes: safeDurationMin,
+    status: isCompleted ? 'completed' : 'ongoing',
+    statusLabel: isCompleted ? 'Hoàn tất' : 'Đang chiếu',
+    isUpcoming: false,
+    isTheatrical,
+    countryCode,
+    countryName,
+    ageRating: null,
+    posterUrl: thumb,
+    backdropUrl: thumb,
+    quality: is4k ? '4K' : 'HD',
+    lang:
+      typeof rawItem.vod_lang === 'string' && rawItem.vod_lang.trim()
+        ? rawItem.vod_lang.trim()
+        : 'Phụ đề',
+    episodeCurrent: remarks || (resolvedType === 'series' ? `Tập ${episodes.length}` : 'Full'),
+    rating: null,
+    voteCount: null,
+    imdbId: null,
+    tmdbId: null,
+    modifiedAt,
+    source: cfg.key,
+    sourceLabel: cfg.label,
+    drmProtected: false,
+    genres,
+  };
+}
+
+function buildUrl(baseUrl, params) {
+  const sep = baseUrl.includes('?') ? '&' : '?';
+  return `${baseUrl}${sep}${params.toString()}`;
+}
+
+export async function getMacCmsLatest({ providerKey, category = 'latest', page = 1, limit = 24 } = {}) {
+  const { cfg, baseUrl } = getProviderConfig(providerKey);
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 24;
+  const cleanCat = typeof category === 'string' ? category.trim().toLowerCase() : 'latest';
+  const typeList = cfg.categories[cleanCat] || null;
+  const queryTypeIds = typeList ? typeList.slice(0, 2) : [null];
+  const forcedType =
+    cleanCat === 'movies' ? 'movie' : cleanCat === 'series' ? 'series' : null;
+
+  const settled = await Promise.allSettled(
+    queryTypeIds.map(async (typeId) => {
+      const params = new URLSearchParams({ ac: 'detail', pg: String(safePage) });
+      if (typeId !== null) {
+        params.set('t', String(typeId));
+      }
+      const payload = await fetchSafeJson(buildUrl(baseUrl, params), {
+        cache: responseCache,
+        cacheKey: `${cfg.key}:list:${cleanCat}:${typeId ?? 'all'}:p${safePage}`,
+        ttlMs: LIST_CACHE_TTL_MS,
+        providerLabel: cfg.label,
+      });
+      return {
+        list: Array.isArray(payload?.list) ? payload.list : [],
+        total: Number(payload?.total || 0),
+      };
+    })
+  );
+
+  const seenIds = new Set();
+  const items = [];
+  let maxTotal = 0;
+
+  for (const outcome of settled) {
+    if (outcome.status !== 'fulfilled') continue;
+    maxTotal = Math.max(maxTotal, outcome.value.total);
+    for (const rawItem of outcome.value.list) {
+      const vodId = String(rawItem?.vod_id ?? '').trim();
+      if (!vodId || seenIds.has(vodId) || !isQualifiedItem(rawItem, cfg)) continue;
+      const summary = buildSummaryItem(rawItem, cfg, forcedType);
+      if (!summary) continue;
+      seenIds.add(vodId);
+      items.push(summary);
+      if (items.length >= safeLimit) break;
+    }
+    if (items.length >= safeLimit) break;
+  }
+
+  if (items.length === 0 && settled.every((o) => o.status === 'rejected')) {
+    throw settled[0].reason;
+  }
+
+  return {
+    items,
+    total: maxTotal || items.length,
+    page: safePage,
+    limit: safeLimit,
+  };
+}
+
+function normalizeLocalSearchText(text) {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export async function searchMacCmsTitles({ providerKey, q = '', type, page = 1, limit = 20 } = {}) {
+  const { cfg, baseUrl } = getProviderConfig(providerKey);
+  const keyword = typeof q === 'string' ? q.trim() : '';
+  if (!keyword) {
+    const category = type === 'movie' ? 'movies' : type === 'series' ? 'series' : 'latest';
+    return getMacCmsLatest({ providerKey, category, page, limit });
+  }
+
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 20;
+
+  if (cfg.supportsServerSearch === false) {
+    const settled = await Promise.allSettled(
+      ['theaters', 'international', 'movies'].map((category) =>
+        getMacCmsLatest({ providerKey, category, page: safePage, limit: 24 })
+      )
+    );
+    if (settled.every((outcome) => outcome.status === 'rejected')) {
+      throw settled[0].reason;
+    }
+
+    const seenSlugs = new Set();
+    const pool = [];
+    for (const outcome of settled) {
+      if (outcome.status !== 'fulfilled') continue;
+      for (const item of outcome.value?.items || []) {
+        if (!item?.slug || seenSlugs.has(item.slug)) continue;
+        seenSlugs.add(item.slug);
+        pool.push(item);
+      }
+    }
+
+    const normalizedKeyword = normalizeLocalSearchText(keyword);
+    const matches = pool.filter((item) => {
+      if (type && item.type !== type) return false;
+      const haystack = normalizeLocalSearchText(
+        [
+          item.title,
+          item.originalTitle,
+          item.synopsis,
+          item.countryName,
+          ...(Array.isArray(item.genres) ? item.genres.map((g) => g?.name) : []),
+        ]
+          .filter(Boolean)
+          .join(' ')
+      );
+      return haystack.includes(normalizedKeyword);
+    });
+
+    return {
+      items: matches.slice(0, safeLimit),
+      total: matches.length,
+      page: safePage,
+      limit: safeLimit,
+    };
+  }
+
+  const params = new URLSearchParams({
+    ac: 'detail',
+    pg: String(safePage),
+    wd: keyword,
+  });
+
+  const payload = await fetchSafeJson(buildUrl(baseUrl, params), {
+    cache: responseCache,
+    cacheKey: `${cfg.key}:search:${keyword.toLowerCase()}:p${safePage}`,
+    ttlMs: LIST_CACHE_TTL_MS,
+    providerLabel: cfg.label,
+  });
+
+  const list = Array.isArray(payload?.list) ? payload.list : [];
+  const items = [];
+  for (const rawItem of list) {
+    if (!isQualifiedItem(rawItem, cfg)) continue;
+    const summary = buildSummaryItem(rawItem, cfg);
+    if (!summary) continue;
+    if (type && summary.type !== type) continue;
+    items.push(summary);
+    if (items.length >= safeLimit) break;
+  }
+
+  return {
+    items,
+    total: Number(payload?.total || items.length),
+    page: safePage,
+    limit: safeLimit,
+  };
+}
+
+function parseMacCmsSlug(slug) {
+  const clean = typeof slug === 'string' ? slug.trim() : '';
+  for (const cfg of Object.values(PROVIDERS)) {
+    const prefixToken = `${cfg.prefix}:`;
+    if (clean.toLowerCase().startsWith(prefixToken)) {
+      const vodId = clean.slice(prefixToken.length).trim();
+      if (!VOD_ID_RE.test(vodId)) {
+        throw new HttpError(400, `Invalid ${cfg.label} title slug`);
+      }
+      return { cfg, vodId, canonicalSlug: `${cfg.prefix}:${vodId}` };
+    }
+  }
+  throw new HttpError(400, 'Invalid MacCMS title slug');
+}
+
+export async function getMacCmsTitleBySlug(slug) {
+  const { cfg, vodId, canonicalSlug } = parseMacCmsSlug(slug);
+  const { baseUrl } = getProviderConfig(cfg.key);
+  const params = new URLSearchParams({ ac: 'detail', ids: vodId });
+  const payload = await fetchSafeJson(buildUrl(baseUrl, params), {
+    cache: responseCache,
+    cacheKey: `${cfg.key}:detail:${vodId}`,
+    ttlMs: DETAIL_CACHE_TTL_MS,
+    providerLabel: cfg.label,
+  });
+
+  const rawItem = Array.isArray(payload?.list) ? payload.list[0] : null;
+  if (!rawItem || !isQualifiedItem(rawItem, cfg)) {
+    throw new HttpError(404, `Title not found on ${cfg.label}`);
+  }
+
+  const episodes = parseMacCmsPlaySources(
+    rawItem.vod_play_from,
+    rawItem.vod_play_url,
+    cfg.label,
+    `${cfg.prefix}:${vodId}`,
+    { displayPrefix: cfg.label }
+  );
+  if (episodes.length === 0) {
+    throw new HttpError(404, `No playable streams found on ${cfg.label}`);
+  }
+
+  const summary = buildSummaryItem(rawItem, cfg);
+  if (!summary) {
+    throw new HttpError(404, `Title not found on ${cfg.label}`);
+  }
+
+  const cachedThumb = summaryThumbCache.get(canonicalSlug);
+  const posterUrl = resolveHttpsImage(rawItem.vod_pic, cachedThumb?.posterUrl);
+  summary.posterUrl = posterUrl;
+  summary.backdropUrl = posterUrl;
+
+  const isSeries = summary.type === 'series';
+  const maxResolution = summary.quality === '4K' ? '2160p' : '1080p';
+  const episodeDtos = episodes.map((ep) => {
+    const episodeId = deterministicUuid(`${cfg.key}:episode:${vodId}:${ep.episodeNumber}`);
+    const episodeSlug = `${canonicalSlug}-${ep.slugSuffix}`;
+    const defaultSource = ep.sources[0];
+
+    macCmsEpisodeIndex.set(episodeId, {
+      episodeId,
+      titleId: summary.id,
+      titleSlug: canonicalSlug,
+      titleType: summary.type,
+      episodeSlug,
+      episodeNumber: ep.episodeNumber,
+      manifestUrl: defaultSource.manifestUrl,
+      sources: ep.sources,
+      streamType: defaultSource.streamType,
+      durationSeconds: (summary.durationMinutes || 0) * 60,
+      isFreePreview: ep.isFreePreview,
+      maxResolution,
+      headers: {},
+    });
+
+    return {
+      id: episodeId,
+      slug: episodeSlug,
+      seasonNumber: isSeries ? 1 : null,
+      episodeNumber: ep.episodeNumber,
+      title: ep.title,
+      synopsis: null,
+      durationSeconds: (summary.durationMinutes || 0) * 60,
+      stillUrl: posterUrl,
+      isFreePreview: ep.isFreePreview,
+      drmProtected: false,
+      availableServers: ep.sources.map((s) => s.serverName),
+    };
+  });
+
+  const actors = splitPeopleList(rawItem.vod_actor);
+  const directors = splitPeopleList(rawItem.vod_director);
+  const seasons =
+    isSeries && episodeDtos.length > 0
+      ? [
+          {
+            id: deterministicUuid(`${cfg.key}:season:${vodId}:1`),
+            seasonNumber: 1,
+            name: 'Mùa 1',
+            synopsis: null,
+            episodes: episodeDtos,
+          },
+        ]
+      : [];
+
+  return {
+    ...summary,
+    trailerUrl: null,
+    actors,
+    directors,
+    countries: [
+      {
+        id: deterministicUuid(`country:${summary.countryCode}`),
+        slug: summary.countryCode,
+        name: summary.countryName,
+      },
+    ],
+    episodeTotal: String(episodeDtos.length),
+    showtimes: null,
+    notify: null,
+    alternativeNames: [],
+    awards: null,
+    writers: [],
+    viewCount: null,
+    relatedTitles: [],
+    seoMeta: {
+      source: cfg.key,
+      vodId,
+      status: summary.status,
+      statusLabel: summary.statusLabel,
+      isUpcoming: false,
+    },
+    seasons,
+    episodes: episodeDtos,
+  };
+}
+
+export function resolveMacCmsEpisodeById(episodeId) {
+  if (!episodeId || typeof episodeId !== 'string') {
+    return null;
+  }
+  return macCmsEpisodeIndex.get(episodeId) || null;
+}
+
+export function clearMacCmsCache() {
+  responseCache.clear();
+  macCmsEpisodeIndex.clear();
+  summaryThumbCache.clear();
+}

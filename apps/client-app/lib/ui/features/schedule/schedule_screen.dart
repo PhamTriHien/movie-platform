@@ -1,0 +1,472 @@
+import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
+
+import '../../../data/repositories/catalog_repository.dart';
+import '../../../domain/models/commercial_models.dart';
+import '../../app_router.dart';
+import '../../core/app_theme.dart';
+import '../../core/skeleton_box.dart';
+import '../../core/title_card.dart';
+
+class ScheduleScreen extends StatefulWidget {
+  const ScheduleScreen({
+    super.key,
+    required this.catalogRepository,
+    this.initialTab,
+  });
+
+  final CatalogRepository catalogRepository;
+  final String? initialTab;
+
+  @override
+  State<ScheduleScreen> createState() => _ScheduleScreenState();
+}
+
+class _ScheduleScreenState extends State<ScheduleScreen> {
+  bool _isLoading = true;
+  String? _errorMessage;
+  ReleaseScheduleResponse? _schedule;
+  UpcomingCatalogResponse? _upcomingFallback;
+  int _selectedDayIndex = 0;
+  int _selectedMode = 0;
+  int? _selectedYear;
+  String? _selectedMonthKey;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedMode = widget.initialTab == 'upcoming' ? 1 : 0;
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant ScheduleScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialTab != widget.initialTab && widget.initialTab != null) {
+      setState(() {
+        _selectedMode = widget.initialTab == 'upcoming' ? 1 : 0;
+      });
+    }
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+    });
+    try {
+      final res = await widget.catalogRepository.fetchReleaseSchedule();
+      UpcomingCatalogResponse? fallback;
+      if (res.upcomingGroups.isEmpty) {
+        try {
+          fallback =
+              await widget.catalogRepository.fetchUpcomingCatalog(limit: 60);
+        } catch (_) {}
+      }
+      if (!mounted) return;
+      setState(() {
+        _schedule = res;
+        _upcomingFallback = fallback;
+        if (_selectedDayIndex >= res.days.length) {
+          _selectedDayIndex = 0;
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.toString());
+    } finally {
+      if (mounted) {
+        setState(() => _isLoading = false);
+      }
+    }
+  }
+
+  List<UpcomingMonthGroup> get _upcomingGroups {
+    final scheduleGroups = _schedule?.upcomingGroups ?? const [];
+    if (scheduleGroups.isNotEmpty) return scheduleGroups;
+    return _upcomingFallback?.groups ?? const [];
+  }
+
+  int get _upcomingTotal {
+    final scheduleGroups = _schedule?.upcomingGroups ?? const [];
+    if (scheduleGroups.isNotEmpty) return _schedule!.upcomingTotal;
+    return _upcomingFallback?.total ?? 0;
+  }
+
+  List<int> get _availableYears {
+    final scheduleYears = _schedule?.availableYears ?? const [];
+    if (scheduleYears.isNotEmpty) return scheduleYears;
+    final fallbackYears = _upcomingFallback?.availableYears ?? const [];
+    if (fallbackYears.isNotEmpty) return fallbackYears;
+    final derived = _upcomingGroups
+        .map((g) => g.year)
+        .where((y) => y > 0)
+        .toSet()
+        .toList()
+      ..sort();
+    return derived;
+  }
+
+  List<UpcomingMonthOption> get _availableMonths {
+    final scheduleMonths = _schedule?.availableMonths ?? const [];
+    if (scheduleMonths.isNotEmpty) return scheduleMonths;
+    return _upcomingFallback?.availableMonths ?? const [];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Lịch chiếu & Sắp ra mắt'),
+        actions: [
+          IconButton(
+            tooltip: 'Làm mới',
+            onPressed: _load,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: _buildBody(),
+    );
+  }
+
+  Widget _buildBody() {
+    if (_isLoading && _schedule == null) {
+      return GridView.builder(
+        padding: const EdgeInsets.all(16),
+        physics: const NeverScrollableScrollPhysics(),
+        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+          maxCrossAxisExtent: 180,
+          mainAxisSpacing: 16,
+          crossAxisSpacing: 16,
+          childAspectRatio: 0.56,
+        ),
+        itemCount: 8,
+        itemBuilder: (_, _) => const TitleCardSkeleton(),
+      );
+    }
+
+    if (_errorMessage != null && _schedule == null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.calendar_today_outlined,
+                size: 46,
+                color: AppTheme.textSecondary,
+              ),
+              const SizedBox(height: 12),
+              Text(_errorMessage!, textAlign: TextAlign.center),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: _load,
+                child: const Text('Thử lại'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1180),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: SegmentedButton<int>(
+                showSelectedIcon: false,
+                segments: [
+                  const ButtonSegment<int>(
+                    value: 0,
+                    icon: Icon(Icons.view_week_outlined, size: 18),
+                    label: Text('Lịch phát sóng'),
+                  ),
+                  ButtonSegment<int>(
+                    value: 1,
+                    icon: const Icon(Icons.upcoming_outlined, size: 18),
+                    label: Text('Sắp ra mắt · Công chiếu ($_upcomingTotal)'),
+                  ),
+                ],
+                selected: {_selectedMode},
+                onSelectionChanged: (selection) {
+                  setState(() => _selectedMode = selection.first);
+                },
+              ),
+            ),
+            Expanded(
+              child: _selectedMode == 0
+                  ? _buildBroadcastSchedule()
+                  : _buildUpcomingSchedule(),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBroadcastSchedule() {
+    final days = _schedule?.days ?? const <ScheduleDayGroup>[];
+    if (days.isEmpty) {
+      return const Center(
+        child: Text(
+          'Chưa có lịch phát sóng tuần này.',
+          style: TextStyle(color: AppTheme.textSecondary),
+        ),
+      );
+    }
+
+    final activeDay = days[_selectedDayIndex.clamp(0, days.length - 1)];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: 58,
+          child: ListView.separated(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 10,
+            ),
+            scrollDirection: Axis.horizontal,
+            itemCount: days.length,
+            separatorBuilder: (_, _) => const SizedBox(width: 8),
+            itemBuilder: (context, index) {
+              final day = days[index];
+              return ChoiceChip(
+                label: Text('${day.dayLabel} (${day.items.length})'),
+                selected: index == _selectedDayIndex,
+                onSelected: (_) {
+                  setState(() => _selectedDayIndex = index);
+                },
+              );
+            },
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: activeDay.items.isEmpty
+              ? const Center(
+                  child: Text(
+                    'Chưa có tập mới trong ngày này.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  ),
+                )
+              : RefreshIndicator(
+                  onRefresh: _load,
+                  child: GridView.builder(
+                    padding: const EdgeInsets.all(16),
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: 185,
+                      mainAxisSpacing: 16,
+                      crossAxisSpacing: 16,
+                      childAspectRatio: 0.56,
+                    ),
+                    itemCount: activeDay.items.length,
+                    itemBuilder: (context, index) {
+                      final item = activeDay.items[index];
+                      return TitleCard(
+                        title: item,
+                        width: double.infinity,
+                        onTap: () => context.push(buildTitleRoute(item.slug)),
+                      );
+                    },
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildUpcomingSchedule() {
+    final years = _availableYears;
+    final months = _availableMonths
+        .where((opt) => _selectedYear == null || opt.year == _selectedYear)
+        .toList(growable: false);
+
+    final visibleGroups = _upcomingGroups.where((group) {
+      if (_selectedYear != null && group.year != _selectedYear) return false;
+      if (_selectedMonthKey != null && group.key != _selectedMonthKey) {
+        return false;
+      }
+      return group.items.isNotEmpty;
+    }).toList(growable: false);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (years.isNotEmpty)
+          SizedBox(
+            height: 50,
+            child: ListView(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              scrollDirection: Axis.horizontal,
+              children: [
+                ChoiceChip(
+                  label: const Text('Tất cả năm'),
+                  selected: _selectedYear == null,
+                  onSelected: (_) {
+                    setState(() {
+                      _selectedYear = null;
+                      _selectedMonthKey = null;
+                    });
+                  },
+                ),
+                const SizedBox(width: 8),
+                for (final year in years) ...[
+                  ChoiceChip(
+                    label: Text('$year'),
+                    selected: _selectedYear == year,
+                    onSelected: (_) {
+                      setState(() {
+                        _selectedYear = year;
+                        final validMonth = months.any(
+                          (m) => m.year == year && m.key == _selectedMonthKey,
+                        );
+                        if (!validMonth) {
+                          _selectedMonthKey = null;
+                        }
+                      });
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                ],
+              ],
+            ),
+          ),
+        if (months.isNotEmpty)
+          SizedBox(
+            height: 48,
+            child: ListView(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              scrollDirection: Axis.horizontal,
+              children: [
+                ChoiceChip(
+                  label: const Text('Tất cả tháng'),
+                  selected: _selectedMonthKey == null,
+                  onSelected: (_) {
+                    setState(() => _selectedMonthKey = null);
+                  },
+                ),
+                const SizedBox(width: 8),
+                for (final opt in months) ...[
+                  ChoiceChip(
+                    label: Text('${opt.label} (${opt.count})'),
+                    selected: _selectedMonthKey == opt.key,
+                    onSelected: (_) {
+                      setState(() => _selectedMonthKey = opt.key);
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                ],
+              ],
+            ),
+          ),
+        const Divider(height: 1),
+        Expanded(
+          child: RefreshIndicator(
+            onRefresh: _load,
+            child: visibleGroups.isEmpty
+                ? ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    children: const [
+                      SizedBox(height: 96),
+                      Center(
+                        child: Text(
+                          'Chưa có phim sắp ra mắt phù hợp bộ lọc.',
+                          style: TextStyle(color: AppTheme.textSecondary),
+                        ),
+                      ),
+                    ],
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.all(16),
+                    itemCount: visibleGroups.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 24),
+                    itemBuilder: (context, index) {
+                      final group = visibleGroups[index];
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(
+                                Icons.calendar_month_rounded,
+                                size: 18,
+                                color: AppTheme.primary,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  group.label,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleMedium
+                                      ?.copyWith(
+                                        fontWeight: FontWeight.w700,
+                                        color: AppTheme.textPrimary,
+                                      ),
+                                ),
+                              ),
+                              DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: AppTheme.surfaceElevated,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border:
+                                      Border.all(color: AppTheme.borderSubtle),
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                  child: Text(
+                                    '${group.items.length} phim',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          GridView.builder(
+                            shrinkWrap: true,
+                            physics: const NeverScrollableScrollPhysics(),
+                            gridDelegate:
+                                const SliverGridDelegateWithMaxCrossAxisExtent(
+                              maxCrossAxisExtent: 185,
+                              mainAxisSpacing: 16,
+                              crossAxisSpacing: 16,
+                              childAspectRatio: 0.52,
+                            ),
+                            itemCount: group.items.length,
+                            itemBuilder: (context, itemIndex) {
+                              final item = group.items[itemIndex];
+                              return TitleCard(
+                                title: item,
+                                width: double.infinity,
+                                onTap: () =>
+                                    context.push(buildTitleRoute(item.slug)),
+                              );
+                            },
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+          ),
+        ),
+      ],
+    );
+  }
+}

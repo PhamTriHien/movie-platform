@@ -1,0 +1,2639 @@
+import assert from 'node:assert/strict';
+import dns from 'node:dns/promises';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import zlib from 'node:zlib';
+import { HttpError } from '../../common/errors.js';
+import { env } from '../../config/env.js';
+import { getReleaseSchedule, listLatestTitles } from '../../modules/catalog/catalog.service.js';
+import { authorizeOfflineDownload } from '../../modules/offline/offline.service.js';
+import { signHlsProxyToken, verifyHlsProxyToken } from '../../modules/playback/playback-token.service.js';
+import { createPlaybackSession } from '../../modules/playback/playback.service.js';
+import { searchTitles } from '../../modules/search/search.service.js';
+import {
+  clearMetadataEnrichmentCache,
+  enrichItemsWithReleaseDates,
+  enrichTitleDetailMetadata,
+  fetchCinemetaMetadata,
+  fetchWikidataReleaseDatesBatch,
+} from '../metadata/metadata-enrichment.service.js';
+import {
+  loadImdbDatasetFromFile,
+  resetRatingsDatasetsForTests,
+} from '../ratings/ratings-dataset.service.js';
+import { clearDailymotionCache } from './dailymotion.live.js';
+import { clearAiFilmsCache } from './ai-films.live.js';
+import { clearArchiveCache } from './internet-archive.live.js';
+import { clearMacCmsCache } from './maccms.live.js';
+import {
+  buildUpcomingGroups,
+  checkWatchlistEpisodeUpdates,
+  clearAggregatorCache,
+  enrichItemsWithDatasetRatings,
+  getAggregatedHomeCatalog,
+  getAggregatedLatestTitles,
+  getAggregatedTitleBySlug,
+  getAggregatedTopRatedTitles,
+  getAggregatedUpcomingCatalog,
+  getCachedTitleMeta,
+  getCatalogSourcesStatus,
+  getPersonalizedRecommendations,
+  resolveAnyLiveEpisodeById,
+  searchAggregatedTitles,
+} from './multi-source.aggregator.js';
+import { clearNguonCCache } from './nguonc.live.js';
+import { clearPeerTubeCache } from './peertube.live.js';
+import { clearPhimApiCache } from './phimapi.live.js';
+import {
+  cleanDurationText,
+  extractDateFromVietnameseText,
+  formatReleaseLabel,
+  inferTitleStatus,
+  normalizeSynopsis,
+  parseDurationMinutes,
+  parseDurationSeconds,
+  parseIsoReleaseDate,
+  stripHtml,
+} from './provider-utils.js';
+import { clearVsmovCache } from './vsmov.live.js';
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+const PROVIDER_ENV_KEYS = [
+  'phimApiBaseUrl',
+  'nguoncBaseUrl',
+  'vsmovBaseUrl',
+  'archiveBaseUrl',
+  'ophimBaseUrl',
+  'peerTubeSearchBaseUrl',
+  'odyseeSearchBaseUrl',
+  'odyseeApiBaseUrl',
+  'dailymotionApiBaseUrl',
+  'cnAiBfzyBaseUrl',
+  'cnAiLziBaseUrl',
+  'cnAiModuBaseUrl',
+  'cnAiMtzyBaseUrl',
+  'cnAiAcfunBaseUrl',
+  'cnAiWujinBaseUrl',
+  'cnAiGuangsuBaseUrl',
+  'cnAiJinyingBaseUrl',
+  'cnAiSuboBaseUrl',
+  'cnAiBdzyBaseUrl',
+  'cnAiXinlangBaseUrl',
+  'cnAiYzzyBaseUrl',
+  'ffzyBaseUrl',
+  'ikunBaseUrl',
+  'suoniBaseUrl',
+  'zuidBaseUrl',
+  'sdzyBaseUrl',
+  'rycjBaseUrl',
+  'niuniuBaseUrl',
+  'wujinBaseUrl',
+  'bfzyBaseUrl',
+  'lziBaseUrl',
+  'dyttBaseUrl',
+  'moduBaseUrl',
+  'yzzyBaseUrl',
+  'hongniuBaseUrl',
+];
+
+function snapshotAndClearProviderEnv() {
+  const saved = {};
+  for (const key of PROVIDER_ENV_KEYS) {
+    saved[key] = env[key];
+    env[key] = '';
+  }
+  return saved;
+}
+
+function restoreProviderEnv(saved) {
+  for (const [key, value] of Object.entries(saved)) {
+    env[key] = value;
+  }
+}
+
+test('multi-source.aggregator deduplicates, sorts latest, cross-checks nc: with KKPhim, and supports mp4/embed playback & offline guards', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSecret = env.playbackSigningSecret;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  env.hasDatabaseUrl = false;
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  env.archiveBaseUrl = 'https://archive.test';
+
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearArchiveCache();
+  clearAiFilmsCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        return jsonResponse({
+          items: [
+            {
+              slug: 'shared-slug',
+              name: 'Shared From KKPhim',
+              type: 'single',
+              modified: { time: '2026-11-26T10:00:00.000Z' },
+              imdb: { id: 'tt0000001' },
+              tmdb: { id: '101', vote_average: 8.1, vote_count: 50 },
+            },
+          ],
+          pagination: { totalItems: 1 },
+        });
+      }
+      if (parsed.pathname === '/v1/api/danh-sach/phim-chieu-rap') {
+        return jsonResponse({
+          data: {
+            items: [{ slug: 'theater-hit', name: 'Theater Hit', type: 'single' }],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/the-loai') return jsonResponse([]);
+      if (parsed.pathname === '/quoc-gia') return jsonResponse([]);
+      if (parsed.pathname === '/v1/api/tim-kiem') {
+        return jsonResponse({
+          data: {
+            items: [{ slug: 'shared-slug', name: 'Shared From KKPhim', type: 'single' }],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/phim/cross-checked-film') {
+        return jsonResponse({
+          status: true,
+          movie: { slug: 'cross-checked-film', name: 'Cross Checked', type: 'single', imdb: { id: 'tt7777777' } },
+          episodes: [
+            {
+              server_name: 'Vietsub #1',
+              server_data: [{ slug: 'full', name: 'Full', link_m3u8: 'https://kk.test/master.m3u8' }],
+            },
+          ],
+        });
+      }
+      return jsonResponse({ data: { items: [] } }, parsed.pathname.startsWith('/phim/') ? 404 : 200);
+    }
+
+    if (parsed.hostname === 'nguonc.test') {
+      if (parsed.pathname === '/api/films/phim-moi-cap-nhat') {
+        return jsonResponse({
+          status: 'success',
+          paginate: { total_items: 2 },
+          items: [
+            {
+              slug: 'shared-slug',
+              name: 'Shared From NguonC',
+              modified: '2026-11-26T12:00:00.000Z',
+            },
+            {
+              slug: 'only-nguonc',
+              name: 'Only NguonC',
+              modified: '2026-11-26T20:00:00.000Z',
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/films/search') {
+        return jsonResponse({
+          status: 'success',
+          paginate: { total_items: 2 },
+          items: [
+            { slug: 'shared-slug', name: 'Shared From NguonC' },
+            { slug: 'only-nguonc', name: 'Only NguonC' },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/film/cross-checked-film') {
+        return jsonResponse({
+          status: 'success',
+          movie: {
+            id: 'nc-1',
+            slug: 'cross-checked-film',
+            name: 'Cross Checked',
+            episodes: [
+              {
+                server_name: 'Embed #1',
+                items: [{ name: 'Full', slug: 'full', embed: 'https://embed.nguonc.test/v1' }],
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/api/film/embed-only-film') {
+        return jsonResponse({
+          status: 'success',
+          movie: {
+            id: 'nc-2',
+            slug: 'embed-only-film',
+            name: 'Embed Only',
+            episodes: [
+              {
+                server_name: 'Embed #1',
+                items: [{ name: 'Full', slug: 'full', embed: 'https://embed.nguonc.test/only' }],
+              },
+            ],
+          },
+        });
+      }
+    }
+
+    if (parsed.hostname === 'archive.test') {
+      if (parsed.pathname === '/advancedsearch.php') {
+        return jsonResponse({
+          response: {
+            numFound: 1,
+            docs: [
+              {
+                identifier: 'Classic_Demo',
+                title: 'Classic Demo',
+                year: 1955,
+                avg_rating: 4.4,
+                num_reviews: 25,
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/metadata/Classic_Demo') {
+        return jsonResponse({
+          metadata: { title: 'Classic Demo', year: 1955 },
+          files: [{ name: 'classic.mp4', height: '720', size: '123456', length: '3600' }],
+          reviews: [],
+        });
+      }
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const sources = getCatalogSourcesStatus();
+    assert.deepEqual(
+      sources.map((s) => s.key),
+      [
+        'phimapi',
+        'nguonc',
+        'vsmov',
+        'suoni',
+        'zuid',
+        'sdzy',
+        'niuniu',
+        'wujin',
+        'rycj',
+        'bfzy',
+        'lzi',
+        'dytt',
+        'modu',
+        'yzzy',
+        'hongniu',
+        'ffzy',
+        'ikun',
+        'archive',
+        'peertube',
+        'dailymotion',
+        'ai',
+      ]
+    );
+
+    const home = await getAggregatedHomeCatalog();
+    const latestRail = home.rails.find((r) => r.key === 'latest');
+    assert.ok(latestRail);
+    assert.equal(latestRail.items.length, 2);
+    assert.equal(latestRail.items[0].slug, 'nc:only-nguonc');
+    assert.equal(latestRail.items[1].slug, 'shared-slug');
+    assert.equal(latestRail.items[1].source, 'phimapi');
+    assert.ok(home.rails.some((r) => r.key === 'theaters'));
+    assert.ok(home.rails.some((r) => r.key === 'archive'));
+
+    assert.equal(getCachedTitleMeta('shared-slug').imdbId, 'tt0000001');
+
+    const latestNguonC = await getAggregatedLatestTitles({ source: 'nguonc', category: 'latest', page: 1, limit: 10 });
+    assert.equal(latestNguonC.items[0].slug, 'nc:shared-slug');
+
+    const searchAll = await searchAggregatedTitles({ q: 'shared', source: 'all' });
+    assert.equal(searchAll.items.length, 3);
+    assert.equal(searchAll.items[0].slug, 'shared-slug');
+    assert.equal(searchAll.items[1].slug, 'nc:only-nguonc');
+    assert.equal(searchAll.items[2].slug, 'ia:Classic_Demo');
+
+    const crossDetail = await getAggregatedTitleBySlug('nc:cross-checked-film');
+    assert.equal(crossDetail.imdbId, 'tt7777777');
+    assert.equal(crossDetail.episodes[0].availableServers[0], 'KKPhim • Vietsub #1');
+    const resolvedCrossEp = resolveAnyLiveEpisodeById(crossDetail.episodes[0].id);
+    assert.equal(resolvedCrossEp.streamType, 'hls');
+    assert.equal(resolvedCrossEp.sources.length, 2);
+
+    const embedOnlyDetail = await getAggregatedTitleBySlug('nc:embed-only-film');
+    const embedSession = await createPlaybackSession({
+      user: null,
+      episodeId: embedOnlyDetail.episodes[0].id,
+      deviceFingerprint: 'device-1234',
+      platform: 'web',
+    });
+    assert.equal(embedSession.streamType, 'embed');
+    assert.equal(embedSession.manifestUrl, 'https://embed.nguonc.test/only');
+
+    await assert.rejects(
+      () =>
+        authorizeOfflineDownload({
+          userId: null,
+          episodeId: embedOnlyDetail.episodes[0].id,
+          deviceFingerprint: 'win-device-001',
+          platform: 'windows',
+          drmMode: 'desktop_aes256',
+        }),
+      (err) => err instanceof HttpError && err.statusCode === 422
+    );
+
+    const archiveDetail = await getAggregatedTitleBySlug('ia:Classic_Demo');
+    const mp4WebSession = await createPlaybackSession({
+      user: null,
+      episodeId: archiveDetail.episodes[0].id,
+      deviceFingerprint: 'device-1234',
+      platform: 'web',
+    });
+    assert.equal(mp4WebSession.streamType, 'mp4');
+    assert.ok(mp4WebSession.manifestUrl.includes('/v1/playback/hls-proxy?token='));
+    assert.equal(
+      mp4WebSession.directManifestUrl,
+      'https://archive.test/download/Classic_Demo/classic.mp4'
+    );
+    const mp4WebToken = new URL(mp4WebSession.manifestUrl).searchParams.get('token');
+    const mp4WebClaims = verifyHlsProxyToken(mp4WebToken, {
+      secret: env.playbackSigningSecret,
+    });
+    assert.equal(mp4WebClaims.url, 'https://archive.test/download/Classic_Demo/classic.mp4');
+
+    const mp4DesktopSession = await createPlaybackSession({
+      user: null,
+      episodeId: archiveDetail.episodes[0].id,
+      deviceFingerprint: 'device-1234',
+      platform: 'windows',
+    });
+    assert.equal(mp4DesktopSession.streamType, 'mp4');
+    assert.equal(
+      mp4DesktopSession.manifestUrl,
+      'https://archive.test/download/Classic_Demo/classic.mp4'
+    );
+  } finally {
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearArchiveCache();
+    clearAggregatorCache();
+    clearMacCmsCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.playbackSigningSecret = originalSecret;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('top-rated Bayesian ranking, search sort=rating/year, recommendations, and watchlist episode updates', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agg-discovery-'));
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  env.archiveBaseUrl = 'https://archive.test';
+
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearArchiveCache();
+  clearAggregatorCache();
+  resetRatingsDatasetsForTests();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const datasetsDir = path.join(tempDir, 'datasets');
+  await fs.mkdir(datasetsDir, { recursive: true });
+  const imdbTsv = [
+    'tconst\taverageRating\tnumVotes',
+    'tt1000001\t9.2\t500000',
+    'tt1000002\t6.0\t2000',
+  ].join('\n');
+  const imdbPath = path.join(datasetsDir, 'imdb.title.ratings.tsv.gz');
+  await fs.writeFile(imdbPath, zlib.gzipSync(Buffer.from(imdbTsv, 'utf8')));
+  await loadImdbDatasetFromFile(imdbPath);
+
+  let detailFetchCount = 0;
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        return jsonResponse({
+          items: [
+            {
+              slug: 'home-cached-series',
+              name: 'Home Cached Series',
+              type: 'series',
+              episode_current: 'Tập 8',
+              modified: { time: '2026-11-26T10:00:00.000Z' },
+            },
+          ],
+          pagination: { totalItems: 1 },
+        });
+      }
+      if (parsed.pathname === '/v1/api/danh-sach/phim-chieu-rap') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'low-vote-gem',
+                name: 'Low Vote Gem',
+                type: 'single',
+                year: 2022,
+                tmdb: { id: '201', vote_average: 9.8, vote_count: 1 },
+              },
+              {
+                slug: 'imdb-enriched-hit',
+                name: 'IMDb Enriched Hit',
+                type: 'single',
+                year: 2024,
+                imdb: { id: 'tt1000001' },
+                category: [{ slug: 'hanh-dong', name: 'Hành Động' }],
+                country: [{ slug: 'han-quoc', name: 'Hàn Quốc' }],
+              },
+            ],
+            params: { pagination: { totalItems: 2 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/danh-sach/phim-le') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'unrated-film',
+                name: 'Unrated Film',
+                type: 'single',
+                year: 2025,
+                category: [{ slug: 'tinh-cam', name: 'Tình Cảm' }],
+              },
+            ],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/danh-sach/phim-bo') {
+        return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+      }
+      if (parsed.pathname === '/v1/api/danh-sach/hoat-hinh') {
+        return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+      }
+      if (parsed.pathname === '/the-loai') return jsonResponse([]);
+      if (parsed.pathname === '/quoc-gia') return jsonResponse([]);
+      if (parsed.pathname === '/v1/api/the-loai/hanh-dong') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'action-kr-rec',
+                name: 'Action KR Rec',
+                type: 'series',
+                year: 2025,
+                tmdb: { vote_average: 8.5, vote_count: 200 },
+                category: [
+                  { slug: 'hanh-dong', name: 'Hành Động' },
+                  { slug: 'vien-tuong', name: 'Viễn Tưởng' },
+                ],
+                country: [{ slug: 'han-quoc', name: 'Hàn Quốc' }],
+              },
+              {
+                slug: 'excluded-action',
+                name: 'Excluded Action',
+                type: 'single',
+                year: 2025,
+                tmdb: { vote_average: 9.9, vote_count: 900 },
+                category: [{ slug: 'hanh-dong', name: 'Hành Động' }],
+                country: [{ slug: 'han-quoc', name: 'Hàn Quốc' }],
+              },
+            ],
+            params: { pagination: { totalItems: 2 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/the-loai/vien-tuong') {
+        return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+      }
+      if (parsed.pathname === '/v1/api/quoc-gia/han-quoc') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'kr-only-rec',
+                name: 'KR Only Rec',
+                type: 'single',
+                year: 2024,
+                tmdb: { vote_average: 7.5, vote_count: 50 },
+                category: [{ slug: 'tam-ly', name: 'Tâm Lý' }],
+                country: [{ slug: 'han-quoc', name: 'Hàn Quốc' }],
+              },
+            ],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/tim-kiem') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'older-top-imdb',
+                name: 'Older Top IMDb',
+                type: 'single',
+                year: 2019,
+                imdb: { id: 'tt1000001' },
+                modified: { time: '2026-11-20T10:00:00.000Z' },
+              },
+              {
+                slug: 'newer-mid-imdb',
+                name: 'Newer Mid IMDb',
+                type: 'single',
+                year: 2026,
+                imdb: { id: 'tt1000002' },
+                modified: { time: '2026-11-26T10:00:00.000Z' },
+              },
+            ],
+            params: { pagination: { totalItems: 2 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/phim/home-cached-series') {
+        detailFetchCount += 1;
+        return jsonResponse({
+          status: true,
+          movie: { slug: 'home-cached-series', name: 'Home Cached Series', type: 'series', episode_current: 'Tập 8' },
+          episodes: [],
+        });
+      }
+      if (parsed.pathname === '/phim/progressed-series') {
+        return jsonResponse({
+          status: true,
+          movie: { slug: 'progressed-series', name: 'Progressed Series', type: 'series', episode_current: 'Tập 12' },
+          episodes: [],
+        });
+      }
+      if (parsed.pathname === '/phim/same-ep-series') {
+        return jsonResponse({
+          status: true,
+          movie: { slug: 'same-ep-series', name: 'Same Ep Series', type: 'series', episode_current: 'Tập 4' },
+          episodes: [],
+        });
+      }
+    }
+
+    if (parsed.hostname === 'nguonc.test') {
+      if (parsed.pathname === '/api/films/search') {
+        return jsonResponse({
+          status: 'success',
+          paginate: { total_items: 1 },
+          items: [
+            {
+              slug: 'nc-2025',
+              name: 'NC 2025',
+              year: '2025',
+              tmdb: { vote_average: 7.4, vote_count: 40 },
+              modified: '2026-11-25T10:00:00.000Z',
+            },
+          ],
+        });
+      }
+      return jsonResponse({ status: 'success', items: [] });
+    }
+
+    if (parsed.hostname === 'archive.test') {
+      if (parsed.pathname === '/advancedsearch.php') {
+        return jsonResponse({
+          response: {
+            numFound: 1,
+            docs: [
+              {
+                identifier: 'Archive_Classic_1960',
+                title: 'Archive Classic',
+                year: 1960,
+                avg_rating: 4.5,
+                num_reviews: 100,
+              },
+            ],
+          },
+        });
+      }
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const rawItems = [{ slug: 'a', imdbId: 'tt1000001', rating: null, voteCount: null }];
+    const enriched = enrichItemsWithDatasetRatings(rawItems);
+    assert.equal(enriched[0].rating, 9.2);
+    assert.equal(enriched[0].voteCount, 500000);
+    assert.equal(rawItems[0].rating, null);
+
+    const topRated = await getAggregatedTopRatedTitles({ page: 1, limit: 10 });
+    assert.equal(topRated.items[0].slug, 'imdb-enriched-hit');
+    assert.equal(topRated.items[0].rating, 9.2);
+    assert.equal(topRated.items[1].slug, 'ia:Archive_Classic_1960');
+    assert.equal(topRated.items[topRated.items.length - 1].slug, 'unrated-film');
+
+    const topViaLatest = await getAggregatedLatestTitles({ category: 'top-rated', page: 1, limit: 2 });
+    assert.equal(topViaLatest.items.length, 2);
+    assert.equal(topViaLatest.items[0].slug, 'imdb-enriched-hit');
+
+    const byRating = await searchAggregatedTitles({ q: 'film', sort: 'rating', page: 1, limit: 10 });
+    assert.equal(byRating.items[0].slug, 'older-top-imdb');
+    assert.equal(byRating.items[0].rating, 9.2);
+
+    const byYear = await searchAggregatedTitles({ q: 'film', sort: 'year', page: 1, limit: 10 });
+    assert.equal(byYear.items[0].slug, 'newer-mid-imdb');
+    assert.equal(byYear.items[1].slug, 'nc:nc-2025');
+
+    await assert.rejects(
+      () => searchAggregatedTitles({ q: 'film', sort: 'popular' }),
+      (err) => err instanceof HttpError && err.statusCode === 400
+    );
+
+    const recs = await getPersonalizedRecommendations({
+      preferredGenres: ['hanh-dong', 'vien-tuong', 'hanh-dong', 'kinh-di'],
+      preferredCountries: ['han-quoc', 'nhat-ban'],
+      excludeSlugs: ['EXCLUDED-ACTION'],
+      limit: 5,
+    });
+    assert.deepEqual(recs.reasonGenres, ['hanh-dong', 'vien-tuong']);
+    assert.ok(!recs.items.some((i) => i.slug === 'excluded-action'));
+    assert.equal(recs.items[0].slug, 'action-kr-rec');
+
+    await getAggregatedHomeCatalog();
+    detailFetchCount = 0;
+    const updatesRes = await checkWatchlistEpisodeUpdates([
+      { slug: 'home-cached-series', knownEpisodeCurrent: 'Tập 7' },
+      { slug: 'progressed-series', knownEpisodeCurrent: 'Tập 10' },
+      { slug: 'same-ep-series', knownEpisodeCurrent: 'Tập 4' },
+      { slug: 'missing-non-fatal', knownEpisodeCurrent: 'Tập 1' },
+    ]);
+    assert.equal(detailFetchCount, 0);
+    assert.deepEqual(updatesRes.updates, [
+      { slug: 'home-cached-series', latestEpisodeCurrent: 'Tập 8', hasNewEpisode: true },
+      { slug: 'progressed-series', latestEpisodeCurrent: 'Tập 12', hasNewEpisode: true },
+      { slug: 'same-ep-series', latestEpisodeCurrent: 'Tập 4', hasNewEpisode: false },
+      { slug: 'missing-non-fatal', latestEpisodeCurrent: null, hasNewEpisode: false },
+    ]);
+  } finally {
+    resetRatingsDatasetsForTests();
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearArchiveCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    restoreProviderEnv(savedProviderEnv);
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('provider-utils cleans HTML entities, placeholders, durations, release dates, and status labels', () => {
+  assert.equal(
+    stripHtml('<p>Line &amp; &ldquo;One&rdquo;&#039;s</p><div>Line\t\tTwo<br />Line&#x2013;Three&hellip;</div><ul><li>Item</li></ul>'),
+    "Line & “One”'s\nLine Two\nLine–Three…\nItem"
+  );
+  assert.equal(stripHtml('   <p>&nbsp;</p>  '), null);
+
+  assert.equal(normalizeSynopsis('<p>Đang cập nhật...</p>'), null);
+  assert.equal(normalizeSynopsis('<p>Phim chưa có nội dung!</p>'), null);
+  assert.equal(normalizeSynopsis('No description.'), null);
+  assert.equal(normalizeSynopsis('N/A'), null);
+  assert.equal(normalizeSynopsis('<p>Một câu chuyện thật.</p>'), 'Một câu chuyện thật.');
+
+  assert.equal(cleanDurationText('?'), null);
+  assert.equal(cleanDurationText('N/A'), null);
+  assert.equal(cleanDurationText('Đang cập nhật'), null);
+  assert.equal(cleanDurationText('  125   phút  '), '125 phút');
+
+  assert.equal(parseDurationMinutes('125 phút'), 125);
+  assert.equal(parseDurationMinutes('0 phút'), null);
+  assert.equal(parseDurationMinutes('1200 phút'), null);
+  assert.equal(parseDurationSeconds('45 phút/tập'), 2700);
+
+  assert.deepEqual(parseIsoReleaseDate('2026-07-15T00:00:00Z'), {
+    releaseDate: '2026-07-15',
+    releaseYear: 2026,
+    releaseMonth: 7,
+    releaseDay: 15,
+  });
+  assert.deepEqual(parseIsoReleaseDate('2026-05-00T00:00:00Z'), {
+    releaseDate: '2026-05',
+    releaseYear: 2026,
+    releaseMonth: 5,
+    releaseDay: null,
+  });
+  assert.equal(parseIsoReleaseDate('1800-01-01'), null);
+
+  assert.deepEqual(extractDateFromVietnameseText('Khởi chiếu ngày 18/09/2026 tại rạp'), {
+    releaseDate: '2026-09-18',
+    releaseYear: 2026,
+    releaseMonth: 9,
+    releaseDay: 18,
+  });
+  assert.deepEqual(extractDateFromVietnameseText('Dự kiến tháng 11 năm 2026'), {
+    releaseDate: '2026-11',
+    releaseYear: 2026,
+    releaseMonth: 11,
+    releaseDay: null,
+  });
+
+  assert.equal(formatReleaseLabel({ releaseYear: 2026, releaseMonth: 5 }), 'Tháng 05/2026');
+  assert.equal(formatReleaseLabel({ releaseYear: 2026, releaseMonth: null }), 'Năm 2026');
+  assert.equal(formatReleaseLabel({ releaseYear: null, releaseMonth: null }), null);
+
+  assert.deepEqual(inferTitleStatus({ rawStatus: 'trailer', episodeCurrent: 'Trailer' }), {
+    status: 'upcoming',
+    statusLabel: 'Sắp công chiếu',
+    isUpcoming: true,
+  });
+  assert.deepEqual(inferTitleStatus({ rawStatus: 'completed', episodeCurrent: 'Full' }), {
+    status: 'completed',
+    statusLabel: 'Hoàn tất',
+    isUpcoming: false,
+  });
+  assert.deepEqual(inferTitleStatus({ rawStatus: 'ongoing', episodeCurrent: 'Tập 10' }), {
+    status: 'ongoing',
+    statusLabel: 'Đang chiếu',
+    isUpcoming: false,
+  });
+});
+
+test('metadata enrichment combines Wikidata precision>=10, Cinemeta fallback, SSRF checks, and detail merging', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalCinemeta = env.cinemetaBaseUrl;
+  const originalWikidata = env.wikidataSparqlUrl;
+
+  clearMetadataEnrichmentCache();
+  env.cinemetaBaseUrl = 'https://cinemeta.test';
+  env.wikidataSparqlUrl = 'https://wikidata.test/sparql';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let wikidataRequests = 0;
+  let cinemetaRequests = 0;
+
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'wikidata.test') {
+      wikidataRequests += 1;
+      assert.equal(init?.headers?.['User-Agent'], 'MoviePlatformCatalog/1.0');
+      const sparql = parsed.searchParams.get('query') || '';
+      if (sparql.includes('wdt:P345')) {
+        return jsonResponse({
+          results: {
+            bindings: [
+              {
+                imdb: { value: 'tt2000001' },
+                date: { value: '2026-08-20T00:00:00Z' },
+                precision: { value: '11' },
+              },
+              {
+                imdb: { value: 'tt2000001' },
+                date: { value: '2026-06-12T00:00:00Z' },
+                precision: { value: '11' },
+              },
+              {
+                imdb: { value: 'tt2000002' },
+                date: { value: '+2026-04-00T00:00:00Z' },
+                precision: { value: '10' },
+              },
+            ],
+          },
+        });
+      }
+      if (sparql.includes('wdt:P4983')) {
+        return jsonResponse({
+          results: {
+            bindings: [
+              {
+                tmdb: { value: '9001' },
+                date: { value: '2027-02-00T00:00:00Z' },
+                precision: { value: '10' },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({ results: { bindings: [] } });
+    }
+
+    if (parsed.hostname === 'cinemeta.test') {
+      cinemetaRequests += 1;
+      if (parsed.pathname === '/meta/movie/tt2000003.json') {
+        return jsonResponse({
+          meta: {
+            description: '<p>Cinemeta official synopsis</p>',
+            released: '2026-11-05T00:00:00.000Z',
+            runtime: '118 min',
+            awards: 'Won 1 Oscar',
+            director: ['Director One'],
+            cast: ['Star A', 'Star B'],
+            writer: ['Writer X'],
+            ageRating: 'PG-13',
+            imdbRating: '7.8',
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const batch = await fetchWikidataReleaseDatesBatch([
+      { imdbId: 'tt2000001', type: 'movie' },
+      { imdbId: 'tt2000002', type: 'movie' },
+      { tmdbId: '9001', type: 'series' },
+    ]);
+    assert.equal(batch.byImdb.get('tt2000001').releaseDate, '2026-06-12');
+    assert.equal(batch.byImdb.get('tt2000001').releaseMonth, 6);
+    assert.equal(batch.byImdb.get('tt2000002').releaseDate, '2026-04');
+    assert.equal(batch.byImdb.get('tt2000002').releaseDay, null);
+    assert.equal(batch.byTmdbTv.get('9001').releaseDate, '2027-02');
+
+    const cinemeta = await fetchCinemetaMetadata('tt2000003', 'movie');
+    assert.equal(cinemeta.description, 'Cinemeta official synopsis');
+    assert.equal(cinemeta.releaseDate, '2026-11-05');
+    assert.equal(cinemeta.durationMinutes, 118);
+    assert.equal(cinemeta.durationText, '118 phút');
+    assert.equal(cinemeta.awards, 'Won 1 Oscar');
+    assert.deepEqual(cinemeta.writers, ['Writer X']);
+    assert.equal(cinemeta.ageRating, 'PG-13');
+
+    const inputItems = [
+      { slug: 'wd-item', imdbId: 'tt2000001', type: 'movie', releaseYear: 2025, synopsis: null },
+      { slug: 'cm-item', imdbId: 'tt2000003', type: 'movie', releaseYear: 2025, synopsis: null },
+    ];
+    const enrichedList = await enrichItemsWithReleaseDates(inputItems, {
+      includeCinemetaFallback: true,
+      cinemetaLimit: 10,
+    });
+    assert.equal(inputItems[0].releaseMonth, undefined);
+    assert.equal(enrichedList[0].releaseDate, '2026-06-12');
+    assert.equal(enrichedList[0].releaseYear, 2026);
+    assert.equal(enrichedList[0].releaseLabel, 'Tháng 06/2026');
+    assert.equal(enrichedList[1].releaseDate, '2026-11-05');
+    assert.equal(enrichedList[1].synopsis, 'Cinemeta official synopsis');
+    assert.equal(enrichedList[1].durationMinutes, 118);
+
+    const detailFromShowtimes = await enrichTitleDetailMetadata({
+      slug: 'showtimes-item',
+      type: 'movie',
+      synopsis: 'Mô tả gốc',
+      showtimes: 'Khởi chiếu ngày 24/12/2026',
+      imdbId: 'tt2000003',
+      actors: ['Diễn viên Việt'],
+      directors: [],
+      writers: [],
+    });
+    assert.equal(detailFromShowtimes.synopsis, 'Mô tả gốc');
+    assert.equal(detailFromShowtimes.releaseDate, '2026-12-24');
+    assert.equal(detailFromShowtimes.releaseLabel, 'Tháng 12/2026');
+    assert.deepEqual(detailFromShowtimes.actors, ['Diễn viên Việt']);
+    assert.deepEqual(detailFromShowtimes.directors, ['Director One']);
+    assert.deepEqual(detailFromShowtimes.writers, ['Writer X']);
+    assert.equal(detailFromShowtimes.awards, 'Won 1 Oscar');
+
+    env.cinemetaBaseUrl = 'http://127.0.0.1:9999';
+    env.wikidataSparqlUrl = 'http://169.254.169.254/sparql';
+    clearMetadataEnrichmentCache();
+    const blockedCinemeta = await fetchCinemetaMetadata('tt2000003', 'movie');
+    const blockedWikidata = await fetchWikidataReleaseDatesBatch([{ imdbId: 'tt2000001', type: 'movie' }]);
+    assert.equal(blockedCinemeta, null);
+    assert.equal(blockedWikidata.byImdb.size, 0);
+    assert.ok(wikidataRequests >= 2);
+    assert.ok(cinemetaRequests >= 1);
+  } finally {
+    clearMetadataEnrichmentCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.cinemetaBaseUrl = originalCinemeta;
+    env.wikidataSparqlUrl = originalWikidata;
+  }
+});
+test('home upcoming rail, hero hydration, upcoming catalog grouping/filtering, release schedule, and detail enrichment', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalCinemeta = env.cinemetaBaseUrl;
+  const originalWikidata = env.wikidataSparqlUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  env.archiveBaseUrl = 'https://archive.test';
+  env.cinemetaBaseUrl = 'https://cinemeta.test';
+  env.wikidataSparqlUrl = 'https://wikidata.test/sparql';
+
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearArchiveCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        return jsonResponse({
+          items: [
+            {
+              slug: 'hero-no-synopsis',
+              name: 'Hero No Synopsis',
+              type: 'single',
+              year: 2026,
+              modified: { time: '2026-11-28T10:00:00.000Z' },
+            },
+          ],
+          pagination: { totalItems: 1 },
+        });
+      }
+      if (parsed.pathname === '/v1/api/danh-sach/phim-sap-chieu') {
+        const page = Number(parsed.searchParams.get('page') || '1');
+        if (page === 1) {
+          return jsonResponse({
+            data: {
+              items: [
+                {
+                  slug: 'up-2026-may',
+                  name: 'Upcoming May 2026',
+                  type: 'single',
+                  year: 2026,
+                  imdb: { id: 'tt3000001' },
+                },
+                {
+                  slug: 'up-2026-oct',
+                  name: 'Upcoming Oct 2026',
+                  type: 'single',
+                  year: 2026,
+                  imdb: { id: 'tt3000002' },
+                },
+                {
+                  slug: 'up-2027-unknown-month',
+                  name: 'Upcoming 2027 No Month',
+                  type: 'series',
+                  year: 2027,
+                },
+                {
+                  slug: 'up-unknown-year',
+                  name: 'Upcoming Unknown Year',
+                  type: 'single',
+                },
+              ],
+              params: { pagination: { totalItems: 4 } },
+            },
+          });
+        }
+        return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 4 } } } });
+      }
+      if (parsed.pathname === '/v1/api/danh-sach/phim-bo') {
+        return jsonResponse({
+          data: {
+            items: [{ slug: 'ongoing-series-1', name: 'Ongoing Series 1', type: 'series', episode_current: 'Tập 5' }],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/phim/hero-no-synopsis') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'hero-no-synopsis',
+            name: 'Hero No Synopsis',
+            type: 'single',
+            content: '<p>Hydrated hero description</p>',
+            time: '110 phút',
+            status: 'completed',
+          },
+          episodes: [],
+        });
+      }
+      if (parsed.pathname === '/phim/phimapi-empty-synopsis') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'phimapi-empty-synopsis',
+            name: 'PhimAPI Empty Synopsis',
+            type: 'single',
+            content: 'Đang cập nhật',
+            imdb: { id: 'tt3000001' },
+          },
+          episodes: [],
+        });
+      }
+      if (parsed.pathname === '/the-loai' || parsed.pathname === '/quoc-gia') {
+        return jsonResponse([]);
+      }
+      return jsonResponse({ data: { items: [] } }, parsed.pathname.startsWith('/phim/') ? 404 : 200);
+    }
+
+    if (parsed.hostname === 'nguonc.test') {
+      if (parsed.pathname === '/api/film/phimapi-empty-synopsis') {
+        return jsonResponse({
+          status: 'success',
+          movie: {
+            slug: 'phimapi-empty-synopsis',
+            name: 'PhimAPI Empty Synopsis',
+            description: '<p>Mô tả tiếng Việt từ NguonC</p>',
+            casts: 'Diễn viên NguonC',
+            director: 'Đạo diễn NguonC',
+          },
+        });
+      }
+      return jsonResponse({ status: 'success', items: [] });
+    }
+
+    if (parsed.hostname === 'wikidata.test') {
+      return jsonResponse({
+        results: {
+          bindings: [
+            {
+              imdb: { value: 'tt3000001' },
+              date: { value: '2026-05-14T00:00:00Z' },
+              precision: { value: '11' },
+            },
+          ],
+        },
+      });
+    }
+
+    if (parsed.hostname === 'cinemeta.test') {
+      if (parsed.pathname === '/meta/movie/tt3000002.json') {
+        return jsonResponse({
+          meta: {
+            description: 'Cinemeta Oct synopsis',
+            released: '2026-10-02T00:00:00.000Z',
+            runtime: '132 min',
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    }
+
+    if (parsed.hostname === 'archive.test') {
+      return jsonResponse({ response: { numFound: 0, docs: [] } });
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const home = await getAggregatedHomeCatalog();
+    assert.equal(home.featured.slug, 'hero-no-synopsis');
+    assert.equal(home.featured.synopsis, 'Hydrated hero description');
+    assert.equal(home.featured.durationMinutes, 110);
+    assert.equal(home.rails[0].key, 'latest');
+    assert.equal(home.rails[1].key, 'upcoming');
+    assert.equal(home.rails[1].items[0].slug, 'up-2027-unknown-month');
+    assert.equal(home.rails[1].items[1].slug, 'up-2026-oct');
+
+    const latestUpcoming = await getAggregatedLatestTitles({ source: 'phimapi', category: 'upcoming' });
+    assert.equal(latestUpcoming.items.find((i) => i.slug === 'up-2026-may').releaseMonth, 5);
+
+    const upcomingAll = await getAggregatedUpcomingCatalog({ page: 1, limit: 10 });
+    assert.equal(upcomingAll.total, 4);
+    assert.deepEqual(upcomingAll.availableYears, [2027, 2026]);
+    assert.deepEqual(
+      upcomingAll.groups.map((g) => g.key),
+      ['2027-00', '2026-10', '2026-05', 'unknown']
+    );
+    assert.equal(upcomingAll.groups[0].label, 'Năm 2027 · Chưa rõ tháng');
+    assert.equal(upcomingAll.groups[1].label, 'Tháng 10/2026');
+    assert.equal(upcomingAll.groups[3].label, 'Đang cập nhật lịch chiếu');
+
+    const filteredMonth = await getAggregatedUpcomingCatalog({ year: 2026, month: 5, page: 1, limit: 10 });
+    assert.equal(filteredMonth.total, 1);
+    assert.equal(filteredMonth.items[0].slug, 'up-2026-may');
+    assert.deepEqual(filteredMonth.availableYears, [2027, 2026]);
+    assert.equal(filteredMonth.availableMonths.length, 3);
+
+    await assert.rejects(
+      () => getAggregatedUpcomingCatalog({ year: 1800 }),
+      (err) => err instanceof HttpError && err.statusCode === 400
+    );
+    await assert.rejects(
+      () => getAggregatedUpcomingCatalog({ month: 13 }),
+      (err) => err instanceof HttpError && err.statusCode === 400
+    );
+
+    const groupedEmpty = buildUpcomingGroups([]);
+    assert.deepEqual(groupedEmpty, { groups: [], availableYears: [], availableMonths: [] });
+
+    const schedule = await getReleaseSchedule();
+    assert.equal(schedule.days.length, 7);
+    assert.equal(schedule.upcomingTotal, 4);
+    assert.equal(schedule.upcomingGroups.length, 4);
+    assert.deepEqual(schedule.availableYears, [2027, 2026]);
+
+    const mergedDetail = await getAggregatedTitleBySlug('phimapi-empty-synopsis');
+    assert.equal(mergedDetail.synopsis, 'Mô tả tiếng Việt từ NguonC');
+    assert.deepEqual(mergedDetail.actors, ['Diễn viên NguonC']);
+    assert.equal(mergedDetail.releaseDate, '2026-05-14');
+    assert.equal(mergedDetail.releaseLabel, 'Tháng 05/2026');
+  } finally {
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearArchiveCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    restoreProviderEnv(savedProviderEnv);
+    env.cinemetaBaseUrl = originalCinemeta;
+    env.wikidataSparqlUrl = originalWikidata;
+  }
+});
+test('searchAggregatedTitles filters category (upcoming, top-rated, movies) combined with accent-insensitive q, genre, country, year, sort, and pagination', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalCinemeta = env.cinemetaBaseUrl;
+  const originalWikidata = env.wikidataSparqlUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  env.archiveBaseUrl = 'https://archive.test';
+  env.cinemetaBaseUrl = '';
+  env.wikidataSparqlUrl = '';
+
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearArchiveCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/v1/api/danh-sach/phim-sap-chieu') {
+        const page = Number(parsed.searchParams.get('page') || '1');
+        if (page === 1) {
+          return jsonResponse({
+            data: {
+              items: [
+                {
+                  slug: 'chien-binh-thep',
+                  name: 'Chiến Binh Thép',
+                  origin_name: 'Steel Warrior',
+                  type: 'single',
+                  year: 2026,
+                  category: [{ slug: 'hanh-dong', name: 'Hành Động' }],
+                  country: [{ slug: 'han-quoc', name: 'Hàn Quốc' }],
+                  tmdb: { vote_average: 8.6, vote_count: 100 },
+                },
+                {
+                  slug: 'tinh-yeu-mua-ha',
+                  name: 'Tình Yêu Mùa Hạ',
+                  type: 'single',
+                  year: 2026,
+                  category: [{ slug: 'tinh-cam', name: 'Tình Cảm' }],
+                  country: [{ slug: 'han-quoc', name: 'Hàn Quốc' }],
+                },
+              ],
+              params: { pagination: { totalItems: 2 } },
+            },
+          });
+        }
+        return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 2 } } } });
+      }
+      if (parsed.pathname === '/v1/api/danh-sach/phim-le') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'movie-action-vn',
+                name: 'Đặc Nhiệm Đêm',
+                type: 'single',
+                year: 2025,
+                category: [{ slug: 'hanh-dong', name: 'Hành Động' }],
+                country: [{ slug: 'viet-nam', name: 'Việt Nam' }],
+                tmdb: { vote_average: 8.9, vote_count: 250 },
+              },
+              {
+                slug: 'movie-action-us',
+                name: 'Đặc Nhiệm Bóng Tối',
+                type: 'single',
+                year: 2024,
+                category: [{ slug: 'hanh-dong', name: 'Hành Động' }],
+                country: [{ slug: 'my', name: 'Mỹ' }],
+                tmdb: { vote_average: 7.4, vote_count: 120 },
+              },
+            ],
+            params: { pagination: { totalItems: 2 } },
+          },
+        });
+      }
+      return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+    }
+    if (parsed.hostname === 'nguonc.test') {
+      return jsonResponse({ status: 'success', items: [] });
+    }
+    if (parsed.hostname === 'archive.test') {
+      return jsonResponse({ response: { numFound: 0, docs: [] } });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const upcomingMatch = await searchAggregatedTitles({
+      q: 'chien binh',
+      category: 'upcoming',
+      genre: 'hanh-dong',
+      country: 'han-quoc',
+      year: 2026,
+      page: 1,
+      limit: 10,
+    });
+    assert.equal(upcomingMatch.total, 1);
+    assert.equal(upcomingMatch.items[0].slug, 'chien-binh-thep');
+
+    const topRatedAction = await searchAggregatedTitles({
+      q: 'dac nhiem',
+      category: 'top-rated',
+      genre: 'hanh-dong',
+      sort: 'rating',
+      page: 1,
+      limit: 1,
+    });
+    assert.equal(topRatedAction.total, 2);
+    assert.equal(topRatedAction.items.length, 1);
+    assert.equal(topRatedAction.items[0].slug, 'movie-action-vn');
+
+    const page2 = await searchAggregatedTitles({
+      q: 'dac nhiem',
+      category: 'movies',
+      sort: 'year',
+      page: 2,
+      limit: 1,
+    });
+    assert.equal(page2.total, 2);
+    assert.equal(page2.items.length, 1);
+    assert.equal(page2.items[0].slug, 'movie-action-us');
+
+    await assert.rejects(
+      () => searchAggregatedTitles({ category: 'invalid-category' }),
+      (err) => err instanceof HttpError && err.statusCode === 400
+    );
+  } finally {
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearArchiveCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    restoreProviderEnv(savedProviderEnv);
+    env.cinemetaBaseUrl = originalCinemeta;
+    env.wikidataSparqlUrl = originalWikidata;
+  }
+});
+
+test('multi-source.aggregator integrates VSMov (Phim4K), PeerTube, and Dailymotion rails, deduplicates vs:, cross-merges with KKPhim, and resolves playback', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSecret = env.playbackSigningSecret;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  const ptUuid = '22222222-2222-4222-8222-222222222222';
+  const aiUuid = '33333333-3333-4333-8333-333333333333';
+  const odClaimId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  env.hasDatabaseUrl = false;
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  env.vsmovBaseUrl = 'https://vsmov.test/api';
+  env.archiveBaseUrl = 'https://archive.test';
+  env.peerTubeSearchBaseUrl = 'https://sepiasearch.test';
+  env.odyseeSearchBaseUrl = 'https://odysee-search.test';
+  env.odyseeApiBaseUrl = 'https://odysee-api.test';
+  env.dailymotionApiBaseUrl = 'https://dailymotion.test';
+  env.cnAiLziBaseUrl = 'https://lzi-agg.test/api.php/provide/vod';
+  env.ffzyBaseUrl = 'https://ffzy.test/api.php/provide/vod';
+  env.ikunBaseUrl = 'https://ikun.test/api.php/provide/vod';
+
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearVsmovCache();
+  clearMacCmsCache();
+  clearArchiveCache();
+  clearPeerTubeCache();
+  clearDailymotionCache();
+  clearAiFilmsCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        return jsonResponse({
+          items: [
+            {
+              slug: 'shared-vsmov-kk',
+              name: 'Phim Chung KKPhim',
+              type: 'single',
+              modified: { time: '2026-12-10T10:00:00.000Z' },
+            },
+          ],
+          pagination: { totalItems: 1 },
+        });
+      }
+      if (parsed.pathname === '/phim/cross-vsmov-kk') {
+        return jsonResponse({
+          status: true,
+          movie: { slug: 'cross-vsmov-kk', name: 'Cross VSMov KK', type: 'single' },
+          episodes: [
+            {
+              server_name: 'Vietsub #1',
+              server_data: [{ slug: 'full', name: 'Full', link_m3u8: 'https://kk.test/cross.m3u8' }],
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/the-loai') return jsonResponse([]);
+      if (parsed.pathname === '/quoc-gia') return jsonResponse([]);
+      if (parsed.pathname === '/v1/api/tim-kiem') {
+        return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+      }
+      return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+    }
+    if (parsed.hostname === 'nguonc.test') {
+      return jsonResponse({ status: 'success', items: [] });
+    }
+    if (parsed.hostname === 'vsmov.test') {
+      if (parsed.pathname === '/api/danh-sach/phim-moi-cap-nhat') {
+        return jsonResponse({
+          status: true,
+          pagination: { totalItems: 2 },
+          items: [
+            {
+              slug: 'shared-vsmov-kk',
+              name: 'Phim Chung VSMov',
+              type: 'single',
+              modified: { time: '2026-12-10T09:00:00.000Z' },
+              thumb_url: 'https://vsmov.test/shared.jpg',
+            },
+            {
+              slug: 'only-vsmov',
+              name: 'Phim Riêng VSMov',
+              type: 'single',
+              modified: { time: '2026-12-11T10:00:00.000Z' },
+              thumb_url: 'https://vsmov.test/only.jpg',
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/tim-kiem') {
+        return jsonResponse({
+          status: true,
+          pagination: { totalItems: 1 },
+          items: [
+            {
+              slug: 'only-vsmov',
+              name: 'Horizon VSMov Match',
+              type: 'single',
+              thumb_url: 'https://vsmov.test/only.jpg',
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/phim/cross-vsmov-kk') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'cross-vsmov-kk',
+            name: 'Cross VSMov KK',
+            type: 'single',
+            thumb_url: 'https://vsmov.test/cross.jpg',
+          },
+          episodes: [
+            {
+              server_name: 'Thuyết Minh',
+              server_data: [
+                {
+                  name: 'Full',
+                  slug: 'tap-full',
+                  link_embed: 'https://v9.streamvsmov.com/video/aaaa1111-bbbb-cccc-dddd-eeee22223333',
+                },
+              ],
+            },
+          ],
+        });
+      }
+    }
+    if (parsed.hostname === 'sepiasearch.test') {
+      return jsonResponse({
+        total: 2,
+        data: [
+          {
+            uuid: ptUuid,
+            name: 'Horizon PeerTube Movie',
+            duration: 4200,
+            publishedAt: '2026-05-01T00:00:00.000Z',
+            thumbnailUrl: 'https://sepiasearch.test/pt.jpg',
+            account: { host: 'pt.example.org' },
+          },
+          {
+            uuid: aiUuid,
+            name: 'Horizon AI Short Film',
+            description: '100% AI generated sci-fi short film',
+            category: { id: 2, label: 'Films' },
+            duration: 180,
+            publishedAt: '2026-06-01T00:00:00.000Z',
+            thumbnailUrl: 'https://sepiasearch.test/ai.jpg',
+            account: { host: 'pt.example.org' },
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'pt.example.org' && parsed.pathname === `/api/v1/videos/${ptUuid}`) {
+      return jsonResponse({
+        uuid: ptUuid,
+        name: 'Horizon PeerTube Movie',
+        duration: 4200,
+        streamingPlaylists: [
+          { playlistUrl: `https://pt.example.org/hls/${ptUuid}/master.m3u8`, files: [] },
+        ],
+        files: [],
+      });
+    }
+    if (parsed.hostname === 'pt.example.org' && parsed.pathname === `/api/v1/videos/${aiUuid}`) {
+      return jsonResponse({
+        uuid: aiUuid,
+        name: 'Horizon AI Short Film',
+        description: '100% AI generated sci-fi short film',
+        duration: 180,
+        streamingPlaylists: [
+          { playlistUrl: `https://pt.example.org/hls/${aiUuid}/master.m3u8`, files: [] },
+        ],
+        files: [],
+      });
+    }
+    if (parsed.hostname === 'dailymotion.test') {
+      if (parsed.pathname === '/videos') {
+        return jsonResponse({
+          total: 4,
+          list: [
+            {
+              id: 'x9demo1',
+              title: 'Horizon Dailymotion Film',
+              duration: 2100,
+              thumbnail_720_url: 'https://dm.test/1.jpg',
+              created_time: 1767225600,
+              language: 'vi',
+              country: 'VN',
+            },
+            {
+              id: 'x9demo2',
+              title: 'Dailymotion Two',
+              duration: 2100,
+              thumbnail_720_url: 'https://dm.test/2.jpg',
+              created_time: 1767225600,
+              language: 'vi',
+              country: 'VN',
+            },
+            {
+              id: 'x9demo3',
+              title: 'Dailymotion Three',
+              duration: 2100,
+              thumbnail_720_url: 'https://dm.test/3.jpg',
+              created_time: 1767225600,
+              language: 'vi',
+              country: 'VN',
+            },
+            {
+              id: 'x9demo4',
+              title: 'Dailymotion Four',
+              duration: 2100,
+              thumbnail_720_url: 'https://dm.test/4.jpg',
+              created_time: 1767225600,
+              language: 'vi',
+              country: 'VN',
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/video/x9demo1') {
+        return jsonResponse({
+          id: 'x9demo1',
+          title: 'Horizon Dailymotion Film',
+          duration: 2100,
+          thumbnail_720_url: 'https://dm.test/1.jpg',
+          embed_url: 'https://geo.dailymotion.com/player.html?video=x9demo1',
+          created_time: 1767225600,
+          language: 'vi',
+          country: 'VN',
+        });
+      }
+    }
+    if (parsed.hostname === 'odysee-search.test' && parsed.pathname === '/search') {
+      return jsonResponse([{ name: 'Horizon-Odysee-AI', claimId: odClaimId }]);
+    }
+    if (parsed.hostname === 'odysee-api.test' && parsed.pathname === '/api/v1/proxy') {
+      if (parsed.searchParams.get('m') === 'resolve') {
+        return jsonResponse({
+          result: {
+            [`lbry://Horizon-Odysee-AI#${odClaimId}`]: {
+              claim_id: odClaimId,
+              name: 'Horizon-Odysee-AI',
+              value: {
+                title: 'Horizon Odysee AI Film',
+                description: '100% AI generated movie',
+                video: { duration: 300, height: 1080 },
+                thumbnail: { url: 'https://odysee-cdn.test/h.jpg' },
+                release_time: 1767225600,
+              },
+            },
+          },
+        });
+      }
+    }
+    if (parsed.hostname === 'lzi-agg.test') {
+      return jsonResponse({
+        list: [
+          {
+            vod_id: 99001,
+            type_id: 52,
+            type_name: 'AI漫剧',
+            vod_name: 'Horizon 星河 AI漫剧',
+            vod_year: '2026',
+            vod_remarks: '更新至第2集',
+            vod_pic: 'https://cdn.lzi-agg.test/99001.jpg',
+            vod_play_from: 'lzm3u8',
+            vod_play_url:
+              '第1集$https://cdn.lzi-agg.test/99001/1.m3u8#第2集$https://cdn.lzi-agg.test/99001/2.m3u8',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'ffzy.test') {
+      if (parsed.searchParams.get('ids') === '4001') {
+        return jsonResponse({
+          list: [
+            {
+              vod_id: 4001,
+              type_id: 6,
+              type_name: '动作片',
+              vod_name: 'Horizon FeiFan Action',
+              vod_sub: 'Horizon FeiFan',
+              vod_year: '2026',
+              vod_remarks: 'HD',
+              vod_pic: 'https://cdn.ffzy.test/4001.jpg',
+              vod_play_from: 'ffm3u8',
+              vod_play_url: 'HD$https://cdn.ffzy.test/4001/index.m3u8',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 4001,
+            type_id: 6,
+            type_name: '动作片',
+            vod_name: 'Horizon FeiFan Action',
+            vod_sub: 'Horizon FeiFan',
+            vod_year: '2026',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.ffzy.test/4001.jpg',
+            vod_time: '2026-12-11 10:00:00',
+            vod_play_from: 'ffm3u8',
+            vod_play_url: 'HD$https://cdn.ffzy.test/4001/index.m3u8',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'ikun.test') {
+      if (parsed.searchParams.get('ids') === '5001') {
+        return jsonResponse({
+          list: [
+            {
+              vod_id: 5001,
+              type_id: 13,
+              type_name: '国产剧',
+              vod_name: 'Horizon iKun Drama',
+              vod_sub: 'Horizon iKun',
+              vod_year: '2026',
+              vod_remarks: '更新至02',
+              vod_pic: 'https://cdn.ikun.test/5001.webp',
+              vod_play_from: 'ikm3u8',
+              vod_play_url:
+                '第01集$https://cdn.ikun.test/5001/1.m3u8#第02集$https://cdn.ikun.test/5001/2.m3u8',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        total: 2,
+        list: [
+          {
+            vod_id: 5001,
+            type_id: 13,
+            type_name: '国产剧',
+            vod_name: 'Horizon iKun Drama',
+            vod_sub: 'Horizon iKun',
+            vod_year: '2026',
+            vod_remarks: '更新至02',
+            vod_pic: 'https://cdn.ikun.test/5001.webp',
+            vod_time: '2026-12-11 11:00:00',
+            vod_play_from: 'ikm3u8',
+            vod_play_url:
+              '第01集$https://cdn.ikun.test/5001/1.m3u8#第02集$https://cdn.ikun.test/5001/2.m3u8',
+          },
+          {
+            vod_id: 5999,
+            type_id: 5,
+            type_name: '伦理片',
+            vod_name: 'Blocked Adult Item',
+            vod_year: '2026',
+            vod_pic: 'https://cdn.ikun.test/5999.webp',
+            vod_play_from: 'ikm3u8',
+            vod_play_url: 'HD$https://cdn.ikun.test/5999/index.m3u8',
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const sources = getCatalogSourcesStatus();
+    assert.deepEqual(
+      sources.map((s) => ({ key: s.key, label: s.label })),
+      [
+        { key: 'phimapi', label: 'KKPhim' },
+        { key: 'nguonc', label: 'Nguồn C' },
+        { key: 'vsmov', label: 'Phim4K' },
+        { key: 'suoni', label: 'SuoNi 4K' },
+        { key: 'zuid', label: 'ZuiDa 4K' },
+        { key: 'sdzy', label: 'ShanDian 4K' },
+        { key: 'niuniu', label: 'NiuNiu 4K' },
+        { key: 'wujin', label: 'WuJin Netflix' },
+        { key: 'rycj', label: 'RuYi Cinema' },
+        { key: 'bfzy', label: 'BaoFeng' },
+        { key: 'lzi', label: 'LiangZi' },
+        { key: 'dytt', label: 'DYTT Cinema' },
+        { key: 'modu', label: 'MoDu Anime' },
+        { key: 'yzzy', label: 'YouZhi HD' },
+        { key: 'hongniu', label: 'HongNiu HD' },
+        { key: 'ffzy', label: 'FeiFan' },
+        { key: 'ikun', label: 'iKun' },
+        { key: 'archive', label: 'Kinh điển quốc tế' },
+        { key: 'peertube', label: 'PeerTube' },
+        { key: 'dailymotion', label: 'Dailymotion' },
+        { key: 'ai', label: 'Phim AI' },
+      ]
+    );
+
+    const home = await getAggregatedHomeCatalog();
+    const latestRail = home.rails.find((r) => r.key === 'latest');
+    assert.deepEqual(
+      latestRail.items.map((i) => i.slug),
+      ['vs:only-vsmov', 'shared-vsmov-kk']
+    );
+    assert.ok(home.rails.some((r) => r.key === 'vsmov' && r.title === 'Phim4K chọn lọc'));
+    assert.ok(home.rails.some((r) => r.key === 'ffzy' && r.title === 'Phim Châu Á · FeiFan'));
+    assert.ok(home.rails.some((r) => r.key === 'ikun' && r.title === 'Phim tuyển chọn · iKun'));
+    assert.ok(home.rails.some((r) => r.key === 'peertube'));
+    assert.ok(home.rails.some((r) => r.key === 'dailymotion'));
+    assert.ok(home.rails.some((r) => r.key === 'ai' && r.title === 'Phim AI chọn lọc'));
+
+    const searchAll = await searchAggregatedTitles({ q: 'horizon', source: 'all' });
+    assert.ok(searchAll.items.some((i) => i.slug === 'vs:only-vsmov'));
+    assert.ok(searchAll.items.some((i) => i.slug === 'ff:4001'));
+    assert.ok(searchAll.items.some((i) => i.slug === 'ik:5001'));
+    assert.ok(!searchAll.items.some((i) => i.slug === 'ik:5999'));
+    assert.ok(searchAll.items.some((i) => i.slug === `pt:pt.example.org~${ptUuid}`));
+    assert.ok(searchAll.items.some((i) => i.slug === 'dm:x9demo1'));
+    assert.ok(searchAll.items.some((i) => i.slug === `ai:pt~pt.example.org~${aiUuid}`));
+    assert.ok(searchAll.items.some((i) => i.slug === `ai:od~${odClaimId}`));
+
+    const aiLatest = await getAggregatedLatestTitles({ source: 'ai', category: 'latest' });
+    assert.equal(aiLatest.items[0].slug, `ai:pt~pt.example.org~${aiUuid}`);
+    assert.equal(aiLatest.items[1].slug, `ai:od~${odClaimId}`);
+    assert.equal(aiLatest.items[2].slug, 'ai:cn~lzi~99001');
+
+    const aiSearch = await searchAggregatedTitles({ q: 'horizon', source: 'ai' });
+    assert.equal(aiSearch.items[0].slug, `ai:pt~pt.example.org~${aiUuid}`);
+
+    const cnAiSeries = await searchAggregatedTitles({
+      source: 'ai',
+      country: 'trung-quoc',
+      type: 'series',
+    });
+    assert.deepEqual(
+      cnAiSeries.items.map((item) => item.slug),
+      ['ai:cn~lzi~99001']
+    );
+    const cnAiDetail = await getAggregatedTitleBySlug('ai:cn~lzi~99001');
+    assert.equal(cnAiDetail.episodes.length, 2);
+    const cnAiSession = await createPlaybackSession({
+      user: null,
+      episodeId: cnAiDetail.episodes[0].id,
+      deviceFingerprint: 'device-1234',
+      platform: 'web',
+    });
+    assert.equal(cnAiSession.streamType, 'hls');
+
+    const vsLatest = await getAggregatedLatestTitles({ source: 'vsmov', category: 'latest' });
+    assert.equal(vsLatest.items[0].slug, 'vs:shared-vsmov-kk');
+
+    const crossVs = await getAggregatedTitleBySlug('vs:cross-vsmov-kk');
+    assert.equal(crossVs.episodes[0].availableServers[0], 'KKPhim • Vietsub #1');
+    const vsSession = await createPlaybackSession({
+      user: null,
+      episodeId: crossVs.episodes[0].id,
+      deviceFingerprint: 'device-1234',
+      platform: 'web',
+    });
+    assert.equal(vsSession.streamType, 'hls');
+    assert.ok(vsSession.sources.some((s) => s.serverName === 'Thuyết Minh' && s.streamType === 'hls'));
+
+    const ptDetail = await getAggregatedTitleBySlug(`pt:pt.example.org~${ptUuid}`);
+    const ptSession = await createPlaybackSession({
+      user: null,
+      episodeId: ptDetail.episodes[0].id,
+      deviceFingerprint: 'device-1234',
+      platform: 'web',
+    });
+    assert.equal(ptSession.streamType, 'hls');
+
+    const dmDetail = await getAggregatedTitleBySlug('dm:x9demo1');
+    const dmSession = await createPlaybackSession({
+      user: null,
+      episodeId: dmDetail.episodes[0].id,
+      deviceFingerprint: 'device-1234',
+      platform: 'web',
+    });
+    assert.equal(dmSession.streamType, 'embed');
+    assert.equal(dmSession.manifestUrl, 'https://geo.dailymotion.com/player.html?video=x9demo1');
+
+    const aiDetail = await getAggregatedTitleBySlug(`ai:pt~pt.example.org~${aiUuid}`);
+    assert.equal(aiDetail.source, 'ai');
+    assert.equal(aiDetail.sourceLabel, 'Phim AI');
+    const aiSession = await createPlaybackSession({
+      user: null,
+      episodeId: aiDetail.episodes[0].id,
+      deviceFingerprint: 'device-1234',
+      platform: 'web',
+    });
+    assert.equal(aiSession.streamType, 'hls');
+
+    const ffLatest = await getAggregatedLatestTitles({ source: 'ffzy', category: 'latest' });
+    assert.deepEqual(
+      ffLatest.items.map((i) => i.slug),
+      ['ff:4001']
+    );
+    const ffDetail = await getAggregatedTitleBySlug('ff:4001');
+    assert.equal(ffDetail.source, 'ffzy');
+    const ffSession = await createPlaybackSession({
+      user: null,
+      episodeId: ffDetail.episodes[0].id,
+      deviceFingerprint: 'device-1234',
+      platform: 'web',
+    });
+    assert.equal(ffSession.streamType, 'hls');
+
+    const ikLatest = await getAggregatedLatestTitles({ source: 'ikun', category: 'latest' });
+    assert.deepEqual(
+      ikLatest.items.map((i) => i.slug),
+      ['ik:5001']
+    );
+    const ikDetail = await getAggregatedTitleBySlug('ik:5001');
+    assert.equal(ikDetail.source, 'ikun');
+    assert.equal(ikDetail.episodes.length, 2);
+    const ikSession = await createPlaybackSession({
+      user: null,
+      episodeId: ikDetail.episodes[0].id,
+      deviceFingerprint: 'device-1234',
+      platform: 'web',
+    });
+    assert.equal(ikSession.streamType, 'hls');
+  } finally {
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearVsmovCache();
+    clearMacCmsCache();
+    clearArchiveCache();
+    clearPeerTubeCache();
+    clearDailymotionCache();
+    clearAiFilmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.playbackSigningSecret = originalSecret;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('multi-source.aggregator aggregates vietnam, international, multi-source theaters, 4K rails, slug routing & search', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSecret = env.playbackSigningSecret;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  env.hasDatabaseUrl = false;
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  env.vsmovBaseUrl = 'https://vsmov.test/api';
+  env.archiveBaseUrl = 'https://archive.test';
+  env.suoniBaseUrl = 'https://suoni.test/api.php/provide/vod';
+  env.zuidBaseUrl = 'https://zuid.test/api.php/provide/vod';
+  env.sdzyBaseUrl = 'https://sdzy.test/api.php/provide/vod';
+  env.rycjBaseUrl = 'https://rycj.test/api.php/provide/vod';
+
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearVsmovCache();
+  clearMacCmsCache();
+  clearArchiveCache();
+  clearPeerTubeCache();
+  clearDailymotionCache();
+  clearAiFilmsCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        return jsonResponse({
+          items: [
+            {
+              slug: 'kk-latest-1',
+              name: 'KK Latest 1',
+              type: 'single',
+              modified: { time: '2026-12-14T10:00:00.000Z' },
+            },
+          ],
+          pagination: { totalItems: 1 },
+        });
+      }
+      if (parsed.pathname === '/v1/api/danh-sach/phim-chieu-rap') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'kk-theater-1',
+                name: 'Phim Rạp KK 1',
+                type: 'single',
+                chieurap: true,
+              },
+            ],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/quoc-gia/viet-nam') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'vn-shared',
+                name: 'Mai KKPhim',
+                type: 'single',
+                country: [{ slug: 'viet-nam', name: 'Việt Nam' }],
+                modified: { time: '2026-12-13T10:00:00.000Z' },
+              },
+            ],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/quoc-gia/au-my') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'intl-shared',
+                name: 'Dune KKPhim',
+                type: 'single',
+                country: [{ slug: 'au-my', name: 'Âu Mỹ' }],
+              },
+            ],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/quoc-gia/han-quoc') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'kr-drama-1',
+                name: 'Seoul Signal',
+                type: 'series',
+                country: [{ slug: 'han-quoc', name: 'Hàn Quốc' }],
+              },
+            ],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/tim-kiem') {
+        return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+      }
+      if (parsed.pathname === '/the-loai' || parsed.pathname === '/quoc-gia') {
+        return jsonResponse([]);
+      }
+      return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+    }
+
+    if (parsed.hostname === 'nguonc.test') {
+      if (parsed.pathname === '/api/films/quoc-gia/viet-nam') {
+        return jsonResponse({
+          status: 'success',
+          paginate: { total_items: 2 },
+          items: [
+            {
+              slug: 'vn-shared',
+              name: 'Mai NguonC',
+              modified: '2026-12-12T10:00:00.000Z',
+            },
+            {
+              slug: 'vn-nc-only',
+              name: 'Đất Rừng NguonC',
+              modified: '2026-12-14T12:00:00.000Z',
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/films/quoc-gia/my') {
+        return jsonResponse({
+          status: 'success',
+          paginate: { total_items: 1 },
+          items: [
+            {
+              slug: 'us-nc-hit',
+              name: 'Oppenheimer NguonC',
+              category: {
+                4: { group: { name: 'Quốc gia' }, list: [{ name: 'Mỹ', slug: 'my' }] },
+              },
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/films/search') {
+        return jsonResponse({
+          status: 'success',
+          paginate: { total_items: 1 },
+          items: [
+            {
+              slug: 'us-galaxy-nc',
+              name: 'Galaxy Mission NC',
+              category: {
+                4: { group: { name: 'Quốc gia' }, list: [{ name: 'Mỹ', slug: 'my' }] },
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse({ status: 'success', items: [] });
+    }
+
+    if (parsed.hostname === 'vsmov.test') {
+      if (parsed.pathname === '/api/quoc-gia/viet-nam') {
+        return jsonResponse({
+          status: true,
+          pagination: { totalItems: 1 },
+          items: [
+            {
+              slug: 'vn-vsmov-only',
+              name: 'Lật Mặt 4K',
+              type: 'single',
+              modified: { time: '2026-12-14T08:00:00.000Z' },
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/quoc-gia/au-my') {
+        return jsonResponse({
+          status: true,
+          pagination: { totalItems: 1 },
+          items: [
+            {
+              slug: 'intl-shared',
+              name: 'Dune VSMov',
+              type: 'single',
+            },
+            {
+              slug: 'us-vs-only',
+              name: 'Interstellar VSMov',
+              type: 'single',
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/danh-sach/phim-le') {
+        return jsonResponse({
+          status: true,
+          pagination: { totalItems: 1 },
+          items: [
+            {
+              slug: 'vs-theater-movie',
+              name: 'Phim Lẻ VSMov',
+              type: 'single',
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/danh-sach/phim-moi-cap-nhat') {
+        return jsonResponse({ status: true, pagination: { totalItems: 0 }, items: [] });
+      }
+      return jsonResponse({}, 404);
+    }
+
+    if (parsed.hostname === 'archive.test') {
+      return jsonResponse({
+        response: {
+          numFound: 1,
+          docs: [
+            {
+              identifier: 'Intl_Classic_Archive',
+              title: 'Intl Classic Archive',
+              year: 1962,
+              avg_rating: 4.5,
+              num_reviews: 40,
+            },
+          ],
+        },
+      });
+    }
+
+    if (parsed.hostname === 'suoni.test') {
+      if (parsed.searchParams.get('ids') === '62001') {
+        return jsonResponse({
+          list: [
+            {
+              vod_id: 62001,
+              type_id: 62,
+              type_name: '4K电影',
+              vod_name: 'Galaxy SuoNi 4K',
+              vod_area: '美国',
+              vod_remarks: '4K',
+              vod_pic: 'https://cdn.suoni.test/62001.jpg',
+              vod_play_from: 'snm3u8',
+              vod_play_url: '4K$https://cdn.suoni.test/62001/master.m3u8',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 62001,
+            type_id: 62,
+            type_name: '4K电影',
+            vod_name: 'Galaxy SuoNi 4K',
+            vod_area: '美国',
+            vod_remarks: '4K',
+            vod_pic: 'https://cdn.suoni.test/62001.jpg',
+            vod_play_from: 'snm3u8',
+            vod_play_url: '4K$https://cdn.suoni.test/62001/master.m3u8',
+          },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'zuid.test') {
+      if (parsed.searchParams.get('ids') === '71001') {
+        return jsonResponse({
+          list: [
+            {
+              vod_id: 71001,
+              type_id: 71,
+              type_name: 'Netflix电影',
+              vod_name: 'Galaxy ZuiDa Netflix',
+              vod_area: '美国',
+              vod_remarks: '4K',
+              vod_pic: 'https://cdn.zuid.test/71001.jpg',
+              vod_play_from: 'zdm3u8',
+              vod_play_url: '4K$https://cdn.zuid.test/71001/master.m3u8',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 71001,
+            type_id: 71,
+            type_name: 'Netflix电影',
+            vod_name: 'Galaxy ZuiDa Netflix',
+            vod_area: '美国',
+            vod_remarks: '4K',
+            vod_pic: 'https://cdn.zuid.test/71001.jpg',
+            vod_play_from: 'zdm3u8',
+            vod_play_url: '4K$https://cdn.zuid.test/71001/master.m3u8',
+          },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'sdzy.test') {
+      if (parsed.searchParams.get('ids') === '62002') {
+        return jsonResponse({
+          list: [
+            {
+              vod_id: 62002,
+              type_id: 62,
+              type_name: '4K电影',
+              vod_name: 'Galaxy ShanDian 4K',
+              vod_area: '欧美',
+              vod_remarks: '4K',
+              vod_pic: 'https://cdn.sdzy.test/62002.jpg',
+              vod_play_from: 'sdm3u8',
+              vod_play_url: '4K$https://cdn.sdzy.test/62002/master.m3u8',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 62002,
+            type_id: 62,
+            type_name: '4K电影',
+            vod_name: 'Galaxy ShanDian 4K',
+            vod_area: '欧美',
+            vod_remarks: '4K',
+            vod_pic: 'https://cdn.sdzy.test/62002.jpg',
+            vod_play_from: 'sdm3u8',
+            vod_play_url: '4K$https://cdn.sdzy.test/62002/master.m3u8',
+          },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'rycj.test') {
+      if (parsed.searchParams.get('ids') === '90001') {
+        return jsonResponse({
+          list: [
+            {
+              vod_id: 90001,
+              type_id: 6,
+              type_name: '动作片',
+              vod_name: 'Galaxy RuYi Cinema',
+              vod_area: '法国',
+              vod_remarks: 'HD',
+              vod_pic: 'https://cdn.rycj.test/90001.jpg',
+              vod_play_from: 'rym3u8',
+              vod_play_url: 'HD$https://cdn.rycj.test/90001/master.m3u8',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 90001,
+            type_id: 6,
+            type_name: '动作片',
+            vod_name: 'Galaxy RuYi Cinema',
+            vod_area: '法国',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.rycj.test/90001.jpg',
+            vod_play_from: 'rym3u8',
+            vod_play_url: 'HD$https://cdn.rycj.test/90001/master.m3u8',
+          },
+        ],
+      });
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const statuses = getCatalogSourcesStatus();
+    const byKey = new Map(statuses.map((s) => [s.key, s]));
+    assert.equal(byKey.get('suoni').available, true);
+    assert.equal(byKey.get('zuid').available, true);
+    assert.equal(byKey.get('sdzy').available, true);
+    assert.equal(byKey.get('rycj').available, true);
+    assert.equal(byKey.get('ffzy').available, false);
+
+    const vietnamCat = await getAggregatedLatestTitles({ category: 'vietnam', page: 1, limit: 12 });
+    assert.deepEqual(
+      vietnamCat.items.map((item) => item.slug),
+      ['nc:vn-nc-only', 'vs:vn-vsmov-only', 'vn-shared']
+    );
+    assert.equal(vietnamCat.items.find((item) => item.slug === 'vn-shared').source, 'phimapi');
+
+    const intlCat = await getAggregatedLatestTitles({ category: 'international', page: 1, limit: 12 });
+    const intlSlugs = intlCat.items.map((item) => item.slug);
+    assert.ok(intlSlugs.includes('intl-shared'));
+    assert.ok(!intlSlugs.includes('vs:intl-shared'));
+    assert.ok(intlSlugs.includes('kr-drama-1'));
+    assert.ok(intlSlugs.includes('nc:us-nc-hit'));
+    assert.ok(intlSlugs.includes('vs:us-vs-only'));
+    assert.ok(intlSlugs.includes('sn:62001'));
+    assert.ok(intlSlugs.includes('zd:71001'));
+    assert.ok(intlSlugs.includes('ry:90001'));
+    assert.ok(intlSlugs.includes('ia:Intl_Classic_Archive'));
+
+    const theatersCat = await getAggregatedLatestTitles({ category: 'theaters', page: 1, limit: 12 });
+    assert.equal(theatersCat.items[0].slug, 'kk-theater-1');
+    assert.ok(theatersCat.items.some((item) => item.slug === 'sn:62001'));
+    assert.ok(theatersCat.items.some((item) => item.slug === 'zd:71001'));
+    assert.ok(theatersCat.items.some((item) => item.slug === 'ry:90001'));
+    assert.ok(theatersCat.items.some((item) => item.slug === 'vs:vs-theater-movie'));
+
+    const home = await getAggregatedHomeCatalog();
+    const railSummary = home.rails.map((r) => ({ key: r.key, title: r.title }));
+    assert.ok(railSummary.some((r) => r.key === 'theaters' && r.title === 'Phim chiếu rạp'));
+    assert.ok(railSummary.some((r) => r.key === 'vietnam' && r.title === 'Phim Việt Nam'));
+    assert.ok(
+      railSummary.some((r) => r.key === 'international' && r.title === 'Phim quốc tế chọn lọc')
+    );
+    assert.ok(railSummary.some((r) => r.key === 'suoni' && r.title === 'Phim 4K · SuoNi'));
+    assert.ok(railSummary.some((r) => r.key === 'zuid' && r.title === 'Netflix & 4K · ZuiDa'));
+    assert.ok(railSummary.some((r) => r.key === 'rycj' && r.title === 'Điện ảnh · RuYi'));
+    assert.ok(railSummary.some((r) => r.key === 'sdzy' && r.title === 'Phim 4K · ShanDian'));
+
+    const snDetail = await getAggregatedTitleBySlug('sn:62001');
+    assert.equal(snDetail.quality, '4K');
+    const snSession = await createPlaybackSession({
+      user: null,
+      episodeId: snDetail.episodes[0].id,
+      deviceFingerprint: 'device-4k',
+      platform: 'windows',
+    });
+    assert.equal(snSession.streamType, 'hls');
+    assert.equal(resolveAnyLiveEpisodeById(snDetail.episodes[0].id).maxResolution, '2160p');
+
+    const zdDetail = await getAggregatedTitleBySlug('zd:71001');
+    assert.equal(zdDetail.source, 'zuid');
+    const sdDetail = await getAggregatedTitleBySlug('sd:62002');
+    assert.equal(sdDetail.source, 'sdzy');
+    const ryDetail = await getAggregatedTitleBySlug('ry:90001');
+    assert.equal(ryDetail.source, 'rycj');
+
+    const suoniSearch = await searchAggregatedTitles({ q: 'Galaxy', source: 'suoni' });
+    assert.deepEqual(
+      suoniSearch.items.map((item) => item.slug),
+      ['sn:62001']
+    );
+
+    const vsmovCountrySearch = await searchAggregatedTitles({
+      source: 'vsmov',
+      country: 'viet-nam',
+    });
+    assert.deepEqual(
+      vsmovCountrySearch.items.map((item) => item.slug),
+      ['vs:vn-vsmov-only']
+    );
+
+    const searchAllGalaxy = await searchAggregatedTitles({
+      q: 'Galaxy',
+      country: 'au-my',
+      source: 'all',
+      limit: 20,
+    });
+    const allSlugs = searchAllGalaxy.items.map((item) => item.slug);
+    assert.ok(allSlugs.includes('nc:us-galaxy-nc'));
+    assert.ok(allSlugs.includes('sn:62001'));
+    assert.ok(allSlugs.includes('zd:71001'));
+    assert.ok(allSlugs.includes('sd:62002'));
+  } finally {
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearVsmovCache();
+    clearMacCmsCache();
+    clearArchiveCache();
+    clearPeerTubeCache();
+    clearDailymotionCache();
+    clearAiFilmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.playbackSigningSecret = originalSecret;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('searchTitles and listLatestTitles support vietnam and international categories without 400 validation errors', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalHasDb = env.hasDatabaseUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+
+  clearPhimApiCache();
+  clearAggregatorCache();
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/v1/api/quoc-gia/viet-nam') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'dao-pho-va-piano',
+                name: 'Đào, Phở và Piano',
+                type: 'single',
+                year: 2024,
+                country: [{ slug: 'viet-nam', name: 'Việt Nam' }],
+              },
+            ],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/quoc-gia/au-my') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'dune-part-two',
+                name: 'Dune: Part Two',
+                type: 'single',
+                year: 2024,
+                country: [{ slug: 'au-my', name: 'Âu Mỹ' }],
+              },
+            ],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/quoc-gia/han-quoc') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'exhuma-vn',
+                name: 'Exhuma: Quật Mộ Trùng Ma',
+                type: 'single',
+                year: 2024,
+                country: [{ slug: 'han-quoc', name: 'Hàn Quốc' }],
+              },
+            ],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      if (parsed.pathname === '/the-loai' || parsed.pathname === '/quoc-gia') {
+        return jsonResponse([]);
+      }
+      return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const vnSearch = await searchTitles({ category: 'vietnam', limit: 10 });
+    assert.deepEqual(
+      vnSearch.items.map((item) => item.slug),
+      ['dao-pho-va-piano']
+    );
+
+    const intlSearch = await searchTitles({ category: 'international', limit: 10 });
+    const intlSearchSlugs = intlSearch.items.map((item) => item.slug);
+    assert.ok(intlSearchSlugs.includes('dune-part-two'));
+    assert.ok(intlSearchSlugs.includes('exhuma-vn'));
+
+    env.hasDatabaseUrl = true;
+    const vnLatest = await listLatestTitles({ category: 'vietnam', page: 1, limit: 10 });
+    assert.deepEqual(
+      vnLatest.items.map((item) => item.slug),
+      ['dao-pho-va-piano']
+    );
+
+    const intlLatest = await listLatestTitles({ category: 'international', page: 1, limit: 10 });
+    const intlLatestSlugs = intlLatest.items.map((item) => item.slug);
+    assert.ok(intlLatestSlugs.includes('dune-part-two'));
+    assert.ok(intlLatestSlugs.includes('exhuma-vn'));
+  } finally {
+    clearPhimApiCache();
+    clearAggregatorCache();
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('multi-source aggregator integrates 8 new MacCMS10 providers, animation MoDu mix, and YouZhi AI end-to-end', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.niuniuBaseUrl = 'https://niuniu.test/api.php/provide/vod';
+  env.wujinBaseUrl = 'https://wujin.test/api.php/provide/vod';
+  env.bfzyBaseUrl = 'https://bfzy.test/api.php/provide/vod';
+  env.lziBaseUrl = 'https://lzi.test/api.php/provide/vod';
+  env.dyttBaseUrl = 'https://dytt.test/api.php/provide/vod';
+  env.moduBaseUrl = 'https://modu.test/api.php/provide/vod';
+  env.yzzyBaseUrl = 'https://yzzy.test/inc/apijson.php';
+  env.hongniuBaseUrl = 'https://hongniu.test/api.php/provide/vod';
+  env.cnAiYzzyBaseUrl = 'https://yzzy.test/inc/apijson.php';
+
+  clearPhimApiCache();
+  clearMacCmsCache();
+  clearAiFilmsCache();
+  clearAggregatorCache();
+
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const providerFixtures = {
+    'niuniu.test': { vodId: 9101, typeId: 62, name: 'NiuNiu 4K Cinema', area: '美国', remarks: '4K' },
+    'wujin.test': { vodId: 9102, typeId: 60, name: 'WuJin Netflix Hit', area: '英国', remarks: 'HD' },
+    'bfzy.test': { vodId: 9103, typeId: 21, name: 'BaoFeng Action', area: '韩国', remarks: 'HD' },
+    'lzi.test': { vodId: 9104, typeId: 6, name: 'LiangZi Feature', area: '日本', remarks: 'HD' },
+    'dytt.test': { vodId: 9105, typeId: 6, name: 'DYTT Premiere', area: '法国', remarks: 'HD' },
+    'modu.test': { vodId: 9106, typeId: 2, name: 'MoDu Anime Hit', area: '日本', remarks: 'HD' },
+    'yzzy.test': { vodId: 9107, typeId: 5, name: 'YouZhi Action', area: '美国', remarks: 'HD' },
+    'hongniu.test': { vodId: 9108, typeId: 5, name: 'HongNiu Hit', area: '韩国', remarks: 'HD' },
+  };
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/the-loai' || parsed.pathname === '/quoc-gia') {
+        return jsonResponse([]);
+      }
+      if (parsed.pathname === '/v1/api/danh-sach/hoat-hinh') {
+        return jsonResponse({
+          data: {
+            APP_DOMAIN_CDN_IMAGE: 'https://img.phimapi.test',
+            items: [
+              {
+                slug: 'kk-anime-1',
+                name: 'KK Anime Priority',
+                type: 'hoathinh',
+                poster_url: 'kk-anime.jpg',
+                year: 2026,
+              },
+            ],
+            params: { pagination: { totalItems: 1 } },
+          },
+        });
+      }
+      return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+    }
+
+    const fixture = providerFixtures[parsed.hostname];
+    if (fixture) {
+      const ids = parsed.searchParams.get('ids');
+      const tParam = parsed.searchParams.get('t');
+      if (parsed.hostname === 'yzzy.test' && tParam === '117') {
+        return jsonResponse({
+          total: 1,
+          list: [
+            {
+              vod_id: 9199,
+              type_id: 117,
+              type_name: 'AI漫剧',
+              vod_name: 'YouZhi AI Saga',
+              vod_remarks: 'AI漫剧',
+              vod_pic: 'https://cdn.yzzy.test/9199.jpg',
+              vod_play_from: 'yzm3u8',
+              vod_play_url: 'HD$https://cdn.yzzy.test/9199/master.m3u8',
+            },
+          ],
+        });
+      }
+      if (ids === '9199' && parsed.hostname === 'yzzy.test') {
+        return jsonResponse({
+          list: [
+            {
+              vod_id: 9199,
+              type_id: 117,
+              type_name: 'AI漫剧',
+              vod_name: 'YouZhi AI Saga',
+              vod_remarks: 'AI漫剧',
+              vod_pic: 'https://cdn.yzzy.test/9199.jpg',
+              vod_play_from: 'yzm3u8',
+              vod_play_url: 'HD$https://cdn.yzzy.test/9199/master.m3u8',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: fixture.vodId,
+            type_id: fixture.typeId,
+            type_name: fixture.name,
+            vod_name: fixture.name,
+            vod_area: fixture.area,
+            vod_remarks: fixture.remarks,
+            vod_pic: `https://cdn.${parsed.hostname}/${fixture.vodId}.jpg`,
+            vod_play_from: 'm3u8',
+            vod_play_url: `HD$https://cdn.${parsed.hostname}/${fixture.vodId}/master.m3u8`,
+          },
+        ],
+      });
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const sources = getCatalogSourcesStatus();
+    const byKey = new Map(sources.map((s) => [s.key, s]));
+    for (const key of ['niuniu', 'wujin', 'bfzy', 'lzi', 'dytt', 'modu', 'yzzy', 'hongniu', 'ai']) {
+      assert.equal(byKey.get(key)?.available, true, `Expected ${key} available`);
+    }
+
+    const home = await getAggregatedHomeCatalog();
+    const expectedRails = [
+      ['niuniu', 'Phim 4K · NiuNiu'],
+      ['wujin', 'Netflix & Quốc tế · WuJin'],
+      ['bfzy', 'Điện ảnh · BaoFeng'],
+      ['lzi', 'Phim chọn lọc · LiangZi'],
+      ['dytt', 'Phim rạp · DYTT'],
+      ['modu', 'Anime & Phim · MoDu'],
+      ['yzzy', 'Phim Full HD · YouZhi'],
+      ['hongniu', 'Phim bộ & Lẻ · HongNiu'],
+    ];
+    for (const [key, title] of expectedRails) {
+      assert.ok(
+        home.rails.some((r) => r.key === key && r.title === title),
+        `Missing rail ${key} -> ${title}`
+      );
+    }
+
+    const animLatest = await getAggregatedLatestTitles({
+      source: 'all',
+      category: 'animation',
+      page: 1,
+      limit: 20,
+    });
+    assert.equal(animLatest.items[0].slug, 'kk-anime-1');
+    assert.ok(animLatest.items.some((item) => item.slug === 'md:9106'));
+
+    const aiLatest = await getAggregatedLatestTitles({ source: 'ai', page: 1, limit: 10 });
+    assert.ok(aiLatest.items.some((item) => item.slug === 'ai:cn~yzzy~9199'));
+
+    const nnDetail = await getAggregatedTitleBySlug('nn:9101');
+    assert.equal(nnDetail.source, 'niuniu');
+    assert.equal(resolveAnyLiveEpisodeById(nnDetail.episodes[0].id).manifestUrl, 'https://cdn.niuniu.test/9101/master.m3u8');
+
+    const yzAiDetail = await getAggregatedTitleBySlug('ai:cn~yzzy~9199');
+    assert.equal(yzAiDetail.source, 'ai');
+    assert.ok(resolveAnyLiveEpisodeById(yzAiDetail.episodes[0].id).manifestUrl.includes('/9199/master.m3u8'));
+
+    const searchAll = await searchAggregatedTitles({ q: 'Action', source: 'all', limit: 20 });
+    const searchSlugs = searchAll.items.map((item) => item.slug);
+    assert.ok(searchSlugs.includes('bf:9103'));
+    assert.ok(searchSlugs.includes('yz:9107'));
+  } finally {
+    clearPhimApiCache();
+    clearMacCmsCache();
+    clearAiFilmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});

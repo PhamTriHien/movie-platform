@@ -1,0 +1,108 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+
+import '../../domain/models/app_settings.dart';
+import '../../domain/models/viewer_profile.dart';
+import '../../domain/ports/auth_session_port.dart';
+import '../services/api_client.dart';
+import '../services/local_offline_db.dart';
+
+class SettingsRepository extends ChangeNotifier {
+  SettingsRepository({
+    required this._localDb,
+    this._activeProfileIdProvider,
+    this._apiClient,
+    this._authSession,
+  });
+
+  static const settingsKey = 'app_settings_v1';
+  static const settingsUpdatedAtKey = 'settings_updated_at_v1';
+
+  final LocalOfflineDb _localDb;
+  final String Function()? _activeProfileIdProvider;
+  final ApiClient? _apiClient;
+  final AuthSessionPort? _authSession;
+  AppSettings _current = const AppSettings();
+
+  bool get _canSyncRemote =>
+      _apiClient != null && (_authSession?.isSignedIn ?? false);
+
+  String get _activeProfileId =>
+      _activeProfileIdProvider?.call() ?? ViewerProfile.defaultProfileId;
+
+  AppSettings get current => _current;
+
+  Future<void> load() async {
+    final raw = await _localDb.getSetting(settingsKey);
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw) as Map<String, dynamic>;
+        _current = AppSettings.fromJson(decoded);
+      } catch (_) {
+        _current = const AppSettings();
+      }
+    } else {
+      _current = const AppSettings();
+    }
+    notifyListeners();
+  }
+
+  Future<void> update(AppSettings next) async {
+    _current = next;
+    await _localDb.setSetting(settingsKey, jsonEncode(next.toJson()));
+    await _localDb.setSetting(
+      settingsUpdatedAtKey,
+      DateTime.now().toUtc().toIso8601String(),
+    );
+    notifyListeners();
+    if (_canSyncRemote) {
+      unawaited(_syncRemoteSettings(next, _activeProfileId));
+    }
+  }
+
+  Future<void> clearWatchHistory() async {
+    await _localDb.clearAllWatchProgress(profileId: _activeProfileId);
+    if (_canSyncRemote) {
+      unawaited(_clearRemoteWatchHistory(_activeProfileId));
+    }
+  }
+
+  Future<void> clearSearchHistory() async {
+    await _localDb.clearSearchHistory(profileId: _activeProfileId);
+    if (_canSyncRemote) {
+      unawaited(_clearRemoteSearchHistory(_activeProfileId));
+    }
+  }
+
+  Future<void> _syncRemoteSettings(AppSettings next, String profileId) async {
+    try {
+      await _apiClient!.putJson(
+        '/v1/activity/settings',
+        body: {
+          'settings': next.toJson(),
+          'activeProfileId': profileId,
+        },
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _clearRemoteWatchHistory(String profileId) async {
+    try {
+      await _apiClient!.deleteJson(
+        '/v1/activity/progress',
+        queryParameters: {'profileId': profileId},
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _clearRemoteSearchHistory(String profileId) async {
+    try {
+      await _apiClient!.deleteJson(
+        '/v1/activity/search-history',
+        queryParameters: {'profileId': profileId},
+      );
+    } catch (_) {}
+  }
+}

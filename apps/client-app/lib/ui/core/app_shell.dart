@@ -1,0 +1,164 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:go_router/go_router.dart';
+
+import 'app_theme.dart';
+
+class AppShell extends StatelessWidget {
+  const AppShell({
+    super.key,
+    required this.location,
+    required this.child,
+  });
+
+  final String location;
+  final Widget child;
+
+  static const _destinations = <_NavDestination>[
+    _NavDestination(
+      path: '/',
+      label: 'Khám phá',
+      icon: Icons.home_outlined,
+      selectedIcon: Icons.home,
+    ),
+    _NavDestination(
+      path: '/search',
+      label: 'Tìm kiếm',
+      icon: Icons.search_outlined,
+      selectedIcon: Icons.search,
+    ),
+    _NavDestination(
+      path: '/library',
+      label: 'Thư viện',
+      icon: Icons.video_library_outlined,
+      selectedIcon: Icons.video_library,
+    ),
+    _NavDestination(
+      path: '/account',
+      label: 'Tài khoản',
+      icon: Icons.person_outline,
+      selectedIcon: Icons.person,
+    ),
+  ];
+
+  int _selectedIndex() {
+    if (location == '/') return 0;
+    if (location.startsWith('/search')) return 1;
+    if (location.startsWith('/library') || location.startsWith('/downloads')) {
+      return 2;
+    }
+    if (location.startsWith('/account') ||
+        location.startsWith('/plans') ||
+        location.startsWith('/rewards') ||
+        location.startsWith('/admin') ||
+        location.startsWith('/support')) {
+      return 3;
+    }
+    return 0;
+  }
+
+  void _onSelect(BuildContext context, int index) {
+    context.go(_destinations[index].path);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selectedIndex = _selectedIndex();
+    final isDesktop = MediaQuery.sizeOf(context).width >= 720;
+
+    final scaffold = isDesktop
+        ? Scaffold(
+            body: SafeArea(
+              top: false,
+              bottom: false,
+              child: Row(
+                children: [
+                  NavigationRail(
+                    selectedIndex: selectedIndex,
+                    onDestinationSelected: (index) => _onSelect(context, index),
+                    labelType: NavigationRailLabelType.all,
+                    leading: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      child: Container(
+                        width: 42,
+                        height: 42,
+                        decoration: BoxDecoration(
+                          color: AppTheme.navIndicator,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: AppTheme.primary.withValues(alpha: 0.4),
+                          ),
+                        ),
+                        child: const Icon(
+                          Icons.movie_filter,
+                          size: 24,
+                          color: AppTheme.primary,
+                        ),
+                      ),
+                    ),
+                    destinations: _destinations
+                        .map(
+                          (d) => NavigationRailDestination(
+                            icon: Icon(d.icon),
+                            selectedIcon: Icon(d.selectedIcon),
+                            label: Text(d.label),
+                          ),
+                        )
+                        .toList(growable: false),
+                  ),
+                  const VerticalDivider(width: 1),
+                  Expanded(child: child),
+                ],
+              ),
+            ),
+          )
+        : Scaffold(
+            body: SafeArea(
+              top: false,
+              bottom: false,
+              child: child,
+            ),
+            bottomNavigationBar: DecoratedBox(
+              decoration: const BoxDecoration(
+                border: Border(top: BorderSide(color: AppTheme.borderSubtle)),
+              ),
+              child: NavigationBar(
+                selectedIndex: selectedIndex,
+                onDestinationSelected: (index) => _onSelect(context, index),
+                destinations: _destinations
+                    .map(
+                      (d) => NavigationDestination(
+                        icon: Icon(d.icon),
+                        selectedIcon: Icon(d.selectedIcon),
+                        label: d.label,
+                      ),
+                    )
+                    .toList(growable: false),
+              ),
+            ),
+          );
+
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true): () {
+          context.go('/search');
+        },
+      },
+      child: scaffold,
+    );
+  }
+}
+
+class _NavDestination {
+  const _NavDestination({
+    required this.path,
+    required this.label,
+    required this.icon,
+    required this.selectedIcon,
+  });
+
+  final String path;
+  final String label;
+  final IconData icon;
+  final IconData selectedIcon;
+}

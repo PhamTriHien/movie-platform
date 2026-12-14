@@ -1,0 +1,39 @@
+import { createApp } from './app.js';
+import { closeRedis } from './cache/redis.js';
+import { env } from './config/env.js';
+import { closePool } from './database/db.js';
+import { warmUpRatingsDatasets } from './integrations/ratings/ratings-dataset.service.js';
+import { attachWatchPartyWebSocketServer } from './modules/watch-party/watch-party.ws.js';
+
+const app = createApp();
+const server = app.listen(env.port, () => {
+  console.log(`Movie Platform API listening on port ${env.port}`);
+  void warmUpRatingsDatasets();
+});
+const watchPartyWs = attachWatchPartyWebSocketServer(server);
+
+let shuttingDown = false;
+
+async function shutdown(signal) {
+  if (shuttingDown) {
+    return;
+  }
+  shuttingDown = true;
+  console.log(`Received ${signal}, shutting down API server...`);
+
+  server.close(async () => {
+    try {
+      watchPartyWs.close();
+      await Promise.allSettled([closePool(), closeRedis()]);
+    } finally {
+      process.exit(0);
+    }
+  });
+
+  setTimeout(() => {
+    process.exit(1);
+  }, 10000).unref();
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

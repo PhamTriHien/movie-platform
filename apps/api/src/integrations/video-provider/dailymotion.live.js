@@ -1,0 +1,368 @@
+import { HttpError } from '../../common/errors.js';
+import { env } from '../../config/env.js';
+import {
+  createBoundedMap,
+  createTtlCache,
+  deterministicUuid,
+  fetchSafeJson,
+  formatReleaseLabel,
+  isValidHttpUrl,
+  normalizeSynopsis,
+  slugifyVi,
+  toArray,
+} from './provider-utils.js';
+
+const LIST_CACHE_TTL_MS = 5 * 60 * 1000;
+const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
+const VIDEO_ID_RE = /^[a-z0-9]{5,12}$/i;
+const DM_FIELDS =
+  'id,title,duration,thumbnail_720_url,thumbnail_1080_url,embed_url,created_time,description,views_total,language,country,tags,owner.screenname';
+
+const responseCache = createTtlCache(200);
+const episodeIndex = createBoundedMap(1000);
+
+function getBaseUrl() {
+  if (!env.dailymotionApiBaseUrl) {
+    throw new HttpError(503, 'DAILYMOTION_API_URL is not configured', 'Service Unavailable');
+  }
+  return env.dailymotionApiBaseUrl;
+}
+
+function parseDailymotionSlug(slug) {
+  if (!slug || typeof slug !== 'string') {
+    throw new HttpError(400, 'Title slug is required');
+  }
+  const id = slug.trim().replace(/^dm:/i, '').trim();
+  if (!VIDEO_ID_RE.test(id)) {
+    throw new HttpError(400, 'Invalid Dailymotion title slug');
+  }
+  return id;
+}
+
+function parseCreatedTimestamp(createdTime) {
+  const sec = Number(createdTime);
+  if (!Number.isFinite(sec) || sec <= 0) {
+    return {
+      releaseYear: null,
+      releaseMonth: null,
+      releaseDate: null,
+      modifiedAt: null,
+    };
+  }
+  const date = new Date(sec * 1000);
+  if (Number.isNaN(date.getTime())) {
+    return {
+      releaseYear: null,
+      releaseMonth: null,
+      releaseDate: null,
+      modifiedAt: null,
+    };
+  }
+  const releaseYear = date.getUTCFullYear();
+  const releaseMonth = date.getUTCMonth() + 1;
+  const releaseDay = date.getUTCDate();
+  const mm = String(releaseMonth).padStart(2, '0');
+  const dd = String(releaseDay).padStart(2, '0');
+  return {
+    releaseYear,
+    releaseMonth,
+    releaseDate: `${releaseYear}-${mm}-${dd}`,
+    modifiedAt: date.toISOString(),
+  };
+}
+
+function mapGenres(rawTags) {
+  const seen = new Set();
+  const genres = [];
+  for (const raw of toArray(rawTags)) {
+    if (typeof raw !== 'string') continue;
+    const name = raw.trim();
+    const slug = slugifyVi(name);
+    if (!name || !slug || seen.has(slug)) continue;
+    seen.add(slug);
+    genres.push({
+      id: deterministicUuid(`genre:${slug}`),
+      slug,
+      name,
+    });
+    if (genres.length >= 3) break;
+  }
+
+  if (genres.length === 0) {
+    genres.push({
+      id: deterministicUuid('genre:phim-chon-loc'),
+      slug: 'phim-chon-loc',
+      name: 'Phim chọn lọc',
+    });
+  }
+  return genres;
+}
+
+function normalizeLanguageLabel(rawLang) {
+  if (typeof rawLang !== 'string' || !rawLang.trim()) {
+    return null;
+  }
+  const clean = rawLang.trim().toLowerCase();
+  if (clean === 'vi') {
+    return 'Tiếng Việt';
+  }
+  return rawLang.trim().toUpperCase();
+}
+
+function mapSummaryItem(item) {
+  const videoId = String(item.id).trim();
+  const slug = `dm:${videoId}`;
+  const { releaseYear, releaseMonth, releaseDate, modifiedAt } = parseCreatedTimestamp(
+    item.created_time
+  );
+  const durationSeconds = Math.max(0, Math.round(Number(item.duration) || 0));
+  const durationMinutes = durationSeconds > 0 ? Math.max(1, Math.round(durationSeconds / 60)) : null;
+  const durationText = durationMinutes ? `${durationMinutes} phút` : null;
+  const posterUrl = isValidHttpUrl(item.thumbnail_720_url)
+    ? item.thumbnail_720_url.trim()
+    : isValidHttpUrl(item.thumbnail_1080_url)
+      ? item.thumbnail_1080_url.trim()
+      : null;
+  const backdropUrl = isValidHttpUrl(item.thumbnail_1080_url)
+    ? item.thumbnail_1080_url.trim()
+    : posterUrl;
+  const countryCode =
+    typeof item.country === 'string' && /^[a-z]{2}$/i.test(item.country.trim())
+      ? item.country.trim().toLowerCase()
+      : null;
+
+  return {
+    id: deterministicUuid(`dailymotion:title:${videoId}`),
+    slug,
+    type: 'movie',
+    title: String(item.title || videoId).trim(),
+    originalTitle: null,
+    synopsis: normalizeSynopsis(item.description),
+    releaseYear,
+    releaseDate,
+    releaseMonth,
+    releaseLabel: formatReleaseLabel({ releaseYear, releaseMonth }),
+    durationText,
+    durationMinutes,
+    status: 'completed',
+    statusLabel: 'Hoàn tất',
+    isUpcoming: false,
+    isTheatrical: false,
+    countryCode,
+    countryName: countryCode === 'vn' ? 'Việt Nam' : countryCode ? countryCode.toUpperCase() : 'Quốc tế',
+    ageRating: null,
+    posterUrl,
+    backdropUrl,
+    quality: 'HD',
+    lang: normalizeLanguageLabel(item.language),
+    episodeCurrent: 'Full',
+    rating: null,
+    voteCount: null,
+    imdbId: null,
+    tmdbId: null,
+    modifiedAt,
+    source: 'dailymotion',
+    sourceLabel: 'Dailymotion',
+    drmProtected: false,
+    genres: mapGenres(item.tags),
+  };
+}
+
+export async function getDailymotionFilms({ q = '', page = 1, limit = 24 } = {}) {
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 24;
+  const keyword = typeof q === 'string' ? q.trim() : '';
+  const baseUrl = getBaseUrl();
+
+  let list = [];
+  let total = 0;
+
+  if (keyword) {
+    const params = new URLSearchParams({
+      channel: 'shortfilms',
+      longer_than: '15',
+      search: keyword,
+      page: String(safePage),
+      limit: String(safeLimit),
+      sort: 'relevance',
+      fields: DM_FIELDS,
+    });
+    const payload = await fetchSafeJson(`${baseUrl}/videos?${params.toString()}`, {
+      cache: responseCache,
+      cacheKey: `dm:search:${params.toString()}`,
+      ttlMs: LIST_CACHE_TTL_MS,
+      providerLabel: 'Dailymotion',
+    });
+    list = toArray(payload?.list).filter((item) => VIDEO_ID_RE.test(String(item?.id || '').trim()));
+    total = Number(payload?.total) || list.length;
+  } else {
+    const viParams = new URLSearchParams({
+      channel: 'shortfilms',
+      longer_than: '20',
+      languages: 'vi',
+      page: String(safePage),
+      limit: String(safeLimit),
+      sort: 'visited-month',
+      fields: DM_FIELDS,
+    });
+    const viPayload = await fetchSafeJson(`${baseUrl}/videos?${viParams.toString()}`, {
+      cache: responseCache,
+      cacheKey: `dm:list:vi:${viParams.toString()}`,
+      ttlMs: LIST_CACHE_TTL_MS,
+      providerLabel: 'Dailymotion',
+    });
+    const viList = toArray(viPayload?.list).filter((item) =>
+      VIDEO_ID_RE.test(String(item?.id || '').trim())
+    );
+    total = Number(viPayload?.total) || viList.length;
+
+    const seen = new Set(viList.map((item) => String(item.id).trim()));
+    list = [...viList];
+
+    if (list.length < 4) {
+      const globalParams = new URLSearchParams({
+        channel: 'shortfilms',
+        longer_than: '20',
+        page: String(safePage),
+        limit: String(safeLimit),
+        sort: 'visited-month',
+        fields: DM_FIELDS,
+      });
+      const globalPayload = await fetchSafeJson(`${baseUrl}/videos?${globalParams.toString()}`, {
+        cache: responseCache,
+        cacheKey: `dm:list:global:${globalParams.toString()}`,
+        ttlMs: LIST_CACHE_TTL_MS,
+        providerLabel: 'Dailymotion',
+      });
+      for (const item of toArray(globalPayload?.list)) {
+        const id = String(item?.id || '').trim();
+        if (!VIDEO_ID_RE.test(id) || seen.has(id)) continue;
+        seen.add(id);
+        list.push(item);
+      }
+      total = Math.max(total, Number(globalPayload?.total) || list.length);
+    }
+  }
+
+  return {
+    items: list.map(mapSummaryItem).slice(0, safeLimit),
+    total,
+    page: safePage,
+    limit: safeLimit,
+  };
+}
+
+export async function getDailymotionTitleBySlug(slug) {
+  const id = parseDailymotionSlug(slug);
+  const fullSlug = `dm:${id}`;
+  const url = `${getBaseUrl()}/video/${encodeURIComponent(id)}?fields=${encodeURIComponent(DM_FIELDS)}`;
+
+  const payload = await fetchSafeJson(url, {
+    cache: responseCache,
+    cacheKey: `dm:video:${id}`,
+    ttlMs: DETAIL_CACHE_TTL_MS,
+    providerLabel: 'Dailymotion',
+  });
+
+  if (!payload || payload.error || !payload.id) {
+    throw new HttpError(404, 'Title not found on Dailymotion');
+  }
+
+  const summary = mapSummaryItem(payload);
+  const durationSeconds = Math.max(0, Math.round(Number(payload.duration) || 0));
+  const embedUrl = isValidHttpUrl(payload.embed_url)
+    ? payload.embed_url.trim()
+    : `https://geo.dailymotion.com/player.html?video=${encodeURIComponent(id)}`;
+  const ownerName =
+    typeof payload['owner.screenname'] === 'string' && payload['owner.screenname'].trim()
+      ? payload['owner.screenname'].trim()
+      : null;
+
+  const titleId = summary.id;
+  const episodeId = deterministicUuid(`dailymotion:episode:${id}:full`);
+  const sourceId = deterministicUuid(`dailymotion:source:${id}:embed`);
+  const sources = [
+    {
+      id: sourceId,
+      serverName: 'Dailymotion',
+      label: 'Dailymotion',
+      manifestUrl: embedUrl,
+      streamType: 'embed',
+      isDefault: true,
+    },
+  ];
+
+  episodeIndex.set(episodeId, {
+    episodeId,
+    titleId,
+    titleSlug: fullSlug,
+    titleType: 'movie',
+    episodeSlug: `${fullSlug}-full`,
+    episodeNumber: 1,
+    manifestUrl: embedUrl,
+    sources,
+    streamType: 'embed',
+    durationSeconds,
+    isFreePreview: true,
+    maxResolution: '1080p',
+    headers: {},
+  });
+
+  return {
+    ...summary,
+    trailerUrl: null,
+    actors: [],
+    directors: ownerName ? [ownerName] : [],
+    countries: [
+      {
+        id: deterministicUuid(`country:${summary.countryCode || 'quoc-te'}`),
+        slug: summary.countryCode || 'quoc-te',
+        name: summary.countryName,
+      },
+    ],
+    episodeTotal: '1',
+    showtimes: null,
+    notify: null,
+    alternativeNames: [],
+    awards: null,
+    writers: [],
+    viewCount: Number.isInteger(payload.views_total) ? payload.views_total : null,
+    relatedTitles: [],
+    seoMeta: {
+      source: 'dailymotion',
+      videoId: id,
+      status: 'completed',
+      statusLabel: 'Hoàn tất',
+      isUpcoming: false,
+      durationText: summary.durationText,
+    },
+    seasons: [],
+    episodes: [
+      {
+        id: episodeId,
+        slug: `${fullSlug}-full`,
+        seasonNumber: null,
+        episodeNumber: 1,
+        title: summary.title,
+        synopsis: summary.synopsis,
+        durationSeconds,
+        stillUrl: summary.backdropUrl,
+        isFreePreview: true,
+        drmProtected: false,
+        availableServers: ['Dailymotion'],
+      },
+    ],
+  };
+}
+
+export function resolveDailymotionEpisodeById(episodeId) {
+  if (!episodeId || typeof episodeId !== 'string') {
+    return null;
+  }
+  return episodeIndex.get(episodeId) || null;
+}
+
+export function clearDailymotionCache() {
+  responseCache.clear();
+  episodeIndex.clear();
+}

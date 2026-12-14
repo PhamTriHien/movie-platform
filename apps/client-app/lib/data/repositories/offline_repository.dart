@@ -1,0 +1,556 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../../core/platform/platform_info.dart';
+
+import '../../domain/models/offline_models.dart';
+import '../../domain/models/title_models.dart';
+import '../../domain/ports/auth_session_port.dart';
+import '../../offline/desktop_offline_vault.dart';
+import '../../player/android_media3_offline_bridge.dart';
+import '../services/api_client.dart';
+import '../services/local_offline_db.dart';
+
+class PreparedOfflinePlayback {
+  const PreparedOfflinePlayback({
+    required this.uri,
+    required this.streamType,
+    this.drmLicenseUrl,
+    this.drmToken,
+    this.offlineKeySetId,
+    this.vaultSession,
+  });
+
+  final String uri;
+  final String streamType;
+  final String? drmLicenseUrl;
+  final String? drmToken;
+  final String? offlineKeySetId;
+  final VaultProxySession? vaultSession;
+}
+
+class OfflineRepository {
+  OfflineRepository({
+    required this._apiClient,
+    required this._authSession,
+    required this._localDb,
+    required this._desktopVault,
+    required this._androidBridge,
+  }) {
+    if (PlatformInfo.isAndroid) {
+      _androidProgressSub = _androidBridge.progressStream.listen(
+        _onAndroidProgressEvent,
+      );
+    }
+  }
+
+  final ApiClient _apiClient;
+  final AuthSessionPort _authSession;
+  final LocalOfflineDb _localDb;
+  final DesktopOfflineVault _desktopVault;
+  final AndroidMedia3OfflineBridge _androidBridge;
+
+  final ValueNotifier<Map<String, ActiveDownloadTask>> activeDownloads =
+      ValueNotifier(const {});
+  final Set<String> _cancelledEpisodeIds = {};
+  final Map<String, Completer<void>> _pauseCompleters = {};
+  final Map<String, String> _androidDownloadIdsByEpisode = {};
+  final Map<String, String> _episodeIdsByAndroidDownload = {};
+  StreamSubscription<AndroidMedia3OfflineProgressEvent>? _androidProgressSub;
+
+  void dispose() {
+    _androidProgressSub?.cancel();
+  }
+
+  void _onAndroidProgressEvent(AndroidMedia3OfflineProgressEvent event) {
+    final episodeId = _episodeIdsByAndroidDownload[event.id];
+    if (episodeId == null) return;
+    final current = activeDownloads.value[episodeId];
+
+    if (event.status == 'completed' ||
+        event.status == 'failed' ||
+        event.status == 'removing') {
+      _episodeIdsByAndroidDownload.remove(event.id);
+      _androidDownloadIdsByEpisode.remove(episodeId);
+      _removeTask(episodeId);
+      if (event.status == 'completed') {
+        unawaited(
+          _localDb.updateStatus(
+            id: event.id,
+            status: OfflineDownloadStatus.active,
+            progressPercent: 100,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (current != null) {
+      _setTask(
+        current.copyWith(
+          progress: (event.progressPercent / 100.0).clamp(0.0, 1.0),
+          isPaused: event.status == 'stopped',
+        ),
+      );
+    }
+  }
+
+  void _setTask(ActiveDownloadTask task) {
+    final next = Map<String, ActiveDownloadTask>.from(activeDownloads.value);
+    next[task.episodeId] = task;
+    activeDownloads.value = Map.unmodifiable(next);
+  }
+
+  void _removeTask(String episodeId) {
+    if (!activeDownloads.value.containsKey(episodeId)) return;
+    final next = Map<String, ActiveDownloadTask>.from(activeDownloads.value)
+      ..remove(episodeId);
+    activeDownloads.value = Map.unmodifiable(next);
+  }
+
+  Future<void> pauseDownload(String episodeId) async {
+    final existing = activeDownloads.value[episodeId];
+    if (existing == null || existing.isCancelling || existing.isPaused) return;
+    if (PlatformInfo.isAndroid) {
+      final downloadId = _androidDownloadIdsByEpisode[episodeId] ??
+          (await _localDb.getByEpisodeId(episodeId))?.id;
+      if (downloadId != null) {
+        await _androidBridge.pauseDownload(downloadId);
+      }
+    } else {
+      _pauseCompleters.putIfAbsent(episodeId, Completer<void>.new);
+    }
+    final latest = activeDownloads.value[episodeId];
+    if (latest != null) {
+      _setTask(latest.copyWith(isPaused: true));
+    }
+  }
+
+  Future<void> resumeDownload(String episodeId) async {
+    final existing = activeDownloads.value[episodeId];
+    if (existing == null || existing.isCancelling || !existing.isPaused) return;
+    if (PlatformInfo.isAndroid) {
+      final downloadId = _androidDownloadIdsByEpisode[episodeId] ??
+          (await _localDb.getByEpisodeId(episodeId))?.id;
+      if (downloadId != null) {
+        await _androidBridge.resumeDownload(downloadId);
+      }
+    } else {
+      final completer = _pauseCompleters.remove(episodeId);
+      if (completer != null && !completer.isCompleted) {
+        completer.complete();
+      }
+    }
+    final latest = activeDownloads.value[episodeId];
+    if (latest != null) {
+      _setTask(latest.copyWith(isPaused: false));
+    }
+  }
+
+  void cancelDownload(String episodeId) {
+    _cancelledEpisodeIds.add(episodeId);
+    final completer = _pauseCompleters.remove(episodeId);
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
+    final existing = activeDownloads.value[episodeId];
+    if (existing != null && !existing.isCancelling) {
+      _setTask(existing.copyWith(isCancelling: true));
+    }
+    if (PlatformInfo.isAndroid) {
+      final downloadId = _androidDownloadIdsByEpisode.remove(episodeId);
+      if (downloadId != null) {
+        _episodeIdsByAndroidDownload.remove(downloadId);
+        unawaited(_androidBridge.removeDownload(downloadId).catchError((_) {}));
+        _removeTask(episodeId);
+      }
+    }
+  }
+
+  Future<void> enqueueBatchDownload({
+    required TitleDetail title,
+    required List<EpisodeItem> episodes,
+  }) async {
+    final existingRecords = await _localDb.listDownloads();
+    final downloadedIds = existingRecords
+        .where((r) => r.status == OfflineDownloadStatus.active)
+        .map((r) => r.episodeId)
+        .toSet();
+
+    final pending = episodes
+        .where(
+          (ep) =>
+              !downloadedIds.contains(ep.id) &&
+              !activeDownloads.value.containsKey(ep.id),
+        )
+        .toList(growable: false);
+
+    if (pending.isEmpty) return;
+
+    for (final ep in pending) {
+      _cancelledEpisodeIds.remove(ep.id);
+      _setTask(
+        ActiveDownloadTask(
+          episodeId: ep.id,
+          titleSlug: title.slug,
+          titleName: title.title,
+          episodeTitle: ep.title,
+          posterUrl: title.posterUrl,
+          progress: 0.0,
+        ),
+      );
+    }
+
+    for (final ep in pending) {
+      if (_cancelledEpisodeIds.contains(ep.id)) {
+        _cancelledEpisodeIds.remove(ep.id);
+        _removeTask(ep.id);
+        continue;
+      }
+      try {
+        await authorizeAndDownload(title: title, episode: ep);
+      } on DownloadCancelledException {
+        _removeTask(ep.id);
+      } catch (_) {
+        _removeTask(ep.id);
+      }
+    }
+  }
+
+  Future<LocalOfflineRecord> authorizeAndDownload({
+    required TitleDetail title,
+    required EpisodeItem episode,
+    void Function(int completed, int total)? onProgress,
+  }) async {
+    if (PlatformInfo.isWeb) {
+      throw UnsupportedError(
+        'Tính năng tải xem ngoại tuyến chỉ khả dụng trên ứng dụng Windows và Android.',
+      );
+    }
+    _cancelledEpisodeIds.remove(episode.id);
+    _setTask(
+      ActiveDownloadTask(
+        episodeId: episode.id,
+        titleSlug: title.slug,
+        titleName: title.title,
+        episodeTitle: episode.title,
+        posterUrl: title.posterUrl,
+        progress: 0.0,
+      ),
+    );
+
+    try {
+      final fingerprint = await _authSession.getOrCreateDeviceFingerprint();
+      final platform = _authSession.getPlatformName();
+      final drmMode = PlatformInfo.isAndroid
+          ? OfflineDrmMode.widevineOffline
+          : OfflineDrmMode.desktopAes256;
+
+      final json = await _apiClient.postJson(
+        '/v1/offline/authorize',
+        body: {
+          'episodeId': episode.id,
+          'deviceFingerprint': fingerprint,
+          'platform': platform,
+          'deviceName': _authSession.getDeviceName(),
+          'drmMode': drmMode.value,
+        },
+      );
+
+      if (_cancelledEpisodeIds.contains(episode.id)) {
+        throw const DownloadCancelledException();
+      }
+
+      final authItem = OfflineDownloadItem.fromJson(json as Map<String, dynamic>);
+      final manifestUrl = authItem.manifestUrl;
+      if (manifestUrl == null || manifestUrl.isEmpty) {
+        throw const ApiException(
+          statusCode: 422,
+          message: 'Máy chủ không trả về đường dẫn phát để tải xuống.',
+        );
+      }
+
+      final streamType = inferOfflineStreamType(
+        streamType: authItem.streamType,
+        urlOrPath: manifestUrl,
+      );
+
+      String localManifestPath;
+      String? offlineKeySetId;
+      int progressPercent = 0;
+      var keepActiveAfterReturn = false;
+
+      if (PlatformInfo.isAndroid) {
+        _androidDownloadIdsByEpisode[episode.id] = authItem.id;
+        _episodeIdsByAndroidDownload[authItem.id] = episode.id;
+        final result = await _androidBridge.enqueueDownload(
+          id: authItem.id,
+          manifestUrl: manifestUrl,
+          title: '${title.title} - ${episode.title}',
+          streamType: streamType,
+          drmLicenseUrl: authItem.drmLicenseUrl,
+          drmToken: authItem.drmToken,
+        );
+        if (_cancelledEpisodeIds.contains(episode.id)) {
+          _androidDownloadIdsByEpisode.remove(episode.id);
+          _episodeIdsByAndroidDownload.remove(authItem.id);
+          try {
+            await _androidBridge.removeDownload(authItem.id);
+          } catch (_) {}
+          throw const DownloadCancelledException();
+        }
+        localManifestPath = result.localManifestPath.isNotEmpty
+            ? result.localManifestPath
+            : manifestUrl;
+        offlineKeySetId = result.keySetId;
+        progressPercent = result.progressPercent;
+        keepActiveAfterReturn = result.status != 'completed';
+      } else {
+        final token = await _authSession.getValidAccessToken();
+        final headers = <String, String>{
+          if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
+        };
+        Future<void> waitIfPaused() async {
+          final completer = _pauseCompleters[episode.id];
+          if (completer != null && !completer.isCompleted) {
+            await completer.future;
+          }
+        }
+
+        void handleProgress(int completed, int total) {
+          if (total > 0) {
+            final currentTask = activeDownloads.value[episode.id];
+            if (currentTask != null) {
+              _setTask(
+                currentTask.copyWith(
+                  progress: (completed / total).clamp(0.0, 1.0),
+                ),
+              );
+            }
+          }
+          onProgress?.call(completed, total);
+        }
+
+        if (streamType == 'mp4') {
+          localManifestPath = await _desktopVault.downloadAndEncryptMp4(
+            episodeId: episode.id,
+            mediaUrl: manifestUrl,
+            headers: headers,
+            isCancelled: () => _cancelledEpisodeIds.contains(episode.id),
+            waitIfPaused: waitIfPaused,
+            onProgress: handleProgress,
+          );
+        } else {
+          localManifestPath = await _desktopVault.downloadAndEncryptHls(
+            episodeId: episode.id,
+            manifestUrl: manifestUrl,
+            headers: headers,
+            isCancelled: () => _cancelledEpisodeIds.contains(episode.id),
+            waitIfPaused: waitIfPaused,
+            onProgress: handleProgress,
+          );
+        }
+        progressPercent = 100;
+      }
+
+      if (_cancelledEpisodeIds.contains(episode.id)) {
+        if (!PlatformInfo.isAndroid) {
+          await _desktopVault.deleteEpisodeVault(episode.id);
+        }
+        throw const DownloadCancelledException();
+      }
+
+      final record = LocalOfflineRecord(
+        id: authItem.id,
+        episodeId: episode.id,
+        titleSlug: title.slug,
+        titleName: title.title,
+        episodeTitle: episode.title,
+        posterUrl: title.posterUrl,
+        localManifestPath: localManifestPath,
+        drmMode: authItem.drmMode,
+        licenseExpiresAt: authItem.licenseExpiresAt,
+        status: authItem.status,
+        progressPercent: progressPercent,
+        streamType: streamType,
+        drmLicenseUrl: authItem.drmLicenseUrl,
+        drmToken: authItem.drmToken,
+        offlineKeySetId: offlineKeySetId,
+        createdAt: authItem.createdAt,
+      );
+
+      await _localDb.upsertDownload(record);
+      if (!keepActiveAfterReturn) {
+        _androidDownloadIdsByEpisode.remove(episode.id);
+        _episodeIdsByAndroidDownload.remove(authItem.id);
+        _removeTask(episode.id);
+      }
+      return record;
+    } catch (_) {
+      final downloadId = _androidDownloadIdsByEpisode.remove(episode.id);
+      if (downloadId != null) {
+        _episodeIdsByAndroidDownload.remove(downloadId);
+      }
+      _removeTask(episode.id);
+      rethrow;
+    } finally {
+      _pauseCompleters.remove(episode.id);
+      _cancelledEpisodeIds.remove(episode.id);
+    }
+  }
+
+  Future<List<LocalOfflineRecord>> syncAndListDownloads() async {
+    var localItems = await _localDb.listDownloads();
+
+    if (_authSession.isSignedIn) {
+      try {
+        final rawRemote = await _apiClient.getJson('/v1/offline/downloads');
+        final remoteItems = (rawRemote as List<dynamic>)
+            .map((e) => OfflineDownloadItem.fromJson(e as Map<String, dynamic>))
+            .toList(growable: false);
+        final remoteById = {for (final item in remoteItems) item.id: item};
+
+        for (final local in localItems) {
+          final remote = remoteById[local.id];
+          if (remote != null &&
+              (remote.status != local.status ||
+                  remote.licenseExpiresAt != local.licenseExpiresAt)) {
+            await _localDb.upsertDownload(
+              local.copyWith(
+                status: remote.status,
+                licenseExpiresAt: remote.licenseExpiresAt,
+              ),
+            );
+          }
+        }
+      } catch (_) {
+        // Offline or network error: keep local database state intact.
+      }
+    }
+
+    if (PlatformInfo.isAndroid) {
+      try {
+        final nativeDownloads = await _androidBridge.listDownloads();
+        final byId = {for (final item in nativeDownloads) item.id: item};
+        for (final local in localItems) {
+          final native = byId[local.id];
+          if (native != null &&
+              (native.progressPercent != local.progressPercent ||
+                  native.keySetId != local.offlineKeySetId)) {
+            await _localDb.upsertDownload(
+              local.copyWith(
+                progressPercent: native.progressPercent,
+                offlineKeySetId: native.keySetId,
+              ),
+            );
+          }
+        }
+      } catch (_) {
+        // Ignore bridge query failures if native service is unavailable.
+      }
+    }
+
+    localItems = await _localDb.listDownloads();
+    final nowUtc = DateTime.now().toUtc();
+    for (final item in localItems) {
+      if (item.status == OfflineDownloadStatus.active &&
+          !nowUtc.isBefore(item.licenseExpiresAt.toUtc())) {
+        await _localDb.updateStatus(
+          id: item.id,
+          status: OfflineDownloadStatus.expired,
+        );
+      }
+    }
+
+    return _localDb.listDownloads();
+  }
+
+  Future<LocalOfflineRecord?> getLocalDownloadById(String id) {
+    return _localDb.getById(id);
+  }
+
+  Future<PreparedOfflinePlayback> prepareOfflinePlayback(
+    LocalOfflineRecord record,
+  ) async {
+    if (record.status == OfflineDownloadStatus.revoked) {
+      throw const VaultLicenseExpiredException(
+        'Bản tải ngoại tuyến này đã bị thu hồi quyền truy cập.',
+      );
+    }
+
+    if (!DateTime.now().toUtc().isBefore(record.licenseExpiresAt.toUtc())) {
+      await _localDb.updateStatus(
+        id: record.id,
+        status: OfflineDownloadStatus.expired,
+      );
+      throw const VaultLicenseExpiredException(
+        'Giấy phép xem ngoại tuyến đã hết hạn.',
+      );
+    }
+
+    if (PlatformInfo.isAndroid) {
+      return PreparedOfflinePlayback(
+        uri: record.localManifestPath,
+        streamType: record.streamType,
+        drmLicenseUrl: record.drmLicenseUrl,
+        drmToken: record.drmToken,
+        offlineKeySetId: record.offlineKeySetId,
+      );
+    }
+
+    final proxy = await _desktopVault.startProxy(
+      episodeId: record.episodeId,
+      licenseExpiresAt: record.licenseExpiresAt,
+      manifestPathOverride: record.localManifestPath,
+    );
+
+    final streamType =
+        record.streamType == 'mp4' || proxy.playlistUrl.endsWith('.mp4')
+            ? 'mp4'
+            : 'hls';
+
+    return PreparedOfflinePlayback(
+      uri: proxy.playlistUrl,
+      streamType: streamType,
+      vaultSession: proxy,
+    );
+  }
+
+  Future<void> removeDownload(LocalOfflineRecord record) async {
+    if (_authSession.isSignedIn) {
+      try {
+        await _apiClient.postJson(
+          '/v1/offline/revoke/${Uri.encodeComponent(record.id)}',
+        );
+      } catch (_) {
+        // Always clean up local storage even if offline.
+      }
+    }
+
+    if (PlatformInfo.isAndroid) {
+      try {
+        await _androidBridge.removeDownload(record.id);
+      } catch (_) {}
+    } else {
+      await _desktopVault.deleteEpisodeVault(record.episodeId);
+    }
+
+    await _localDb.deleteDownload(record.id);
+  }
+
+  Future<int> getTotalStorageBytes() async {
+    if (!PlatformInfo.isAndroid) {
+      try {
+        return await _desktopVault.calculateTotalVaultSizeBytes();
+      } catch (_) {
+        return 0;
+      }
+    }
+    try {
+      return await _androidBridge.getStorageBytes();
+    } catch (_) {
+      return 0;
+    }
+  }
+}

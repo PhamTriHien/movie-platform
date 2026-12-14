@@ -1,0 +1,189 @@
+import 'package:flutter/foundation.dart';
+
+import '../../../data/repositories/catalog_repository.dart';
+import '../../../data/repositories/offline_repository.dart';
+import '../../../data/repositories/profile_repository.dart';
+import '../../../data/repositories/user_sync_repository.dart';
+import '../../../domain/models/offline_models.dart';
+import '../../../domain/models/title_models.dart';
+import '../../../domain/ports/auth_session_port.dart';
+
+class LibraryViewModel extends ChangeNotifier {
+  LibraryViewModel({
+    required this._catalogRepository,
+    required this._offlineRepository,
+    required this._authSession,
+    this.profileRepository,
+    this.userSyncRepository,
+  }) {
+    _wasSignedIn = _authSession.isSignedIn;
+    _lastProfileId = profileRepository?.activeProfileId;
+    _lastSyncVersion = userSyncRepository?.syncVersion ?? 0;
+    _authSession.addListener(_onAuthChanged);
+    profileRepository?.addListener(_onProfileChanged);
+    userSyncRepository?.addListener(_onSyncChanged);
+  }
+
+  final CatalogRepository _catalogRepository;
+  final OfflineRepository _offlineRepository;
+  final AuthSessionPort _authSession;
+  final ProfileRepository? profileRepository;
+  final UserSyncRepository? userSyncRepository;
+  bool _wasSignedIn = false;
+  String? _lastProfileId;
+  int _lastSyncVersion = 0;
+
+  void _onAuthChanged() {
+    if (_disposed) return;
+    final nowSignedIn = _authSession.isSignedIn;
+    if (nowSignedIn != _wasSignedIn) {
+      _wasSignedIn = nowSignedIn;
+      load();
+    }
+  }
+
+  void _onProfileChanged() {
+    if (_disposed) return;
+    final nextProfileId = profileRepository?.activeProfileId;
+    if (nextProfileId != _lastProfileId) {
+      _lastProfileId = nextProfileId;
+      load();
+    }
+  }
+
+  void _onSyncChanged() {
+    if (_disposed) return;
+    final repo = userSyncRepository;
+    if (repo == null || repo.syncVersion == _lastSyncVersion) return;
+    _lastSyncVersion = repo.syncVersion;
+    load();
+  }
+
+  bool isLoading = false;
+  String? errorMessage;
+  List<ContinueWatchingItem> continueWatching = const [];
+  List<ContinueWatchingItem> watchHistory = const [];
+  List<TitleSummary> watchlist = const [];
+  Map<String, WatchlistEpisodeUpdate> updatesBySlug = const {};
+  List<LocalOfflineRecord> downloads = const [];
+  int totalStorageBytes = 0;
+  bool _disposed = false;
+
+  ValueListenable<Map<String, ActiveDownloadTask>> get activeDownloads =>
+      _offlineRepository.activeDownloads;
+
+  Future<void> load() async {
+    isLoading = true;
+    errorMessage = null;
+    notifyListeners();
+
+    try {
+      final includeRemote = _authSession.isSignedIn;
+      final results = await Future.wait<dynamic>([
+        _catalogRepository.fetchContinueWatching(includeRemote: includeRemote),
+        _catalogRepository.fetchWatchHistory(includeRemote: includeRemote),
+        _catalogRepository.fetchWatchlist(includeRemote: includeRemote),
+        _offlineRepository.syncAndListDownloads(),
+        _offlineRepository.getTotalStorageBytes(),
+      ]);
+      if (_disposed) return;
+
+      continueWatching = results[0] as List<ContinueWatchingItem>;
+      watchHistory = results[1] as List<ContinueWatchingItem>;
+      watchlist = results[2] as List<TitleSummary>;
+      downloads = results[3] as List<LocalOfflineRecord>;
+      totalStorageBytes = results[4] as int;
+
+      final seriesWatchlist = watchlist
+          .where((item) => item.type == TitleType.series)
+          .toList(growable: false);
+      if (seriesWatchlist.isNotEmpty) {
+        try {
+          final updates =
+              await _catalogRepository.checkWatchlistUpdates(seriesWatchlist);
+          if (!_disposed) {
+            updatesBySlug = {for (final u in updates) u.slug: u};
+          }
+        } catch (_) {}
+      } else {
+        updatesBySlug = const {};
+      }
+    } catch (e) {
+      if (_disposed) return;
+      errorMessage = e.toString();
+    } finally {
+      if (!_disposed) {
+        isLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> refreshDownloads() async {
+    try {
+      final results = await Future.wait<dynamic>([
+        _offlineRepository.syncAndListDownloads(),
+        _offlineRepository.getTotalStorageBytes(),
+      ]);
+      if (_disposed) return;
+      downloads = results[0] as List<LocalOfflineRecord>;
+      totalStorageBytes = results[1] as int;
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> dismissContinueWatching(String episodeId) async {
+    await _catalogRepository.removeLocalContinueWatching(episodeId);
+    continueWatching = continueWatching
+        .where((item) => item.episodeId != episodeId)
+        .toList(growable: false);
+    watchHistory = watchHistory
+        .where((item) => item.episodeId != episodeId)
+        .toList(growable: false);
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> removeFromWatchHistory(String episodeId) {
+    return dismissContinueWatching(episodeId);
+  }
+
+  Future<void> removeFromWatchlist(String titleId) async {
+    await _catalogRepository.removeFromWatchlist(
+      titleId,
+      syncRemote: _authSession.isSignedIn,
+    );
+    watchlist =
+        watchlist.where((item) => item.id != titleId).toList(growable: false);
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> removeDownload(LocalOfflineRecord record) async {
+    await _offlineRepository.removeDownload(record);
+    await refreshDownloads();
+  }
+
+  void cancelDownload(String episodeId) {
+    _offlineRepository.cancelDownload(episodeId);
+  }
+
+  Future<void> pauseDownload(String episodeId) {
+    return _offlineRepository.pauseDownload(episodeId);
+  }
+
+  Future<void> resumeDownload(String episodeId) {
+    return _offlineRepository.resumeDownload(episodeId);
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _authSession.removeListener(_onAuthChanged);
+    profileRepository?.removeListener(_onProfileChanged);
+    userSyncRepository?.removeListener(_onSyncChanged);
+    super.dispose();
+  }
+}

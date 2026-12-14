@@ -1,0 +1,40 @@
+# Dependencies & builds
+node_modules/
+dist/
+build/
+.next/
+out/
+coverage/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# Flutter & Dart
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+**/android/**/gradle-wrapper.jar
+**/android/.gradle/
+**/android/captures/
+**/android/local.properties
+**/windows/flutter/ephemeral/
+**/linux/flutter/ephemeral/
+**/macos/Flutter/ephemeral/
+*.iml
+
+# Logs & OS
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Runtime & dataset caches
+.data/
+apps/api/.data/
+
+# Python
+__pycache__/
+*.pyc

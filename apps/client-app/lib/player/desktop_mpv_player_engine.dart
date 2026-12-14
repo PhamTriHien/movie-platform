@@ -1,0 +1,429 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart' as mk;
+import 'package:media_kit_video/media_kit_video.dart' as mkv;
+
+import '../domain/models/title_models.dart';
+import 'app_player_engine.dart';
+
+class DesktopMpvPlayerEngine implements AppPlayerEngine {
+  mk.Player? _player;
+  mkv.VideoController? _videoController;
+  final _snapshotController = StreamController<PlayerSnapshot>.broadcast();
+  final List<StreamSubscription<dynamic>> _subscriptions = [];
+
+  PlayerSnapshot _snapshot = const PlayerSnapshot();
+  List<mk.VideoTrack> _videoTracks = const [];
+  List<mk.AudioTrack> _audioTracks = const [];
+  VideoFitMode _fitMode = VideoFitMode.contain;
+  SubtitleStyleConfig _subtitleStyle = const SubtitleStyleConfig();
+  double _subtitleDelaySeconds = 0.0;
+  bool _disposed = false;
+  Duration? _pendingInitialSeek;
+
+  @override
+  PlayerSnapshot get currentSnapshot => _snapshot;
+
+  @override
+  Stream<PlayerSnapshot> get snapshotStream => _snapshotController.stream;
+
+  @override
+  Future<void> initialize() async {
+    if (_player != null) return;
+
+    final player = mk.Player();
+    final controller = mkv.VideoController(player);
+    _player = player;
+    _videoController = controller;
+
+    _subscriptions.addAll([
+      player.stream.playing.listen((playing) {
+        if (playing) {
+          _emit(_snapshot.copyWith(status: PlayerStatus.playing, clearError: true));
+        } else if (_snapshot.status == PlayerStatus.playing) {
+          _emit(_snapshot.copyWith(status: PlayerStatus.paused));
+        }
+      }),
+      player.stream.buffering.listen((buffering) {
+        if (buffering) {
+          _emit(_snapshot.copyWith(status: PlayerStatus.buffering));
+        } else if (player.state.playing) {
+          _emit(_snapshot.copyWith(status: PlayerStatus.playing));
+        } else if (_snapshot.status == PlayerStatus.buffering ||
+            _snapshot.status == PlayerStatus.loading) {
+          _emit(_snapshot.copyWith(status: PlayerStatus.ready));
+        }
+      }),
+      player.stream.completed.listen((completed) {
+        if (completed) {
+          _emit(_snapshot.copyWith(status: PlayerStatus.completed));
+        }
+      }),
+      player.stream.position.listen((position) {
+        _emit(_snapshot.copyWith(position: position));
+      }),
+      player.stream.duration.listen((duration) {
+        _emit(_snapshot.copyWith(duration: duration));
+        final initialSeek = _pendingInitialSeek;
+        if (initialSeek != null &&
+            initialSeek > Duration.zero &&
+            duration > Duration.zero) {
+          _pendingInitialSeek = null;
+          player.seek(initialSeek);
+        }
+      }),
+      player.stream.buffer.listen((buffered) {
+        _emit(_snapshot.copyWith(bufferedPosition: buffered));
+      }),
+      player.stream.rate.listen((rate) {
+        _emit(_snapshot.copyWith(playbackSpeed: rate));
+      }),
+      player.stream.volume.listen((vol) {
+        _emit(_snapshot.copyWith(volume: (vol / 100.0).clamp(0.0, 1.0)));
+      }),
+      player.stream.tracks.listen((tracks) {
+        _onTracksChanged(tracks);
+      }),
+      player.stream.track.listen((track) {
+        _onActiveTrackChanged(track);
+      }),
+      player.stream.error.listen((error) {
+        if (error.isNotEmpty) {
+          _emit(_snapshot.copyWith(
+            status: PlayerStatus.error,
+            errorMessage: error,
+          ));
+        }
+      }),
+    ]);
+  }
+
+  void _onTracksChanged(mk.Tracks tracks) {
+    final valid = tracks.video
+        .where(
+          (t) =>
+              t.id != 'no' &&
+              t.id != 'auto' &&
+              t.h != null &&
+              t.h! > 0,
+        )
+        .toList(growable: false);
+
+    final bestByHeight = <int, mk.VideoTrack>{};
+    for (final track in valid) {
+      final h = track.h!;
+      final existing = bestByHeight[h];
+      if (existing == null ||
+          (track.bitrate ?? 0) > (existing.bitrate ?? 0)) {
+        bestByHeight[h] = track;
+      }
+    }
+
+    final sortedTracks = bestByHeight.values.toList(growable: false)
+      ..sort((a, b) => (b.h ?? 0).compareTo(a.h ?? 0));
+    _videoTracks = sortedTracks;
+
+    final options = <VideoQualityOption>[
+      const VideoQualityOption(id: 'auto', label: 'Tự động'),
+      for (final t in sortedTracks)
+        VideoQualityOption(
+          id: t.id,
+          label: '${t.h}p',
+          height: t.h,
+          bitrate: t.bitrate,
+        ),
+    ];
+
+    final activeStillExists =
+        options.any((opt) => opt.id == _snapshot.selectedQualityId);
+
+    final validAudio = tracks.audio
+        .where((t) => t.id != 'no' && t.id != 'auto')
+        .toList(growable: false);
+    final seenAudioIds = <String>{};
+    final uniqueAudio = <mk.AudioTrack>[];
+    for (final t in validAudio) {
+      if (seenAudioIds.add(t.id)) {
+        uniqueAudio.add(t);
+      }
+    }
+    _audioTracks = uniqueAudio;
+
+    final audioOptions = <AudioTrackOption>[
+      for (var i = 0; i < uniqueAudio.length; i += 1)
+        AudioTrackOption(
+          id: uniqueAudio[i].id,
+          label: _formatAudioTrackLabel(uniqueAudio[i], i),
+          language: uniqueAudio[i].language,
+        ),
+    ];
+
+    final activeAudioId = _player?.state.track.audio.id;
+    final resolvedAudioId = audioOptions.any(
+      (a) => a.id == _snapshot.selectedAudioTrackId,
+    )
+        ? _snapshot.selectedAudioTrackId
+        : (audioOptions.any((a) => a.id == activeAudioId)
+            ? activeAudioId
+            : (audioOptions.isNotEmpty ? audioOptions.first.id : null));
+
+    _emit(
+      _snapshot.copyWith(
+        videoQualities: options,
+        selectedQualityId:
+            activeStillExists ? _snapshot.selectedQualityId : 'auto',
+        audioTracks: audioOptions,
+        selectedAudioTrackId: resolvedAudioId,
+        clearAudioTrack: audioOptions.isEmpty,
+      ),
+    );
+  }
+
+  String _formatAudioTrackLabel(mk.AudioTrack track, int index) {
+    final title = track.title?.trim();
+    final lang = track.language?.trim();
+    if (title != null && title.isNotEmpty && lang != null && lang.isNotEmpty) {
+      return '$title (${lang.toUpperCase()})';
+    }
+    if (title != null && title.isNotEmpty) {
+      return title;
+    }
+    if (lang != null && lang.isNotEmpty) {
+      return lang.toUpperCase();
+    }
+    return 'Âm thanh ${index + 1}';
+  }
+
+  void _onActiveTrackChanged(mk.Track track) {
+    final activeId = track.video.id;
+    final hasOption =
+        _snapshot.videoQualities.any((opt) => opt.id == activeId);
+    final nextId = hasOption ? activeId : 'auto';
+
+    final activeAudioId = track.audio.id;
+    final hasAudioOption =
+        _snapshot.audioTracks.any((opt) => opt.id == activeAudioId);
+    final nextAudioId =
+        hasAudioOption ? activeAudioId : _snapshot.selectedAudioTrackId;
+
+    if (nextId != _snapshot.selectedQualityId ||
+        nextAudioId != _snapshot.selectedAudioTrackId) {
+      _emit(
+        _snapshot.copyWith(
+          selectedQualityId: nextId,
+          selectedAudioTrackId: nextAudioId,
+        ),
+      );
+    }
+  }
+
+  @override
+  Future<void> load(PlayerMediaSource source) async {
+    await initialize();
+    final player = _player!;
+
+    _videoTracks = const [];
+    _audioTracks = const [];
+    _emit(_snapshot.copyWith(
+      status: PlayerStatus.loading,
+      position: Duration.zero,
+      duration: Duration.zero,
+      videoQualities: const [],
+      selectedQualityId: 'auto',
+      audioTracks: const [],
+      clearAudioTrack: true,
+      clearError: true,
+    ));
+
+    _pendingInitialSeek =
+        source.initialPosition > Duration.zero ? source.initialPosition : null;
+    _subtitleDelaySeconds = 0.0;
+    if (player.platform is mk.NativePlayer) {
+      await (player.platform as mk.NativePlayer).setProperty('sub-delay', '0');
+    }
+
+    await player.open(
+      mk.Media(
+        source.uri,
+        httpHeaders: source.headers.isEmpty ? null : source.headers,
+      ),
+      play: true,
+    );
+
+    final defaultSub = source.subtitles.cast<SubtitleTrack?>().firstWhere(
+          (s) => s?.isDefault ?? false,
+          orElse: () => null,
+        );
+    if (defaultSub != null) {
+      await selectSubtitle(defaultSub);
+    }
+  }
+
+  @override
+  Future<void> play() async {
+    await _player?.play();
+  }
+
+  @override
+  Future<void> pause() async {
+    await _player?.pause();
+  }
+
+  @override
+  Future<void> seekTo(Duration position) async {
+    await _player?.seek(position);
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) async {
+    await _player?.setRate(speed);
+  }
+
+  @override
+  Future<void> setVolume(double volume) async {
+    final normalized = volume.clamp(0.0, 1.0);
+    await _player?.setVolume(normalized * 100.0);
+    _emit(_snapshot.copyWith(volume: normalized));
+  }
+
+  String _normalizeSubtitleUri(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return trimmed;
+    if (trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://') ||
+        trimmed.startsWith('file://')) {
+      return trimmed;
+    }
+    return Uri.file(trimmed).toString();
+  }
+
+  @override
+  Future<void> selectSubtitle(SubtitleTrack? track) async {
+    final player = _player;
+    if (player == null) return;
+
+    if (track == null) {
+      await player.setSubtitleTrack(mk.SubtitleTrack.no());
+      return;
+    }
+
+    await player.setSubtitleTrack(
+      mk.SubtitleTrack.uri(
+        _normalizeSubtitleUri(track.url),
+        title: track.label,
+        language: track.languageCode,
+      ),
+    );
+  }
+
+  @override
+  Future<void> addExternalSubtitle(SubtitleTrack track) async {
+    await selectSubtitle(track);
+  }
+
+  @override
+  Future<void> setSubtitleStyle(SubtitleStyleConfig style) async {
+    _subtitleStyle = style;
+  }
+
+  @override
+  Future<void> setSubtitleDelay(double delaySeconds) async {
+    final clamped = delaySeconds.clamp(-10.0, 10.0).toDouble();
+    _subtitleDelaySeconds = clamped;
+    final platform = _player?.platform;
+    if (platform is mk.NativePlayer) {
+      await platform.setProperty(
+        'sub-delay',
+        _subtitleDelaySeconds.toStringAsFixed(2),
+      );
+    }
+  }
+
+  @override
+  Future<void> selectVideoQuality(String qualityId) async {
+    final player = _player;
+    if (player == null) return;
+
+    if (qualityId == 'auto') {
+      await player.setVideoTrack(mk.VideoTrack.auto());
+      _emit(_snapshot.copyWith(selectedQualityId: 'auto'));
+      return;
+    }
+
+    final match = _videoTracks.cast<mk.VideoTrack?>().firstWhere(
+          (t) => t?.id == qualityId,
+          orElse: () => null,
+        );
+    if (match == null) return;
+    await player.setVideoTrack(match);
+    _emit(_snapshot.copyWith(selectedQualityId: match.id));
+  }
+
+  @override
+  Future<void> selectAudioTrack(String trackId) async {
+    final player = _player;
+    if (player == null) return;
+    final match = _audioTracks.cast<mk.AudioTrack?>().firstWhere(
+          (t) => t?.id == trackId,
+          orElse: () => null,
+        );
+    if (match == null) return;
+    await player.setAudioTrack(match);
+    _emit(_snapshot.copyWith(selectedAudioTrackId: match.id));
+  }
+
+  @override
+  Future<void> setFitMode(VideoFitMode mode) async {
+    _fitMode = mode;
+  }
+
+  @override
+  Widget buildVideoView({
+    Key? key,
+    BoxFit fit = BoxFit.contain,
+    SubtitleStyleConfig? subtitleStyle,
+  }) {
+    final controller = _videoController;
+    if (controller == null) {
+      return const ColoredBox(color: Colors.black);
+    }
+    final activeStyle = subtitleStyle ?? _subtitleStyle;
+    return mkv.Video(
+      key: key,
+      controller: controller,
+      fit: fit != BoxFit.contain ? fit : _fitMode.boxFit,
+      controls: mkv.NoVideoControls,
+      fill: Colors.black,
+      subtitleViewConfiguration: mkv.SubtitleViewConfiguration(
+        style: TextStyle(
+          height: 1.4,
+          fontSize: activeStyle.fontSize,
+          color: Color(activeStyle.colorHex),
+          backgroundColor:
+              Colors.black.withValues(alpha: activeStyle.backgroundOpacity),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    for (final sub in _subscriptions) {
+      await sub.cancel();
+    }
+    _subscriptions.clear();
+    await _player?.dispose();
+    _player = null;
+    _videoController = null;
+    await _snapshotController.close();
+  }
+
+  void _emit(PlayerSnapshot next) {
+    if (_disposed) return;
+    _snapshot = next;
+    _snapshotController.add(next);
+  }
+}
