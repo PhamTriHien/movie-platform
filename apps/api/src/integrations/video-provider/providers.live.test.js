@@ -5,10 +5,13 @@ import { env } from '../../config/env.js';
 import {
   clearArchiveCache,
   getArchiveCachedReviews,
+  getArchiveCollectionFilms,
   getArchiveFeatureFilms,
   getArchiveTitleBySlug,
+  isArchiveCollectionSource,
   resolveArchiveEpisodeById,
 } from './internet-archive.live.js';
+import { MACCMS_PROVIDER_ENV_KEYS } from './maccms.live.js';
 import {
   clearNguonCCache,
   getNguonCLatest,
@@ -25,14 +28,18 @@ import {
 } from './ai-films.live.js';
 import {
   clearDailymotionCache,
+  getDailymotionChannelFilms,
   getDailymotionFilms,
   getDailymotionTitleBySlug,
+  isDailymotionChannelSource,
   resolveDailymotionEpisodeById,
 } from './dailymotion.live.js';
 import {
   clearPeerTubeCache,
   getPeerTubeFilms,
+  getPeerTubeInstanceFilms,
   getPeerTubeTitleBySlug,
+  isPeerTubeInstanceSource,
   resolvePeerTubeEpisodeById,
 } from './peertube.live.js';
 import {
@@ -50,43 +57,32 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-const PROVIDER_ENV_KEYS = [
-  'phimApiBaseUrl',
-  'nguoncBaseUrl',
-  'vsmovBaseUrl',
-  'archiveBaseUrl',
-  'ophimBaseUrl',
-  'peerTubeSearchBaseUrl',
-  'odyseeSearchBaseUrl',
-  'odyseeApiBaseUrl',
-  'dailymotionApiBaseUrl',
-  'cnAiBfzyBaseUrl',
-  'cnAiLziBaseUrl',
-  'cnAiModuBaseUrl',
-  'cnAiMtzyBaseUrl',
-  'cnAiAcfunBaseUrl',
-  'cnAiWujinBaseUrl',
-  'cnAiGuangsuBaseUrl',
-  'cnAiJinyingBaseUrl',
-  'cnAiSuboBaseUrl',
-  'cnAiBdzyBaseUrl',
-  'cnAiXinlangBaseUrl',
-  'cnAiYzzyBaseUrl',
-  'ffzyBaseUrl',
-  'ikunBaseUrl',
-  'suoniBaseUrl',
-  'zuidBaseUrl',
-  'sdzyBaseUrl',
-  'rycjBaseUrl',
-  'niuniuBaseUrl',
-  'wujinBaseUrl',
-  'bfzyBaseUrl',
-  'lziBaseUrl',
-  'dyttBaseUrl',
-  'moduBaseUrl',
-  'yzzyBaseUrl',
-  'hongniuBaseUrl',
-];
+const PROVIDER_ENV_KEYS = Array.from(
+  new Set([
+    'phimApiBaseUrl',
+    'nguoncBaseUrl',
+    'vsmovBaseUrl',
+    'archiveBaseUrl',
+    'ophimBaseUrl',
+    'peerTubeSearchBaseUrl',
+    'odyseeSearchBaseUrl',
+    'odyseeApiBaseUrl',
+    'dailymotionApiBaseUrl',
+    'cnAiBfzyBaseUrl',
+    'cnAiLziBaseUrl',
+    'cnAiModuBaseUrl',
+    'cnAiMtzyBaseUrl',
+    'cnAiAcfunBaseUrl',
+    'cnAiWujinBaseUrl',
+    'cnAiGuangsuBaseUrl',
+    'cnAiJinyingBaseUrl',
+    'cnAiSuboBaseUrl',
+    'cnAiBdzyBaseUrl',
+    'cnAiXinlangBaseUrl',
+    'cnAiYzzyBaseUrl',
+    ...MACCMS_PROVIDER_ENV_KEYS,
+  ])
+);
 
 function snapshotAndClearProviderEnv() {
   const saved = {};
@@ -1785,7 +1781,8 @@ test('maccms.live supports suoni, zuid, sdzy, rycj with 4K resolution, vietnam m
   };
 
   try {
-    assert.deepEqual(MACCMS_PROVIDER_KEYS, [
+    assert.equal(MACCMS_PROVIDER_KEYS.length, 33);
+    assert.deepEqual(MACCMS_PROVIDER_KEYS.slice(0, 14), [
       'ffzy',
       'ikun',
       'suoni',
@@ -1801,6 +1798,29 @@ test('maccms.live supports suoni, zuid, sdzy, rycj with 4K resolution, vietnam m
       'yzzy',
       'hongniu',
     ]);
+    for (const key of [
+      'hgyx',
+      'lovedan',
+      'wsyzy',
+      'kuaiche',
+      'okzy',
+      'yaya',
+      'xinlang',
+      'guangsu',
+      'jinying',
+      'subo',
+      'huohu',
+      'huya',
+      'yinghua',
+      'xgzy',
+      'dzzy',
+      'tianya',
+      'uku',
+      'diyi',
+      'baidu',
+    ]) {
+      assert.ok(MACCMS_PROVIDER_KEYS.includes(key), `Missing MacCMS provider ${key}`);
+    }
     assert.equal(isMacCmsSlug('sn:6201'), true);
     assert.equal(isMacCmsSlug('zd:8101'), true);
     assert.equal(isMacCmsSlug('sd:8201'), true);
@@ -2195,6 +2215,195 @@ test('maccms.live supports niuniu, wujin, bfzy, lzi, dytt, modu, yzzy, hongniu w
   } finally {
     clearMacCmsCache();
     clearAiFilmsCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    restoreProviderEnv(savedEnv);
+  }
+});
+
+test('getPeerTubeInstanceFilms resolves relative thumbnails, filters nsfw, respects mode & 503 guard', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedEnv = snapshotAndClearProviderEnv();
+
+  clearPeerTubeCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const safeUuid = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const nsfwUuid = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const capturedUrls = [];
+
+  globalThis.fetch = async (url) => {
+    capturedUrls.push(String(url));
+    const parsed = new URL(url);
+    if (parsed.pathname === '/api/v1/videos') {
+      return jsonResponse({
+        total: 2,
+        data: [
+          {
+            uuid: safeUuid,
+            name: 'Spring Open Movie',
+            duration: 480,
+            nsfw: false,
+            publishedAt: '2025-04-04T00:00:00.000Z',
+            thumbnailPath: '/static/thumbnails/spring.jpg',
+            previewPath: '/static/previews/spring.jpg',
+          },
+          {
+            uuid: nsfwUuid,
+            name: 'Blocked NSFW Entry',
+            duration: 300,
+            nsfw: true,
+            thumbnailPath: '/static/thumbnails/nsfw.jpg',
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    assert.equal(isPeerTubeInstanceSource('pt_blender'), true);
+    assert.equal(isPeerTubeInstanceSource('pt_unknown'), false);
+
+    await assert.rejects(
+      () => getPeerTubeInstanceFilms({ sourceKey: 'pt_blender' }),
+      (err) => err?.statusCode === 503
+    );
+
+    env.peerTubeSearchBaseUrl = 'https://sepiasearch.test';
+    const blender = await getPeerTubeInstanceFilms({
+      sourceKey: 'pt_blender',
+      q: 'spring',
+      page: 1,
+      limit: 12,
+    });
+    assert.equal(blender.items.length, 1);
+    assert.equal(blender.items[0].slug, `pt:video.blender.org~${safeUuid}`);
+    assert.equal(blender.items[0].source, 'pt_blender');
+    assert.equal(blender.items[0].sourceLabel, 'Blender Studio');
+    assert.equal(
+      blender.items[0].posterUrl,
+      'https://video.blender.org/static/thumbnails/spring.jpg'
+    );
+    assert.equal(
+      blender.items[0].backdropUrl,
+      'https://video.blender.org/static/previews/spring.jpg'
+    );
+
+    const blenderUrl = new URL(capturedUrls[0]);
+    assert.equal(blenderUrl.hostname, 'video.blender.org');
+    assert.equal(blenderUrl.searchParams.get('categoryOneOf'), null);
+    assert.equal(blenderUrl.searchParams.get('nsfw'), 'false');
+    assert.equal(blenderUrl.searchParams.get('search'), 'spring');
+
+    await getPeerTubeInstanceFilms({ sourceKey: 'pt_fedimovie', page: 1, limit: 12 });
+    const fediUrl = new URL(capturedUrls[1]);
+    assert.equal(fediUrl.hostname, 'fedimovie.com');
+    assert.equal(fediUrl.searchParams.get('categoryOneOf'), '2');
+  } finally {
+    clearPeerTubeCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    restoreProviderEnv(savedEnv);
+  }
+});
+
+test('getArchiveCollectionFilms queries collection without num_reviews gate and sorts by downloads desc', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedEnv = snapshotAndClearProviderEnv();
+
+  env.archiveBaseUrl = 'https://archive.test';
+  clearArchiveCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let capturedUrl = '';
+  globalThis.fetch = async (url) => {
+    capturedUrl = String(url);
+    return jsonResponse({
+      response: {
+        numFound: 1,
+        docs: [
+          {
+            identifier: 'Scarlet_Street_1945',
+            title: 'Scarlet Street',
+            year: '1945',
+            description: 'Classic film noir',
+          },
+        ],
+      },
+    });
+  };
+
+  try {
+    assert.equal(isArchiveCollectionSource('ia_noir'), true);
+    assert.equal(isArchiveCollectionSource('ia_missing'), false);
+
+    const res = await getArchiveCollectionFilms({ sourceKey: 'ia_noir', q: 'scarlet', page: 1, limit: 10 });
+    const parsed = new URL(capturedUrl);
+    const qParam = parsed.searchParams.get('q') || '';
+    assert.ok(qParam.includes('collection:(Film_Noir)'));
+    assert.ok(qParam.includes('NOT subject:adult'));
+    assert.equal(qParam.includes('num_reviews:['), false);
+    assert.equal(qParam.includes('avg_rating:['), false);
+    assert.equal(parsed.searchParams.get('sort[]'), 'downloads desc');
+    assert.equal(res.items[0].slug, 'ia:Scarlet_Street_1945');
+    assert.equal(res.items[0].source, 'ia_noir');
+    assert.equal(res.items[0].sourceLabel, 'Archive Film Noir');
+  } finally {
+    clearArchiveCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    restoreProviderEnv(savedEnv);
+  }
+});
+
+test('getDailymotionChannelFilms computes has_more total fallback and tags channel metadata', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedEnv = snapshotAndClearProviderEnv();
+
+  env.dailymotionApiBaseUrl = 'https://dailymotion.test';
+  clearDailymotionCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    const page = parsed.searchParams.get('page');
+    if (parsed.pathname === '/user/phimle.dailymotion/videos') {
+      return jsonResponse({
+        has_more: page === '1',
+        list: [
+          {
+            id: 'x9chan1',
+            title: 'Channel Movie',
+            duration: 4200,
+            thumbnail_720_url: 'https://img.dm.test/x9chan1.jpg',
+            created_time: 1767225600,
+            language: 'vi',
+            country: 'VN',
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    assert.equal(isDailymotionChannelSource('dm_phimle'), true);
+    assert.equal(isDailymotionChannelSource('dm_missing'), false);
+
+    const p1 = await getDailymotionChannelFilms({ sourceKey: 'dm_phimle', page: 1, limit: 24 });
+    assert.equal(p1.total, 48);
+    assert.equal(p1.items[0].slug, 'dm:x9chan1');
+    assert.equal(p1.items[0].source, 'dm_phimle');
+    assert.equal(p1.items[0].sourceLabel, 'Phim Lẻ Việt · DM');
+
+    const p2 = await getDailymotionChannelFilms({ sourceKey: 'dm_phimle', page: 2, limit: 24 });
+    assert.equal(p2.total, 25);
+  } finally {
+    clearDailymotionCache();
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;
     restoreProviderEnv(savedEnv);

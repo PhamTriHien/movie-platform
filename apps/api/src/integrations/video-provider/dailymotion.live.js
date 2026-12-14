@@ -18,8 +18,44 @@ const VIDEO_ID_RE = /^[a-z0-9]{5,12}$/i;
 const DM_FIELDS =
   'id,title,duration,thumbnail_720_url,thumbnail_1080_url,embed_url,created_time,description,views_total,language,country,tags,owner.screenname';
 
-const responseCache = createTtlCache(200);
+const responseCache = createTtlCache(400);
 const episodeIndex = createBoundedMap(1000);
+
+export const DAILYMOTION_CHANNEL_SOURCES = [
+  { key: 'dm_phimle', username: 'phimle.dailymotion', label: 'Phim Lẻ Việt · DM' },
+  { key: 'dm_vtc', username: 'VTCphim', label: 'VTC Phim · DM' },
+  { key: 'dm_thaophim', username: 'thaophimthai', label: 'Phim Thái Vietsub · DM' },
+  { key: 'dm_roses', username: 'rosesmedia', label: 'Roses Media Phim · DM' },
+  { key: 'dm_yumi', username: 'yumi-anime21', label: 'Yumi Anime · DM' },
+  { key: 'dm_lakorn', username: 'daravuthy2022', label: 'Thai Lakorn · DM' },
+  { key: 'dm_shortdrama', username: 'shortdramax', label: 'Short DraMax · DM' },
+  { key: 'dm_classic', username: 'Classic.cinema', label: 'Classic Cinema · DM' },
+  { key: 'dm_hollywood', username: 'gangstawhitewind--', label: 'Hollywood Action · DM' },
+  { key: 'dm_fullfilms', username: 'fullfilms', label: 'Full Films · DM' },
+  { key: 'dm_horror', username: 'horrormovies', label: 'Horror Movies · DM' },
+  { key: 'dm_filmow', username: 'filmow', label: 'Filmow Cinema · DM' },
+  { key: 'dm_french', username: 'Entertainment09', label: 'French Cinema · DM' },
+  { key: 'dm_dreamland', username: 'DreamlandMoviez', label: 'Dreamland Movies · DM' },
+  { key: 'dm_bollywood', username: 'HindiBollywoodMoviesFree', label: 'Bollywood Free · DM' },
+  { key: 'dm_southin', username: 'Sauthindianmovies', label: 'South Indian Movies · DM' },
+  { key: 'dm_movexpress', username: 'blackC', label: 'Movie Express · DM' },
+  { key: 'dm_hindihd', username: 'JaylaNielsen', label: 'Hindi Cinema · DM' },
+  { key: 'dm_movedrama', username: 'Movedrama', label: 'Asia Drama · DM' },
+  { key: 'dm_kshow', username: 'DasomUpdatestwt', label: 'Korean Shows · DM' },
+  { key: 'dm_dwdoc', username: 'DW_English', label: 'DW Documentary · DM' },
+  { key: 'dm_nature', username: 'gamzegul9766', label: 'Nature Docs · DM' },
+  { key: 'dm_yoruba', username: 'Yorubahood', label: 'Nollywood Cinema · DM' },
+  { key: 'dm_african', username: 'betsey-mosuan', label: 'African Cinema · DM' },
+  { key: 'dm_cartoons', username: 'khmersokheang', label: 'Kids Cartoons · DM' },
+  { key: 'dm_mangos', username: 'sardarahsan', label: 'South Asia Cinema · DM' },
+];
+
+const DAILYMOTION_CHANNEL_MAP = new Map(DAILYMOTION_CHANNEL_SOURCES.map((src) => [src.key, src]));
+export const DAILYMOTION_CHANNEL_SOURCE_KEYS = DAILYMOTION_CHANNEL_SOURCES.map((src) => src.key);
+
+export function isDailymotionChannelSource(sourceKey) {
+  return typeof sourceKey === 'string' && DAILYMOTION_CHANNEL_MAP.has(sourceKey.trim().toLowerCase());
+}
 
 function getBaseUrl() {
   if (!env.dailymotionApiBaseUrl) {
@@ -109,7 +145,7 @@ function normalizeLanguageLabel(rawLang) {
   return rawLang.trim().toUpperCase();
 }
 
-function mapSummaryItem(item) {
+function mapSummaryItem(item, { source = 'dailymotion', sourceLabel = 'Dailymotion' } = {}) {
   const videoId = String(item.id).trim();
   const slug = `dm:${videoId}`;
   const { releaseYear, releaseMonth, releaseDate, modifiedAt } = parseCreatedTimestamp(
@@ -161,8 +197,8 @@ function mapSummaryItem(item) {
     imdbId: null,
     tmdbId: null,
     modifiedAt,
-    source: 'dailymotion',
-    sourceLabel: 'Dailymotion',
+    source,
+    sourceLabel,
     drmProtected: false,
     genres: mapGenres(item.tags),
   };
@@ -245,7 +281,56 @@ export async function getDailymotionFilms({ q = '', page = 1, limit = 24 } = {})
   }
 
   return {
-    items: list.map(mapSummaryItem).slice(0, safeLimit),
+    items: list.map((item) => mapSummaryItem(item)).slice(0, safeLimit),
+    total,
+    page: safePage,
+    limit: safeLimit,
+  };
+}
+
+export async function getDailymotionChannelFilms({ sourceKey, q = '', page = 1, limit = 24 } = {}) {
+  const cleanKey = typeof sourceKey === 'string' ? sourceKey.trim().toLowerCase() : '';
+  const cfg = DAILYMOTION_CHANNEL_MAP.get(cleanKey);
+  if (!cfg) {
+    throw new HttpError(400, `Unsupported Dailymotion channel: ${sourceKey}`);
+  }
+
+  const baseUrl = getBaseUrl();
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 24;
+  const keyword = typeof q === 'string' ? q.trim() : '';
+
+  const params = new URLSearchParams({
+    page: String(safePage),
+    limit: String(safeLimit),
+    sort: keyword ? 'relevance' : 'recent',
+    fields: DM_FIELDS,
+  });
+  if (keyword) {
+    params.set('search', keyword);
+  }
+
+  const url = `${baseUrl}/user/${encodeURIComponent(cfg.username)}/videos?${params.toString()}`;
+  const payload = await fetchSafeJson(url, {
+    cache: responseCache,
+    cacheKey: `dm:user:${cfg.key}:${params.toString()}`,
+    ttlMs: LIST_CACHE_TTL_MS,
+    providerLabel: cfg.label,
+  });
+
+  const list = toArray(payload?.list).filter((item) =>
+    VIDEO_ID_RE.test(String(item?.id || '').trim())
+  );
+  const total =
+    Number(payload?.total) ||
+    (payload?.has_more
+      ? safePage * safeLimit + safeLimit
+      : (safePage - 1) * safeLimit + list.length);
+
+  return {
+    items: list
+      .map((item) => mapSummaryItem(item, { source: cfg.key, sourceLabel: cfg.label }))
+      .slice(0, safeLimit),
     total,
     page: safePage,
     limit: safeLimit,

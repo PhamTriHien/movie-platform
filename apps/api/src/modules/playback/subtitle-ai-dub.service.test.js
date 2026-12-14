@@ -7,6 +7,7 @@ import { env } from '../../config/env.js';
 import {
   clearMacCmsCache,
   getMacCmsTitleBySlug,
+  MACCMS_PROVIDER_ENV_KEYS,
 } from '../../integrations/video-provider/maccms.live.js';
 import {
   clearAggregatorCache,
@@ -282,50 +283,29 @@ test('Cinemeta IMDb lookup resolves OpenSubtitles Vietsub and progressive ASR ge
   const originalFetch = globalThis.fetch;
   const originalLookup = dns.lookup;
   const originalCinemeta = env.cinemetaBaseUrl;
-  const originalFfzy = env.ffzyBaseUrl;
-  const originalIkun = env.ikunBaseUrl;
-  const originalSuoni = env.suoniBaseUrl;
-  const originalZuid = env.zuidBaseUrl;
-  const originalSdzy = env.sdzyBaseUrl;
-  const originalRycj = env.rycjBaseUrl;
   const originalCnGuangsu = env.cnAiGuangsuBaseUrl;
   const originalCnJinying = env.cnAiJinyingBaseUrl;
   const originalCnSubo = env.cnAiSuboBaseUrl;
   const originalCnBdzy = env.cnAiBdzyBaseUrl;
   const originalCnXinlang = env.cnAiXinlangBaseUrl;
   const originalCnYzzy = env.cnAiYzzyBaseUrl;
-  const originalNiuniu = env.niuniuBaseUrl;
-  const originalWujin = env.wujinBaseUrl;
-  const originalBfzy = env.bfzyBaseUrl;
-  const originalLzi = env.lziBaseUrl;
-  const originalDytt = env.dyttBaseUrl;
-  const originalModu = env.moduBaseUrl;
-  const originalYzzy = env.yzzyBaseUrl;
-  const originalHongniu = env.hongniuBaseUrl;
   const originalApiUrl = env.apiPublicUrl;
   const originalSecret = env.playbackSigningSecret;
+  const savedMacCmsEnv = Object.fromEntries(
+    MACCMS_PROVIDER_ENV_KEYS.map((key) => [key, env[key]])
+  );
 
   env.cinemetaBaseUrl = 'https://cinemeta.test';
+  for (const key of MACCMS_PROVIDER_ENV_KEYS) {
+    env[key] = '';
+  }
   env.ffzyBaseUrl = 'https://ffzy-asr.test/api.php/provide/vod';
-  env.ikunBaseUrl = '';
-  env.suoniBaseUrl = '';
-  env.zuidBaseUrl = '';
-  env.sdzyBaseUrl = '';
-  env.rycjBaseUrl = '';
   env.cnAiGuangsuBaseUrl = '';
   env.cnAiJinyingBaseUrl = '';
   env.cnAiSuboBaseUrl = '';
   env.cnAiBdzyBaseUrl = '';
   env.cnAiXinlangBaseUrl = '';
   env.cnAiYzzyBaseUrl = '';
-  env.niuniuBaseUrl = '';
-  env.wujinBaseUrl = '';
-  env.bfzyBaseUrl = '';
-  env.lziBaseUrl = '';
-  env.dyttBaseUrl = '';
-  env.moduBaseUrl = '';
-  env.yzzyBaseUrl = '';
-  env.hongniuBaseUrl = '';
   env.apiPublicUrl = 'https://api.asr.test';
   env.playbackSigningSecret = 'test-asr-signing-secret-32-bytes';
   clearSubtitleCaches();
@@ -615,26 +595,15 @@ test('Cinemeta IMDb lookup resolves OpenSubtitles Vietsub and progressive ASR ge
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;
     env.cinemetaBaseUrl = originalCinemeta;
-    env.ffzyBaseUrl = originalFfzy;
-    env.ikunBaseUrl = originalIkun;
-    env.suoniBaseUrl = originalSuoni;
-    env.zuidBaseUrl = originalZuid;
-    env.sdzyBaseUrl = originalSdzy;
-    env.rycjBaseUrl = originalRycj;
+    for (const [key, value] of Object.entries(savedMacCmsEnv)) {
+      env[key] = value;
+    }
     env.cnAiGuangsuBaseUrl = originalCnGuangsu;
     env.cnAiJinyingBaseUrl = originalCnJinying;
     env.cnAiSuboBaseUrl = originalCnSubo;
     env.cnAiBdzyBaseUrl = originalCnBdzy;
     env.cnAiXinlangBaseUrl = originalCnXinlang;
     env.cnAiYzzyBaseUrl = originalCnYzzy;
-    env.niuniuBaseUrl = originalNiuniu;
-    env.wujinBaseUrl = originalWujin;
-    env.bfzyBaseUrl = originalBfzy;
-    env.lziBaseUrl = originalLzi;
-    env.dyttBaseUrl = originalDytt;
-    env.moduBaseUrl = originalModu;
-    env.yzzyBaseUrl = originalYzzy;
-    env.hongniuBaseUrl = originalHongniu;
     env.apiPublicUrl = originalApiUrl;
     env.playbackSigningSecret = originalSecret;
   }

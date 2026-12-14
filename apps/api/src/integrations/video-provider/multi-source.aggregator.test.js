@@ -27,7 +27,7 @@ import {
 import { clearDailymotionCache } from './dailymotion.live.js';
 import { clearAiFilmsCache } from './ai-films.live.js';
 import { clearArchiveCache } from './internet-archive.live.js';
-import { clearMacCmsCache } from './maccms.live.js';
+import { clearMacCmsCache, MACCMS_PROVIDER_ENV_KEYS } from './maccms.live.js';
 import {
   buildUpcomingGroups,
   checkWatchlistEpisodeUpdates,
@@ -67,43 +67,32 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-const PROVIDER_ENV_KEYS = [
-  'phimApiBaseUrl',
-  'nguoncBaseUrl',
-  'vsmovBaseUrl',
-  'archiveBaseUrl',
-  'ophimBaseUrl',
-  'peerTubeSearchBaseUrl',
-  'odyseeSearchBaseUrl',
-  'odyseeApiBaseUrl',
-  'dailymotionApiBaseUrl',
-  'cnAiBfzyBaseUrl',
-  'cnAiLziBaseUrl',
-  'cnAiModuBaseUrl',
-  'cnAiMtzyBaseUrl',
-  'cnAiAcfunBaseUrl',
-  'cnAiWujinBaseUrl',
-  'cnAiGuangsuBaseUrl',
-  'cnAiJinyingBaseUrl',
-  'cnAiSuboBaseUrl',
-  'cnAiBdzyBaseUrl',
-  'cnAiXinlangBaseUrl',
-  'cnAiYzzyBaseUrl',
-  'ffzyBaseUrl',
-  'ikunBaseUrl',
-  'suoniBaseUrl',
-  'zuidBaseUrl',
-  'sdzyBaseUrl',
-  'rycjBaseUrl',
-  'niuniuBaseUrl',
-  'wujinBaseUrl',
-  'bfzyBaseUrl',
-  'lziBaseUrl',
-  'dyttBaseUrl',
-  'moduBaseUrl',
-  'yzzyBaseUrl',
-  'hongniuBaseUrl',
-];
+const PROVIDER_ENV_KEYS = Array.from(
+  new Set([
+    'phimApiBaseUrl',
+    'nguoncBaseUrl',
+    'vsmovBaseUrl',
+    'archiveBaseUrl',
+    'ophimBaseUrl',
+    'peerTubeSearchBaseUrl',
+    'odyseeSearchBaseUrl',
+    'odyseeApiBaseUrl',
+    'dailymotionApiBaseUrl',
+    'cnAiBfzyBaseUrl',
+    'cnAiLziBaseUrl',
+    'cnAiModuBaseUrl',
+    'cnAiMtzyBaseUrl',
+    'cnAiAcfunBaseUrl',
+    'cnAiWujinBaseUrl',
+    'cnAiGuangsuBaseUrl',
+    'cnAiJinyingBaseUrl',
+    'cnAiSuboBaseUrl',
+    'cnAiBdzyBaseUrl',
+    'cnAiXinlangBaseUrl',
+    'cnAiYzzyBaseUrl',
+    ...MACCMS_PROVIDER_ENV_KEYS,
+  ])
+);
 
 function snapshotAndClearProviderEnv() {
   const saved = {};
@@ -285,8 +274,10 @@ test('multi-source.aggregator deduplicates, sorts latest, cross-checks nc: with 
 
   try {
     const sources = getCatalogSourcesStatus();
+    assert.equal(sources.length, 121);
+    assert.equal(new Set(sources.map((s) => s.key)).size, 121);
     assert.deepEqual(
-      sources.map((s) => s.key),
+      sources.slice(0, 21).map((s) => s.key),
       [
         'phimapi',
         'nguonc',
@@ -1694,8 +1685,9 @@ test('multi-source.aggregator integrates VSMov (Phim4K), PeerTube, and Dailymoti
 
   try {
     const sources = getCatalogSourcesStatus();
+    assert.equal(sources.length, 121);
     assert.deepEqual(
-      sources.map((s) => ({ key: s.key, label: s.label })),
+      sources.slice(0, 21).map((s) => ({ key: s.key, label: s.label })),
       [
         { key: 'phimapi', label: 'KKPhim' },
         { key: 'nguonc', label: 'Nguồn C' },
@@ -2757,4 +2749,188 @@ test('getAggregatedHomeCatalog deduplicates concurrent fetches and jsonCompressi
   assert.equal(largeRes.headers.get('content-encoding'), 'gzip');
   const unzipped = JSON.parse(zlib.gunzipSync(largeRes.sentBody).toString('utf8'));
   assert.deepEqual(unzipped, largePayload);
+});
+
+test('multi-source.aggregator exposes all 121 sources and routes hgyx, okzy, pt_blender, ia_noir, and dm_phimle', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  env.hasDatabaseUrl = false;
+  env.hgyxBaseUrl = 'https://hgyx.test/api.php/provide/vod';
+  env.okzyBaseUrl = 'https://okzy.test/api.php/provide/vod';
+  env.peerTubeSearchBaseUrl = 'https://sepiasearch.test';
+  env.archiveBaseUrl = 'https://archive.test';
+  env.dailymotionApiBaseUrl = 'https://dailymotion.test';
+
+  clearMacCmsCache();
+  clearPeerTubeCache();
+  clearArchiveCache();
+  clearDailymotionCache();
+  clearAggregatorCache();
+
+  const ptUuid = '12121212-3434-4567-89ab-121212121212';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === 'hgyx.test') {
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 1001,
+            type_id: 1,
+            type_name: '动作片',
+            vod_name: 'HGYX Galaxy Hit',
+            vod_year: '2026',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.hgyx.test/1001.jpg',
+            vod_play_from: 'hgm3u8',
+            vod_play_url: 'HD$https://cdn.hgyx.test/1001/index.m3u8',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'okzy.test') {
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 2002,
+            type_id: 62,
+            type_name: '4K电影',
+            vod_name: 'OKZY 4K Galaxy',
+            vod_year: '2026',
+            vod_remarks: '4K',
+            vod_pic: 'https://cdn.okzy.test/2002.jpg',
+            vod_play_from: 'okm3u8',
+            vod_play_url: '4K$https://cdn.okzy.test/2002/master.m3u8',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'video.blender.org' && parsed.pathname === '/api/v1/videos') {
+      return jsonResponse({
+        total: 1,
+        data: [
+          {
+            uuid: ptUuid,
+            name: 'Blender Galaxy Open Movie',
+            duration: 900,
+            publishedAt: '2025-05-01T00:00:00.000Z',
+            thumbnailPath: '/static/thumbnails/blender.jpg',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'archive.test' && parsed.pathname === '/advancedsearch.php') {
+      return jsonResponse({
+        response: {
+          numFound: 1,
+          docs: [
+            {
+              identifier: 'Detour_1945_Noir',
+              title: 'Detour Galaxy Noir',
+              year: '1945',
+              description: 'Film noir classic',
+            },
+          ],
+        },
+      });
+    }
+    if (
+      parsed.hostname === 'dailymotion.test' &&
+      parsed.pathname === '/user/phimle.dailymotion/videos'
+    ) {
+      return jsonResponse({
+        has_more: true,
+        list: [
+          {
+            id: 'x9phim1',
+            title: 'Phim Lẻ Galaxy',
+            duration: 3600,
+            thumbnail_720_url: 'https://img.dm.test/x9phim1.jpg',
+            created_time: 1767225600,
+            country: 'VN',
+            language: 'vi',
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const sources = getCatalogSourcesStatus();
+    assert.equal(sources.length, 121);
+    assert.equal(new Set(sources.map((s) => s.key)).size, 121);
+    const byKey = new Map(sources.map((s) => [s.key, s]));
+    for (const key of ['hgyx', 'okzy', 'pt_blender', 'ia_noir', 'dm_phimle']) {
+      assert.equal(byKey.get(key)?.available, true, `Expected ${key} available`);
+    }
+    assert.equal(byKey.get('lovedan')?.available, false);
+
+    const hgLatest = await getAggregatedLatestTitles({ source: 'hgyx' });
+    assert.equal(hgLatest.items[0].slug, 'hg:1001');
+    assert.equal(hgLatest.items[0].source, 'hgyx');
+
+    const okLatest = await getAggregatedLatestTitles({ source: 'okzy' });
+    assert.equal(okLatest.items[0].slug, 'ok:2002');
+    assert.equal(okLatest.items[0].quality, '4K');
+
+    const ptLatest = await getAggregatedLatestTitles({ source: 'pt_blender' });
+    assert.equal(ptLatest.items[0].slug, `pt:video.blender.org~${ptUuid}`);
+    assert.equal(
+      ptLatest.items[0].posterUrl,
+      'https://video.blender.org/static/thumbnails/blender.jpg'
+    );
+    assert.equal(ptLatest.items[0].source, 'pt_blender');
+
+    const iaLatest = await getAggregatedLatestTitles({ source: 'ia_noir' });
+    assert.equal(iaLatest.items[0].slug, 'ia:Detour_1945_Noir');
+    assert.equal(iaLatest.items[0].source, 'ia_noir');
+
+    const dmLatest = await getAggregatedLatestTitles({ source: 'dm_phimle' });
+    assert.equal(dmLatest.items[0].slug, 'dm:x9phim1');
+    assert.equal(dmLatest.items[0].source, 'dm_phimle');
+
+    const hgSearch = await searchAggregatedTitles({ source: 'hgyx', q: 'Galaxy' });
+    assert.equal(hgSearch.items[0].slug, 'hg:1001');
+
+    const okSearch = await searchAggregatedTitles({ source: 'okzy', q: 'Galaxy' });
+    assert.equal(okSearch.items[0].slug, 'ok:2002');
+
+    const ptSearch = await searchAggregatedTitles({ source: 'pt_blender', q: 'Galaxy' });
+    assert.equal(ptSearch.items[0].slug, `pt:video.blender.org~${ptUuid}`);
+    assert.deepEqual(
+      (await searchAggregatedTitles({ source: 'pt_blender', type: 'series' })).items,
+      []
+    );
+
+    const iaSearch = await searchAggregatedTitles({ source: 'ia_noir', q: 'Galaxy' });
+    assert.equal(iaSearch.items[0].slug, 'ia:Detour_1945_Noir');
+    assert.deepEqual(
+      (await searchAggregatedTitles({ source: 'ia_noir', type: 'series' })).items,
+      []
+    );
+
+    const dmSearch = await searchAggregatedTitles({ source: 'dm_phimle', q: 'Galaxy' });
+    assert.equal(dmSearch.items[0].slug, 'dm:x9phim1');
+    assert.deepEqual(
+      (await searchAggregatedTitles({ source: 'dm_phimle', type: 'series' })).items,
+      []
+    );
+  } finally {
+    clearMacCmsCache();
+    clearPeerTubeCache();
+    clearArchiveCache();
+    clearDailymotionCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    restoreProviderEnv(savedProviderEnv);
+  }
 });

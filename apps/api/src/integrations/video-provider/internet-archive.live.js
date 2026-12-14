@@ -15,10 +15,42 @@ const ARCHIVE_BASE_QUERY =
 const LIST_CACHE_TTL_MS = 10 * 60 * 1000;
 const DETAIL_CACHE_TTL_MS = 10 * 60 * 1000;
 
-const responseCache = createTtlCache(200);
+const responseCache = createTtlCache(400);
 const episodeIndex = createBoundedMap(1000);
 const reviewsCache = createBoundedMap(300);
 const statsCache = createBoundedMap(500);
+
+export const ARCHIVE_COLLECTION_SOURCES = [
+  { key: 'ia_noir', collection: 'Film_Noir', label: 'Archive Film Noir' },
+  { key: 'ia_scifi', collection: 'SciFi_Horror', label: 'Archive Sci-Fi & Kinh dị' },
+  { key: 'ia_comedy', collection: 'Comedy_Films', label: 'Archive Phim Hài' },
+  { key: 'ia_silent', collection: 'silent_films', label: 'Archive Phim Câm' },
+  { key: 'ia_color', collection: 'colorized-movies', label: 'Archive Phim Phục Chế Màu' },
+  { key: 'ia_tv', collection: 'classic_tv', label: 'Archive Truyền Hình Kinh Điển' },
+  { key: 'ia_vhs', collection: 'vhsvault', label: 'Archive Kho Băng VHS' },
+  { key: 'ia_anime', collection: 'anime', label: 'Archive Anime Cổ Điển' },
+  { key: 'ia_cartoon', collection: 'animationandcartoons', label: 'Archive Hoạt Hình Kinh Điển' },
+  { key: 'ia_vintage', collection: 'vintage_cartoons', label: 'Archive Hoạt Hình Cổ' },
+  { key: 'ia_shorts', collection: 'short_films', label: 'Archive Phim Ngắn' },
+  { key: 'ia_animshorts', collection: 'more_animation', label: 'Archive Hoạt Hình Ngắn' },
+  { key: 'ia_prelinger', collection: 'prelinger', label: 'Archive Tư Liệu Lịch Sử' },
+  { key: 'ia_trailers', collection: 'movie_trailers', label: 'Archive Trailer Phim' },
+  { key: 'ia_hallfame', collection: 'silenthalloffame', label: 'Archive Điện Ảnh Câm' },
+  { key: 'ia_machinima', collection: 'machinima', label: 'Archive Phim Machinima' },
+  { key: 'ia_siggraph', collection: 'siggraph', label: 'Archive Đồ Họa SIGGRAPH' },
+  { key: 'ia_maps', collection: 'multi-animator-projects', label: 'Archive Hoạt Hình Cộng Đồng' },
+  { key: 'ia_unsorted', collection: 'feature_films_unsorted', label: 'Archive Phim Lẻ Khám Phá' },
+  { key: 'ia_arts', collection: 'artsandmusicvideos', label: 'Archive Nghệ Thuật & Âm Nhạc' },
+  { key: 'ia_classiccart', collection: 'classic_cartoons', label: 'Archive Hoạt Hình Cổ Điển' },
+  { key: 'ia_community', collection: 'opensource_movies', label: 'Archive Phim Cộng Đồng' },
+];
+
+const ARCHIVE_COLLECTION_MAP = new Map(ARCHIVE_COLLECTION_SOURCES.map((src) => [src.key, src]));
+export const ARCHIVE_COLLECTION_SOURCE_KEYS = ARCHIVE_COLLECTION_SOURCES.map((src) => src.key);
+
+export function isArchiveCollectionSource(sourceKey) {
+  return typeof sourceKey === 'string' && ARCHIVE_COLLECTION_MAP.has(sourceKey.trim().toLowerCase());
+}
 
 function getBaseUrl() {
   if (!env.archiveBaseUrl) {
@@ -69,7 +101,7 @@ function buildDownloadUrl(identifier, fileName) {
   return `${getBaseUrl()}/download/${encodedId}/${encodedPath}`;
 }
 
-function mapDocToSummary(doc) {
+function mapDocToSummary(doc, { source = 'archive', sourceLabel = 'Kinh điển quốc tế' } = {}) {
   const identifier = String(doc.identifier).trim();
   const slug = `ia:${identifier}`;
   const title = Array.isArray(doc.title)
@@ -122,8 +154,8 @@ function mapDocToSummary(doc) {
     imdbId: null,
     tmdbId: null,
     modifiedAt: null,
-    source: 'archive',
-    sourceLabel: 'Kinh điển quốc tế',
+    source,
+    sourceLabel,
     drmProtected: false,
     genres: [{ id: deterministicUuid('genre:co-dien'), slug: 'co-dien', name: 'Cổ Điển' }],
   };
@@ -144,15 +176,25 @@ function normalizeArchiveReviews(rawReviews) {
     }));
 }
 
-export async function getArchiveFeatureFilms({ q = '', page = 1, limit = 12 } = {}) {
+async function runArchiveSearchQuery({
+  baseQuery,
+  q = '',
+  page = 1,
+  limit = 12,
+  sortExpr = 'num_reviews desc',
+  cacheKeyPrefix = 'ia:search',
+  providerLabel = 'Internet Archive',
+  source = 'archive',
+  sourceLabel = 'Kinh điển quốc tế',
+}) {
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 12;
   const keyword = typeof q === 'string' ? q.trim() : '';
   const sanitizedKeyword = keyword.replace(/[()[\]{}"~*^?:\\]/g, ' ').replace(/\s+/g, ' ').trim();
 
   const queryExpr = sanitizedKeyword
-    ? `(${ARCHIVE_BASE_QUERY}) AND (title:(${sanitizedKeyword}) OR description:(${sanitizedKeyword}))`
-    : ARCHIVE_BASE_QUERY;
+    ? `(${baseQuery}) AND (title:(${sanitizedKeyword}) OR description:(${sanitizedKeyword}))`
+    : baseQuery;
 
   const params = new URLSearchParams({
     q: queryExpr,
@@ -163,25 +205,61 @@ export async function getArchiveFeatureFilms({ q = '', page = 1, limit = 12 } = 
   for (const field of ['identifier', 'title', 'year', 'description', 'avg_rating', 'num_reviews']) {
     params.append('fl[]', field);
   }
-  params.append('sort[]', 'num_reviews desc');
+  params.append('sort[]', sortExpr);
 
   const url = `${getBaseUrl()}/advancedsearch.php?${params.toString()}`;
   const payload = await fetchSafeJson(url, {
     cache: responseCache,
-    cacheKey: `ia:search:${params.toString()}`,
+    cacheKey: `${cacheKeyPrefix}:${params.toString()}`,
     ttlMs: LIST_CACHE_TTL_MS,
-    providerLabel: 'Internet Archive',
+    providerLabel,
   });
 
   const docs = Array.isArray(payload?.response?.docs) ? payload.response.docs : [];
   const total = Number(payload?.response?.numFound) || docs.length;
 
   return {
-    items: docs.filter((doc) => typeof doc?.identifier === 'string' && doc.identifier.trim()).map(mapDocToSummary),
+    items: docs
+      .filter((doc) => typeof doc?.identifier === 'string' && doc.identifier.trim())
+      .map((doc) => mapDocToSummary(doc, { source, sourceLabel })),
     total,
     page: safePage,
     limit: safeLimit,
   };
+}
+
+export async function getArchiveFeatureFilms({ q = '', page = 1, limit = 12 } = {}) {
+  return runArchiveSearchQuery({
+    baseQuery: ARCHIVE_BASE_QUERY,
+    q,
+    page,
+    limit,
+    sortExpr: 'num_reviews desc',
+    cacheKeyPrefix: 'ia:search',
+    providerLabel: 'Internet Archive',
+    source: 'archive',
+    sourceLabel: 'Kinh điển quốc tế',
+  });
+}
+
+export async function getArchiveCollectionFilms({ sourceKey, q = '', page = 1, limit = 24 } = {}) {
+  const cleanKey = typeof sourceKey === 'string' ? sourceKey.trim().toLowerCase() : '';
+  const cfg = ARCHIVE_COLLECTION_MAP.get(cleanKey);
+  if (!cfg) {
+    throw new HttpError(400, `Unsupported Internet Archive collection: ${sourceKey}`);
+  }
+
+  return runArchiveSearchQuery({
+    baseQuery: `collection:(${cfg.collection}) AND mediatype:(movies) AND format:(MPEG4) AND NOT subject:exploitation AND NOT subject:adult`,
+    q,
+    page,
+    limit,
+    sortExpr: 'downloads desc',
+    cacheKeyPrefix: `ia:col:${cfg.key}`,
+    providerLabel: cfg.label,
+    source: cfg.key,
+    sourceLabel: cfg.label,
+  });
 }
 
 export async function getArchiveTitleBySlug(slug) {

@@ -13,13 +13,21 @@ import {
   resolveAiFilmEpisodeById,
 } from './ai-films.live.js';
 import {
+  DAILYMOTION_CHANNEL_SOURCE_KEYS,
+  DAILYMOTION_CHANNEL_SOURCES,
+  getDailymotionChannelFilms,
   getDailymotionFilms,
   getDailymotionTitleBySlug,
+  isDailymotionChannelSource,
   resolveDailymotionEpisodeById,
 } from './dailymotion.live.js';
 import {
+  ARCHIVE_COLLECTION_SOURCE_KEYS,
+  ARCHIVE_COLLECTION_SOURCES,
+  getArchiveCollectionFilms,
   getArchiveFeatureFilms,
   getArchiveTitleBySlug,
+  isArchiveCollectionSource,
   resolveArchiveEpisodeById,
 } from './internet-archive.live.js';
 import {
@@ -27,6 +35,7 @@ import {
   getMacCmsTitleBySlug,
   isMacCmsSlug,
   MACCMS_PROVIDER_KEYS,
+  MACCMS_PROVIDERS_META,
   resolveMacCmsEpisodeById,
   searchMacCmsTitles,
 } from './maccms.live.js';
@@ -44,7 +53,11 @@ import {
 } from './ophim.live.js';
 import {
   getPeerTubeFilms,
+  getPeerTubeInstanceFilms,
   getPeerTubeTitleBySlug,
+  isPeerTubeInstanceSource,
+  PEERTUBE_INSTANCE_SOURCE_KEYS,
+  PEERTUBE_INSTANCE_SOURCES,
   resolvePeerTubeEpisodeById,
 } from './peertube.live.js';
 import {
@@ -74,24 +87,14 @@ const VALID_SOURCES = new Set([
   'phimapi',
   'nguonc',
   'vsmov',
-  'suoni',
-  'zuid',
-  'sdzy',
-  'niuniu',
-  'wujin',
-  'rycj',
-  'bfzy',
-  'lzi',
-  'dytt',
-  'modu',
-  'yzzy',
-  'hongniu',
-  'ffzy',
-  'ikun',
+  ...MACCMS_PROVIDER_KEYS,
   'archive',
   'peertube',
   'dailymotion',
   'ai',
+  ...PEERTUBE_INSTANCE_SOURCE_KEYS,
+  ...ARCHIVE_COLLECTION_SOURCE_KEYS,
+  ...DAILYMOTION_CHANNEL_SOURCE_KEYS,
   'ophim',
 ]);
 const VALID_CATEGORIES = new Set([
@@ -607,6 +610,47 @@ export function getCatalogSourcesStatus() {
       titleCount: null,
     },
   ];
+
+  const coreKeys = new Set(sources.map((s) => s.key));
+  for (const meta of MACCMS_PROVIDERS_META) {
+    if (coreKeys.has(meta.key)) continue;
+    sources.push({
+      key: meta.key,
+      label: meta.label,
+      available: Boolean(env[meta.envKey]),
+      titleCount: null,
+    });
+  }
+
+  const peerTubeAvailable = Boolean(env.peerTubeSearchBaseUrl);
+  for (const pt of PEERTUBE_INSTANCE_SOURCES) {
+    sources.push({
+      key: pt.key,
+      label: pt.label,
+      available: peerTubeAvailable,
+      titleCount: null,
+    });
+  }
+
+  const archiveAvailable = Boolean(env.archiveBaseUrl);
+  for (const ia of ARCHIVE_COLLECTION_SOURCES) {
+    sources.push({
+      key: ia.key,
+      label: ia.label,
+      available: archiveAvailable,
+      titleCount: null,
+    });
+  }
+
+  const dailymotionAvailable = Boolean(env.dailymotionApiBaseUrl);
+  for (const dm of DAILYMOTION_CHANNEL_SOURCES) {
+    sources.push({
+      key: dm.key,
+      label: dm.label,
+      available: dailymotionAvailable,
+      titleCount: null,
+    });
+  }
 
   if (env.ophimBaseUrl) {
     sources.push({
@@ -1453,6 +1497,36 @@ export async function getAggregatedLatestTitles({
     return res;
   }
 
+  if (isPeerTubeInstanceSource(cleanSource)) {
+    const res = await getPeerTubeInstanceFilms({
+      sourceKey: cleanSource,
+      page: safePage,
+      limit: safeLimit,
+    });
+    indexItems(res.items);
+    return res;
+  }
+
+  if (isArchiveCollectionSource(cleanSource)) {
+    const res = await getArchiveCollectionFilms({
+      sourceKey: cleanSource,
+      page: safePage,
+      limit: safeLimit,
+    });
+    indexItems(res.items);
+    return res;
+  }
+
+  if (isDailymotionChannelSource(cleanSource)) {
+    const res = await getDailymotionChannelFilms({
+      sourceKey: cleanSource,
+      page: safePage,
+      limit: safeLimit,
+    });
+    indexItems(res.items);
+    return res;
+  }
+
   if (cleanSource === 'ophim') {
     const res = await getOPhimLatest({ page: safePage, limit: safeLimit });
     indexItems(res.items);
@@ -1801,6 +1875,40 @@ function normalizeSearchText(text) {
     .trim();
 }
 
+function finalizeMovieSourceSearch(
+  res,
+  {
+    country,
+    parsedYear,
+    sort,
+    hasQuery,
+    safePage,
+    safeLimit,
+    filterByCountry = false,
+    keepUpstreamTotalOnYear = false,
+  }
+) {
+  const filtered = res.items.filter((item) => {
+    if (filterByCountry && country && item.countryCode && item.countryCode !== country) {
+      return false;
+    }
+    if (parsedYear !== undefined && item.releaseYear !== parsedYear) {
+      return false;
+    }
+    return true;
+  });
+  const sorted = applySearchSort(filtered, { sort, hasQuery }).slice(0, safeLimit);
+  indexItems(sorted);
+  const useFilteredTotal =
+    (filterByCountry && Boolean(country)) || (!keepUpstreamTotalOnYear && parsedYear !== undefined);
+  return {
+    items: sorted,
+    total: useFilteredTotal ? filtered.length : res.total,
+    page: safePage,
+    limit: safeLimit,
+  };
+}
+
 export async function searchAggregatedTitles({
   q = '',
   type,
@@ -1956,57 +2064,58 @@ export async function searchAggregatedTitles({
     };
   }
 
-  if (cleanSource === 'archive') {
+  if (cleanSource === 'archive' || isArchiveCollectionSource(cleanSource)) {
     if (type === 'series') {
       return { items: [], total: 0, page: safePage, limit: safeLimit };
     }
-    const res = await getArchiveFeatureFilms({ q: keyword, page: safePage, limit: safeLimit });
-    const filtered = res.items.filter((item) => {
-      if (parsedYear !== undefined && item.releaseYear !== parsedYear) return false;
-      return true;
+    const res =
+      cleanSource === 'archive'
+        ? await getArchiveFeatureFilms({ q: keyword, page: safePage, limit: safeLimit })
+        : await getArchiveCollectionFilms({ sourceKey: cleanSource, q: keyword, page: safePage, limit: safeLimit });
+    return finalizeMovieSourceSearch(res, {
+      parsedYear,
+      sort: cleanSort,
+      hasQuery,
+      safePage,
+      safeLimit,
+      keepUpstreamTotalOnYear: true,
     });
-    const sorted = applySearchSort(filtered, { sort: cleanSort, hasQuery }).slice(0, safeLimit);
-    indexItems(sorted);
-    return { items: sorted, total: res.total, page: safePage, limit: safeLimit };
   }
 
-  if (cleanSource === 'peertube') {
+  if (cleanSource === 'peertube' || isPeerTubeInstanceSource(cleanSource)) {
     if (type === 'series') {
       return { items: [], total: 0, page: safePage, limit: safeLimit };
     }
-    const res = await getPeerTubeFilms({ q: keyword, page: safePage, limit: safeLimit });
-    const filtered = res.items.filter((item) => {
-      if (parsedYear !== undefined && item.releaseYear !== parsedYear) return false;
-      return true;
+    const res =
+      cleanSource === 'peertube'
+        ? await getPeerTubeFilms({ q: keyword, page: safePage, limit: safeLimit })
+        : await getPeerTubeInstanceFilms({ sourceKey: cleanSource, q: keyword, page: safePage, limit: safeLimit });
+    return finalizeMovieSourceSearch(res, {
+      parsedYear,
+      sort: cleanSort,
+      hasQuery,
+      safePage,
+      safeLimit,
     });
-    const sorted = applySearchSort(filtered, { sort: cleanSort, hasQuery }).slice(0, safeLimit);
-    indexItems(sorted);
-    return {
-      items: sorted,
-      total: parsedYear !== undefined ? filtered.length : res.total,
-      page: safePage,
-      limit: safeLimit,
-    };
   }
 
-  if (cleanSource === 'dailymotion') {
+  if (cleanSource === 'dailymotion' || isDailymotionChannelSource(cleanSource)) {
     if (type === 'series') {
       return { items: [], total: 0, page: safePage, limit: safeLimit };
     }
-    const res = await getDailymotionFilms({ q: keyword, page: safePage, limit: safeLimit });
-    const filtered = res.items.filter((item) => {
-      if (country && item.countryCode && item.countryCode !== country) return false;
-      if (parsedYear !== undefined && item.releaseYear !== parsedYear) return false;
-      return true;
+    const res =
+      cleanSource === 'dailymotion'
+        ? await getDailymotionFilms({ q: keyword, page: safePage, limit: safeLimit })
+        : await getDailymotionChannelFilms({ sourceKey: cleanSource, q: keyword, page: safePage, limit: safeLimit });
+    return finalizeMovieSourceSearch(res, {
+      country,
+      parsedYear,
+      sort: cleanSort,
+      hasQuery,
+      safePage,
+      safeLimit,
+      filterByCountry: true,
     });
-    const sorted = applySearchSort(filtered, { sort: cleanSort, hasQuery }).slice(0, safeLimit);
-    indexItems(sorted);
-    return {
-      items: sorted,
-      total: country || parsedYear !== undefined ? filtered.length : res.total,
-      page: safePage,
-      limit: safeLimit,
-    };
   }
 
   if (cleanSource === 'ai') {

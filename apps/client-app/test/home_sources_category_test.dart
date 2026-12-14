@@ -851,4 +851,104 @@ void main() {
       expect(vm.isLoading, isFalse);
     },
   );
+
+  testWidgets(
+    'HomeScreen collapses >18 sources, supports inline filtering, and keeps selected source visible when collapsed',
+    (tester) async {
+      final latestRequests = <Map<String, String>>[];
+      final sources = List<Map<String, dynamic>>.generate(25, (index) {
+        final number = index + 1;
+        return {
+          'key': 'src$number',
+          'label': 'Nguồn Số ${number.toString().padLeft(2, '0')}',
+          'available': true,
+        };
+      });
+
+      final client = _buildCatalogMockClient(
+        latestRequests: latestRequests,
+        sources: sources,
+        latestBySource: const {
+          'src25': (title: 'Phim Riêng Nguồn 25', sourceLabel: 'Nguồn Số 25'),
+        },
+      );
+
+      final catalogRepo = CatalogRepository(
+        apiClient: ApiClient(
+          baseUrl: 'http://localhost:4000',
+          httpClient: client,
+        ),
+      );
+      await _pumpHomeAndScrollToSection(tester, catalogRepo);
+
+      expect(find.widgetWithText(ChoiceChip, 'Tất cả'), findsOneWidget);
+      for (var i = 1; i <= 18; i++) {
+        expect(
+          find.widgetWithText(
+            ChoiceChip,
+            'Nguồn Số ${i.toString().padLeft(2, '0')}',
+          ),
+          findsOneWidget,
+        );
+      }
+      expect(find.widgetWithText(ActionChip, '+7 nguồn'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 25'), findsNothing);
+
+      final expandChip = find.widgetWithText(ActionChip, '+7 nguồn');
+      await Scrollable.ensureVisible(
+        tester.element(expandChip),
+        alignment: 0.5,
+      );
+      await tester.tap(expandChip);
+      await tester.pumpAndSettle();
+
+      expect(find.widgetWithText(ActionChip, 'Thu gọn'), findsOneWidget);
+      final filterHint = find.text('Lọc 25 nguồn phim...');
+      expect(filterHint, findsOneWidget);
+      final filterField = find.ancestor(
+        of: filterHint,
+        matching: find.byType(TextField),
+      );
+      expect(filterField, findsOneWidget);
+
+      await Scrollable.ensureVisible(
+        tester.element(filterField),
+        alignment: 0.3,
+      );
+      await tester.enterText(filterField, 'Nguồn Số 25');
+      await tester.pumpAndSettle();
+
+      final chip25 = find.widgetWithText(ChoiceChip, 'Nguồn Số 25');
+      expect(chip25, findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 01'), findsNothing);
+
+      await Scrollable.ensureVisible(
+        tester.element(chip25),
+        alignment: 0.5,
+      );
+      await tester.tap(chip25);
+      await tester.pumpAndSettle();
+
+      expect(latestRequests.last['source'], 'src25');
+      expect(find.text('Phim mới nhất · Nguồn Số 25'), findsOneWidget);
+      expect(find.text('Phim Riêng Nguồn 25'), findsOneWidget);
+
+      final collapseChip = find.widgetWithText(ActionChip, 'Thu gọn');
+      await Scrollable.ensureVisible(
+        tester.element(collapseChip),
+        alignment: 0.5,
+      );
+      await tester.tap(collapseChip);
+      await tester.pumpAndSettle();
+
+      expect(find.widgetWithText(ActionChip, 'Thu gọn'), findsNothing);
+      expect(find.text('Lọc 25 nguồn phim...'), findsNothing);
+      expect(find.widgetWithText(ActionChip, '+7 nguồn'), findsOneWidget);
+      final collapsedChip25 = find.widgetWithText(ChoiceChip, 'Nguồn Số 25');
+      expect(collapsedChip25, findsOneWidget);
+      expect(tester.widget<ChoiceChip>(collapsedChip25).selected, isTrue);
+      expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 01'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 18'), findsNothing);
+    },
+  );
 }

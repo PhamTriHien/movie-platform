@@ -100,17 +100,6 @@ class _SearchScreenState extends State<SearchScreen> {
     }
   }
 
-  String _safeSourceLabel(CatalogSourceOption source) {
-    final lowerKey = source.key.toLowerCase();
-    final lowerLabel = source.label.toLowerCase();
-    if (lowerKey.contains('movielens') ||
-        lowerKey == 'international' ||
-        lowerLabel.contains('movielens')) {
-      return 'Kinh điển quốc tế';
-    }
-    return source.label.isNotEmpty ? source.label : source.key;
-  }
-
   void _onScroll() {
     if (!_scrollController.hasClients) return;
     final position = _scrollController.position;
@@ -229,24 +218,10 @@ class _SearchScreenState extends State<SearchScreen> {
                       const SizedBox(height: 18),
                       const _FilterSectionTitle('Nguồn phim'),
                       const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          ChoiceChip(
-                            label: const Text('Tất cả nguồn'),
-                            selected: _viewModel.selectedSource == null,
-                            onSelected: (_) => _viewModel.setSourceFilter(null),
-                          ),
-                          for (final src in _viewModel.sources)
-                            ChoiceChip(
-                              label: Text(_safeSourceLabel(src)),
-                              selected: _viewModel.selectedSource == src.key,
-                              onSelected: src.available
-                                  ? (_) => _viewModel.setSourceFilter(src.key)
-                                  : null,
-                            ),
-                        ],
+                      _FilterableSourceChips(
+                        sources: _viewModel.sources,
+                        selectedSource: _viewModel.selectedSource,
+                        onSelectSource: _viewModel.setSourceFilter,
                       ),
                     ],
                     const SizedBox(height: 18),
@@ -738,6 +713,177 @@ class _SearchScreenState extends State<SearchScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+String _safeSourceLabel(CatalogSourceOption source) {
+  final lowerKey = source.key.toLowerCase();
+  final lowerLabel = source.label.toLowerCase();
+  if (lowerKey.contains('movielens') ||
+      lowerKey == 'international' ||
+      lowerLabel.contains('movielens')) {
+    return 'Kinh điển quốc tế';
+  }
+  return source.label.isNotEmpty ? source.label : source.key;
+}
+
+class _FilterableSourceChips extends StatefulWidget {
+  const _FilterableSourceChips({
+    required this.sources,
+    required this.selectedSource,
+    required this.onSelectSource,
+  });
+
+  final List<CatalogSourceOption> sources;
+  final String? selectedSource;
+  final ValueChanged<String?> onSelectSource;
+
+  @override
+  State<_FilterableSourceChips> createState() => _FilterableSourceChipsState();
+}
+
+class _FilterableSourceChipsState extends State<_FilterableSourceChips> {
+  static const int _collapsedLimit = 18;
+
+  bool _expanded = false;
+  final TextEditingController _filterController = TextEditingController();
+  String _filterQuery = '';
+
+  @override
+  void dispose() {
+    _filterController.dispose();
+    super.dispose();
+  }
+
+  List<CatalogSourceOption> _collapsedSources() {
+    final selectedKey = widget.selectedSource;
+    if (selectedKey != null) {
+      final selectedIndex = widget.sources.indexWhere(
+        (src) => src.key == selectedKey,
+      );
+      if (selectedIndex >= _collapsedLimit) {
+        return [
+          widget.sources[selectedIndex],
+          ...widget.sources.take(_collapsedLimit - 1),
+        ];
+      }
+    }
+    return widget.sources.take(_collapsedLimit).toList(growable: false);
+  }
+
+  List<CatalogSourceOption> _filteredSources() {
+    final query = _filterQuery.trim().toLowerCase();
+    if (query.isEmpty) {
+      return widget.sources;
+    }
+    return widget.sources
+        .where((src) {
+          final label = _safeSourceLabel(src).toLowerCase();
+          return label.contains(query) || src.key.toLowerCase().contains(query);
+        })
+        .toList(growable: false);
+  }
+
+  void _collapse() {
+    _filterController.clear();
+    setState(() {
+      _filterQuery = '';
+      _expanded = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canCollapse = widget.sources.length > _collapsedLimit;
+    final visibleSources = !canCollapse
+        ? widget.sources
+        : (_expanded ? _filteredSources() : _collapsedSources());
+
+    final chipsWrap = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        ChoiceChip(
+          label: const Text('Tất cả nguồn'),
+          selected: widget.selectedSource == null,
+          onSelected: (_) => widget.onSelectSource(null),
+        ),
+        for (final src in visibleSources)
+          ChoiceChip(
+            label: Text(_safeSourceLabel(src)),
+            selected: widget.selectedSource == src.key,
+            onSelected: src.available
+                ? (_) => widget.onSelectSource(src.key)
+                : null,
+          ),
+        if (canCollapse && !_expanded)
+          ActionChip(
+            avatar: const Icon(Icons.expand_more, size: 16),
+            label: Text('+${widget.sources.length - visibleSources.length} nguồn'),
+            onPressed: () => setState(() => _expanded = true),
+          ),
+        if (canCollapse && _expanded)
+          ActionChip(
+            avatar: const Icon(Icons.expand_less, size: 16),
+            label: const Text('Thu gọn'),
+            onPressed: _collapse,
+          ),
+      ],
+    );
+
+    if (!canCollapse || !_expanded) {
+      return chipsWrap;
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: TextField(
+            controller: _filterController,
+            onChanged: (v) => setState(() => _filterQuery = v),
+            decoration: InputDecoration(
+              isDense: true,
+              prefixIcon: const Icon(Icons.search, size: 18),
+              hintText: 'Lọc nguồn phim...',
+              suffixIcon: _filterQuery.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.close, size: 16),
+                      onPressed: () {
+                        _filterController.clear();
+                        setState(() => _filterQuery = '');
+                      },
+                    )
+                  : null,
+            ),
+          ),
+        ),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 240),
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                chipsWrap,
+                if (visibleSources.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 10),
+                    child: Text(
+                      'Không tìm thấy nguồn phù hợp',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

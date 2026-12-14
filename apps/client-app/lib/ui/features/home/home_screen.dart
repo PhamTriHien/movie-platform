@@ -1282,7 +1282,7 @@ String _formatCatalogSourceLabel(CatalogSourceOption source) {
   return source.label.isNotEmpty ? source.label : source.key;
 }
 
-class _SourceCategorySection extends StatelessWidget {
+class _SourceCategorySection extends StatefulWidget {
   const _SourceCategorySection({
     required this.sources,
     required this.selectedSource,
@@ -1296,12 +1296,107 @@ class _SourceCategorySection extends StatelessWidget {
   final VoidCallback onSeeAll;
 
   @override
+  State<_SourceCategorySection> createState() => _SourceCategorySectionState();
+}
+
+class _SourceCategorySectionState extends State<_SourceCategorySection> {
+  static const int _collapsedLimit = 18;
+
+  bool _expanded = false;
+  final TextEditingController _filterController = TextEditingController();
+  String _filterQuery = '';
+
+  @override
+  void dispose() {
+    _filterController.dispose();
+    super.dispose();
+  }
+
+  List<CatalogSourceOption> _collapsedSources(
+    List<CatalogSourceOption> availableSources,
+  ) {
+    final selectedKey = widget.selectedSource;
+    if (selectedKey != null) {
+      final selectedIndex = availableSources.indexWhere(
+        (src) => src.key == selectedKey,
+      );
+      if (selectedIndex >= _collapsedLimit) {
+        return [
+          availableSources[selectedIndex],
+          ...availableSources.take(_collapsedLimit - 1),
+        ];
+      }
+    }
+    return availableSources.take(_collapsedLimit).toList(growable: false);
+  }
+
+  List<CatalogSourceOption> _filteredSources(
+    List<CatalogSourceOption> availableSources,
+  ) {
+    final query = _filterQuery.trim().toLowerCase();
+    if (query.isEmpty) {
+      return availableSources;
+    }
+    return availableSources
+        .where((src) {
+          final label = _formatCatalogSourceLabel(src).toLowerCase();
+          return label.contains(query) || src.key.toLowerCase().contains(query);
+        })
+        .toList(growable: false);
+  }
+
+  void _collapse() {
+    _filterController.clear();
+    setState(() {
+      _filterQuery = '';
+      _expanded = false;
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     final availableSources =
-        sources.where((src) => src.available).toList(growable: false);
+        widget.sources.where((src) => src.available).toList(growable: false);
     if (availableSources.isEmpty) {
       return const SizedBox.shrink();
     }
+
+    final canCollapse = availableSources.length > _collapsedLimit;
+    final visibleSources = !canCollapse
+        ? availableSources
+        : (_expanded
+            ? _filteredSources(availableSources)
+            : _collapsedSources(availableSources));
+
+    final chipsWrap = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        ChoiceChip(
+          label: const Text('Tất cả'),
+          selected: widget.selectedSource == null,
+          onSelected: (_) => widget.onSelectSource(null),
+        ),
+        for (final src in visibleSources)
+          ChoiceChip(
+            label: Text(_formatCatalogSourceLabel(src)),
+            selected: widget.selectedSource == src.key,
+            onSelected: (_) => widget.onSelectSource(src.key),
+          ),
+        if (canCollapse && !_expanded)
+          ActionChip(
+            avatar: const Icon(Icons.expand_more, size: 16),
+            label: Text('+${availableSources.length - visibleSources.length} nguồn'),
+            onPressed: () => setState(() => _expanded = true),
+          ),
+        if (canCollapse && _expanded)
+          ActionChip(
+            avatar: const Icon(Icons.expand_less, size: 16),
+            label: const Text('Thu gọn'),
+            onPressed: _collapse,
+          ),
+      ],
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1311,28 +1406,64 @@ class _SourceCategorySection extends StatelessWidget {
           showChevrons: false,
           onPrevious: () {},
           onNext: () {},
-          onSeeAll: onSeeAll,
+          onSeeAll: widget.onSeeAll,
         ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              ChoiceChip(
-                label: const Text('Tất cả'),
-                selected: selectedSource == null,
-                onSelected: (_) => onSelectSource(null),
-              ),
-              for (final src in availableSources)
-                ChoiceChip(
-                  label: Text(_formatCatalogSourceLabel(src)),
-                  selected: selectedSource == src.key,
-                  onSelected: (_) => onSelectSource(src.key),
+        if (canCollapse && _expanded) ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 360),
+              child: TextField(
+                controller: _filterController,
+                onChanged: (v) => setState(() => _filterQuery = v),
+                decoration: InputDecoration(
+                  isDense: true,
+                  prefixIcon: const Icon(Icons.search, size: 18),
+                  hintText: 'Lọc ${availableSources.length} nguồn phim...',
+                  suffixIcon: _filterQuery.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.close, size: 16),
+                          onPressed: () {
+                            _filterController.clear();
+                            setState(() => _filterQuery = '');
+                          },
+                        )
+                      : null,
                 ),
-            ],
+              ),
+            ),
           ),
-        ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 260),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    chipsWrap,
+                    if (visibleSources.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 10),
+                        child: Text(
+                          'Không tìm thấy nguồn phù hợp',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: AppTheme.textSecondary,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ] else
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: chipsWrap,
+          ),
       ],
     );
   }

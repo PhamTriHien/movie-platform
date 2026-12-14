@@ -125,6 +125,63 @@ export const env = {
   hongniuBaseUrl: (process.env.HONGNIU_BASE_URL ?? 'https://www.hongniuzy2.com/api.php/provide/vod')
     .trim()
     .replace(/\/+$/, ''),
+  hgyxBaseUrl: (process.env.HGYX_BASE_URL ?? 'https://hong.hgyx.vip/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  lovedanBaseUrl: (process.env.LOVEDAN_BASE_URL ?? 'https://lovedan.net/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  wsyzyBaseUrl: (process.env.WSYZY_BASE_URL ?? 'https://api.wsyzy.net/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  kuaicheBaseUrl: (process.env.KUAICHE_BASE_URL ?? 'https://caiji.kuaichezy.org/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  okzyBaseUrl: (process.env.OKZY_BASE_URL ?? 'https://api.okzyw.net/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  yayaBaseUrl: (process.env.YAYA_BASE_URL ?? 'https://cj.yayazy.net/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  xinlangBaseUrl: (process.env.XINLANG_BASE_URL ?? 'https://api.xinlangapi.com/xinlangapi.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  guangsuBaseUrl: (process.env.GUANGSU_BASE_URL ?? 'https://api.guangsuapi.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  jinyingBaseUrl: (process.env.JINYING_BASE_URL ?? 'https://jyzyapi.com/provide/vod/from/jinyingm3u8')
+    .trim()
+    .replace(/\/+$/, ''),
+  suboBaseUrl: (process.env.SUBO_BASE_URL ?? 'https://subocaiji.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  huohuBaseUrl: (process.env.HUOHU_BASE_URL ?? 'https://hhzyapi.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  huyaBaseUrl: (process.env.HUYA_BASE_URL ?? 'https://www.huyaapi.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  yinghuaBaseUrl: (process.env.YINGHUA_BASE_URL ?? 'https://m3u8.apiyhzy.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  xgzyBaseUrl: (process.env.XGZY_BASE_URL ?? 'https://caiji.xgzyapi.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  dzzyBaseUrl: (process.env.DZZY_BASE_URL ?? 'https://cdn.dzzyapi.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  tianyaBaseUrl: (process.env.TIANYA_BASE_URL ?? 'https://tyyszyapi.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  ukuBaseUrl: (process.env.UKU_BASE_URL ?? 'https://api.ukuapi88.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  diyiBaseUrl: (process.env.DIYI_BASE_URL ?? 'https://caiji.diyizy.net/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  baiduBaseUrl: (process.env.BAIDU_BASE_URL ?? 'https://api.apibdzy.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
   cinemetaBaseUrl: (process.env.CINEMETA_BASE_URL || 'https://v3-cinemeta.strem.io').trim().replace(/\/+$/, ''),
   wikidataSparqlUrl: (process.env.WIKIDATA_SPARQL_URL || 'https://query.wikidata.org/sparql').trim(),
   imdbRatingsDatasetUrl: (
