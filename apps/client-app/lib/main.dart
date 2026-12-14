@@ -24,10 +24,16 @@ class AppScrollBehavior extends MaterialScrollBehavior {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  PaintingBinding.instance.imageCache.maximumSize = 400;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 150 << 20;
   initializePlatformBindings();
 
   final deps = AppDependencies.create();
-  await deps.authRepository.initialize();
+  await Future.wait([
+    deps.authRepository.initialize(),
+    deps.profileRepository.load(),
+    deps.settingsRepository.load(),
+  ]);
   var handledWebAuthCallback = false;
   if (PlatformInfo.isWeb) {
     final currentUri = PlatformInfo.webCurrentUri;
@@ -54,9 +60,7 @@ Future<void> main() async {
       PlatformInfo.replaceWebPath('/account');
     }
   }
-  await deps.profileRepository.load();
-  await deps.settingsRepository.load();
-  deps.startAutoSync();
+  deps.startAutoSync(deferInitialSync: true);
 
   runApp(
     MoviePlatformApp(

@@ -7,6 +7,7 @@ import express from 'express';
 import yaml from 'js-yaml';
 import swaggerUi from 'swagger-ui-express';
 import { errorHandler, notFoundHandler } from './common/errors.js';
+import { jsonCompressionMiddleware } from './common/compression.middleware.js';
 import { createRateLimiter, securityHeadersMiddleware } from './common/security.middleware.js';
 import { env } from './config/env.js';
 import { activityRouter } from './modules/activity/activity.routes.js';
@@ -83,6 +84,7 @@ export function createApp() {
   );
 
   app.use(cookieParser());
+  app.use(jsonCompressionMiddleware);
   app.use('/v1', generalApiLimiter);
 
   // Widevine license challenges arrive as binary octet-stream payloads and must stay a raw Buffer.

@@ -151,6 +151,7 @@ class AppDependencies {
   bool _autoSyncBound = false;
   bool _wasSignedIn = false;
   DateTime? _lastSyncTriggerAt;
+  Timer? _deferredSyncTimer;
   String? pendingAuthError;
 
   String? consumePendingAuthError() {
@@ -159,7 +160,7 @@ class AppDependencies {
     return err;
   }
 
-  void startAutoSync() {
+  void startAutoSync({bool deferInitialSync = false}) {
     if (!_autoSyncBound) {
       _autoSyncBound = true;
       _wasSignedIn = authRepository.isSignedIn;
@@ -171,8 +172,18 @@ class AppDependencies {
       );
     }
     if (authRepository.isSignedIn) {
-      _lastSyncTriggerAt = DateTime.now();
-      unawaited(userSyncRepository.syncNow());
+      if (deferInitialSync) {
+        _deferredSyncTimer?.cancel();
+        _deferredSyncTimer = Timer(const Duration(milliseconds: 600), () {
+          _deferredSyncTimer = null;
+          if (!authRepository.isSignedIn) return;
+          _lastSyncTriggerAt = DateTime.now();
+          unawaited(userSyncRepository.syncNow());
+        });
+      } else {
+        _lastSyncTriggerAt = DateTime.now();
+        unawaited(userSyncRepository.syncNow());
+      }
     }
   }
 
@@ -217,6 +228,8 @@ class AppDependencies {
   }
 
   Future<void> dispose() async {
+    _deferredSyncTimer?.cancel();
+    _deferredSyncTimer = null;
     if (_autoSyncBound) {
       authRepository.removeListener(_handleAuthChanged);
       _autoSyncBound = false;

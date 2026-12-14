@@ -8,6 +8,8 @@ import '../domain/models/title_models.dart';
 import 'app_player_engine.dart';
 
 class DesktopMpvPlayerEngine implements AppPlayerEngine {
+  static bool _mediaKitInitialized = false;
+
   mk.Player? _player;
   mkv.VideoController? _videoController;
   final _snapshotController = StreamController<PlayerSnapshot>.broadcast();
@@ -31,6 +33,10 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   @override
   Future<void> initialize() async {
     if (_player != null) return;
+    if (!_mediaKitInitialized) {
+      mk.MediaKit.ensureInitialized();
+      _mediaKitInitialized = true;
+    }
 
     final player = mk.Player();
     final controller = mkv.VideoController(player);

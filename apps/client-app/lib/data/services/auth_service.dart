@@ -64,12 +64,20 @@ class AuthService extends ChangeNotifier {
     if (_initialized) return;
     _initialized = true;
 
-    final accessToken = await _storage.read(key: _keyAccessToken);
-    final refreshToken = await _storage.read(key: _keyRefreshToken);
-    final expiresAtRaw = await _storage.read(key: _keyExpiresAt);
-    final userId = await _storage.read(key: _keyUserId);
-    final email = await _storage.read(key: _keyUserEmail);
-    _deviceFingerprint = await _storage.read(key: _keyDeviceFingerprint);
+    final values = await Future.wait<String?>([
+      _storage.read(key: _keyAccessToken),
+      _storage.read(key: _keyRefreshToken),
+      _storage.read(key: _keyExpiresAt),
+      _storage.read(key: _keyUserId),
+      _storage.read(key: _keyUserEmail),
+      _storage.read(key: _keyDeviceFingerprint),
+    ]);
+    final accessToken = values[0];
+    final refreshToken = values[1];
+    final expiresAtRaw = values[2];
+    final userId = values[3];
+    final email = values[4];
+    _deviceFingerprint = values[5];
 
     if (accessToken != null &&
         accessToken.isNotEmpty &&
@@ -107,11 +115,18 @@ class AuthService extends ChangeNotifier {
     final prevUserId = _session?.userId;
     final prevToken = _session?.accessToken;
 
-    final accessToken = await _storage.read(key: _keyAccessToken);
-    final refreshToken = await _storage.read(key: _keyRefreshToken);
-    final expiresAtRaw = await _storage.read(key: _keyExpiresAt);
-    final userId = await _storage.read(key: _keyUserId);
-    final email = await _storage.read(key: _keyUserEmail);
+    final values = await Future.wait<String?>([
+      _storage.read(key: _keyAccessToken),
+      _storage.read(key: _keyRefreshToken),
+      _storage.read(key: _keyExpiresAt),
+      _storage.read(key: _keyUserId),
+      _storage.read(key: _keyUserEmail),
+    ]);
+    final accessToken = values[0];
+    final refreshToken = values[1];
+    final expiresAtRaw = values[2];
+    final userId = values[3];
+    final email = values[4];
 
     AuthSession? loaded;
     if (accessToken != null &&

@@ -2,23 +2,19 @@ import 'package:flutter/material.dart';
 
 import 'app_theme.dart';
 
-class SkeletonBox extends StatefulWidget {
-  const SkeletonBox({
+class SkeletonPulseScope extends StatefulWidget {
+  const SkeletonPulseScope({
     super.key,
-    this.width,
-    this.height,
-    this.borderRadius = 8,
+    required this.child,
   });
 
-  final double? width;
-  final double? height;
-  final double borderRadius;
+  final Widget child;
 
   @override
-  State<SkeletonBox> createState() => _SkeletonBoxState();
+  State<SkeletonPulseScope> createState() => _SkeletonPulseScopeState();
 }
 
-class _SkeletonBoxState extends State<SkeletonBox>
+class _SkeletonPulseScopeState extends State<SkeletonPulseScope>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
 
@@ -55,8 +51,92 @@ class _SkeletonBoxState extends State<SkeletonBox>
 
   @override
   Widget build(BuildContext context) {
+    return _SkeletonPulseInherited(
+      pulse: _controller,
+      child: widget.child,
+    );
+  }
+}
+
+class _SkeletonPulseInherited extends InheritedWidget {
+  const _SkeletonPulseInherited({
+    required this.pulse,
+    required super.child,
+  });
+
+  final Animation<double> pulse;
+
+  static Animation<double>? maybeOf(BuildContext context) {
+    return context
+        .dependOnInheritedWidgetOfExactType<_SkeletonPulseInherited>()
+        ?.pulse;
+  }
+
+  @override
+  bool updateShouldNotify(covariant _SkeletonPulseInherited oldWidget) =>
+      pulse != oldWidget.pulse;
+}
+
+class SkeletonBox extends StatefulWidget {
+  const SkeletonBox({
+    super.key,
+    this.width,
+    this.height,
+    this.borderRadius = 8,
+  });
+
+  final double? width;
+  final double? height;
+  final double borderRadius;
+
+  @override
+  State<SkeletonBox> createState() => _SkeletonBoxState();
+}
+
+class _SkeletonBoxState extends State<SkeletonBox>
+    with SingleTickerProviderStateMixin {
+  AnimationController? _ownController;
+  Animation<double>? _sharedPulse;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final inherited = _SkeletonPulseInherited.maybeOf(context);
+    if (inherited != null) {
+      _sharedPulse = inherited;
+      _ownController?.dispose();
+      _ownController = null;
+      return;
+    }
+
+    _sharedPulse = null;
+    final ctrl = _ownController ??= AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1100),
+      lowerBound: 0.4,
+      upperBound: 0.85,
+      value: 0.6,
+    );
+    if (MediaQuery.disableAnimationsOf(context)) {
+      if (ctrl.isAnimating) {
+        ctrl.stop();
+      }
+      ctrl.value = 0.6;
+    } else if (!ctrl.isAnimating) {
+      ctrl.repeat(reverse: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ownController?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     return FadeTransition(
-      opacity: _controller,
+      opacity: _sharedPulse ?? _ownController!,
       child: Container(
         width: widget.width,
         height: widget.height,

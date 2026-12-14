@@ -3,13 +3,19 @@ import { closeRedis } from './cache/redis.js';
 import { env } from './config/env.js';
 import { closePool } from './database/db.js';
 import { warmUpRatingsDatasets } from './integrations/ratings/ratings-dataset.service.js';
+import { warmUpHomeCatalog } from './integrations/video-provider/multi-source.aggregator.js';
 import { attachWatchPartyWebSocketServer } from './modules/watch-party/watch-party.ws.js';
 
 const app = createApp();
 const server = app.listen(env.port, () => {
   console.log(`Movie Platform API listening on port ${env.port}`);
   void warmUpRatingsDatasets();
+  void warmUpHomeCatalog();
 });
+const homeWarmTimer = setInterval(() => {
+  void warmUpHomeCatalog({ forceRefresh: true });
+}, 4 * 60 * 1000);
+homeWarmTimer.unref();
 const watchPartyWs = attachWatchPartyWebSocketServer(server);
 
 let shuttingDown = false;
@@ -20,6 +26,7 @@ async function shutdown(signal) {
   }
   shuttingDown = true;
   console.log(`Received ${signal}, shutting down API server...`);
+  clearInterval(homeWarmTimer);
 
   server.close(async () => {
     try {

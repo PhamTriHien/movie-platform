@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../../../data/repositories/catalog_repository.dart';
@@ -86,6 +88,7 @@ class HomeViewModel extends ChangeNotifier {
       } else if (selectedLatestCategory == 'animation') {
         selectedLatestCategory = 'latest';
       }
+      _rebuildDerivedCatalog();
       load();
     } else {
       notifyListeners();
@@ -113,6 +116,8 @@ class HomeViewModel extends ChangeNotifier {
   String? errorMessage;
   String? latestErrorMessage;
   HomeCatalogResponse? catalog;
+  List<TitleSummary> _cachedHeroItems = const [];
+  List<HomeRail> _cachedExtraRails = const [];
   List<ContinueWatchingItem> continueWatching = const [];
   List<TitleSummary> watchlist = const [];
   Set<String> watchlistIds = const {};
@@ -125,15 +130,24 @@ class HomeViewModel extends ChangeNotifier {
   int? coinBalance;
   bool _disposed = false;
 
-  List<TitleSummary> get heroItems {
+  List<TitleSummary> get heroItems => _cachedHeroItems;
+  List<HomeRail> get extraRails => _cachedExtraRails;
+
+  void _rebuildDerivedCatalog() {
     final home = catalog;
-    if (home == null) return const [];
+    if (home == null) {
+      _cachedHeroItems = const [];
+      _cachedExtraRails = const [];
+      return;
+    }
+
+    final kids = isKidsMode;
     final items = <TitleSummary>[];
     final seen = <String>{};
 
     void addCandidate(TitleSummary item) {
       if (items.length >= 5) return;
-      if (isKidsMode && !isKidsSafeTitle(item)) return;
+      if (kids && !isKidsSafeTitle(item)) return;
       if (seen.add(item.slug)) {
         items.add(item);
       }
@@ -149,35 +163,83 @@ class HomeViewModel extends ChangeNotifier {
       }
       if (items.length >= 5) break;
     }
-    return items;
+    _cachedHeroItems = List<TitleSummary>.unmodifiable(items);
+
+    _cachedExtraRails = List<HomeRail>.unmodifiable(
+      home.rails
+          .where((rail) => rail.key != 'latest')
+          .map(
+            (rail) => kids
+                ? HomeRail(
+                    key: rail.key,
+                    title: rail.title,
+                    items: rail.items
+                        .where(isKidsSafeTitle)
+                        .toList(growable: false),
+                  )
+                : rail,
+          )
+          .where((rail) => rail.items.isNotEmpty),
+    );
   }
 
   bool isInWatchlist(String titleId) => watchlistIds.contains(titleId);
 
+  Future<void> _syncRemindersQuietly() async {
+    try {
+      await commercialRepository?.syncReminderAlerts();
+    } catch (_) {}
+  }
+
   Future<void> load() async {
-    isLoading = true;
     errorMessage = null;
-    notifyListeners();
+    if (catalog == null) {
+      final cached = await _catalogRepository.readCachedHome();
+      if (_disposed) return;
+      if (cached != null) {
+        catalog = cached;
+        _rebuildDerivedCatalog();
+        isLoading = false;
+        notifyListeners();
+      } else {
+        isLoading = true;
+        notifyListeners();
+      }
+    } else {
+      isLoading = true;
+      notifyListeners();
+    }
 
     try {
-      final homeData = await _catalogRepository.fetchHome();
+      final homeFuture = _catalogRepository.fetchHome();
+      final latestFuture = _loadLatestTitles(
+        notifyLoading: false,
+        notifyOnComplete: false,
+      );
+
+      final homeData = await homeFuture;
       if (_disposed) return;
       catalog = homeData;
-      try {
-        await commercialRepository?.syncReminderAlerts();
-      } catch (_) {}
+      errorMessage = null;
+      isLoading = false;
+      _rebuildDerivedCatalog();
+      notifyListeners();
+
       await Future.wait([
+        latestFuture,
         _loadUserActivity(),
-        _loadLatestTitles(),
-        refreshUnreadNotifications(),
-        refreshCoinBalance(),
+        _syncRemindersQuietly(),
+        refreshUnreadNotifications(notify: false),
+        refreshCoinBalance(notify: false),
       ]);
       if (!_disposed) {
         await _loadRecommendations();
       }
     } catch (e) {
       if (_disposed) return;
-      errorMessage = e.toString();
+      if (catalog == null) {
+        errorMessage = e.toString();
+      }
     } finally {
       if (!_disposed) {
         isLoading = false;
@@ -237,25 +299,29 @@ class HomeViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> refreshUnreadNotifications() async {
+  Future<void> refreshUnreadNotifications({bool notify = true}) async {
     final repo = commercialRepository;
     if (repo == null) return;
     try {
       final res = await repo.fetchNotifications(limit: 10);
       if (_disposed) return;
       unreadNotificationsCount = res.unreadCount;
-      notifyListeners();
+      if (notify) {
+        notifyListeners();
+      }
     } catch (_) {}
   }
 
-  Future<void> refreshCoinBalance() async {
+  Future<void> refreshCoinBalance({bool notify = true}) async {
     final repo = coinRepository;
     if (repo == null) return;
     try {
       final wallet = await repo.fetchWallet();
       if (_disposed) return;
       coinBalance = wallet.balance;
-      notifyListeners();
+      if (notify) {
+        notifyListeners();
+      }
     } catch (_) {}
   }
 
@@ -269,7 +335,10 @@ class HomeViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> _loadLatestTitles({bool notifyLoading = false}) async {
+  Future<void> _loadLatestTitles({
+    bool notifyLoading = false,
+    bool notifyOnComplete = true,
+  }) async {
     isLoadingLatest = true;
     latestErrorMessage = null;
     if (notifyLoading && !_disposed) {
@@ -302,7 +371,9 @@ class HomeViewModel extends ChangeNotifier {
     } finally {
       if (!_disposed) {
         isLoadingLatest = false;
-        notifyListeners();
+        if (notifyOnComplete) {
+          notifyListeners();
+        }
       }
     }
   }

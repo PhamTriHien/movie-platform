@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -763,6 +764,91 @@ void main() {
         router.go('/');
         await tester.pumpAndSettle();
       }
+    },
+  );
+
+  test(
+    'HomeViewModel.load paints home catalog progressively before delayed latest request finishes',
+    () async {
+      final latestCompleter = Completer<http.Response>();
+      final mockHttp = MockClient((request) async {
+        if (request.url.path == '/v1/catalog/home') {
+          return _jsonResponse({
+            'featured': _movieJson(
+              id: 'm-feat',
+              slug: 'feat-1',
+              title: 'Phim Tiêu Điểm',
+            ),
+            'rails': [
+              {
+                'key': 'theaters',
+                'title': 'Phim chiếu rạp',
+                'items': [
+                  _movieJson(
+                    id: 'm-rail-1',
+                    slug: 'rail-1',
+                    title: 'Phim Rạp 1',
+                  ),
+                ],
+              },
+            ],
+            'genres': const [],
+            'countries': const [],
+            'sources': const [
+              {'key': 'phimapi', 'label': 'KKPhim', 'available': true},
+            ],
+          });
+        }
+        if (request.url.path == '/v1/catalog/latest') {
+          return latestCompleter.future;
+        }
+        return _jsonResponse({'message': 'Not found'}, 404);
+      });
+
+      final vm = HomeViewModel(
+        catalogRepository: CatalogRepository(
+          apiClient: ApiClient(
+            baseUrl: 'http://localhost:4000',
+            httpClient: mockHttp,
+          ),
+        ),
+        authSession: _TestAuthSession(),
+      );
+      addTearDown(vm.dispose);
+
+      var notifications = 0;
+      vm.addListener(() {
+        notifications += 1;
+      });
+
+      final loadFuture = vm.load();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(vm.catalog, isNotNull);
+      expect(vm.isLoading, isFalse);
+      expect(vm.heroItems, isNotEmpty);
+      expect(vm.extraRails.length, 1);
+      expect(vm.latestTitles, isEmpty);
+      expect(notifications, greaterThanOrEqualTo(2));
+
+      latestCompleter.complete(
+        _jsonResponse({
+          'items': [
+            _movieJson(
+              id: 'm-late-1',
+              slug: 'late-1',
+              title: 'Phim Mới Nhất 1',
+            ),
+          ],
+          'total': 1,
+          'page': 1,
+          'limit': 16,
+        }),
+      );
+
+      await loadFuture;
+      expect(vm.latestTitles.length, 1);
+      expect(vm.isLoading, isFalse);
     },
   );
 }

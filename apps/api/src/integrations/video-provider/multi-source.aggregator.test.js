@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
 import { HttpError } from '../../common/errors.js';
+import { jsonCompressionMiddleware } from '../../common/compression.middleware.js';
 import { env } from '../../config/env.js';
 import { getReleaseSchedule, listLatestTitles } from '../../modules/catalog/catalog.service.js';
 import { authorizeOfflineDownload } from '../../modules/offline/offline.service.js';
@@ -2636,4 +2637,124 @@ test('multi-source aggregator integrates 8 new MacCMS10 providers, animation MoD
     env.hasDatabaseUrl = originalHasDb;
     restoreProviderEnv(savedProviderEnv);
   }
+});
+
+test('getAggregatedHomeCatalog deduplicates concurrent fetches and jsonCompressionMiddleware gzips large JSON', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearArchiveCache();
+  clearMacCmsCache();
+  clearAiFilmsCache();
+  clearAggregatorCache();
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  env.archiveBaseUrl = 'https://archive.test';
+
+  let phimLatestCalls = 0;
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname.includes('phim-moi-cap-nhat')) {
+        phimLatestCalls += 1;
+        await new Promise((r) => setTimeout(r, 40));
+        return jsonResponse({
+          status: true,
+          pathImage: 'https://img.phimapi.com/',
+          items: [
+            {
+              _id: 'phim-coalesce-1',
+              slug: 'phim-coalesce-1',
+              name: 'Coalesce Movie',
+              type: 'single',
+              poster_url: 'poster.jpg',
+              year: 2026,
+            },
+          ],
+        });
+      }
+      return jsonResponse({ status: true, data: { items: [] } });
+    }
+    if (parsed.hostname === 'nguonc.test') {
+      return jsonResponse({ status: 'success', items: [] });
+    }
+    if (parsed.hostname === 'archive.test') {
+      return jsonResponse({ response: { numFound: 0, docs: [] } });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const [res1, res2, res3] = await Promise.all([
+      getAggregatedHomeCatalog(),
+      getAggregatedHomeCatalog(),
+      getAggregatedHomeCatalog(),
+    ]);
+    assert.equal(phimLatestCalls, 1);
+    assert.strictEqual(res1, res2);
+    assert.strictEqual(res2, res3);
+  } finally {
+    clearPhimApiCache();
+    clearMacCmsCache();
+    clearAiFilmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    restoreProviderEnv(savedProviderEnv);
+  }
+
+  const runMiddleware = (body, acceptEncoding = 'gzip, deflate') =>
+    new Promise((resolve) => {
+      const headers = new Map();
+      let sentBody = null;
+      let usedGzip = false;
+      const req = {
+        method: 'GET',
+        headers: { 'accept-encoding': acceptEncoding },
+        app: { get: () => undefined },
+      };
+      const res = {
+        headersSent: false,
+        setHeader(k, v) {
+          headers.set(k.toLowerCase(), String(v));
+        },
+        removeHeader(k) {
+          headers.delete(k.toLowerCase());
+        },
+        vary(v) {
+          headers.set('vary', v);
+        },
+        json(payload) {
+          sentBody = payload;
+          resolve({ usedGzip, headers, sentBody });
+          return this;
+        },
+        end(buf) {
+          usedGzip = true;
+          sentBody = buf;
+          resolve({ usedGzip, headers, sentBody });
+        },
+      };
+      jsonCompressionMiddleware(req, res, () => {
+        res.json(body);
+      });
+    });
+
+  const smallRes = await runMiddleware({ ok: true });
+  assert.equal(smallRes.usedGzip, false);
+  assert.deepEqual(smallRes.sentBody, { ok: true });
+
+  const largePayload = { items: Array.from({ length: 120 }, (_, i) => ({ id: i, title: `Item ${i}` })) };
+  const largeRes = await runMiddleware(largePayload);
+  assert.equal(largeRes.usedGzip, true);
+  assert.equal(largeRes.headers.get('content-encoding'), 'gzip');
+  const unzipped = JSON.parse(zlib.gunzipSync(largeRes.sentBody).toString('utf8'));
+  assert.deepEqual(unzipped, largePayload);
 });

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../data/repositories/catalog_repository.dart';
@@ -9,7 +10,6 @@ import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/title_models.dart';
-import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
 import '../../core/app_brand_logo.dart';
@@ -188,150 +188,172 @@ class _HomeScreenState extends State<HomeScreen> {
               }
 
               final heroItems = _viewModel.heroItems;
-              final extraRails = catalog.rails
-                  .where((rail) => rail.key != 'latest')
-                  .map(
-                    (rail) => _viewModel.isKidsMode
-                        ? HomeRail(
-                            key: rail.key,
-                            title: rail.title,
-                            items: rail.items
-                                .where(isKidsSafeTitle)
-                                .toList(growable: false),
-                          )
-                        : rail,
-                  )
-                  .where((rail) => rail.items.isNotEmpty)
-                  .toList(growable: false);
+              final extraRails = _viewModel.extraRails;
 
               return RefreshIndicator(
                 onRefresh: _viewModel.load,
-                child: ListView(
-                  padding: const EdgeInsets.only(bottom: 36),
-                  children: [
+                child: CustomScrollView(
+                  scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+                  slivers: [
                     if (heroItems.isNotEmpty)
-                      _HeroCarousel(
-                        items: heroItems,
-                        isSaved: _viewModel.isInWatchlist,
-                        onToggleSave: _viewModel.toggleWatchlist,
-                        onPlayNow: (title) async {
-                          await context.push(buildWatchRoute(title.slug));
-                          if (mounted) {
-                            _viewModel.refreshContinueWatching();
-                          }
-                        },
-                        onOpenDetail: (title) async {
-                          await context.push(buildTitleRoute(title.slug));
-                          if (mounted) {
-                            _viewModel.refreshContinueWatching();
-                          }
-                        },
+                      SliverToBoxAdapter(
+                        child: RepaintBoundary(
+                          child: _HeroCarousel(
+                            items: heroItems,
+                            isSaved: _viewModel.isInWatchlist,
+                            onToggleSave: _viewModel.toggleWatchlist,
+                            onPlayNow: (title) async {
+                              await context.push(buildWatchRoute(title.slug));
+                              if (mounted) {
+                                _viewModel.refreshContinueWatching();
+                              }
+                            },
+                            onOpenDetail: (title) async {
+                              await context.push(buildTitleRoute(title.slug));
+                              if (mounted) {
+                                _viewModel.refreshContinueWatching();
+                              }
+                            },
+                          ),
+                        ),
                       )
                     else
-                      const SizedBox(height: 76),
+                      const SliverToBoxAdapter(child: SizedBox(height: 76)),
                     if (_viewModel.continueWatching.isNotEmpty)
-                      _ContinueWatchingSection(
-                        items: _viewModel.continueWatching,
-                        onTapItem: (item) async {
-                          await context.push(
-                            buildWatchRoute(
-                              item.titleSlug,
-                              episodeId: item.episodeId,
+                      SliverToBoxAdapter(
+                        child: RepaintBoundary(
+                          child: _ContinueWatchingSection(
+                            items: _viewModel.continueWatching,
+                            onTapItem: (item) async {
+                              await context.push(
+                                buildWatchRoute(
+                                  item.titleSlug,
+                                  episodeId: item.episodeId,
+                                ),
+                              );
+                              if (mounted) {
+                                _viewModel.refreshContinueWatching();
+                              }
+                            },
+                            onDismissItem: (item) =>
+                                _viewModel.dismissContinueWatching(
+                              item.episodeId,
                             ),
-                          );
-                          if (mounted) {
-                            _viewModel.refreshContinueWatching();
-                          }
-                        },
-                        onDismissItem: (item) =>
-                            _viewModel.dismissContinueWatching(item.episodeId),
+                          ),
+                        ),
                       ),
                     if (_viewModel.recommendedTitles.isNotEmpty)
-                      _TitleListRailSection(
-                        title: _viewModel.recommendationReasonGenres.isNotEmpty
-                            ? 'Dành cho bạn · ${_viewModel.recommendationReasonGenres.take(2).join(', ')}'
-                            : 'Dành cho bạn',
-                        items: _viewModel.recommendedTitles,
-                        onTapTitle: (title) async {
-                          await context.push(buildTitleRoute(title.slug));
-                          if (mounted) {
-                            _viewModel.refreshContinueWatching();
+                      SliverToBoxAdapter(
+                        child: RepaintBoundary(
+                          child: _TitleListRailSection(
+                            title: _viewModel.recommendationReasonGenres.isNotEmpty
+                                ? 'Dành cho bạn · ${_viewModel.recommendationReasonGenres.take(2).join(', ')}'
+                                : 'Dành cho bạn',
+                            items: _viewModel.recommendedTitles,
+                            onTapTitle: (title) async {
+                              await context.push(buildTitleRoute(title.slug));
+                              if (mounted) {
+                                _viewModel.refreshContinueWatching();
+                              }
+                            },
+                          ),
+                        ),
+                      ),
+                    if (catalog.genres.isNotEmpty)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 16),
+                          child: _GenreChips(
+                            genres: catalog.genres,
+                            onSelectGenre: (genre) {
+                              context.go(
+                                '/search?genre=${Uri.encodeQueryComponent(genre.slug)}',
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    SliverToBoxAdapter(
+                      child: _SourceCategorySection(
+                        sources: catalog.sources,
+                        selectedSource: _viewModel.selectedLatestSource,
+                        onSelectSource: _viewModel.selectLatestSource,
+                        onSeeAll: () {
+                          final source = _viewModel.selectedLatestSource;
+                          if (source != null && source.isNotEmpty) {
+                            context.go(
+                              '/search?source=${Uri.encodeQueryComponent(source)}',
+                            );
+                          } else {
+                            context.go('/search');
                           }
                         },
                       ),
-                    if (catalog.genres.isNotEmpty) ...[
-                      const SizedBox(height: 16),
-                      _GenreChips(
-                        genres: catalog.genres,
-                        onSelectGenre: (genre) {
-                          context.go(
-                            '/search?genre=${Uri.encodeQueryComponent(genre.slug)}',
+                    ),
+                    SliverToBoxAdapter(
+                      child: RepaintBoundary(
+                        child: _LatestHighlightSection(
+                          sources: catalog.sources,
+                          selectedCategory: _viewModel.selectedLatestCategory,
+                          selectedSource: _viewModel.selectedLatestSource,
+                          items: _viewModel.latestTitles,
+                          isLoading: _viewModel.isLoadingLatest,
+                          errorMessage: _viewModel.latestErrorMessage,
+                          onSelectCategory: _viewModel.selectLatestCategory,
+                          onRetry: _viewModel.reloadLatestTitles,
+                          onTapTitle: (title) async {
+                            await context.push('/title/${title.slug}');
+                            if (mounted) {
+                              _viewModel.refreshContinueWatching();
+                            }
+                          },
+                          onSeeAll: () {
+                            final source = _viewModel.selectedLatestSource;
+                            if (source != null && source.isNotEmpty) {
+                              context.go(
+                                '/search?source=${Uri.encodeQueryComponent(source)}',
+                              );
+                            } else if (_viewModel.selectedLatestCategory ==
+                                'top-rated') {
+                              context.go(
+                                '/search?category=top-rated&sort=rating',
+                              );
+                            } else {
+                              context.go(
+                                '/search?category=${Uri.encodeQueryComponent(_viewModel.selectedLatestCategory)}',
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                    ),
+                    if (extraRails.isNotEmpty)
+                      SliverList.builder(
+                        itemCount: extraRails.length,
+                        itemBuilder: (context, index) {
+                          final rail = extraRails[index];
+                          return RepaintBoundary(
+                            key: ValueKey('rail-${rail.key}'),
+                            child: _TitleListRailSection(
+                              title: rail.title,
+                              items: rail.items,
+                              seeAllLabel: rail.key == 'upcoming'
+                                  ? 'Xem lịch công chiếu'
+                                  : 'Xem tất cả',
+                              onTapTitle: (title) async {
+                                await context.push(buildTitleRoute(title.slug));
+                                if (mounted) {
+                                  _viewModel.refreshContinueWatching();
+                                }
+                              },
+                              onSeeAll: () => context.go(
+                                _resolveRailSeeAllRoute(rail.key),
+                              ),
+                            ),
                           );
                         },
                       ),
-                    ],
-                    _SourceCategorySection(
-                      sources: catalog.sources,
-                      selectedSource: _viewModel.selectedLatestSource,
-                      onSelectSource: _viewModel.selectLatestSource,
-                      onSeeAll: () {
-                        final source = _viewModel.selectedLatestSource;
-                        if (source != null && source.isNotEmpty) {
-                          context.go(
-                            '/search?source=${Uri.encodeQueryComponent(source)}',
-                          );
-                        } else {
-                          context.go('/search');
-                        }
-                      },
-                    ),
-                    _LatestHighlightSection(
-                      sources: catalog.sources,
-                      selectedCategory: _viewModel.selectedLatestCategory,
-                      selectedSource: _viewModel.selectedLatestSource,
-                      items: _viewModel.latestTitles,
-                      isLoading: _viewModel.isLoadingLatest,
-                      errorMessage: _viewModel.latestErrorMessage,
-                      onSelectCategory: _viewModel.selectLatestCategory,
-                      onRetry: _viewModel.reloadLatestTitles,
-                      onTapTitle: (title) async {
-                        await context.push('/title/${title.slug}');
-                        if (mounted) {
-                          _viewModel.refreshContinueWatching();
-                        }
-                      },
-                      onSeeAll: () {
-                        final source = _viewModel.selectedLatestSource;
-                        if (source != null && source.isNotEmpty) {
-                          context.go(
-                            '/search?source=${Uri.encodeQueryComponent(source)}',
-                          );
-                        } else if (_viewModel.selectedLatestCategory ==
-                            'top-rated') {
-                          context.go('/search?category=top-rated&sort=rating');
-                        } else {
-                          context.go(
-                            '/search?category=${Uri.encodeQueryComponent(_viewModel.selectedLatestCategory)}',
-                          );
-                        }
-                      },
-                    ),
-                    for (final rail in extraRails)
-                      _TitleListRailSection(
-                        title: rail.title,
-                        items: rail.items,
-                        seeAllLabel: rail.key == 'upcoming'
-                            ? 'Xem lịch công chiếu'
-                            : 'Xem tất cả',
-                        onTapTitle: (title) async {
-                          await context.push(buildTitleRoute(title.slug));
-                          if (mounted) {
-                            _viewModel.refreshContinueWatching();
-                          }
-                        },
-                        onSeeAll: () =>
-                            context.go(_resolveRailSeeAllRoute(rail.key)),
-                      ),
+                    const SliverPadding(padding: EdgeInsets.only(bottom: 36)),
                   ],
                 ),
               );
@@ -618,38 +640,40 @@ class _HomeLoadingSkeleton extends StatelessWidget {
             ? 360.0
             : 300.0;
 
-    return ListView(
-      physics: const NeverScrollableScrollPhysics(),
-      padding: const EdgeInsets.only(bottom: 32),
-      children: [
-        SkeletonBox(
-          width: double.infinity,
-          height: heroHeight,
-          borderRadius: 0,
-        ),
-        const SizedBox(height: 20),
-        for (var r = 0; r < 2; r++) ...[
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: SkeletonBox(width: 180, height: 18, borderRadius: 6),
-            ),
+    return SkeletonPulseScope(
+      child: ListView(
+        physics: const NeverScrollableScrollPhysics(),
+        padding: const EdgeInsets.only(bottom: 32),
+        children: [
+          SkeletonBox(
+            width: double.infinity,
+            height: heroHeight,
+            borderRadius: 0,
           ),
-          SizedBox(
-            height: 280,
-            child: ListView.separated(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              scrollDirection: Axis.horizontal,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: 8,
-              separatorBuilder: (_, _) => const SizedBox(width: 12),
-              itemBuilder: (_, _) => const TitleCardSkeleton(),
+          const SizedBox(height: 20),
+          for (var r = 0; r < 2; r++) ...[
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: SkeletonBox(width: 180, height: 18, borderRadius: 6),
+              ),
             ),
-          ),
-          const SizedBox(height: 16),
+            SizedBox(
+              height: 280,
+              child: ListView.separated(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                scrollDirection: Axis.horizontal,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: 8,
+                separatorBuilder: (_, _) => const SizedBox(width: 12),
+                itemBuilder: (_, _) => const TitleCardSkeleton(),
+              ),
+            ),
+            const SizedBox(height: 16),
+          ],
         ],
-      ],
+      ),
     );
   }
 }
@@ -675,9 +699,9 @@ class _HeroCarousel extends StatefulWidget {
 
 class _HeroCarouselState extends State<_HeroCarousel> {
   final PageController _pageController = PageController();
+  final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
   Timer? _autoTimer;
   int _currentIndex = 0;
-  bool _isHovered = false;
 
   @override
   void initState() {
@@ -696,7 +720,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
   void _startAutoTimer() {
     _autoTimer?.cancel();
     _autoTimer = Timer.periodic(const Duration(seconds: 7), (_) {
-      if (!mounted || _isHovered || widget.items.length <= 1) return;
+      if (!mounted || _hovered.value || widget.items.length <= 1) return;
       if (!_pageController.hasClients) return;
       final next = (_currentIndex + 1) % widget.items.length;
       _pageController.animateToPage(
@@ -721,6 +745,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
   @override
   void dispose() {
     _autoTimer?.cancel();
+    _hovered.dispose();
     _pageController.dispose();
     super.dispose();
   }
@@ -736,8 +761,8 @@ class _HeroCarouselState extends State<_HeroCarousel> {
     final showArrows = width >= 720 && widget.items.length > 1;
 
     return MouseRegion(
-      onEnter: (_) => setState(() => _isHovered = true),
-      onExit: (_) => setState(() => _isHovered = false),
+      onEnter: (_) => _hovered.value = true,
+      onExit: (_) => _hovered.value = false,
       child: SizedBox(
         height: heroHeight,
         width: double.infinity,
@@ -766,9 +791,13 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                 top: 0,
                 bottom: 0,
                 child: Center(
-                  child: AnimatedOpacity(
-                    opacity: _isHovered ? 1.0 : 0.35,
-                    duration: const Duration(milliseconds: 180),
+                  child: ValueListenableBuilder<bool>(
+                    valueListenable: _hovered,
+                    builder: (context, isHovered, child) => AnimatedOpacity(
+                      opacity: isHovered ? 1.0 : 0.35,
+                      duration: const Duration(milliseconds: 180),
+                      child: child,
+                    ),
                     child: IconButton.filledTonal(
                       tooltip: 'Trước',
                       onPressed: () => _goToPage(_currentIndex - 1),
@@ -786,9 +815,13 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                 top: 0,
                 bottom: 0,
                 child: Center(
-                  child: AnimatedOpacity(
-                    opacity: _isHovered ? 1.0 : 0.35,
-                    duration: const Duration(milliseconds: 180),
+                  child: ValueListenableBuilder<bool>(
+                    valueListenable: _hovered,
+                    builder: (context, isHovered, child) => AnimatedOpacity(
+                      opacity: isHovered ? 1.0 : 0.35,
+                      duration: const Duration(milliseconds: 180),
+                      child: child,
+                    ),
                     child: IconButton.filledTonal(
                       tooltip: 'Tiếp',
                       onPressed: () => _goToPage(_currentIndex + 1),
@@ -881,6 +914,13 @@ class _HeroSlide extends StatelessWidget {
           Image.network(
             imageUrl,
             fit: BoxFit.cover,
+            cacheWidth:
+                ((width.isFinite && width > 0 ? width : 1280.0) *
+                        MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.0))
+                    .round()
+                    .clamp(640, 1440),
+            gaplessPlayback: true,
+            filterQuality: FilterQuality.low,
             errorBuilder: (_, _, _) =>
                 const ColoredBox(color: AppTheme.surfaceElevated),
           )
@@ -1111,11 +1151,14 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
             controller: _scrollController,
             padding: const EdgeInsets.symmetric(horizontal: 16),
             scrollDirection: Axis.horizontal,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(320),
+            addAutomaticKeepAlives: false,
             itemCount: widget.items.length,
             separatorBuilder: (_, _) => const SizedBox(width: 12),
             itemBuilder: (context, index) {
               final item = widget.items[index];
               final itemPosterUrl = resolveDisplayImageUrl(item.posterUrl);
+              final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.5);
               return SizedBox(
                 width: 240,
                 child: Card(
@@ -1134,6 +1177,9 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
                                 Image.network(
                                   itemPosterUrl,
                                   fit: BoxFit.cover,
+                                  cacheWidth: (240 * dpr).round().clamp(320, 640),
+                                  gaplessPlayback: true,
+                                  filterQuality: FilterQuality.low,
                                   errorBuilder: (_, _, _) => const ColoredBox(
                                     color: AppTheme.surfaceElevated,
                                   ),
@@ -1442,6 +1488,8 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
               controller: _scrollController,
               padding: const EdgeInsets.symmetric(horizontal: 16),
               scrollDirection: Axis.horizontal,
+              scrollCacheExtent: const ScrollCacheExtent.pixels(320),
+              addAutomaticKeepAlives: false,
               itemCount: widget.items.length,
               separatorBuilder: (_, _) => const SizedBox(width: 12),
               itemBuilder: (context, index) {
@@ -1520,6 +1568,8 @@ class _TitleListRailSectionState extends State<_TitleListRailSection> {
             controller: _scrollController,
             padding: const EdgeInsets.symmetric(horizontal: 16),
             scrollDirection: Axis.horizontal,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(320),
+            addAutomaticKeepAlives: false,
             itemCount: widget.items.length,
             separatorBuilder: (_, _) => const SizedBox(width: 12),
             itemBuilder: (context, index) {

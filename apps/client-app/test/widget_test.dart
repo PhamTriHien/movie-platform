@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
@@ -102,5 +104,72 @@ void main() {
 
     expect(find.byType(TitleCardSkeleton), findsOneWidget);
     expect(find.byType(SkeletonBox), findsNWidgets(3));
+  });
+
+  testWidgets('TitleCard uses bounded ResizeImage cacheWidth and handles hover',
+      (WidgetTester tester) async {
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const sample = TitleSummary(
+      id: 'title-img-1',
+      slug: 'poster-cache-test',
+      type: TitleType.movie,
+      title: 'Phim Poster Test',
+      posterUrl: 'https://cdn.example.com/poster.jpg',
+      genres: [],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark(),
+        home: Scaffold(
+          body: Center(
+            child: TitleCard(
+              title: sample,
+              width: 148,
+              onTap: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final image = tester.widget<Image>(find.byType(Image));
+    expect(image.image, isA<ResizeImage>());
+    final resized = image.image as ResizeImage;
+    expect(resized.width, 296);
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(gesture.removePointer);
+    await gesture.addPointer(location: Offset.zero);
+    await tester.pump();
+    await gesture.moveTo(tester.getCenter(find.byType(TitleCard)));
+    await tester.pump();
+
+    expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
+  });
+
+  testWidgets('SkeletonPulseScope drives multiple SkeletonBox instances cleanly',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark(),
+        home: const Scaffold(
+          body: SkeletonPulseScope(
+            child: Row(
+              children: [
+                SkeletonBox(width: 24, height: 24),
+                SizedBox(width: 8),
+                SkeletonBox(width: 48, height: 24),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.byType(SkeletonBox), findsNWidgets(2));
   });
 }

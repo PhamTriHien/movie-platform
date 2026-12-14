@@ -64,6 +64,7 @@ import {
 } from './vsmov.live.js';
 
 const HOME_CACHE_TTL_MS = 5 * 60 * 1000;
+const HOME_STALE_TTL_MS = 30 * 60 * 1000;
 const BAYESIAN_PRIOR_MEAN = 6.5;
 const BAYESIAN_MIN_VOTES = 25;
 const WATCHLIST_UPDATE_MAX_ITEMS = 30;
@@ -109,6 +110,8 @@ const VALID_CATEGORIES = new Set([
 const VALID_SORTS = new Set(['latest', 'rating', 'year']);
 
 const homeCache = createTtlCache(20);
+let homeCatalogCacheEntry = null;
+let homeCatalogInFlight = null;
 const titleMetaIndex = createBoundedMap(2000);
 const aggregatedEpisodeIndex = createBoundedMap(1000);
 
@@ -833,13 +836,7 @@ async function fetchTheatersCatalog({ page = 1, limit = 24 } = {}) {
   };
 }
 
-export async function getAggregatedHomeCatalog() {
-  const cacheKey = 'aggregated:home:v1';
-  const cached = homeCache.get(cacheKey);
-  if (cached) {
-    return cached;
-  }
-
+async function fetchFreshHomeCatalog() {
   const [
     phimLatestRes,
     nguoncLatestRes,
@@ -1135,8 +1132,52 @@ export async function getAggregatedHomeCatalog() {
     sources: getCatalogSourcesStatus(),
   };
 
-  homeCache.set(cacheKey, response, HOME_CACHE_TTL_MS);
+  const now = Date.now();
+  homeCatalogCacheEntry = {
+    data: response,
+    freshUntil: now + HOME_CACHE_TTL_MS,
+    staleUntil: now + HOME_STALE_TTL_MS,
+  };
+  homeCache.set('aggregated:home:v1', response, HOME_CACHE_TTL_MS);
   return response;
+}
+
+export async function getAggregatedHomeCatalog({ forceRefresh = false } = {}) {
+  const now = Date.now();
+
+  if (!forceRefresh && homeCatalogCacheEntry) {
+    if (now < homeCatalogCacheEntry.freshUntil) {
+      return homeCatalogCacheEntry.data;
+    }
+    if (now < homeCatalogCacheEntry.staleUntil) {
+      if (!homeCatalogInFlight) {
+        homeCatalogInFlight = fetchFreshHomeCatalog()
+          .catch(() => null)
+          .finally(() => {
+            homeCatalogInFlight = null;
+          });
+      }
+      return homeCatalogCacheEntry.data;
+    }
+  }
+
+  if (homeCatalogInFlight) {
+    return await homeCatalogInFlight;
+  }
+
+  homeCatalogInFlight = fetchFreshHomeCatalog().finally(() => {
+    homeCatalogInFlight = null;
+  });
+  return await homeCatalogInFlight;
+}
+
+export async function warmUpHomeCatalog({ forceRefresh = false } = {}) {
+  try {
+    return await getAggregatedHomeCatalog({ forceRefresh });
+  } catch (err) {
+    console.warn(`[home-prewarm] Failed to warm catalog cache: ${err?.message || err}`);
+    return null;
+  }
 }
 
 export async function getAggregatedUpcomingCatalog({ year, month, page = 1, limit = 24 } = {}) {
@@ -2310,6 +2351,8 @@ export function getCachedTitleMeta(slug) {
 
 export function clearAggregatorCache() {
   homeCache.clear();
+  homeCatalogCacheEntry = null;
+  homeCatalogInFlight = null;
   titleMetaIndex.clear();
   aggregatedEpisodeIndex.clear();
   clearMetadataEnrichmentCache();

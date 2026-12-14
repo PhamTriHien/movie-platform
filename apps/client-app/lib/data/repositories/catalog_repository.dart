@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import '../../domain/models/commercial_models.dart';
 import '../../domain/models/title_models.dart';
@@ -15,22 +16,63 @@ class CatalogRepository {
     this._authSession,
   });
 
+  static const _homeCacheSettingKey = 'cached_home_catalog_v1';
+
   final ApiClient _apiClient;
   final LocalOfflineDb? _localDb;
   final String Function()? _activeProfileIdProvider;
   final AuthSessionPort? _authSession;
+  HomeCatalogResponse? _memoryHomeCache;
 
   bool get _isSignedIn => _authSession?.isSignedIn ?? false;
 
   String get _activeProfileId =>
       _activeProfileIdProvider?.call() ?? ViewerProfile.defaultProfileId;
 
+  Future<HomeCatalogResponse?> readCachedHome() async {
+    if (_memoryHomeCache != null) {
+      return _memoryHomeCache;
+    }
+    final localDb = _localDb;
+    if (localDb == null) return null;
+    try {
+      final raw = await localDb.getSetting(_homeCacheSettingKey);
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        final parsed = HomeCatalogResponse.fromJson(decoded);
+        _memoryHomeCache = parsed;
+        return parsed;
+      }
+      if (decoded is Map) {
+        final parsed = HomeCatalogResponse.fromJson(
+          Map<String, dynamic>.from(decoded),
+        );
+        _memoryHomeCache = parsed;
+        return parsed;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> _persistCachedHome(Map<String, dynamic> rawJson) async {
+    final localDb = _localDb;
+    if (localDb == null) return;
+    try {
+      await localDb.setSetting(_homeCacheSettingKey, jsonEncode(rawJson));
+    } catch (_) {}
+  }
+
   Future<HomeCatalogResponse> fetchHome() async {
     final json = await _apiClient.getJson(
       '/v1/catalog/home',
       authenticated: false,
     );
-    return HomeCatalogResponse.fromJson(json as Map<String, dynamic>);
+    final rawMap = json as Map<String, dynamic>;
+    final parsed = HomeCatalogResponse.fromJson(rawMap);
+    _memoryHomeCache = parsed;
+    unawaited(_persistCachedHome(rawMap));
+    return parsed;
   }
 
   Future<PagedTitlesResponse> listTitles({

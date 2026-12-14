@@ -1,9 +1,9 @@
 import { HttpError } from '../../common/errors.js';
 import { assertSafeExternalUrl } from '../../common/ssrf.js';
 
-const MAX_CACHE_ENTRIES = 150;
+const MAX_CACHE_ENTRIES = 450;
 const CACHE_TTL_MS = 15 * 60 * 1000;
-const MAX_CACHE_BYTES = 60 * 1024 * 1024;
+const MAX_CACHE_BYTES = 120 * 1024 * 1024;
 const MAX_SINGLE_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const REQUEST_TIMEOUT_MS = 15000;
@@ -23,6 +23,7 @@ const IMAGE_REQUEST_HEADERS = {
 };
 
 const imageCache = new Map();
+const inFlightImages = new Map();
 let totalCacheBytes = 0;
 
 function deleteCacheEntry(key) {
@@ -152,68 +153,85 @@ export async function proxyRemoteImage(rawUrl) {
     return cached;
   }
 
-  let currentUrl = cacheKey;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const validatedUrl = await assertSafeExternalUrl(currentUrl);
-    let response;
-    try {
-      response = await fetch(validatedUrl.toString(), {
-        method: 'GET',
-        headers: IMAGE_REQUEST_HEADERS,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-    } catch (err) {
-      if (err instanceof HttpError) {
-        throw err;
-      }
-      throw new HttpError(
-        502,
-        `Unable to fetch remote image: ${err?.message || 'network error'}`,
-        'Bad Gateway'
-      );
-    }
-
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      if (!location) {
-        throw new HttpError(502, 'Upstream image redirect missing location header', 'Bad Gateway');
-      }
-      if (hop === MAX_REDIRECTS) {
-        throw new HttpError(502, 'Too many upstream image redirects', 'Bad Gateway');
-      }
-      currentUrl = new URL(location, validatedUrl).toString();
-      continue;
-    }
-
-    if (!response.ok) {
-      throw new HttpError(502, `Upstream image origin returned HTTP ${response.status}`, 'Bad Gateway');
-    }
-
-    const rawContentType = response.headers.get('content-type') || '';
-    const contentType = rawContentType.split(';')[0].trim().toLowerCase();
-    if (!ALLOWED_IMAGE_MIME_TYPES.has(contentType)) {
-      throw new HttpError(
-        415,
-        `Unsupported image content type: ${contentType || 'unknown'}`,
-        'Unsupported Media Type'
-      );
-    }
-
-    const buffer = await readLimitedBuffer(response, MAX_SINGLE_IMAGE_BYTES);
-    const payload = {
-      contentType,
-      buffer,
-      cacheControl: 'public, max-age=86400',
-    };
-    setCachedImage(cacheKey, payload);
-    return payload;
+  const existingInFlight = inFlightImages.get(cacheKey);
+  if (existingInFlight) {
+    return await existingInFlight;
   }
 
-  throw new HttpError(502, 'Failed to fetch remote image', 'Bad Gateway');
+  const fetchPromise = (async () => {
+    let currentUrl = cacheKey;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      const validatedUrl = await assertSafeExternalUrl(currentUrl);
+      let response;
+      try {
+        response = await fetch(validatedUrl.toString(), {
+          method: 'GET',
+          headers: IMAGE_REQUEST_HEADERS,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+      } catch (err) {
+        if (err instanceof HttpError) {
+          throw err;
+        }
+        throw new HttpError(
+          502,
+          `Unable to fetch remote image: ${err?.message || 'network error'}`,
+          'Bad Gateway'
+        );
+      }
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) {
+          throw new HttpError(502, 'Upstream image redirect missing location header', 'Bad Gateway');
+        }
+        if (hop === MAX_REDIRECTS) {
+          throw new HttpError(502, 'Too many upstream image redirects', 'Bad Gateway');
+        }
+        currentUrl = new URL(location, validatedUrl).toString();
+        continue;
+      }
+
+      if (!response.ok) {
+        throw new HttpError(502, `Upstream image origin returned HTTP ${response.status}`, 'Bad Gateway');
+      }
+
+      const rawContentType = response.headers.get('content-type') || '';
+      const contentType = rawContentType.split(';')[0].trim().toLowerCase();
+      if (!ALLOWED_IMAGE_MIME_TYPES.has(contentType)) {
+        throw new HttpError(
+          415,
+          `Unsupported image content type: ${contentType || 'unknown'}`,
+          'Unsupported Media Type'
+        );
+      }
+
+      const buffer = await readLimitedBuffer(response, MAX_SINGLE_IMAGE_BYTES);
+      const payload = {
+        contentType,
+        buffer,
+        cacheControl: 'public, max-age=86400',
+      };
+      setCachedImage(cacheKey, payload);
+      return payload;
+    }
+
+    throw new HttpError(502, 'Failed to fetch remote image', 'Bad Gateway');
+  })();
+
+  inFlightImages.set(cacheKey, fetchPromise);
+  try {
+    return await fetchPromise;
+  } finally {
+    if (inFlightImages.get(cacheKey) === fetchPromise) {
+      inFlightImages.delete(cacheKey);
+    }
+  }
 }
 
 export function clearImageProxyCache() {
   imageCache.clear();
+  inFlightImages.clear();
   totalCacheBytes = 0;
 }
