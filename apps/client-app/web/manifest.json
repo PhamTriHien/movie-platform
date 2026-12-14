@@ -1,11 +1,11 @@
 {
-    "name": "movie_client_app",
-    "short_name": "movie_client_app",
+    "name": "Rạp Phim Trực Tuyến",
+    "short_name": "Rạp Phim",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#0B0D14",
+    "theme_color": "#EAB308",
+    "description": "Rạp Phim Trực Tuyến - Xem phim HD và 4K đa nền tảng.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

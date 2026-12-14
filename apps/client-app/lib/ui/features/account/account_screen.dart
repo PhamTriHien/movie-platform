@@ -12,6 +12,7 @@ import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../core/app_brand_logo.dart';
 import '../../core/app_theme.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
@@ -1524,17 +1525,10 @@ class _AccountScreenState extends State<AccountScreen> {
                               children: [
                                 Row(
                                   children: [
-                                    Container(
-                                      width: 40,
-                                      height: 40,
-                                      decoration: BoxDecoration(
-                                        color: AppTheme.navIndicator,
-                                        borderRadius: BorderRadius.circular(10),
-                                      ),
-                                      child: const Icon(
-                                        Icons.movie_filter,
-                                        color: AppTheme.primary,
-                                      ),
+                                    const AppBrandLogo(
+                                      size: 40,
+                                      borderRadius: 10,
+                                      showBorder: true,
                                     ),
                                     const SizedBox(width: 12),
                                     Expanded(

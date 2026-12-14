@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
+import 'package:movie_client_app/ui/core/app_brand_logo.dart';
 import 'package:movie_client_app/ui/core/app_shell.dart';
 import 'package:movie_client_app/ui/core/app_theme.dart';
 import 'package:movie_client_app/ui/core/skeleton_box.dart';
@@ -47,7 +48,7 @@ void main() {
     expect(navRail.destinations, hasLength(4));
     expect(navRail.selectedIndex, 3);
     expect(find.byType(NavigationBar), findsNothing);
-    expect(find.byIcon(Icons.movie_filter), findsOneWidget);
+    expect(find.byType(AppBrandLogo), findsOneWidget);
   });
 
   testWidgets('TitleCard renders title, release year, type, and bottom badge',

@@ -12,6 +12,7 @@ import '../../../domain/models/title_models.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
+import '../../core/app_brand_logo.dart';
 import '../../core/app_theme.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
@@ -433,7 +434,7 @@ class _FloatingHomeHeader extends StatelessWidget {
           padding: EdgeInsets.fromLTRB(compact ? 10 : 16, 8, compact ? 10 : 12, 12),
           child: Row(
             children: [
-              const Icon(Icons.movie_filter, color: AppTheme.primary, size: 22),
+              const AppBrandLogo(size: 26, borderRadius: 7),
               SizedBox(width: compact ? 6 : 8),
               Expanded(
                 child: Text(

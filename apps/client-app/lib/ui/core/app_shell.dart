@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
+import 'app_brand_logo.dart';
 import 'app_theme.dart';
 
 class AppShell extends StatelessWidget {
@@ -77,23 +78,12 @@ class AppShell extends StatelessWidget {
                     selectedIndex: selectedIndex,
                     onDestinationSelected: (index) => _onSelect(context, index),
                     labelType: NavigationRailLabelType.all,
-                    leading: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      child: Container(
-                        width: 42,
-                        height: 42,
-                        decoration: BoxDecoration(
-                          color: AppTheme.navIndicator,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: AppTheme.primary.withValues(alpha: 0.4),
-                          ),
-                        ),
-                        child: const Icon(
-                          Icons.movie_filter,
-                          size: 24,
-                          color: AppTheme.primary,
-                        ),
+                    leading: const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 16),
+                      child: AppBrandLogo(
+                        size: 42,
+                        borderRadius: 12,
+                        showBorder: true,
                       ),
                     ),
                     destinations: _destinations
