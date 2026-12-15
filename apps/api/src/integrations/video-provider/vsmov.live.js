@@ -22,6 +22,11 @@ import {
   stripHtml,
   toArray,
 } from './provider-utils.js';
+import {
+  countryMatchesFilter,
+  matchesCanonicalGenre,
+  resolveVsmovGenreSlug,
+} from './taxonomy.js';
 
 const LIST_CACHE_TTL_MS = 3 * 60 * 1000;
 const DETAIL_CACHE_TTL_MS = 2 * 60 * 1000;
@@ -308,51 +313,7 @@ async function fetchVsmovJson(endpointPath, ttlMs) {
   return payload;
 }
 
-export async function getVsmovLatest({
-  category = 'latest',
-  page = 1,
-  limit = 24,
-  prefixSlug = true,
-} = {}) {
-  const baseRoute = CATEGORY_ENDPOINT_MAP[category];
-  if (!baseRoute) {
-    throw new HttpError(400, `Unsupported VSMov category: ${category}`);
-  }
-
-  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
-  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
-  const endpoint = `${baseRoute}?page=${safePage}&limit=${safeLimit}`;
-
-  const payload = await fetchVsmovJson(endpoint, LIST_CACHE_TTL_MS);
-  const { items: rawItems, total } = extractListPayload(payload);
-  const items = rawItems
-    .filter((item) => typeof item?.slug === 'string' && item.slug.trim())
-    .map((item) => stripInternalSummaryFields(mapSummaryItem(item, { prefixSlug })))
-    .slice(0, safeLimit);
-
-  return {
-    items,
-    total,
-    page: safePage,
-    limit: safeLimit,
-  };
-}
-
-export async function getVsmovByCountry({
-  country,
-  page = 1,
-  limit = 24,
-  prefixSlug = true,
-} = {}) {
-  const cleanCountry = typeof country === 'string' ? country.trim() : '';
-  if (!cleanCountry) {
-    throw new HttpError(400, 'Country slug is required');
-  }
-
-  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
-  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
-  const endpoint = `/quoc-gia/${encodeURIComponent(cleanCountry)}?page=${safePage}&limit=${safeLimit}`;
-
+async function fetchVsmovListEndpoint(endpoint, safePage, safeLimit, { prefixSlug = true, ignoreNotFound = false } = {}) {
   try {
     const payload = await fetchVsmovJson(endpoint, LIST_CACHE_TTL_MS);
     const { items: rawItems, total } = extractListPayload(payload);
@@ -368,15 +329,84 @@ export async function getVsmovByCountry({
       limit: safeLimit,
     };
   } catch (err) {
-    if (err instanceof HttpError && err.statusCode === 404) {
+    if (ignoreNotFound && err instanceof HttpError && err.statusCode === 404) {
       return { items: [], total: 0, page: safePage, limit: safeLimit };
     }
     throw err;
   }
 }
 
+export async function getVsmovLatest({
+  category = 'latest',
+  page = 1,
+  limit = 24,
+  prefixSlug = true,
+} = {}) {
+  const baseRoute = CATEGORY_ENDPOINT_MAP[category];
+  if (!baseRoute) {
+    throw new HttpError(400, `Unsupported VSMov category: ${category}`);
+  }
+
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
+  return fetchVsmovListEndpoint(
+    `${baseRoute}?page=${safePage}&limit=${safeLimit}`,
+    safePage,
+    safeLimit,
+    { prefixSlug }
+  );
+}
+
+export async function getVsmovByCountry({
+  country,
+  page = 1,
+  limit = 24,
+  prefixSlug = true,
+} = {}) {
+  const cleanCountry = typeof country === 'string' ? country.trim() : '';
+  if (!cleanCountry) {
+    throw new HttpError(400, 'Country slug is required');
+  }
+
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
+  return fetchVsmovListEndpoint(
+    `/quoc-gia/${encodeURIComponent(cleanCountry)}?page=${safePage}&limit=${safeLimit}`,
+    safePage,
+    safeLimit,
+    { prefixSlug, ignoreNotFound: true }
+  );
+}
+
+export async function getVsmovByGenre({
+  genre,
+  page = 1,
+  limit = 24,
+  prefixSlug = true,
+} = {}) {
+  const cleanGenre = typeof genre === 'string' ? genre.trim() : '';
+  if (!cleanGenre) {
+    throw new HttpError(400, 'Genre slug is required');
+  }
+
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
+  const mapped = resolveVsmovGenreSlug(cleanGenre);
+  if (!mapped) {
+    return { items: [], total: 0, page: safePage, limit: safeLimit };
+  }
+
+  return fetchVsmovListEndpoint(
+    `/the-loai/${encodeURIComponent(mapped)}?page=${safePage}&limit=${safeLimit}`,
+    safePage,
+    safeLimit,
+    { prefixSlug, ignoreNotFound: true }
+  );
+}
+
 export async function searchVsmovTitles({
   q = '',
+  genre,
   country,
   page = 1,
   limit = 24,
@@ -385,7 +415,29 @@ export async function searchVsmovTitles({
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
   const keyword = typeof q === 'string' ? q.trim() : '';
+  const cleanGenre = typeof genre === 'string' && genre.trim() ? genre.trim() : undefined;
   const cleanCountry = typeof country === 'string' && country.trim() ? country.trim() : undefined;
+
+  if (!keyword && cleanGenre) {
+    const genreRes = await getVsmovByGenre({
+      genre: cleanGenre,
+      page: safePage,
+      limit: safeLimit,
+      prefixSlug,
+    });
+    if (!cleanCountry) {
+      return genreRes;
+    }
+    const filtered = genreRes.items.filter((item) =>
+      countryMatchesFilter(item.countryCode, cleanCountry)
+    );
+    return {
+      items: filtered,
+      total: filtered.length,
+      page: safePage,
+      limit: safeLimit,
+    };
+  }
 
   if (!keyword && cleanCountry) {
     return getVsmovByCountry({ country: cleanCountry, page: safePage, limit: safeLimit, prefixSlug });
@@ -404,16 +456,19 @@ export async function searchVsmovTitles({
     const mapped = rawItems
       .filter((item) => typeof item?.slug === 'string' && item.slug.trim())
       .map((item) => stripInternalSummaryFields(mapSummaryItem(item, { prefixSlug })));
-    const filtered = cleanCountry
-      ? mapped.filter(
-          (item) =>
-            !item.countryCode || item.countryCode.toLowerCase() === cleanCountry.toLowerCase()
-        )
-      : mapped;
+    const filtered = mapped.filter((item) => {
+      if (cleanGenre && !matchesCanonicalGenre(item.genres, cleanGenre)) {
+        return false;
+      }
+      if (cleanCountry && !countryMatchesFilter(item.countryCode, cleanCountry)) {
+        return false;
+      }
+      return true;
+    });
 
     return {
       items: filtered.slice(0, safeLimit),
-      total: cleanCountry ? filtered.length : total,
+      total: cleanGenre || cleanCountry ? filtered.length : total,
       page: safePage,
       limit: safeLimit,
     };

@@ -80,6 +80,12 @@ const PROVIDER_ENV_KEYS = Array.from(
     'cnAiBdzyBaseUrl',
     'cnAiXinlangBaseUrl',
     'cnAiYzzyBaseUrl',
+    'vimeoApiBaseUrl',
+    'nasaApiBaseUrl',
+    'wikimediaApiBaseUrl',
+    'acfunBaseUrl',
+    'jisuBaseUrl',
+    'iqiyiBaseUrl',
     ...MACCMS_PROVIDER_ENV_KEYS,
   ])
 );
@@ -1781,7 +1787,7 @@ test('maccms.live supports suoni, zuid, sdzy, rycj with 4K resolution, vietnam m
   };
 
   try {
-    assert.equal(MACCMS_PROVIDER_KEYS.length, 33);
+    assert.equal(MACCMS_PROVIDER_KEYS.length, 35);
     assert.deepEqual(MACCMS_PROVIDER_KEYS.slice(0, 14), [
       'ffzy',
       'ikun',
@@ -1818,6 +1824,8 @@ test('maccms.live supports suoni, zuid, sdzy, rycj with 4K resolution, vietnam m
       'uku',
       'diyi',
       'baidu',
+      'jisu',
+      'iqiyi',
     ]) {
       assert.ok(MACCMS_PROVIDER_KEYS.includes(key), `Missing MacCMS provider ${key}`);
     }
@@ -2301,6 +2309,16 @@ test('getPeerTubeInstanceFilms resolves relative thumbnails, filters nsfw, respe
     const fediUrl = new URL(capturedUrls[1]);
     assert.equal(fediUrl.hostname, 'fedimovie.com');
     assert.equal(fediUrl.searchParams.get('categoryOneOf'), '2');
+
+    assert.deepEqual(
+      blender.items[0].genres.map((g) => g.slug),
+      ['phim-doc-lap', 'hoat-hinh', 'phim-ngan']
+    );
+    const solar = await getPeerTubeInstanceFilms({ sourceKey: 'pt_solar', page: 1, limit: 12 });
+    assert.deepEqual(
+      solar.items[0].genres.map((g) => g.slug),
+      ['phim-doc-lap', 'vu-tru-khoa-hoc', 'tai-lieu']
+    );
   } finally {
     clearPeerTubeCache();
     dns.lookup = originalLookup;
@@ -2351,6 +2369,26 @@ test('getArchiveCollectionFilms queries collection without num_reviews gate and 
     assert.equal(res.items[0].slug, 'ia:Scarlet_Street_1945');
     assert.equal(res.items[0].source, 'ia_noir');
     assert.equal(res.items[0].sourceLabel, 'Archive Film Noir');
+    assert.deepEqual(
+      res.items[0].genres.map((g) => g.slug),
+      ['hinh-su']
+    );
+
+    assert.equal(isArchiveCollectionSource('ia_nasa'), true);
+    assert.equal(isArchiveCollectionSource('ia_movies'), true);
+    assert.equal(isArchiveCollectionSource('ia_sheep'), true);
+
+    const nasaCol = await getArchiveCollectionFilms({ sourceKey: 'ia_nasa', page: 1, limit: 10 });
+    assert.deepEqual(
+      nasaCol.items[0].genres.map((g) => g.slug),
+      ['vu-tru-khoa-hoc', 'tai-lieu']
+    );
+
+    const sheepCol = await getArchiveCollectionFilms({ sourceKey: 'ia_sheep', page: 1, limit: 10 });
+    assert.deepEqual(
+      sheepCol.items[0].genres.map((g) => g.slug),
+      ['phim-ngan', 'phim-doc-lap']
+    );
   } finally {
     clearArchiveCache();
     dns.lookup = originalLookup;
@@ -2404,6 +2442,681 @@ test('getDailymotionChannelFilms computes has_more total fallback and tags chann
     assert.equal(p2.total, 25);
   } finally {
     clearDailymotionCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    restoreProviderEnv(savedEnv);
+  }
+});
+
+test('maccms.live supports jisu, iqiyi and multi-genre mapMacCmsGenres across type_name & vod_class', async () => {
+  const {
+    clearMacCmsCache,
+    getMacCmsLatest,
+    getMacCmsTitleBySlug,
+    isMacCmsSlug,
+    mapMacCmsGenres,
+    resolveMacCmsEpisodeById,
+  } = await import('./maccms.live.js');
+
+  assert.deepEqual(
+    mapMacCmsGenres('动作片', '灾难,冒险,剧情', 'jisu').map((g) => g.slug),
+    ['hanh-dong', 'phieu-luu', 'chinh-kich']
+  );
+  assert.deepEqual(
+    mapMacCmsGenres('未知分类', '', 'iqiyi').map((g) => g.slug),
+    ['chinh-kich']
+  );
+
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedEnv = snapshotAndClearProviderEnv();
+  clearMacCmsCache();
+  env.jisuBaseUrl = 'https://jisu.test/api.php/provide/vod';
+  env.iqiyiBaseUrl = 'https://iqiyi.test/api.php/provide/vod';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'jisu.test') {
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 9101,
+            type_id: 9,
+            type_name: '动作片',
+            vod_class: '武侠,科幻',
+            vod_name: 'JiSu Martial SciFi',
+            vod_area: '中国大陆',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.jisu.test/9101.jpg',
+            vod_play_from: 'jsm3u8',
+            vod_play_url: 'HD$https://cdn.jisu.test/9101/index.m3u8',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'iqiyi.test') {
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 9202,
+            type_id: 1,
+            type_name: '动漫',
+            vod_class: '仙侠,奇幻',
+            vod_name: 'iQiYi Fantasy Donghua',
+            vod_area: '中国大陆',
+            vod_remarks: '完结',
+            vod_pic: 'https://cdn.iqiyi.test/9202.jpg',
+            vod_play_from: 'iqm3u8',
+            vod_play_url: 'HD$https://cdn.iqiyi.test/9202/index.m3u8',
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    assert.equal(isMacCmsSlug('js:9101'), true);
+    assert.equal(isMacCmsSlug('iq:9202'), true);
+
+    const jsList = await getMacCmsLatest({ providerKey: 'jisu', category: 'latest' });
+    assert.equal(jsList.items[0].slug, 'js:9101');
+    assert.deepEqual(
+      jsList.items[0].genres.map((g) => g.slug),
+      ['kiem-hiep', 'hanh-dong', 'khoa-hoc-vien-tuong']
+    );
+
+    const iqDetail = await getMacCmsTitleBySlug('iq:9202');
+    assert.equal(iqDetail.source, 'iqiyi');
+    assert.deepEqual(
+      iqDetail.genres.map((g) => g.slug),
+      ['tien-hiep', 'hoat-hinh', 'gia-tuong']
+    );
+    assert.equal(resolveMacCmsEpisodeById(iqDetail.episodes[0].id).manifestUrl, 'https://cdn.iqiyi.test/9202/index.m3u8');
+  } finally {
+    clearMacCmsCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    restoreProviderEnv(savedEnv);
+  }
+});
+
+test('vsmov.live getVsmovByGenre & searchVsmovTitles and nguonc.live genre/country fixes work cleanly', async () => {
+  const { getVsmovByGenre } = await import('./vsmov.live.js');
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedEnv = snapshotAndClearProviderEnv();
+
+  env.vsmovBaseUrl = 'https://vsmov-genre.test/api';
+  env.nguoncBaseUrl = 'https://nguonc-genre.test';
+  clearVsmovCache();
+  clearNguonCCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let nguoncRequestedPaths = [];
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'vsmov-genre.test') {
+      if (parsed.pathname === '/api/the-loai/hai') {
+        return jsonResponse({
+          status: true,
+          pagination: { totalItems: 2 },
+          items: [
+            {
+              slug: 'comedy-kr',
+              name: 'Comedy KR',
+              type: 'single',
+              category: [{ slug: 'hai', name: 'Hài' }],
+              country: [{ slug: 'han-quoc', name: 'Hàn Quốc' }],
+            },
+            {
+              slug: 'comedy-us',
+              name: 'Comedy US',
+              type: 'single',
+              category: [{ slug: 'hai', name: 'Hài' }],
+              country: [{ slug: 'my', name: 'Mỹ' }],
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/tim-kiem') {
+        return jsonResponse({
+          status: true,
+          pagination: { totalItems: 2 },
+          items: [
+            {
+              slug: 'match-lang-man',
+              name: 'Galaxy Romance',
+              type: 'single',
+              category: [{ slug: 'lang-man', name: 'Lãng Mạn' }],
+            },
+            {
+              slug: 'empty-genre-item',
+              name: 'Galaxy Unknown Genre',
+              type: 'single',
+            },
+          ],
+        });
+      }
+      return jsonResponse({}, 404);
+    }
+
+    if (parsed.hostname === 'nguonc-genre.test') {
+      nguoncRequestedPaths.push(parsed.pathname);
+      if (parsed.pathname === '/api/films/the-loai/phim-hai') {
+        return jsonResponse({
+          status: 'success',
+          paginate: { total_items: 2 },
+          items: [
+            {
+              slug: 'nc-comedy-kr',
+              name: 'NC Comedy KR',
+              category: {
+                2: { group: { name: 'Thể loại' }, list: [{ name: 'Phim Hài', slug: 'phim-hai' }] },
+                4: { group: { name: 'Quốc gia' }, list: [{ name: 'Hàn Quốc', slug: 'han-quoc' }] },
+              },
+            },
+            {
+              slug: 'nc-comedy-us',
+              name: 'NC Comedy US',
+              category: {
+                2: { group: { name: 'Thể loại' }, list: [{ name: 'Phim Hài', slug: 'phim-hai' }] },
+                4: { group: { name: 'Quốc gia' }, list: [{ name: 'Mỹ', slug: 'my' }] },
+              },
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/films/search') {
+        return jsonResponse({
+          status: 'success',
+          paginate: { total_items: 2 },
+          items: [
+            {
+              slug: 'nc-search-comedy',
+              name: 'Galaxy Funny',
+              category: {
+                2: { group: { name: 'Thể loại' }, list: [{ name: 'Phim Hài', slug: 'phim-hai' }] },
+              },
+            },
+            {
+              slug: 'nc-search-no-genre',
+              name: 'Galaxy Blank',
+            },
+          ],
+        });
+      }
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const vsComedy = await getVsmovByGenre({ genre: 'hai-huoc', page: 1, limit: 12 });
+    assert.equal(vsComedy.items.length, 2);
+
+    const vsUnsupported = await getVsmovByGenre({ genre: 'phim-ai', page: 1, limit: 12 });
+    assert.deepEqual(vsUnsupported.items, []);
+
+    const vsGenreAndCountry = await searchVsmovTitles({
+      genre: 'hai-huoc',
+      country: 'us',
+      page: 1,
+      limit: 12,
+    });
+    assert.deepEqual(
+      vsGenreAndCountry.items.map((i) => i.slug),
+      ['vs:comedy-us']
+    );
+
+    const vsKeywordAndGenre = await searchVsmovTitles({
+      q: 'Galaxy',
+      genre: 'tinh-cam',
+      page: 1,
+      limit: 12,
+    });
+    assert.deepEqual(
+      vsKeywordAndGenre.items.map((i) => i.slug),
+      ['vs:match-lang-man']
+    );
+
+    const ncUnsupported = await searchNguonCTitles({ genre: 'phim-ai' });
+    assert.deepEqual(ncUnsupported.items, []);
+    assert.equal(nguoncRequestedPaths.length, 0);
+
+    const ncGenreCountry = await searchNguonCTitles({
+      genre: 'hai-huoc',
+      country: 'kr',
+      page: 1,
+      limit: 12,
+    });
+    assert.deepEqual(
+      ncGenreCountry.items.map((i) => i.slug),
+      ['nc:nc-comedy-kr']
+    );
+
+    const ncKeywordGenre = await searchNguonCTitles({
+      q: 'Galaxy',
+      genre: 'hai-huoc',
+      page: 1,
+      limit: 12,
+    });
+    assert.deepEqual(
+      ncKeywordGenre.items.map((i) => i.slug),
+      ['nc:nc-search-comedy']
+    );
+  } finally {
+    clearVsmovCache();
+    clearNguonCCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    restoreProviderEnv(savedEnv);
+  }
+});
+
+test('odysee.live, vimeo.live, nasa.live, wikimedia.live, and acfun.live list, filter, detail, and resolve streams', async () => {
+  const {
+    clearOdyseeCache,
+    getOdyseeFilms,
+    getOdyseeTitleBySlug,
+    isOdyseeSource,
+    ODYSEE_SOURCE_KEYS,
+    resolveOdyseeEpisodeById,
+  } = await import('./odysee.live.js');
+  const {
+    clearVimeoCache,
+    getVimeoFilms,
+    getVimeoTitleBySlug,
+    isVimeoSource,
+    resolveVimeoEpisodeById,
+    VIMEO_SOURCE_KEYS,
+  } = await import('./vimeo.live.js');
+  const {
+    clearNasaCache,
+    getNasaFilms,
+    getNasaTitleBySlug,
+    isNasaSource,
+    NASA_SOURCE_KEYS,
+    resolveNasaEpisodeById,
+  } = await import('./nasa.live.js');
+  const {
+    clearWikimediaCache,
+    getWikimediaFilms,
+    getWikimediaTitleBySlug,
+    isWikimediaSource,
+    resolveWikimediaEpisodeById,
+    WIKIMEDIA_SOURCE_KEYS,
+    WIKIMEDIA_USER_AGENT,
+  } = await import('./wikimedia.live.js');
+  const {
+    ACFUN_SOURCE_KEYS,
+    clearAcFunCache,
+    getAcFunFilms,
+    getAcFunTitleBySlug,
+    isAcFunSource,
+    resolveAcFunEpisodeById,
+  } = await import('./acfun.live.js');
+
+  assert.equal(ODYSEE_SOURCE_KEYS.length, 14);
+  assert.equal(VIMEO_SOURCE_KEYS.length, 12);
+  assert.equal(NASA_SOURCE_KEYS.length, 6);
+  assert.equal(WIKIMEDIA_SOURCE_KEYS.length, 5);
+  assert.equal(ACFUN_SOURCE_KEYS.length, 5);
+  assert.equal(isOdyseeSource('od_reddirt'), true);
+  assert.equal(isVimeoSource('vm_scifi'), true);
+  assert.equal(isNasaSource('nasa_webb'), true);
+  assert.equal(isWikimediaSource('wm_doc'), true);
+  assert.equal(isAcFunSource('ac_anime'), true);
+
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedEnv = snapshotAndClearProviderEnv();
+
+  clearOdyseeCache();
+  clearVimeoCache();
+  clearNasaCache();
+  clearWikimediaCache();
+  clearAcFunCache();
+  clearAiFilmsCache();
+
+  env.odyseeApiBaseUrl = 'https://odysee.test';
+  env.vimeoApiBaseUrl = 'https://vimeo.test/api/v2';
+  env.nasaApiBaseUrl = 'https://nasa.test';
+  env.wikimediaApiBaseUrl = 'https://commons.test/w/api.php';
+  env.acfunBaseUrl = 'https://acfun-gen.test';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const claimId = '1111222233334444555566667777888899990000';
+  let capturedWikimediaUa = '';
+
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(url);
+
+    if (parsed.hostname === 'odysee.test') {
+      const m = parsed.searchParams.get('m');
+      if (m === 'claim_search') {
+        const body = JSON.parse(init.body);
+        if (Array.isArray(body.params?.claim_ids)) {
+          return jsonResponse({
+            result: {
+              items: [
+                {
+                  claim_id: claimId,
+                  name: 'Red-Dirt-Classic',
+                  signing_channel: { value: { title: 'Red Dirt Movies' } },
+                  value: {
+                    title: 'Red Dirt Classic',
+                    description: 'Public domain western',
+                    video: { duration: 4800, height: 1080 },
+                    thumbnail: { url: 'https://cdn.odysee.test/reddirt.jpg' },
+                    release_time: 1700000000,
+                    languages: ['en'],
+                  },
+                },
+              ],
+            },
+          });
+        }
+        assert.ok(Array.isArray(body.params?.not_tags));
+        return jsonResponse({
+          result: {
+            total_items: 2,
+            items: [
+              {
+                claim_id: claimId,
+                name: 'Red-Dirt-Classic',
+                value: {
+                  title: 'Red Dirt Classic',
+                  video: { duration: 4800, height: 1080 },
+                  thumbnail: { url: 'https://cdn.odysee.test/reddirt.jpg' },
+                },
+              },
+              {
+                claim_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1',
+                name: 'No-Https-Thumb',
+                value: {
+                  title: 'Insecure Thumb',
+                  thumbnail: { url: 'http://insecure.test/thumb.jpg' },
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (m === 'get') {
+        return jsonResponse({
+          result: { streaming_url: 'https://cdn.odysee.test/stream/reddirt.mp4' },
+        });
+      }
+    }
+
+    if (parsed.hostname === 'cdn.odysee.test' && parsed.pathname === '/stream/reddirt.mp4') {
+      return new Response(new Uint8Array([0]), { status: 206 });
+    }
+
+    if (parsed.hostname === 'vimeo.test') {
+      if (parsed.pathname === '/api/v2/channel/scifi/videos.json') {
+        return jsonResponse([
+          {
+            id: 987654321,
+            title: 'Orbital Short',
+            description: 'Sci-fi festival selection',
+            duration: 900,
+            height: 1080,
+            upload_date: '2025-08-10 12:00:00',
+            thumbnail_large: 'https://i.vimeocdn.test/987654321.jpg',
+            embed_privacy: 'anywhere',
+            user_name: 'Indie Studio',
+          },
+          {
+            id: 111222333,
+            title: 'Private Embed Blocked',
+            duration: 400,
+            thumbnail_large: 'https://i.vimeocdn.test/private.jpg',
+            embed_privacy: 'nowhere',
+          },
+        ]);
+      }
+      if (parsed.pathname === '/api/v2/channel/staffpicks/videos.json') {
+        return jsonResponse({ error: 'non-array response handled safely' });
+      }
+      if (parsed.pathname === '/api/v2/video/987654321.json') {
+        return jsonResponse([
+          {
+            id: 987654321,
+            title: 'Orbital Short',
+            description: 'Sci-fi festival selection',
+            duration: 900,
+            height: 1080,
+            upload_date: '2025-08-10 12:00:00',
+            thumbnail_large: 'https://i.vimeocdn.test/987654321.jpg',
+            embed_privacy: 'anywhere',
+            user_name: 'Indie Studio',
+          },
+        ]);
+      }
+    }
+
+    if (parsed.hostname === 'nasa.test') {
+      if (parsed.pathname === '/search') {
+        return jsonResponse({
+          collection: {
+            metadata: { total_hits: 1 },
+            items: [
+              {
+                href: 'http://images-assets.nasa.gov/video/NHQ_2025_Moon/collection.json',
+                data: [
+                  {
+                    nasa_id: 'NHQ_2025_Moon',
+                    title: 'Artemis Moon Flight',
+                    description: 'NASA space mission video',
+                    date_created: '2025-04-01T00:00:00Z',
+                    center: 'GSFC',
+                  },
+                ],
+                links: [
+                  {
+                    rel: 'preview',
+                    href: 'http://images-assets.nasa.gov/video/NHQ_2025_Moon/thumb with spaces.jpg',
+                  },
+                ],
+              },
+            ],
+          },
+        });
+      }
+    }
+
+    if (parsed.hostname === 'images-assets.nasa.gov' && parsed.pathname === '/video/NHQ_2025_Moon/collection.json') {
+      return jsonResponse([
+        'http://images-assets.nasa.gov/video/NHQ_2025_Moon/NHQ 2025~small.mp4',
+        'http://images-assets.nasa.gov/video/NHQ_2025_Moon/NHQ 2025~orig.mp4',
+        'http://images-assets.nasa.gov/video/NHQ_2025_Moon/NHQ 2025~large.mp4',
+      ]);
+    }
+
+    if (parsed.hostname === 'commons.test' && parsed.pathname === '/w/api.php') {
+      capturedWikimediaUa = init.headers?.['user-agent'] || '';
+      if (parsed.searchParams.get('pageids') === '445566') {
+        return jsonResponse({
+          query: {
+            pages: {
+              445566: {
+                pageid: 445566,
+                title: 'File:Gertie_the_Dinosaur_(1914).webm',
+                videoinfo: [
+                  {
+                    url: 'https://upload.commons.test/gertie.webm',
+                    thumburl: 'https://upload.commons.test/gertie.jpg',
+                    mime: 'video/webm',
+                    duration: 720,
+                    height: 720,
+                    extmetadata: {
+                      ImageDescription: { value: '<p>Classic animation</p>' },
+                      DateTimeOriginal: { value: '1914' },
+                      Artist: { value: 'Winsor McCay' },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        });
+      }
+      assert.equal(parsed.searchParams.get('gcmlimit'), '50');
+      return jsonResponse({
+        query: {
+          pages: {
+            445566: {
+              pageid: 445566,
+              title: 'File:Gertie_the_Dinosaur_(1914).webm',
+              videoinfo: [
+                {
+                  url: 'https://upload.commons.test/gertie.webm',
+                  thumburl: 'https://upload.commons.test/gertie.jpg',
+                  mime: 'video/webm',
+                  duration: 720,
+                  height: 720,
+                  extmetadata: { DateTimeOriginal: { value: '1914' } },
+                },
+              ],
+            },
+            445567: {
+              pageid: 445567,
+              title: 'File:Invalid_Ogv.ogv',
+              videoinfo: [
+                {
+                  url: 'https://upload.commons.test/bad.ogv',
+                  thumburl: 'https://upload.commons.test/bad.jpg',
+                  mime: 'video/ogg',
+                },
+              ],
+            },
+          },
+        },
+      });
+    }
+
+    if (parsed.hostname === 'acfun-gen.test') {
+      if (parsed.pathname === '/rest/pc-direct/search/video') {
+        return jsonResponse({
+          totalNum: 2,
+          videoList: [
+            {
+              contentId: 77889900,
+              title: 'AcFun Anime Short',
+              playDuration: '12:30',
+              ctime: 1767225600000,
+              decr: 'Short anime film',
+              coverUrl: 'https://cdn.acfun.test/77889900.png',
+              userName: 'AcFun Studio',
+            },
+            {
+              contentId: 77889901,
+              title: '软件安装教程',
+              playDuration: '05:00',
+              coverUrl: 'https://cdn.acfun.test/skip.png',
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/v/ac77889900') {
+        const videoInfo = {
+          title: 'AcFun Anime Short',
+          description: 'Short anime film',
+          coverUrl: 'https://cdn.acfun.test/77889900.png',
+          createTimeMillis: 1767225600000,
+          user: { name: 'AcFun Studio' },
+          currentVideoInfo: {
+            durationMillis: 750000,
+            ksPlayJson: JSON.stringify({
+              adaptationSet: [
+                {
+                  representation: [
+                    { qualityLabel: '1080P', url: 'https://video.acfun.test/77889900_1080.m3u8' },
+                  ],
+                },
+              ],
+            }),
+          },
+        };
+        return new Response(
+          `<html><script>window.videoInfo = ${JSON.stringify(videoInfo)};</script></html>`,
+          { status: 200, headers: { 'content-type': 'text/html' } }
+        );
+      }
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const { optimizeOdyseeThumbnailUrl } = await import('./provider-utils.js');
+    assert.equal(
+      optimizeOdyseeThumbnailUrl('https://thumbs.odycdn.com/abc.webp'),
+      'https://thumbnails.odycdn.com/optimize/s:480:0/quality:85/plain/https://thumbs.odycdn.com/abc.webp'
+    );
+    assert.equal(
+      optimizeOdyseeThumbnailUrl('https://cdn.example.test/poster.jpg'),
+      'https://cdn.example.test/poster.jpg'
+    );
+
+    const odList = await getOdyseeFilms({ sourceKey: 'od_reddirt', q: 'Red' });
+    assert.equal(odList.items.length, 1);
+    assert.equal(odList.items[0].slug, `od:${claimId}`);
+    const odDetail = await getOdyseeTitleBySlug(`od:${claimId}`);
+    assert.equal(odDetail.episodes[0].availableServers[0], 'Odysee MP4');
+    assert.equal(odDetail.episodes[0].availableServers[1], 'Odysee Embed');
+    assert.equal(resolveOdyseeEpisodeById(odDetail.episodes[0].id).streamType, 'mp4');
+
+    const vmList = await getVimeoFilms({ sourceKey: 'vm_scifi', q: 'Orbital' });
+    assert.deepEqual(vmList.items.map((i) => i.slug), ['vm:987654321']);
+    const vmNonArray = await getVimeoFilms({ sourceKey: 'vimeo' });
+    assert.deepEqual(vmNonArray.items, []);
+    const vmDetail = await getVimeoTitleBySlug('vm:987654321');
+    const vmEp = resolveVimeoEpisodeById(vmDetail.episodes[0].id);
+    assert.equal(vmEp.streamType, 'embed');
+    assert.equal(vmEp.manifestUrl, 'https://player.vimeo.com/video/987654321');
+
+    const nsList = await getNasaFilms({ sourceKey: 'nasa_webb' });
+    assert.equal(nsList.items[0].slug, 'ns:NHQ_2025_Moon');
+    assert.equal(
+      nsList.items[0].posterUrl,
+      'https://images-assets.nasa.gov/video/NHQ_2025_Moon/thumb%20with%20spaces.jpg'
+    );
+    const nsDetail = await getNasaTitleBySlug('ns:NHQ_2025_Moon');
+    const nsEp = resolveNasaEpisodeById(nsDetail.episodes[0].id);
+    assert.equal(nsEp.streamType, 'mp4');
+    assert.equal(
+      nsEp.manifestUrl,
+      'https://images-assets.nasa.gov/video/NHQ_2025_Moon/NHQ%202025~large.mp4'
+    );
+
+    const wmList = await getWikimediaFilms({ sourceKey: 'wikimedia', q: 'Gertie' });
+    assert.equal(capturedWikimediaUa, WIKIMEDIA_USER_AGENT);
+    assert.deepEqual(wmList.items.map((i) => i.slug), ['wm:445566']);
+    assert.equal(wmList.items[0].title, 'Gertie the Dinosaur (1914)');
+    const wmDetail = await getWikimediaTitleBySlug('wm:445566');
+    const wmEp = resolveWikimediaEpisodeById(wmDetail.episodes[0].id);
+    assert.equal(wmEp.streamType, 'mp4');
+    assert.equal(wmEp.headers['user-agent'], WIKIMEDIA_USER_AGENT);
+
+    const acList = await getAcFunFilms({ sourceKey: 'ac_anime' });
+    assert.deepEqual(acList.items.map((i) => i.slug), ['ac:77889900']);
+    const acDetail = await getAcFunTitleBySlug('ac:77889900');
+    assert.equal(acDetail.source, 'acfun');
+    const acEp = resolveAcFunEpisodeById(acDetail.episodes[0].id);
+    assert.equal(acEp.streamType, 'hls');
+    assert.equal(acEp.manifestUrl, 'https://video.acfun.test/77889900_1080.m3u8');
+  } finally {
+    clearOdyseeCache();
+    clearVimeoCache();
+    clearNasaCache();
+    clearWikimediaCache();
+    clearAcFunCache();
+    clearAiFilmsCache();
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;
     restoreProviderEnv(savedEnv);

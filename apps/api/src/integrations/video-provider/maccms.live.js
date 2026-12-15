@@ -13,6 +13,7 @@ import {
   formatReleaseLabel,
   normalizeSynopsis,
   parseReleaseYear,
+  resolveHttpsImage,
 } from './provider-utils.js';
 
 const LIST_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -557,6 +558,38 @@ const PROVIDERS = {
       animation: [4, 29, 30, 31, 39, 44, 45],
     },
   },
+  jisu: {
+    key: 'jisu',
+    prefix: 'js',
+    label: 'JiSu 4K',
+    envKey: 'jisuBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([8, 53]),
+    categories: {
+      latest: [9, 12, 3, 5],
+      theaters: [9, 12, 11, 14],
+      international: [3, 5, 6, 7],
+      movies: [2, 9, 10, 11, 12, 13, 14, 15, 34, 35, 36, 37],
+      series: [1, 3, 4, 5, 6, 7, 20, 28],
+      animation: [17, 23, 24, 25, 26],
+    },
+  },
+  iqiyi: {
+    key: 'iqiyi',
+    prefix: 'iq',
+    label: 'iQiYi ZY HD',
+    envKey: 'iqiyiBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([6, 39]),
+    categories: {
+      latest: [10, 13, 29, 28],
+      theaters: [10, 13, 11, 15],
+      international: [29, 28, 31, 32, 33],
+      movies: [7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+      series: [8, 26, 27, 28, 29, 30, 31, 32, 33],
+      animation: [1, 2, 3, 4, 5, 40],
+    },
+  },
 };
 
 export const MACCMS_PROVIDER_KEYS = Object.keys(PROVIDERS);
@@ -575,26 +608,9 @@ export function isMacCmsSlug(slug) {
   return Object.values(PROVIDERS).some((cfg) => clean.startsWith(`${cfg.prefix}:`));
 }
 
-const responseCache = createTtlCache(600);
-const macCmsEpisodeIndex = createBoundedMap(6000);
+const responseCache = createTtlCache(700);
+const macCmsEpisodeIndex = createBoundedMap(7000);
 const summaryThumbCache = createBoundedMap(2000);
-
-function isHttpsUrl(rawUrl) {
-  if (typeof rawUrl !== 'string') {
-    return false;
-  }
-  try {
-    return new URL(rawUrl.trim()).protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-function resolveHttpsImage(primary, fallback = null) {
-  if (isHttpsUrl(primary)) return primary.trim();
-  if (isHttpsUrl(fallback)) return fallback.trim();
-  return null;
-}
 
 const AREA_COUNTRY_RULES = [
   [/中国|大陆|内地/, 'trung-quoc', 'Trung Quốc'],
@@ -622,26 +638,52 @@ function mapAreaToCountry(rawArea) {
 }
 
 const TYPE_GENRE_RULES = [
-  [/动作|武侠/, 'hanh-dong', 'Hành Động'],
+  [/武侠/, 'kiem-hiep', 'Kiếm Hiệp'],
+  [/仙侠/, 'tien-hiep', 'Tiên Hiệp'],
+  [/动作|灾难/, 'hanh-dong', 'Hành Động'],
   [/喜剧/, 'hai-huoc', 'Hài Hước'],
-  [/爱情|伦理/, 'tinh-cam', 'Tình Cảm'],
-  [/科幻/, 'vien-tuong', 'Viễn Tưởng'],
-  [/恐怖|惊悚/, 'kinh-di', 'Kinh Dị'],
-  [/悬疑|犯罪/, 'hinh-su', 'Hình Sự'],
+  [/爱情|言情/, 'tinh-cam', 'Tình Cảm'],
+  [/科幻/, 'khoa-hoc-vien-tuong', 'Khoa Học Viễn Tưởng'],
+  [/恐怖/, 'kinh-di', 'Kinh Dị'],
+  [/惊悚/, 'giat-gan', 'Giật Gân'],
+  [/悬疑/, 'bi-an', 'Bí Ẩn'],
+  [/犯罪/, 'toi-pham', 'Tội Phạm'],
   [/战争/, 'chien-tranh', 'Chiến Tranh'],
   [/动漫|动画|漫剧/, 'hoat-hinh', 'Hoạt Hình'],
   [/纪录|记录/, 'tai-lieu', 'Tài Liệu'],
-  [/奇幻|古装|仙侠/, 'co-trang', 'Cổ Trang'],
+  [/古装/, 'co-trang', 'Cổ Trang'],
+  [/奇幻|魔幻/, 'gia-tuong', 'Giả Tưởng'],
+  [/家庭/, 'gia-dinh', 'Gia Đình'],
+  [/历史/, 'lich-su', 'Lịch Sử'],
+  [/冒险/, 'phieu-luu', 'Phiêu Lưu'],
+  [/音乐/, 'am-nhac', 'Âm Nhạc'],
+  [/体育/, 'the-thao', 'Thể Thao'],
+  [/综艺/, 'truyen-hinh-thuc-te', 'Truyền Hình Thực Tế'],
+  [/短片|短剧/, 'phim-ngan', 'Phim Ngắn'],
+  [/剧情|都市|连续剧/, 'chinh-kich', 'Chính Kịch'],
 ];
 
-function mapMacCmsGenres(rawTypeName, providerKey) {
-  const clean = typeof rawTypeName === 'string' ? rawTypeName.trim() : '';
+export function mapMacCmsGenres(rawTypeName, rawVodClass, providerKey = 'maccms') {
+  const combined = [rawTypeName, rawVodClass]
+    .filter((value) => typeof value === 'string' && value.trim())
+    .join(' ');
+  const genres = [];
+  const seen = new Set();
+
   for (const [pattern, slug, name] of TYPE_GENRE_RULES) {
-    if (pattern.test(clean)) {
-      return [{ id: deterministicUuid(`genre:${providerKey}:${slug}`), slug, name }];
+    if (pattern.test(combined) && !seen.has(slug)) {
+      seen.add(slug);
+      genres.push({ id: deterministicUuid(`genre:${slug}`), slug, name });
+      if (genres.length >= 3) {
+        break;
+      }
     }
   }
-  return [{ id: deterministicUuid(`genre:${providerKey}:phim-moi`), slug: 'phim-moi', name: 'Phim mới' }];
+
+  if (genres.length === 0) {
+    genres.push({ id: deterministicUuid('genre:chinh-kich'), slug: 'chinh-kich', name: 'Chính Kịch' });
+  }
+  return genres;
 }
 
 function getProviderConfig(providerKey) {
@@ -713,7 +755,7 @@ function buildSummaryItem(rawItem, cfg, forcedType = null) {
   }
 
   const { countryCode, countryName } = mapAreaToCountry(rawItem.vod_area);
-  const genres = mapMacCmsGenres(rawItem.type_name, cfg.key);
+  const genres = mapMacCmsGenres(rawItem.type_name, rawItem.vod_class, cfg.key);
   const durationMinutes = Number.parseInt(String(rawItem.vod_duration ?? ''), 10);
   const safeDurationMin =
     Number.isInteger(durationMinutes) && durationMinutes > 0 && durationMinutes <= 600

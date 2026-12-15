@@ -182,6 +182,12 @@ export const env = {
   baiduBaseUrl: (process.env.BAIDU_BASE_URL ?? 'https://api.apibdzy.com/api.php/provide/vod')
     .trim()
     .replace(/\/+$/, ''),
+  vimeoApiBaseUrl: (process.env.VIMEO_API_URL ?? 'https://vimeo.com/api/v2').trim().replace(/\/+$/, ''),
+  nasaApiBaseUrl: (process.env.NASA_API_URL ?? 'https://images-api.nasa.gov').trim().replace(/\/+$/, ''),
+  wikimediaApiBaseUrl: (process.env.WIKIMEDIA_API_URL ?? 'https://commons.wikimedia.org/w/api.php').trim().replace(/\/+$/, ''),
+  acfunBaseUrl: (process.env.ACFUN_BASE_URL ?? 'https://www.acfun.cn').trim().replace(/\/+$/, ''),
+  jisuBaseUrl: (process.env.JISU_BASE_URL ?? 'https://jszyapi.com/api.php/provide/vod').trim().replace(/\/+$/, ''),
+  iqiyiBaseUrl: (process.env.IQIYI_BASE_URL ?? 'https://www.iqiyizyapi.com/api.php/provide/vod').trim().replace(/\/+$/, ''),
   cinemetaBaseUrl: (process.env.CINEMETA_BASE_URL || 'https://v3-cinemeta.strem.io').trim().replace(/\/+$/, ''),
   wikidataSparqlUrl: (process.env.WIKIDATA_SPARQL_URL || 'https://query.wikidata.org/sparql').trim(),
   imdbRatingsDatasetUrl: (

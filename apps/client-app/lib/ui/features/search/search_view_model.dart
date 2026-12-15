@@ -167,6 +167,7 @@ class SearchViewModel extends ChangeNotifier {
     String? initialCountry,
     String? initialSource,
     String? initialCategory,
+    int? initialYear,
   }) {
     query = initialQuery?.trim() ?? '';
     final normalizedSort = _normalizeParam(initialSort);
@@ -180,6 +181,11 @@ class SearchViewModel extends ChangeNotifier {
     selectedType = _normalizeParam(initialType);
     selectedCountry = _normalizeParam(initialCountry);
     selectedSource = _normalizeParam(initialSource);
+    selectedYear = (initialYear != null &&
+            initialYear >= 1888 &&
+            initialYear <= 2100)
+        ? initialYear
+        : null;
     selectedCategory = _normalizeParam(initialCategory) ??
         (isKidsMode && selectedGenre == null ? 'animation' : null);
     loadInitialFilters();
@@ -193,7 +199,9 @@ class SearchViewModel extends ChangeNotifier {
       final home = await homeFuture;
       final history = await historyFuture;
       if (_disposed) return;
-      genres = home.genres;
+      genres = isKidsMode
+          ? home.genres.where(isKidsSafeGenre).toList(growable: false)
+          : home.genres;
       countries = home.countries;
       sources = home.sources;
       searchHistory = history;

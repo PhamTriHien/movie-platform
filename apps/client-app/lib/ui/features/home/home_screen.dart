@@ -10,6 +10,7 @@ import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/title_models.dart';
+import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
 import '../../core/app_brand_logo.dart';
@@ -17,6 +18,7 @@ import '../../core/app_theme.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
+import '../../core/vi_text_matcher.dart';
 import 'home_view_model.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -261,16 +263,14 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     if (catalog.genres.isNotEmpty)
                       SliverToBoxAdapter(
-                        child: Padding(
-                          padding: const EdgeInsets.only(top: 16),
-                          child: _GenreChips(
-                            genres: catalog.genres,
-                            onSelectGenre: (genre) {
-                              context.go(
-                                '/search?genre=${Uri.encodeQueryComponent(genre.slug)}',
-                              );
-                            },
-                          ),
+                        child: _GenreCategorySection(
+                          genres: catalog.genres,
+                          isKidsMode: _viewModel.isKidsMode,
+                          onSelectGenre: (genre) {
+                            context.go(
+                              '/search?genre=${Uri.encodeQueryComponent(genre.slug)}',
+                            );
+                          },
                         ),
                       ),
                     SliverToBoxAdapter(
@@ -1065,31 +1065,38 @@ class _HeroMetaPill extends StatelessWidget {
   }
 }
 
-class _GenreChips extends StatelessWidget {
-  const _GenreChips({
+class _GenreCategorySection extends StatelessWidget {
+  const _GenreCategorySection({
     required this.genres,
+    required this.isKidsMode,
     required this.onSelectGenre,
   });
 
   final List<Genre> genres;
+  final bool isKidsMode;
   final ValueChanged<Genre> onSelectGenre;
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: 44,
-      child: ListView.separated(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        scrollDirection: Axis.horizontal,
-        itemCount: genres.length,
-        separatorBuilder: (_, _) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          final genre = genres[index];
-          return ActionChip(
-            label: Text(genre.name),
-            onPressed: () => onSelectGenre(genre),
-          );
-        },
+    final safeGenres = isKidsMode
+        ? genres.where(isKidsSafeGenre).toList(growable: false)
+        : genres;
+    if (safeGenres.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return _CollapsibleChipSection<Genre>(
+      title: 'Thể loại',
+      items: safeGenres,
+      collapsedLimit: 18,
+      expandUnitLabel: 'thể loại',
+      searchHint: 'Lọc ${safeGenres.length} thể loại...',
+      emptyLabel: 'Không tìm thấy thể loại phù hợp',
+      maxExpandedHeight: 220,
+      searchFieldsOf: (genre) => [genre.name, genre.slug],
+      chipBuilder: (context, genre) => ActionChip(
+        label: Text(genre.name),
+        onPressed: () => onSelectGenre(genre),
       ),
     );
   }
@@ -1282,7 +1289,7 @@ String _formatCatalogSourceLabel(CatalogSourceOption source) {
   return source.label.isNotEmpty ? source.label : source.key;
 }
 
-class _SourceCategorySection extends StatefulWidget {
+class _SourceCategorySection extends StatelessWidget {
   const _SourceCategorySection({
     required this.sources,
     required this.selectedSource,
@@ -1296,12 +1303,73 @@ class _SourceCategorySection extends StatefulWidget {
   final VoidCallback onSeeAll;
 
   @override
-  State<_SourceCategorySection> createState() => _SourceCategorySectionState();
+  Widget build(BuildContext context) {
+    final availableSources =
+        sources.where((src) => src.available).toList(growable: false);
+    if (availableSources.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return _CollapsibleChipSection<CatalogSourceOption>(
+      title: 'Nguồn phim',
+      items: availableSources,
+      collapsedLimit: 18,
+      expandUnitLabel: 'nguồn',
+      searchHint: 'Lọc ${availableSources.length} nguồn phim...',
+      emptyLabel: 'Không tìm thấy nguồn phù hợp',
+      maxExpandedHeight: 260,
+      onSeeAll: onSeeAll,
+      isSelected: (src) => src.key == selectedSource,
+      searchFieldsOf: (src) => [_formatCatalogSourceLabel(src), src.key],
+      leadingChip: ChoiceChip(
+        label: const Text('Tất cả'),
+        selected: selectedSource == null,
+        onSelected: (_) => onSelectSource(null),
+      ),
+      chipBuilder: (context, src) => ChoiceChip(
+        label: Text(_formatCatalogSourceLabel(src)),
+        selected: selectedSource == src.key,
+        onSelected: (_) => onSelectSource(src.key),
+      ),
+    );
+  }
 }
 
-class _SourceCategorySectionState extends State<_SourceCategorySection> {
-  static const int _collapsedLimit = 18;
+class _CollapsibleChipSection<T> extends StatefulWidget {
+  const _CollapsibleChipSection({
+    required this.title,
+    required this.items,
+    required this.collapsedLimit,
+    required this.expandUnitLabel,
+    required this.searchHint,
+    required this.emptyLabel,
+    required this.maxExpandedHeight,
+    required this.searchFieldsOf,
+    required this.chipBuilder,
+    this.isSelected,
+    this.leadingChip,
+    this.onSeeAll,
+  });
 
+  final String title;
+  final List<T> items;
+  final int collapsedLimit;
+  final String expandUnitLabel;
+  final String searchHint;
+  final String emptyLabel;
+  final double maxExpandedHeight;
+  final Iterable<String> Function(T item) searchFieldsOf;
+  final Widget Function(BuildContext context, T item) chipBuilder;
+  final bool Function(T item)? isSelected;
+  final Widget? leadingChip;
+  final VoidCallback? onSeeAll;
+
+  @override
+  State<_CollapsibleChipSection<T>> createState() =>
+      _CollapsibleChipSectionState<T>();
+}
+
+class _CollapsibleChipSectionState<T> extends State<_CollapsibleChipSection<T>> {
   bool _expanded = false;
   final TextEditingController _filterController = TextEditingController();
   String _filterQuery = '';
@@ -1312,36 +1380,28 @@ class _SourceCategorySectionState extends State<_SourceCategorySection> {
     super.dispose();
   }
 
-  List<CatalogSourceOption> _collapsedSources(
-    List<CatalogSourceOption> availableSources,
-  ) {
-    final selectedKey = widget.selectedSource;
-    if (selectedKey != null) {
-      final selectedIndex = availableSources.indexWhere(
-        (src) => src.key == selectedKey,
-      );
-      if (selectedIndex >= _collapsedLimit) {
+  List<T> _collapsedItems() {
+    final selector = widget.isSelected;
+    if (selector != null) {
+      final selectedIndex = widget.items.indexWhere(selector);
+      if (selectedIndex >= widget.collapsedLimit) {
         return [
-          availableSources[selectedIndex],
-          ...availableSources.take(_collapsedLimit - 1),
+          widget.items[selectedIndex],
+          ...widget.items.take(widget.collapsedLimit - 1),
         ];
       }
     }
-    return availableSources.take(_collapsedLimit).toList(growable: false);
+    return widget.items.take(widget.collapsedLimit).toList(growable: false);
   }
 
-  List<CatalogSourceOption> _filteredSources(
-    List<CatalogSourceOption> availableSources,
-  ) {
-    final query = _filterQuery.trim().toLowerCase();
-    if (query.isEmpty) {
-      return availableSources;
+  List<T> _filteredItems() {
+    if (normalizeViText(_filterQuery).isEmpty) {
+      return widget.items;
     }
-    return availableSources
-        .where((src) {
-          final label = _formatCatalogSourceLabel(src).toLowerCase();
-          return label.contains(query) || src.key.toLowerCase().contains(query);
-        })
+    return widget.items
+        .where(
+          (item) => matchesViQuery(_filterQuery, widget.searchFieldsOf(item)),
+        )
         .toList(growable: false);
   }
 
@@ -1355,38 +1415,23 @@ class _SourceCategorySectionState extends State<_SourceCategorySection> {
 
   @override
   Widget build(BuildContext context) {
-    final availableSources =
-        widget.sources.where((src) => src.available).toList(growable: false);
-    if (availableSources.isEmpty) {
-      return const SizedBox.shrink();
-    }
-
-    final canCollapse = availableSources.length > _collapsedLimit;
-    final visibleSources = !canCollapse
-        ? availableSources
-        : (_expanded
-            ? _filteredSources(availableSources)
-            : _collapsedSources(availableSources));
+    final canCollapse = widget.items.length > widget.collapsedLimit;
+    final visibleItems = !canCollapse
+        ? widget.items
+        : (_expanded ? _filteredItems() : _collapsedItems());
 
     final chipsWrap = Wrap(
       spacing: 8,
       runSpacing: 8,
       children: [
-        ChoiceChip(
-          label: const Text('Tất cả'),
-          selected: widget.selectedSource == null,
-          onSelected: (_) => widget.onSelectSource(null),
-        ),
-        for (final src in visibleSources)
-          ChoiceChip(
-            label: Text(_formatCatalogSourceLabel(src)),
-            selected: widget.selectedSource == src.key,
-            onSelected: (_) => widget.onSelectSource(src.key),
-          ),
+        if (widget.leadingChip != null) widget.leadingChip!,
+        for (final item in visibleItems) widget.chipBuilder(context, item),
         if (canCollapse && !_expanded)
           ActionChip(
             avatar: const Icon(Icons.expand_more, size: 16),
-            label: Text('+${availableSources.length - visibleSources.length} nguồn'),
+            label: Text(
+              '+${widget.items.length - visibleItems.length} ${widget.expandUnitLabel}',
+            ),
             onPressed: () => setState(() => _expanded = true),
           ),
         if (canCollapse && _expanded)
@@ -1402,7 +1447,7 @@ class _SourceCategorySectionState extends State<_SourceCategorySection> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _RailHeader(
-          title: 'Nguồn phim',
+          title: widget.title,
           showChevrons: false,
           onPrevious: () {},
           onNext: () {},
@@ -1419,7 +1464,7 @@ class _SourceCategorySectionState extends State<_SourceCategorySection> {
                 decoration: InputDecoration(
                   isDense: true,
                   prefixIcon: const Icon(Icons.search, size: 18),
-                  hintText: 'Lọc ${availableSources.length} nguồn phim...',
+                  hintText: widget.searchHint,
                   suffixIcon: _filterQuery.isNotEmpty
                       ? IconButton(
                           icon: const Icon(Icons.close, size: 16),
@@ -1436,19 +1481,19 @@ class _SourceCategorySectionState extends State<_SourceCategorySection> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 260),
+              constraints: BoxConstraints(maxHeight: widget.maxExpandedHeight),
               child: SingleChildScrollView(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     chipsWrap,
-                    if (visibleSources.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.only(top: 10),
+                    if (visibleItems.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 10),
                         child: Text(
-                          'Không tìm thấy nguồn phù hợp',
-                          style: TextStyle(
+                          widget.emptyLabel,
+                          style: const TextStyle(
                             fontSize: 13,
                             color: AppTheme.textSecondary,
                           ),

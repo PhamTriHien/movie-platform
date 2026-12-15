@@ -135,6 +135,9 @@ Map<String, dynamic> _movieJson({
 MockClient _buildCatalogMockClient({
   required List<Map<String, dynamic>> sources,
   required List<Map<String, String>> latestRequests,
+  List<Map<String, dynamic>> genres = const [
+    {'id': 'g-1', 'slug': 'hanh-dong', 'name': 'Hành Động'},
+  ],
   List<Map<String, dynamic>> rails = const [],
   Map<String, ({String title, String sourceLabel})> latestBySource = const {},
   Map<String, String> latestByCategory = const {},
@@ -148,9 +151,7 @@ MockClient _buildCatalogMockClient({
           title: 'Phim Nổi Bật',
         ),
         'rails': rails,
-        'genres': const [
-          {'id': 'g-1', 'slug': 'hanh-dong', 'name': 'Hành Động'},
-        ],
+        'genres': genres,
         'countries': const [],
         'sources': sources,
       });
@@ -949,6 +950,217 @@ void main() {
       expect(tester.widget<ChoiceChip>(collapsedChip25).selected, isTrue);
       expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 01'), findsOneWidget);
       expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 18'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'HomeScreen collapses >18 genres, filters diacritic-insensitively, navigates on tap, and collapses cleanly',
+    (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(1280, 960);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final genres = List<Map<String, dynamic>>.generate(44, (index) {
+        if (index == 0) {
+          return {'id': 'g-1', 'slug': 'hanh-dong', 'name': 'Hành Động'};
+        }
+        if (index == 25) {
+          return {'id': 'g-26', 'slug': 'kiem-hiep', 'name': 'Kiếm Hiệp'};
+        }
+        final number = index + 1;
+        return {
+          'id': 'g-$number',
+          'slug': 'the-loai-$number',
+          'name': 'Thể Loại ${number.toString().padLeft(2, '0')}',
+        };
+      });
+
+      final client = _buildCatalogMockClient(
+        latestRequests: <Map<String, String>>[],
+        genres: genres,
+        sources: const [
+          {'key': 'phimapi', 'label': 'KKPhim', 'available': true},
+        ],
+      );
+      final catalogRepo = CatalogRepository(
+        apiClient: ApiClient(
+          baseUrl: 'http://localhost:4000',
+          httpClient: client,
+        ),
+      );
+      final authSession = _TestAuthSession();
+
+      final router = GoRouter(
+        initialLocation: '/',
+        routes: [
+          GoRoute(
+            path: '/',
+            builder: (context, state) => HomeScreen(
+              catalogRepository: catalogRepo,
+              authSession: authSession,
+            ),
+          ),
+          GoRoute(
+            path: '/search',
+            builder: (context, state) => Scaffold(
+              body: Text('route:${state.uri}'),
+            ),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp.router(
+          theme: AppTheme.dark(),
+          routerConfig: router,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final outerScrollable = find.descendant(
+        of: find.byType(RefreshIndicator),
+        matching: find.byType(Scrollable),
+      ).first;
+      await tester.scrollUntilVisible(
+        find.text('Thể loại'),
+        220,
+        scrollable: outerScrollable,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Thể loại'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, 'Hành Động'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, 'Thể Loại 18'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, '+26 thể loại'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, 'Kiếm Hiệp'), findsNothing);
+
+      final expandChip = find.widgetWithText(ActionChip, '+26 thể loại');
+      await Scrollable.ensureVisible(
+        tester.element(expandChip),
+        alignment: 0.5,
+      );
+      await tester.tap(expandChip);
+      await tester.pumpAndSettle();
+
+      expect(find.widgetWithText(ActionChip, 'Thu gọn'), findsOneWidget);
+      final filterHint = find.text('Lọc 44 thể loại...');
+      expect(filterHint, findsOneWidget);
+      final filterField = find.ancestor(
+        of: filterHint,
+        matching: find.byType(TextField),
+      );
+
+      await tester.enterText(filterField, 'kiem hiep');
+      await tester.pumpAndSettle();
+
+      expect(find.widgetWithText(ActionChip, 'Kiếm Hiệp'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, 'Hành Động'), findsNothing);
+
+      final collapseChip = find.widgetWithText(ActionChip, 'Thu gọn');
+      await Scrollable.ensureVisible(
+        tester.element(collapseChip),
+        alignment: 0.5,
+      );
+      await tester.tap(collapseChip);
+      await tester.pumpAndSettle();
+
+      expect(find.widgetWithText(ActionChip, 'Thu gọn'), findsNothing);
+      expect(find.text('Lọc 44 thể loại...'), findsNothing);
+      expect(find.widgetWithText(ActionChip, '+26 thể loại'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, 'Kiếm Hiệp'), findsNothing);
+
+      await tester.tap(find.widgetWithText(ActionChip, '+26 thể loại'));
+      await tester.pumpAndSettle();
+      final expandedField = find.ancestor(
+        of: find.text('Lọc 44 thể loại...'),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(expandedField, 'kiem hiep');
+      await tester.pumpAndSettle();
+
+      final kiemHiepChip = find.widgetWithText(ActionChip, 'Kiếm Hiệp');
+      await Scrollable.ensureVisible(
+        tester.element(kiemHiepChip),
+        alignment: 0.5,
+      );
+      await tester.tap(kiemHiepChip);
+      await tester.pumpAndSettle();
+
+      expect(find.text('route:/search?genre=kiem-hiep'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'HomeScreen _SourceCategorySection filters Vietnamese sources diacritic-insensitively',
+    (tester) async {
+      final sources = <Map<String, dynamic>>[
+        for (var i = 1; i <= 18; i++)
+          {
+            'key': 'src$i',
+            'label': 'Nguồn Số ${i.toString().padLeft(2, '0')}',
+            'available': true,
+          },
+        {
+          'key': 'dm-vn',
+          'label': 'Phim Lẻ Việt · DM',
+          'available': true,
+        },
+        {
+          'key': 'archive',
+          'label': 'Kinh điển quốc tế',
+          'available': true,
+        },
+      ];
+
+      final client = _buildCatalogMockClient(
+        latestRequests: <Map<String, String>>[],
+        sources: sources,
+      );
+      final catalogRepo = CatalogRepository(
+        apiClient: ApiClient(
+          baseUrl: 'http://localhost:4000',
+          httpClient: client,
+        ),
+      );
+      await _pumpHomeAndScrollToSection(tester, catalogRepo);
+
+      final expandChip = find.widgetWithText(ActionChip, '+2 nguồn');
+      await Scrollable.ensureVisible(
+        tester.element(expandChip),
+        alignment: 0.5,
+      );
+      await tester.tap(expandChip);
+      await tester.pumpAndSettle();
+
+      final filterField = find.ancestor(
+        of: find.text('Lọc 20 nguồn phim...'),
+        matching: find.byType(TextField),
+      );
+      await Scrollable.ensureVisible(
+        tester.element(filterField),
+        alignment: 0.3,
+      );
+
+      await tester.enterText(filterField, 'phim viet');
+      await tester.pumpAndSettle();
+      expect(
+        find.widgetWithText(ChoiceChip, 'Phim Lẻ Việt · DM'),
+        findsOneWidget,
+      );
+      expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 01'), findsNothing);
+
+      await tester.enterText(filterField, 'kinh dien');
+      await tester.pumpAndSettle();
+      expect(
+        find.widgetWithText(ChoiceChip, 'Kinh điển quốc tế'),
+        findsOneWidget,
+      );
+      expect(
+        find.widgetWithText(ChoiceChip, 'Phim Lẻ Việt · DM'),
+        findsNothing,
+      );
     },
   );
 }

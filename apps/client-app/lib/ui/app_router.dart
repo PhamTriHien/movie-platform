@@ -204,6 +204,7 @@ GoRouter createAppRouter(
               initialCountry: state.uri.queryParameters['country'],
               initialSource: state.uri.queryParameters['source'],
               initialCategory: state.uri.queryParameters['category'],
+              initialYear: int.tryParse(state.uri.queryParameters['year'] ?? ''),
             ),
           ),
           GoRoute(

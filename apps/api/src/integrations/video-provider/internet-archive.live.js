@@ -9,6 +9,7 @@ import {
   normalizeSynopsis,
   parseReleaseYear,
 } from './provider-utils.js';
+import { toCanonicalGenreObjects } from './taxonomy.js';
 
 const ARCHIVE_BASE_QUERY =
   'collection:feature_films AND mediatype:movies AND format:MPEG4 AND num_reviews:[10 TO *] AND avg_rating:[4 TO 5] AND NOT subject:exploitation';
@@ -21,29 +22,37 @@ const reviewsCache = createBoundedMap(300);
 const statsCache = createBoundedMap(500);
 
 export const ARCHIVE_COLLECTION_SOURCES = [
-  { key: 'ia_noir', collection: 'Film_Noir', label: 'Archive Film Noir' },
-  { key: 'ia_scifi', collection: 'SciFi_Horror', label: 'Archive Sci-Fi & Kinh dị' },
-  { key: 'ia_comedy', collection: 'Comedy_Films', label: 'Archive Phim Hài' },
-  { key: 'ia_silent', collection: 'silent_films', label: 'Archive Phim Câm' },
-  { key: 'ia_color', collection: 'colorized-movies', label: 'Archive Phim Phục Chế Màu' },
-  { key: 'ia_tv', collection: 'classic_tv', label: 'Archive Truyền Hình Kinh Điển' },
-  { key: 'ia_vhs', collection: 'vhsvault', label: 'Archive Kho Băng VHS' },
-  { key: 'ia_anime', collection: 'anime', label: 'Archive Anime Cổ Điển' },
-  { key: 'ia_cartoon', collection: 'animationandcartoons', label: 'Archive Hoạt Hình Kinh Điển' },
-  { key: 'ia_vintage', collection: 'vintage_cartoons', label: 'Archive Hoạt Hình Cổ' },
-  { key: 'ia_shorts', collection: 'short_films', label: 'Archive Phim Ngắn' },
-  { key: 'ia_animshorts', collection: 'more_animation', label: 'Archive Hoạt Hình Ngắn' },
-  { key: 'ia_prelinger', collection: 'prelinger', label: 'Archive Tư Liệu Lịch Sử' },
-  { key: 'ia_trailers', collection: 'movie_trailers', label: 'Archive Trailer Phim' },
-  { key: 'ia_hallfame', collection: 'silenthalloffame', label: 'Archive Điện Ảnh Câm' },
-  { key: 'ia_machinima', collection: 'machinima', label: 'Archive Phim Machinima' },
-  { key: 'ia_siggraph', collection: 'siggraph', label: 'Archive Đồ Họa SIGGRAPH' },
-  { key: 'ia_maps', collection: 'multi-animator-projects', label: 'Archive Hoạt Hình Cộng Đồng' },
-  { key: 'ia_unsorted', collection: 'feature_films_unsorted', label: 'Archive Phim Lẻ Khám Phá' },
-  { key: 'ia_arts', collection: 'artsandmusicvideos', label: 'Archive Nghệ Thuật & Âm Nhạc' },
-  { key: 'ia_classiccart', collection: 'classic_cartoons', label: 'Archive Hoạt Hình Cổ Điển' },
-  { key: 'ia_community', collection: 'opensource_movies', label: 'Archive Phim Cộng Đồng' },
+  { key: 'ia_noir', collection: 'Film_Noir', label: 'Archive Film Noir', genres: ['hinh-su'] },
+  { key: 'ia_scifi', collection: 'SciFi_Horror', label: 'Archive Sci-Fi & Kinh dị', genres: ['vien-tuong', 'kinh-di'] },
+  { key: 'ia_comedy', collection: 'Comedy_Films', label: 'Archive Phim Hài', genres: ['hai-huoc'] },
+  { key: 'ia_silent', collection: 'silent_films', label: 'Archive Phim Câm', genres: ['kinh-dien'] },
+  { key: 'ia_color', collection: 'colorized-movies', label: 'Archive Phim Phục Chế Màu', genres: ['kinh-dien'] },
+  { key: 'ia_tv', collection: 'classic_tv', label: 'Archive Truyền Hình Kinh Điển', genres: ['kinh-dien'] },
+  { key: 'ia_vhs', collection: 'vhsvault', label: 'Archive Kho Băng VHS', genres: ['kinh-dien'] },
+  { key: 'ia_anime', collection: 'anime', label: 'Archive Anime Cổ Điển', genres: ['hoat-hinh'] },
+  { key: 'ia_cartoon', collection: 'animationandcartoons', label: 'Archive Hoạt Hình Kinh Điển', genres: ['hoat-hinh'] },
+  { key: 'ia_vintage', collection: 'vintage_cartoons', label: 'Archive Hoạt Hình Cổ', genres: ['hoat-hinh'] },
+  { key: 'ia_shorts', collection: 'short_films', label: 'Archive Phim Ngắn', genres: ['phim-ngan'] },
+  { key: 'ia_animshorts', collection: 'more_animation', label: 'Archive Hoạt Hình Ngắn', genres: ['hoat-hinh'] },
+  { key: 'ia_prelinger', collection: 'prelinger', label: 'Archive Tư Liệu Lịch Sử', genres: ['tai-lieu', 'lich-su'] },
+  { key: 'ia_trailers', collection: 'movie_trailers', label: 'Archive Trailer Phim', genres: ['kinh-dien'] },
+  { key: 'ia_hallfame', collection: 'silenthalloffame', label: 'Archive Điện Ảnh Câm', genres: ['kinh-dien'] },
+  { key: 'ia_machinima', collection: 'machinima', label: 'Archive Phim Machinima', genres: ['kinh-dien'] },
+  { key: 'ia_siggraph', collection: 'siggraph', label: 'Archive Đồ Họa SIGGRAPH', genres: ['kinh-dien'] },
+  { key: 'ia_maps', collection: 'multi-animator-projects', label: 'Archive Hoạt Hình Cộng Đồng', genres: ['hoat-hinh'] },
+  { key: 'ia_unsorted', collection: 'feature_films_unsorted', label: 'Archive Phim Lẻ Khám Phá', genres: ['kinh-dien'] },
+  { key: 'ia_arts', collection: 'artsandmusicvideos', label: 'Archive Nghệ Thuật & Âm Nhạc', genres: ['am-nhac'] },
+  { key: 'ia_classiccart', collection: 'classic_cartoons', label: 'Archive Hoạt Hình Cổ Điển', genres: ['hoat-hinh'] },
+  { key: 'ia_community', collection: 'opensource_movies', label: 'Archive Phim Cộng Đồng', genres: ['kinh-dien'] },
+  { key: 'ia_nasa', collection: 'nasa', label: 'Archive NASA Vũ Trụ', genres: ['vu-tru-khoa-hoc', 'tai-lieu'] },
+  { key: 'ia_movies', collection: 'moviesandfilms', label: 'Archive Điện Ảnh Tổng Hợp', genres: ['kinh-dien'] },
+  { key: 'ia_sheep', collection: 'ElectricSheep', label: 'Archive Nghệ Thuật Thị Giác', genres: ['phim-ngan', 'phim-doc-lap'] },
 ];
+
+function defaultArchiveGenres(genreSlugs = ['kinh-dien']) {
+  const list = Array.isArray(genreSlugs) && genreSlugs.length > 0 ? genreSlugs : ['kinh-dien'];
+  return toCanonicalGenreObjects(list);
+}
 
 const ARCHIVE_COLLECTION_MAP = new Map(ARCHIVE_COLLECTION_SOURCES.map((src) => [src.key, src]));
 export const ARCHIVE_COLLECTION_SOURCE_KEYS = ARCHIVE_COLLECTION_SOURCES.map((src) => src.key);
@@ -101,7 +110,7 @@ function buildDownloadUrl(identifier, fileName) {
   return `${getBaseUrl()}/download/${encodedId}/${encodedPath}`;
 }
 
-function mapDocToSummary(doc, { source = 'archive', sourceLabel = 'Kinh điển quốc tế' } = {}) {
+function mapDocToSummary(doc, { source = 'archive', sourceLabel = 'Kinh điển quốc tế', genres = ['kinh-dien'] } = {}) {
   const identifier = String(doc.identifier).trim();
   const slug = `ia:${identifier}`;
   const title = Array.isArray(doc.title)
@@ -157,7 +166,7 @@ function mapDocToSummary(doc, { source = 'archive', sourceLabel = 'Kinh điển 
     source,
     sourceLabel,
     drmProtected: false,
-    genres: [{ id: deterministicUuid('genre:co-dien'), slug: 'co-dien', name: 'Cổ Điển' }],
+    genres: defaultArchiveGenres(genres),
   };
 }
 
@@ -186,6 +195,7 @@ async function runArchiveSearchQuery({
   providerLabel = 'Internet Archive',
   source = 'archive',
   sourceLabel = 'Kinh điển quốc tế',
+  genres = ['kinh-dien'],
 }) {
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 12;
@@ -221,7 +231,7 @@ async function runArchiveSearchQuery({
   return {
     items: docs
       .filter((doc) => typeof doc?.identifier === 'string' && doc.identifier.trim())
-      .map((doc) => mapDocToSummary(doc, { source, sourceLabel })),
+      .map((doc) => mapDocToSummary(doc, { source, sourceLabel, genres })),
     total,
     page: safePage,
     limit: safeLimit,
@@ -239,6 +249,7 @@ export async function getArchiveFeatureFilms({ q = '', page = 1, limit = 12 } = 
     providerLabel: 'Internet Archive',
     source: 'archive',
     sourceLabel: 'Kinh điển quốc tế',
+    genres: ['kinh-dien'],
   });
 }
 
@@ -259,6 +270,7 @@ export async function getArchiveCollectionFilms({ sourceKey, q = '', page = 1, l
     providerLabel: cfg.label,
     source: cfg.key,
     sourceLabel: cfg.label,
+    genres: cfg.genres,
   });
 }
 
@@ -385,7 +397,7 @@ export async function getArchiveTitleBySlug(slug) {
     source: 'archive',
     sourceLabel: 'Kinh điển quốc tế',
     drmProtected: false,
-    genres: [{ id: deterministicUuid('genre:co-dien'), slug: 'co-dien', name: 'Cổ Điển' }],
+    genres: defaultArchiveGenres(),
     trailerUrl: null,
     actors: [],
     directors,

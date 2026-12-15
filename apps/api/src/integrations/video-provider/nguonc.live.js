@@ -21,6 +21,12 @@ import {
   stripHtml,
   toArray,
 } from './provider-utils.js';
+import {
+  COUNTRY_FILTER_ALIASES,
+  countryMatchesFilter,
+  matchesCanonicalGenre,
+  resolveNguonCGenreSlug,
+} from './taxonomy.js';
 
 const LIST_CACHE_TTL_MS = 3 * 60 * 1000;
 const DETAIL_CACHE_TTL_MS = 2 * 60 * 1000;
@@ -39,27 +45,6 @@ const CATEGORY_ROUTE_MAP = {
   'hoat-hinh': 'hoat-hinh',
   'tv-shows': 'tv-shows',
 };
-
-const NGUONC_COUNTRY_ALIASES = {
-  'au-my': 'my',
-  us: 'my',
-  uk: 'anh',
-  gb: 'anh',
-};
-
-function normalizeCountryAlias(countryCode) {
-  const lower = String(countryCode || '').trim().toLowerCase();
-  return NGUONC_COUNTRY_ALIASES[lower] || lower;
-}
-
-function countryMatches(itemCountryCode, requestedCountry) {
-  if (!itemCountryCode || !requestedCountry) {
-    return true;
-  }
-  const itemLower = String(itemCountryCode).trim().toLowerCase();
-  const reqLower = String(requestedCountry).trim().toLowerCase();
-  return itemLower === reqLower || normalizeCountryAlias(itemLower) === normalizeCountryAlias(reqLower);
-}
 
 function getBaseUrl() {
   if (!env.nguoncBaseUrl) {
@@ -286,6 +271,11 @@ export async function searchNguonCTitles({
     return getNguonCLatest({ category: 'phim-moi-cap-nhat', page: safePage, limit: safeLimit, prefixSlug });
   }
 
+  const mappedGenre = cleanGenre ? resolveNguonCGenreSlug(cleanGenre) : undefined;
+  if (cleanGenre && !mappedGenre) {
+    return { items: [], total: 0, page: safePage, limit: safeLimit };
+  }
+
   let payload;
   try {
     if (keyword) {
@@ -293,13 +283,13 @@ export async function searchNguonCTitles({
         `/api/films/search?keyword=${encodeURIComponent(keyword)}&page=${safePage}`,
         DETAIL_CACHE_TTL_MS
       );
-    } else if (cleanGenre) {
+    } else if (mappedGenre) {
       payload = await fetchNguonCJson(
-        `/api/films/the-loai/${encodeURIComponent(cleanGenre)}?page=${safePage}`,
+        `/api/films/the-loai/${encodeURIComponent(mappedGenre)}?page=${safePage}`,
         DETAIL_CACHE_TTL_MS
       );
     } else {
-      const upstreamCountry = NGUONC_COUNTRY_ALIASES[cleanCountry.toLowerCase()] || cleanCountry;
+      const upstreamCountry = COUNTRY_FILTER_ALIASES[cleanCountry.toLowerCase()] || cleanCountry;
       payload = await fetchNguonCJson(
         `/api/films/quoc-gia/${encodeURIComponent(upstreamCountry)}?page=${safePage}`,
         DETAIL_CACHE_TTL_MS
@@ -320,10 +310,10 @@ export async function searchNguonCTitles({
     .map((item) => stripInternalSummaryFields(mapSummaryItem(item, { prefixSlug })));
 
   const filtered = mapped.filter((item) => {
-    if (keyword && cleanGenre && item.genres.length > 0 && !item.genres.some((g) => g.slug === cleanGenre)) {
+    if (keyword && cleanGenre && !matchesCanonicalGenre(item.genres, cleanGenre)) {
       return false;
     }
-    if (keyword && cleanCountry && !countryMatches(item.countryCode, cleanCountry)) {
+    if (cleanCountry && (keyword || cleanGenre) && !countryMatchesFilter(item.countryCode, cleanCountry)) {
       return false;
     }
     return true;
@@ -331,7 +321,7 @@ export async function searchNguonCTitles({
 
   return {
     items: filtered.slice(0, safeLimit),
-    total: keyword && (cleanGenre || cleanCountry) ? filtered.length : total,
+    total: (keyword && cleanGenre) || (cleanCountry && (keyword || cleanGenre)) ? filtered.length : total,
     page: safePage,
     limit: safeLimit,
   };

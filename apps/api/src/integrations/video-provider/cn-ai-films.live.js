@@ -7,8 +7,12 @@ import {
   deterministicUuid,
   fetchSafeJson,
   formatReleaseLabel,
+  isHttpsUrl,
+  matchesSearchKeyword,
+  normalizeDurationFromSeconds,
   normalizeSynopsis,
   parseReleaseYear,
+  resolveHttpsImage,
   toArray,
 } from './provider-utils.js';
 
@@ -22,12 +26,12 @@ const ACFUN_ID_RE = /^\d{4,12}$/;
 const CN_AI_SIGNAL_RE =
   /(?:ai漫剧|ai短剧|ai动画|ai动漫|ai短片|ai电影|ai微电影|ai生成|aigc|可灵|即梦|海螺ai|vidu|kling|sora|runway|midjourney|ai版|\bai\b.*(?:剧|片|漫|影))/i;
 
-const EXCLUDE_CN_TITLE_RE =
+export const EXCLUDE_CN_TITLE_RE =
   /(?:擦边|伦理|福利|色情|情色|里番|成人|无码|porn|nsfw|adult|xxx|nude|教程|教学|评测|测评|下载|安装|新闻|治理|提示词|变现|副业|卖课|搬运)/i;
 
 const ACFUN_DEFAULT_QUERIES = ['AI短片', 'AI电影', 'AI漫剧'];
 
-const ACFUN_USER_AGENT =
+export const ACFUN_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 export const CN_MACCMS_SITES = [
@@ -52,31 +56,7 @@ export function hasConfiguredCnAiSources() {
   return CN_MACCMS_SITES.some((site) => Boolean(env[site.envKey])) || Boolean(env.cnAiAcfunBaseUrl);
 }
 
-function isHttpsUrl(rawUrl) {
-  if (typeof rawUrl !== 'string') {
-    return false;
-  }
-  try {
-    return new URL(rawUrl.trim()).protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-function resolveHttpsImage(primary, fallback = null) {
-  if (isHttpsUrl(primary)) return primary.trim();
-  if (isHttpsUrl(fallback)) return fallback.trim();
-  return null;
-}
-
-function normalizeDuration(rawSeconds) {
-  const durationSeconds = Math.max(0, Math.round(Number(rawSeconds) || 0));
-  const durationMinutes = durationSeconds > 0 ? Math.max(1, Math.round(durationSeconds / 60)) : null;
-  const durationText = durationMinutes ? `${durationMinutes} phút` : null;
-  return { durationSeconds, durationMinutes, durationText };
-}
-
-function formatEpochMillis(msValue) {
+export function formatEpochMillis(msValue) {
   const ms = Number(msValue);
   if (!Number.isFinite(ms) || ms <= 0) {
     return {
@@ -123,7 +103,7 @@ export function parseMacCmsTime(rawTime) {
   return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
 
-function parseColonDuration(rawValue) {
+export function parseColonDuration(rawValue) {
   if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
     return Math.max(0, Math.round(rawValue));
   }
@@ -169,14 +149,6 @@ export function splitPeopleList(rawValue) {
     .filter((item) => item && !/^(内详|未知|暂无|n\/a)$/i.test(item));
 }
 
-function matchesSearchKeyword(rawParts, keywordLower) {
-  if (!keywordLower) {
-    return true;
-  }
-  const haystack = rawParts.filter(Boolean).join(' ').toLowerCase();
-  return haystack.includes(keywordLower);
-}
-
 function aiGenres() {
   return [
     {
@@ -206,8 +178,11 @@ function buildCnAiSummary({
   lang = 'Tiếng Trung',
   episodeCurrent = 'Full',
   modifiedAt = null,
+  source = 'ai',
+  sourceLabel = 'Phim AI',
+  genres = aiGenres(),
 }) {
-  const { durationMinutes, durationText } = normalizeDuration(durationSeconds);
+  const { durationMinutes, durationText } = normalizeDurationFromSeconds(durationSeconds);
   const safePoster = posterUrl || backdropUrl || null;
   const safeBackdrop = backdropUrl || safePoster || null;
 
@@ -245,10 +220,10 @@ function buildCnAiSummary({
     imdbId: null,
     tmdbId: null,
     modifiedAt,
-    source: 'ai',
-    sourceLabel: 'Phim AI',
+    source,
+    sourceLabel,
     drmProtected: false,
-    genres: aiGenres(),
+    genres,
   };
 }
 
@@ -815,16 +790,32 @@ function qualityScoreForAcFunRep(rep) {
   return 10;
 }
 
-export async function getAcFunAiDetail({ contentId, canonicalSlug }) {
-  if (!env.cnAiAcfunBaseUrl) {
-    throw new HttpError(503, 'CN_AI_ACFUN_BASE_URL is not configured', 'Service Unavailable');
+export async function getAcFunVideoDetail({
+  contentId,
+  canonicalSlug,
+  source = 'ai',
+  sourceLabel = 'Phim AI',
+  genres,
+  displayPrefix = 'Phim AI (AcFun)',
+  episodeIndexOverride,
+  baseUrlOverride,
+}) {
+  const baseUrl =
+    baseUrlOverride ||
+    (source === 'ai' ? env.cnAiAcfunBaseUrl : env.acfunBaseUrl || env.cnAiAcfunBaseUrl);
+  if (!baseUrl) {
+    throw new HttpError(
+      503,
+      source === 'ai' ? 'CN_AI_ACFUN_BASE_URL is not configured' : 'ACFUN_BASE_URL is not configured',
+      'Service Unavailable'
+    );
   }
 
-  const cacheKey = `ai:ac:detail:${contentId}`;
+  const cacheKey = `ac:detail:${baseUrl}:${contentId}`;
   let info = responseCache.get(cacheKey);
   if (!info) {
     const validatedUrl = await assertSafeExternalUrl(
-      `${env.cnAiAcfunBaseUrl}/v/ac${encodeURIComponent(contentId)}`
+      `${baseUrl}/v/ac${encodeURIComponent(contentId)}`
     );
     const response = await fetch(validatedUrl.toString(), {
       headers: {
@@ -835,22 +826,22 @@ export async function getAcFunAiDetail({ contentId, canonicalSlug }) {
     });
 
     if (response.status === 404) {
-      throw new HttpError(404, 'AcFun AI film not found');
+      throw new HttpError(404, 'AcFun film not found');
     }
     if (!response.ok) {
-      throw new HttpError(502, `Phim AI (AcFun) returned HTTP ${response.status}`, 'Bad Gateway');
+      throw new HttpError(502, `${displayPrefix} returned HTTP ${response.status}`, 'Bad Gateway');
     }
 
     const html = await response.text();
     info = extractAssignedJsonObject(html, ['window.videoInfo =', 'window.pageInfo =']);
     if (!info) {
-      throw new HttpError(404, 'AcFun AI film metadata not found');
+      throw new HttpError(404, 'AcFun film metadata not found');
     }
     responseCache.set(cacheKey, info, DETAIL_CACHE_TTL_MS);
   }
 
   if (EXCLUDE_CN_TITLE_RE.test(String(info.title || ''))) {
-    throw new HttpError(404, 'AcFun AI film is excluded');
+    throw new HttpError(404, 'AcFun film is excluded');
   }
 
   let ksPlay = {};
@@ -884,15 +875,17 @@ export async function getAcFunAiDetail({ contentId, canonicalSlug }) {
     if (ssrfError instanceof HttpError && ssrfError.statusCode === 403) {
       throw ssrfError;
     }
-    throw new HttpError(404, 'No safe playable HLS stream found for AcFun AI film');
+    throw new HttpError(404, 'No safe playable HLS stream found for AcFun film');
   }
 
+  const seedScope = source === 'ai' ? 'ai:ac' : source;
   const sources = safeReps.map((rep, idx) => {
     const qLabel = String(rep.qualityLabel || rep.qualityType || 'HLS').trim();
+    const label = idx === 0 ? `${displayPrefix} • ${qLabel}` : `${displayPrefix} • ${qLabel} (Dự phòng)`;
     return {
-      id: deterministicUuid(`ai:ac:source:${contentId}:${idx}:${qLabel}`),
-      serverName: idx === 0 ? `Phim AI (AcFun) • ${qLabel}` : `Phim AI (AcFun) • ${qLabel} (Dự phòng)`,
-      label: idx === 0 ? `Phim AI (AcFun) • ${qLabel}` : `Phim AI (AcFun) • ${qLabel} (Dự phòng)`,
+      id: deterministicUuid(`${seedScope}:source:${contentId}:${idx}:${qLabel}`),
+      serverName: label,
+      label,
       manifestUrl: rep.url.trim(),
       streamType: 'hls',
       isDefault: idx === 0,
@@ -913,7 +906,7 @@ export async function getAcFunAiDetail({ contentId, canonicalSlug }) {
   const quality = bestLabel.includes('1080') ? 'FHD' : 'HD';
 
   const summary = buildCnAiSummary({
-    seedKey: `ai:ac:title:${contentId}`,
+    seedKey: `${seedScope}:title:${contentId}`,
     slug: canonicalSlug,
     type: 'movie',
     title: String(info.title || `AcFun ${contentId}`).trim(),
@@ -928,13 +921,17 @@ export async function getAcFunAiDetail({ contentId, canonicalSlug }) {
     lang: 'Tiếng Trung',
     episodeCurrent: 'Full',
     modifiedAt: parsedDate.modifiedAt,
+    source,
+    sourceLabel,
+    genres: Array.isArray(genres) && genres.length > 0 ? genres : aiGenres(),
   });
 
-  const episodeId = deterministicUuid(`ai:ac:episode:${contentId}:full`);
+  const episodeId = deterministicUuid(`${seedScope}:episode:${contentId}:full`);
   const episodeSlug = `${canonicalSlug}-full`;
   const headers = { referer: 'https://www.acfun.cn/' };
+  const targetIndex = episodeIndexOverride || cnEpisodeIndex;
 
-  cnEpisodeIndex.set(episodeId, {
+  targetIndex.set(episodeId, {
     episodeId,
     titleId: summary.id,
     titleSlug: canonicalSlug,
@@ -975,7 +972,7 @@ export async function getAcFunAiDetail({ contentId, canonicalSlug }) {
     viewCount: Number.isInteger(info.viewCount) ? info.viewCount : null,
     relatedTitles: [],
     seoMeta: {
-      source: 'ai',
+      source,
       subSource: 'acfun',
       contentId,
       status: 'completed',
@@ -1000,6 +997,21 @@ export async function getAcFunAiDetail({ contentId, canonicalSlug }) {
       },
     ],
   };
+}
+
+export async function getAcFunAiDetail({ contentId, canonicalSlug }) {
+  if (!env.cnAiAcfunBaseUrl) {
+    throw new HttpError(503, 'CN_AI_ACFUN_BASE_URL is not configured', 'Service Unavailable');
+  }
+  return getAcFunVideoDetail({
+    contentId,
+    canonicalSlug,
+    source: 'ai',
+    sourceLabel: 'Phim AI',
+    genres: aiGenres(),
+    displayPrefix: 'Phim AI (AcFun)',
+    baseUrlOverride: env.cnAiAcfunBaseUrl,
+  });
 }
 
 export async function fetchAllCnAiBuckets(keyword = '') {

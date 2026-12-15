@@ -17,6 +17,7 @@ import {
   formatReleaseLabel,
   isValidHttpUrl,
   normalizeSynopsis,
+  optimizeOdyseeThumbnailUrl,
   parseIsoReleaseDate,
   parseReleaseYear,
   toArray,
@@ -808,7 +809,7 @@ async function fetchOdyseeAiBucket(keyword) {
     const { releaseYear, releaseMonth, releaseDate, modifiedAt } = formatUnixTimestamp(
       value.release_time || claim.meta?.creation_timestamp
     );
-    const thumb = resolveHttpsImage(value.thumbnail?.url);
+    const thumb = optimizeOdyseeThumbnailUrl(value.thumbnail?.url);
     const videoHeight = Number(value.video?.height) || 0;
 
     items.push(
@@ -927,7 +928,7 @@ async function getOdyseeAiDetail({ claimId, canonicalSlug }) {
   const { releaseYear, releaseMonth, releaseDate, modifiedAt } = formatUnixTimestamp(
     value.release_time || claim.meta?.creation_timestamp
   );
-  const thumb = resolveHttpsImage(value.thumbnail?.url);
+  const thumb = optimizeOdyseeThumbnailUrl(value.thumbnail?.url);
   const summary = buildAiSummaryItem({
     seedKey: `ai:od:title:${claimId}`,
     slug: canonicalSlug,

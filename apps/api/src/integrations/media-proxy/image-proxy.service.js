@@ -19,7 +19,7 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
 
 const IMAGE_REQUEST_HEADERS = {
   accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
-  'user-agent': 'MoviePlatformImageProxy/1.0',
+  'user-agent': 'MoviePlatformImageProxy/1.0 (https://github.com/PhamTriHien/movie-platform)',
 };
 
 const imageCache = new Map();

@@ -90,6 +90,12 @@ const PROVIDER_ENV_KEYS = Array.from(
     'cnAiBdzyBaseUrl',
     'cnAiXinlangBaseUrl',
     'cnAiYzzyBaseUrl',
+    'vimeoApiBaseUrl',
+    'nasaApiBaseUrl',
+    'wikimediaApiBaseUrl',
+    'acfunBaseUrl',
+    'jisuBaseUrl',
+    'iqiyiBaseUrl',
     ...MACCMS_PROVIDER_ENV_KEYS,
   ])
 );
@@ -274,8 +280,8 @@ test('multi-source.aggregator deduplicates, sorts latest, cross-checks nc: with 
 
   try {
     const sources = getCatalogSourcesStatus();
-    assert.equal(sources.length, 121);
-    assert.equal(new Set(sources.map((s) => s.key)).size, 121);
+    assert.equal(sources.length, 168);
+    assert.equal(new Set(sources.map((s) => s.key)).size, 168);
     assert.deepEqual(
       sources.slice(0, 21).map((s) => s.key),
       [
@@ -1685,7 +1691,7 @@ test('multi-source.aggregator integrates VSMov (Phim4K), PeerTube, and Dailymoti
 
   try {
     const sources = getCatalogSourcesStatus();
-    assert.equal(sources.length, 121);
+    assert.equal(sources.length, 168);
     assert.deepEqual(
       sources.slice(0, 21).map((s) => ({ key: s.key, label: s.label })),
       [
@@ -2751,7 +2757,7 @@ test('getAggregatedHomeCatalog deduplicates concurrent fetches and jsonCompressi
   assert.deepEqual(unzipped, largePayload);
 });
 
-test('multi-source.aggregator exposes all 121 sources and routes hgyx, okzy, pt_blender, ia_noir, and dm_phimle', async () => {
+test('multi-source.aggregator exposes all 168 sources and routes hgyx, okzy, pt_blender, ia_noir, and dm_phimle', async () => {
   const originalFetch = globalThis.fetch;
   const originalLookup = dns.lookup;
   const originalHasDb = env.hasDatabaseUrl;
@@ -2864,8 +2870,8 @@ test('multi-source.aggregator exposes all 121 sources and routes hgyx, okzy, pt_
 
   try {
     const sources = getCatalogSourcesStatus();
-    assert.equal(sources.length, 121);
-    assert.equal(new Set(sources.map((s) => s.key)).size, 121);
+    assert.equal(sources.length, 168);
+    assert.equal(new Set(sources.map((s) => s.key)).size, 168);
     const byKey = new Map(sources.map((s) => [s.key, s]));
     for (const key of ['hgyx', 'okzy', 'pt_blender', 'ia_noir', 'dm_phimle']) {
       assert.equal(byKey.get(key)?.available, true, `Expected ${key} available`);
@@ -2931,6 +2937,464 @@ test('multi-source.aggregator exposes all 121 sources and routes hgyx, okzy, pt_
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;
     env.hasDatabaseUrl = originalHasDb;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('multi-source.aggregator wires 47 new sources, 44 merged genres, source=all genre routing, and webm range playback', async () => {
+  const { getLiveEpisodeSubtitles, proxyHlsRequest } = await import(
+    '../../modules/playback/playback.service.js'
+  );
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSecret = env.playbackSigningSecret;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  env.hasDatabaseUrl = false;
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  env.vsmovBaseUrl = 'https://vsmov.test/api';
+  env.archiveBaseUrl = 'https://archive.test';
+  env.peerTubeSearchBaseUrl = 'https://sepiasearch.test';
+  env.odyseeApiBaseUrl = 'https://odysee.test';
+  env.vimeoApiBaseUrl = 'https://vimeo.test/api/v2';
+  env.nasaApiBaseUrl = 'https://nasa.test';
+  env.wikimediaApiBaseUrl = 'https://commons.test/w/api.php';
+  env.acfunBaseUrl = 'https://acfun-gen.test';
+  env.jisuBaseUrl = 'https://jisu.test/api.php/provide/vod';
+  env.iqiyiBaseUrl = 'https://iqiyi.test/api.php/provide/vod';
+  env.cnAiLziBaseUrl = 'https://lzi-ai.test/api.php/provide/vod';
+
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearVsmovCache();
+  clearMacCmsCache();
+  clearArchiveCache();
+  clearPeerTubeCache();
+  clearAiFilmsCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const claimId = '2222333344445555666677778888999900001111';
+  const ptUuid = '44444444-4444-4444-8444-444444444444';
+  const kk26Genres = [
+    { slug: 'hanh-dong', name: 'Hành Động' },
+    { slug: 'mien-tay', name: 'Miền Tây' },
+    { slug: 'tre-em', name: 'Trẻ Em' },
+    { slug: 'lich-su', name: 'Lịch Sử' },
+    { slug: 'co-trang', name: 'Cổ Trang' },
+    { slug: 'chien-tranh', name: 'Chiến Tranh' },
+    { slug: 'vien-tuong', name: 'Viễn Tưởng' },
+    { slug: 'kinh-di', name: 'Kinh Dị' },
+    { slug: 'tai-lieu', name: 'Tài Liệu' },
+    { slug: 'bi-an', name: 'Bí Ẩn' },
+    { slug: 'phim-18', name: 'Phim 18+' },
+    { slug: 'tinh-cam', name: 'Tình Cảm' },
+    { slug: 'tam-ly', name: 'Tâm Lý' },
+    { slug: 'the-thao', name: 'Thể Thao' },
+    { slug: 'phieu-luu', name: 'Phiêu Lưu' },
+    { slug: 'am-nhac', name: 'Âm Nhạc' },
+    { slug: 'gia-dinh', name: 'Gia Đình' },
+    { slug: 'hoc-duong', name: 'Học Đường' },
+    { slug: 'hai-huoc', name: 'Hài Hước' },
+    { slug: 'hinh-su', name: 'Hình Sự' },
+    { slug: 'vo-thuat', name: 'Võ Thuật' },
+    { slug: 'khoa-hoc', name: 'Khoa Học' },
+    { slug: 'than-thoai', name: 'Thần Thoại' },
+    { slug: 'chinh-kich', name: 'Chính Kịch' },
+    { slug: 'kinh-dien', name: 'Kinh Điển' },
+    { slug: 'phim-ngan', name: 'Phim Ngắn' },
+  ];
+
+  let phimDetailCalls = 0;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/the-loai') return jsonResponse(kk26Genres);
+      if (parsed.pathname === '/quoc-gia') return jsonResponse([]);
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        return jsonResponse({
+          items: [{ slug: 'kk-home-1', name: 'KK Home', type: 'single' }],
+          pagination: { totalItems: 1 },
+        });
+      }
+      if (parsed.pathname === '/v1/api/the-loai/khoa-hoc') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'kk-cosmos-doc',
+                name: 'KK Cosmos Doc',
+                type: 'single',
+                category: [{ slug: 'khoa-hoc', name: 'Khoa Học' }],
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/tim-kiem') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                slug: 'kk-action-match',
+                name: 'Galaxy Action Match',
+                type: 'single',
+                category: [{ slug: 'hanh-dong', name: 'Hành Động' }],
+              },
+              {
+                slug: 'kk-empty-genres',
+                name: 'Galaxy Missing Genres',
+                type: 'single',
+                category: [],
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname.startsWith('/phim/')) {
+        phimDetailCalls += 1;
+      }
+      return jsonResponse({ data: { items: [] } });
+    }
+
+    if (parsed.hostname === 'nguonc.test') {
+      return jsonResponse({ status: 'success', items: [] });
+    }
+
+    if (parsed.hostname === 'vsmov.test') {
+      return jsonResponse({ status: true, items: [] });
+    }
+
+    if (parsed.hostname === 'archive.test' && parsed.pathname === '/advancedsearch.php') {
+      const qParam = parsed.searchParams.get('q') || '';
+      if (qParam.includes('collection:(nasa)')) {
+        return jsonResponse({
+          response: {
+            numFound: 1,
+            docs: [{ identifier: 'IA_NASA_Apollo', title: 'IA NASA Apollo', year: '1969' }],
+          },
+        });
+      }
+      return jsonResponse({
+        response: {
+          numFound: 1,
+          docs: [{ identifier: 'IA_Classic_Film', title: 'IA Classic Film', year: '1948' }],
+        },
+      });
+    }
+
+    if (parsed.hostname === 'sepiasearch.test') {
+      return jsonResponse({
+        total: 1,
+        data: [
+          {
+            uuid: ptUuid,
+            name: 'Indie PeerTube Film',
+            duration: 2400,
+            thumbnailUrl: 'https://sepiasearch.test/pt.jpg',
+            account: { host: 'pt.test' },
+          },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'odysee.test') {
+      const m = parsed.searchParams.get('m');
+      if (m === 'claim_search') {
+        const body = JSON.parse(init.body);
+        if (Array.isArray(body.params?.claim_ids)) {
+          return jsonResponse({
+            result: {
+              items: [
+                {
+                  claim_id: claimId,
+                  name: 'Odysee-Doc',
+                  value: {
+                    title: 'Odysee Doc Film',
+                    video: { duration: 1500, height: 1080 },
+                    thumbnail: { url: 'https://cdn.odysee.test/doc.jpg' },
+                  },
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({
+          result: {
+            total_items: 1,
+            items: [
+              {
+                claim_id: claimId,
+                name: 'Odysee-Doc',
+                value: {
+                  title: 'Odysee Doc Film',
+                  video: { duration: 1500, height: 1080 },
+                  thumbnail: { url: 'https://cdn.odysee.test/doc.jpg' },
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (m === 'get') return jsonResponse({ result: {} });
+    }
+
+    if (parsed.hostname === 'vimeo.test') {
+      if (parsed.pathname === '/api/v2/channel/staffpicks/videos.json') {
+        return jsonResponse([
+          {
+            id: 55667788,
+            title: 'Vimeo Staff Indie',
+            duration: 600,
+            height: 1080,
+            thumbnail_large: 'https://i.vimeocdn.test/55667788.jpg',
+            embed_privacy: 'anywhere',
+          },
+        ]);
+      }
+      if (parsed.pathname === '/api/v2/video/55667788.json') {
+        return jsonResponse([
+          {
+            id: 55667788,
+            title: 'Vimeo Staff Indie',
+            duration: 600,
+            height: 1080,
+            thumbnail_large: 'https://i.vimeocdn.test/55667788.jpg',
+            embed_privacy: 'anywhere',
+          },
+        ]);
+      }
+    }
+
+    if (parsed.hostname === 'nasa.test' && parsed.pathname === '/search') {
+      return jsonResponse({
+        collection: {
+          items: [
+            {
+              href: 'https://images-assets.nasa.gov/video/NASA_Webb_1/collection.json',
+              data: [{ nasa_id: 'NASA_Webb_1', title: 'James Webb Deep Field' }],
+              links: [{ rel: 'preview', href: 'https://images-assets.nasa.gov/video/NASA_Webb_1/t.jpg' }],
+            },
+          ],
+        },
+      });
+    }
+    if (parsed.hostname === 'images-assets.nasa.gov') {
+      return jsonResponse(['https://images-assets.nasa.gov/video/NASA_Webb_1/webb~large.mp4']);
+    }
+
+    if (parsed.hostname === 'commons.test' && parsed.pathname === '/w/api.php') {
+      if (parsed.searchParams.get('pageids') === '990011') {
+        return jsonResponse({
+          query: {
+            pages: {
+              990011: {
+                pageid: 990011,
+                title: 'File:Silent_Classic.webm',
+                videoinfo: [
+                  {
+                    url: 'https://upload.commons.test/silent.webm',
+                    thumburl: 'https://upload.commons.test/silent.jpg',
+                    mime: 'video/webm',
+                    duration: 360,
+                  },
+                ],
+              },
+            },
+          },
+        });
+      }
+      return jsonResponse({
+        query: {
+          pages: {
+            990011: {
+              pageid: 990011,
+              title: 'File:Silent_Classic.webm',
+              videoinfo: [
+                {
+                  url: 'https://upload.commons.test/silent.webm',
+                  thumburl: 'https://upload.commons.test/silent.jpg',
+                  mime: 'video/webm',
+                  duration: 360,
+                },
+              ],
+            },
+          },
+        },
+      });
+    }
+
+    if (parsed.hostname === 'upload.commons.test' && parsed.pathname === '/silent.webm') {
+      return new Response(Buffer.from('webm-bytes'), {
+        status: 200,
+        headers: { 'content-type': 'video/webm' },
+      });
+    }
+
+    if (parsed.hostname === 'acfun-gen.test') {
+      if (parsed.pathname === '/rest/pc-direct/search/video') {
+        return jsonResponse({
+          videoList: [
+            {
+              contentId: 66554433,
+              title: 'AcFun Film',
+              playDuration: '04:00',
+              coverUrl: 'https://cdn.acfun.test/66554433.jpg',
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/v/ac66554433') {
+        const videoInfo = {
+          title: 'AcFun Film',
+          coverUrl: 'https://cdn.acfun.test/66554433.jpg',
+          currentVideoInfo: {
+            durationMillis: 240000,
+            ksPlayJson: JSON.stringify({
+              adaptationSet: [
+                {
+                  representation: [{ qualityLabel: '1080P', url: 'https://video.acfun.test/66554433.m3u8' }],
+                },
+              ],
+            }),
+          },
+        };
+        return new Response(
+          `<html><script>window.videoInfo = ${JSON.stringify(videoInfo)};</script></html>`,
+          { status: 200, headers: { 'content-type': 'text/html' } }
+        );
+      }
+    }
+
+    if (parsed.hostname === 'lzi-ai.test') {
+      return jsonResponse({
+        list: [
+          {
+            vod_id: 77001,
+            type_id: 52,
+            type_name: 'AI漫剧',
+            vod_name: 'AI Donghua Film',
+            vod_pic: 'https://cdn.lzi-ai.test/77001.jpg',
+            vod_play_from: 'lzm3u8',
+            vod_play_url: 'HD$https://cdn.lzi-ai.test/77001/index.m3u8',
+          },
+        ],
+      });
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const statuses = getCatalogSourcesStatus();
+    assert.equal(statuses.length, 168);
+    assert.equal(new Set(statuses.map((s) => s.key)).size, 168);
+    const statusMap = new Map(statuses.map((s) => [s.key, s]));
+    for (const key of [
+      'jisu',
+      'iqiyi',
+      'ia_nasa',
+      'ia_movies',
+      'ia_sheep',
+      'odysee',
+      'od_reddirt',
+      'vimeo',
+      'vm_doc',
+      'nasa',
+      'nasa_webb',
+      'wikimedia',
+      'wm_doc',
+      'acfun',
+      'ac_anime',
+    ]) {
+      assert.equal(statusMap.get(key)?.available, true, `Expected ${key} available`);
+    }
+
+    const home = await getAggregatedHomeCatalog();
+    assert.equal(home.genres.length, 44);
+    assert.equal(new Set(home.genres.map((g) => g.slug)).size, 44);
+
+    const aiByGenre = await searchAggregatedTitles({ genre: 'phim-ai', source: 'all' });
+    assert.ok(aiByGenre.items.some((i) => i.slug === 'ai:cn~lzi~77001'));
+
+    const indieByGenre = await searchAggregatedTitles({ genre: 'phim-doc-lap', source: 'all' });
+    const indieSlugs = indieByGenre.items.map((i) => i.slug);
+    assert.ok(indieSlugs.includes(`pt:pt.test~${ptUuid}`));
+    assert.ok(indieSlugs.includes('vm:55667788'));
+    assert.ok(indieSlugs.includes(`od:${claimId}`));
+
+    const spaceByGenre = await searchAggregatedTitles({ genre: 'vu-tru-khoa-hoc', source: 'all' });
+    const spaceSlugs = spaceByGenre.items.map((i) => i.slug);
+    assert.ok(spaceSlugs.includes('ns:NASA_Webb_1'));
+    assert.ok(spaceSlugs.includes('ia:IA_NASA_Apollo'));
+    assert.ok(spaceSlugs.includes('kk-cosmos-doc'));
+
+    const classicByGenre = await searchAggregatedTitles({ genre: 'kinh-dien', source: 'all' });
+    const classicSlugs = classicByGenre.items.map((i) => i.slug);
+    assert.ok(classicSlugs.includes('ia:IA_Classic_Film'));
+    assert.ok(classicSlugs.includes('wm:990011'));
+
+    const docByGenre = await searchAggregatedTitles({ genre: 'tai-lieu', source: 'all' });
+    const docSlugs = docByGenre.items.map((i) => i.slug);
+    assert.ok(docSlugs.includes('ns:NASA_Webb_1'));
+    assert.ok(docSlugs.includes(`od:${claimId}`));
+
+    const keywordGenreStrict = await searchAggregatedTitles({
+      q: 'Galaxy',
+      genre: 'hanh-dong',
+      source: 'all',
+    });
+    assert.ok(keywordGenreStrict.items.some((i) => i.slug === 'kk-action-match'));
+    assert.ok(!keywordGenreStrict.items.some((i) => i.slug === 'kk-empty-genres'));
+
+    const wmDetail = await getAggregatedTitleBySlug('wm:990011');
+    assert.ok(resolveAnyLiveEpisodeById(wmDetail.episodes[0].id));
+    const vmDetail = await getAggregatedTitleBySlug('vm:55667788');
+    assert.ok(resolveAnyLiveEpisodeById(vmDetail.episodes[0].id));
+    const odDetail = await getAggregatedTitleBySlug(`od:${claimId}`);
+    assert.ok(resolveAnyLiveEpisodeById(odDetail.episodes[0].id));
+    const nsDetail = await getAggregatedTitleBySlug('ns:NASA_Webb_1');
+    assert.ok(resolveAnyLiveEpisodeById(nsDetail.episodes[0].id));
+    const acDetail = await getAggregatedTitleBySlug('ac:66554433');
+    assert.ok(resolveAnyLiveEpisodeById(acDetail.episodes[0].id));
+
+    const webmToken = signHlsProxyToken({
+      url: 'https://upload.commons.test/silent.webm',
+      sessionId: 'sess-webm',
+      episodeId: wmDetail.episodes[0].id,
+      maxResolution: '720p',
+    });
+    const proxiedWebm = await proxyHlsRequest({ token: webmToken });
+    assert.equal(proxiedWebm.acceptRanges, 'bytes');
+
+    phimDetailCalls = 0;
+    for (const epId of [
+      wmDetail.episodes[0].id,
+      vmDetail.episodes[0].id,
+      odDetail.episodes[0].id,
+      nsDetail.episodes[0].id,
+      acDetail.episodes[0].id,
+    ]) {
+      await getLiveEpisodeSubtitles(epId);
+    }
+    assert.equal(phimDetailCalls, 0);
+  } finally {
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearVsmovCache();
+    clearMacCmsCache();
+    clearArchiveCache();
+    clearPeerTubeCache();
+    clearAiFilmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.playbackSigningSecret = originalSecret;
     restoreProviderEnv(savedProviderEnv);
   }
 });

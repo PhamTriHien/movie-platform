@@ -12,6 +12,7 @@ import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
+import '../../core/vi_text_matcher.dart';
 import 'admin_view_model.dart';
 
 class AdminScreen extends StatefulWidget {
@@ -36,6 +37,8 @@ class AdminScreen extends StatefulWidget {
 
 class _AdminScreenState extends State<AdminScreen> {
   late final AdminViewModel _viewModel;
+  final TextEditingController _sourceSearchController = TextEditingController();
+  String _sourceFilterQuery = '';
 
   @override
   void initState() {
@@ -51,6 +54,7 @@ class _AdminScreenState extends State<AdminScreen> {
 
   @override
   void dispose() {
+    _sourceSearchController.dispose();
     _viewModel.dispose();
     super.dispose();
   }
@@ -363,6 +367,14 @@ class _AdminScreenState extends State<AdminScreen> {
 
   Widget _buildSourcesAndDataTab() {
     final datasets = _viewModel.datasetsStatus;
+    final filteredSources = _viewModel.sources
+        .where(
+          (source) => matchesViQuery(
+            _sourceFilterQuery,
+            [_safeSourceLabel(source), source.key],
+          ),
+        )
+        .toList(growable: false);
 
     return Center(
       child: ConstrainedBox(
@@ -377,28 +389,59 @@ class _AdminScreenState extends State<AdminScreen> {
                   ),
             ),
             const SizedBox(height: 10),
-            for (final source in _viewModel.sources)
-              Card(
-                margin: const EdgeInsets.only(bottom: 10),
-                child: ListTile(
-                  leading: Icon(
-                    source.available ? Icons.check_circle : Icons.pause_circle,
-                    color: source.available
-                        ? Colors.greenAccent
-                        : AppTheme.textSecondary,
-                  ),
-                  title: Text(
-                    _safeSourceLabel(source),
-                    style: const TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  subtitle: Text(
-                    source.titleCount != null
-                        ? '${source.titleCount} đầu phim · ${source.available ? 'Đang hoạt động' : 'Tạm tắt'}'
-                        : (source.available ? 'Đang hoạt động' : 'Tạm tắt'),
-                    style: const TextStyle(color: AppTheme.textSecondary),
-                  ),
+            if (_viewModel.sources.isNotEmpty) ...[
+              TextField(
+                controller: _sourceSearchController,
+                onChanged: (value) =>
+                    setState(() => _sourceFilterQuery = value),
+                decoration: InputDecoration(
+                  isDense: true,
+                  prefixIcon: const Icon(Icons.search, size: 18),
+                  hintText: 'Tìm nguồn phim...',
+                  suffixIcon: _sourceFilterQuery.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.close, size: 16),
+                          onPressed: () {
+                            _sourceSearchController.clear();
+                            setState(() => _sourceFilterQuery = '');
+                          },
+                        )
+                      : null,
                 ),
               ),
+              const SizedBox(height: 10),
+            ],
+            if (_viewModel.sources.isNotEmpty && filteredSources.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                  'Không tìm thấy nguồn phù hợp',
+                  style: TextStyle(color: AppTheme.textSecondary),
+                ),
+              )
+            else
+              for (final source in filteredSources)
+                Card(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  child: ListTile(
+                    leading: Icon(
+                      source.available ? Icons.check_circle : Icons.pause_circle,
+                      color: source.available
+                          ? Colors.greenAccent
+                          : AppTheme.textSecondary,
+                    ),
+                    title: Text(
+                      _safeSourceLabel(source),
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    subtitle: Text(
+                      source.titleCount != null
+                          ? '${source.titleCount} đầu phim · ${source.available ? 'Đang hoạt động' : 'Tạm tắt'}'
+                          : (source.available ? 'Đang hoạt động' : 'Tạm tắt'),
+                      style: const TextStyle(color: AppTheme.textSecondary),
+                    ),
+                  ),
+                ),
             if (datasets != null) ...[
               const SizedBox(height: 18),
               Text(

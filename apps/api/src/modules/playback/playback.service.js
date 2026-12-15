@@ -1057,7 +1057,11 @@ export async function proxyHlsRequest({
 
   const acceptRanges =
     response.headers.get('accept-ranges') ||
-    (response.status === 206 || contentType.toLowerCase().includes('mp4') ? 'bytes' : null);
+    (response.status === 206 ||
+    contentType.toLowerCase().includes('mp4') ||
+    contentType.toLowerCase().includes('webm')
+      ? 'bytes'
+      : null);
 
   if (stream && response.body) {
     return {
@@ -1150,7 +1154,7 @@ export async function getLiveEpisodeSubtitles(episodeId) {
   if (
     !titleMeta?.imdbId &&
     liveEpisode.titleSlug &&
-    !/^(?:ia:|pt:|ai:)/i.test(liveEpisode.titleSlug)
+    !/^(?:ia:|pt:|ai:|od:|vm:|ns:|wm:|ac:)/i.test(liveEpisode.titleSlug)
   ) {
     titleMeta = await getAggregatedTitleBySlug(liveEpisode.titleSlug).catch(() => titleMeta);
   }

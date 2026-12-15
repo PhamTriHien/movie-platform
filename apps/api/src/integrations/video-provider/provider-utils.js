@@ -360,6 +360,114 @@ export function isValidHttpUrl(value) {
   }
 }
 
+export function isHttpsUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') {
+    return false;
+  }
+  try {
+    return new URL(rawUrl.trim()).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function resolveHttpsImage(primary, fallback = null) {
+  if (isHttpsUrl(primary)) return primary.trim();
+  if (isHttpsUrl(fallback)) return fallback.trim();
+  return null;
+}
+
+export function optimizeOdyseeThumbnailUrl(rawUrl, fallback = null) {
+  const resolved = resolveHttpsImage(rawUrl, fallback);
+  if (!resolved) {
+    return null;
+  }
+  if (/^https:\/\/thumbs\.odycdn\.com\//i.test(resolved)) {
+    return `https://thumbnails.odycdn.com/optimize/s:480:0/quality:85/plain/${resolved}`;
+  }
+  return resolved;
+}
+
+export function normalizeDurationFromSeconds(rawSeconds) {
+  const durationSeconds = Math.max(0, Math.round(Number(rawSeconds) || 0));
+  const durationMinutes = durationSeconds > 0 ? Math.max(1, Math.round(durationSeconds / 60)) : null;
+  const durationText = durationMinutes ? `${durationMinutes} phút` : null;
+  return { durationSeconds, durationMinutes, durationText };
+}
+
+export function formatUnixTimestamp(secValue) {
+  const sec = Number(secValue);
+  if (!Number.isFinite(sec) || sec <= 0) {
+    return {
+      releaseYear: null,
+      releaseMonth: null,
+      releaseDate: null,
+      modifiedAt: null,
+    };
+  }
+  const date = new Date(sec * 1000);
+  if (Number.isNaN(date.getTime())) {
+    return {
+      releaseYear: null,
+      releaseMonth: null,
+      releaseDate: null,
+      modifiedAt: null,
+    };
+  }
+  const releaseYear = date.getUTCFullYear();
+  const releaseMonth = date.getUTCMonth() + 1;
+  const releaseDay = date.getUTCDate();
+  const mm = String(releaseMonth).padStart(2, '0');
+  const dd = String(releaseDay).padStart(2, '0');
+  return {
+    releaseYear,
+    releaseMonth,
+    releaseDate: `${releaseYear}-${mm}-${dd}`,
+    modifiedAt: date.toISOString(),
+  };
+}
+
+export function inferQualityFromHeight(height) {
+  if (height >= 2160) return '4K';
+  if (height >= 1080) return 'FHD';
+  if (height >= 720) return 'HD';
+  if (height > 0) return 'SD';
+  return 'HD';
+}
+
+export function resolutionStringFromHeight(height) {
+  if (height >= 2160) return '2160p';
+  if (height >= 1080) return '1080p';
+  if (height >= 720) return '720p';
+  if (height > 0 && height < 720) return '480p';
+  return '1080p';
+}
+
+export function matchesSearchKeyword(rawParts, keywordLower) {
+  if (!keywordLower) {
+    return true;
+  }
+  const haystack = rawParts.filter(Boolean).join(' ').toLowerCase();
+  return haystack.includes(keywordLower);
+}
+
+export async function probeDirectStreamPlayable(rawUrl, timeoutMs = 3500) {
+  if (!isHttpsUrl(rawUrl)) {
+    return false;
+  }
+  try {
+    const validated = await assertSafeExternalUrl(rawUrl);
+    const response = await fetch(validated.toString(), {
+      method: 'GET',
+      headers: { Range: 'bytes=0-0' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.status === 200 || response.status === 206;
+  } catch {
+    return false;
+  }
+}
+
 export function slugifyVi(text) {
   return String(text || '')
     .normalize('NFD')

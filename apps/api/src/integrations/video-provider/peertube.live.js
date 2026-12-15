@@ -6,10 +6,12 @@ import {
   deterministicUuid,
   fetchSafeJson,
   formatReleaseLabel,
+  isHttpsUrl,
   normalizeSynopsis,
   parseIsoReleaseDate,
   toArray,
 } from './provider-utils.js';
+import { toCanonicalGenreObjects } from './taxonomy.js';
 
 const LIST_CACHE_TTL_MS = 5 * 60 * 1000;
 const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -21,12 +23,12 @@ const episodeIndex = createBoundedMap(1000);
 
 export const PEERTUBE_INSTANCE_SOURCES = [
   { key: 'pt_peervideo', host: 'peervideo.ru', label: 'PeerVideo Cinema', mode: 'films' },
-  { key: 'pt_blender', host: 'video.blender.org', label: 'Blender Studio', mode: 'all' },
-  { key: 'pt_trailers', host: 'trailers.ddigest.com', label: 'Cinema Trailers', mode: 'all' },
-  { key: 'pt_draculo', host: 'videos.draculo.net', label: 'Theater Draculo', mode: 'all' },
+  { key: 'pt_blender', host: 'video.blender.org', label: 'Blender Studio', mode: 'all', genres: ['hoat-hinh', 'phim-ngan'] },
+  { key: 'pt_trailers', host: 'trailers.ddigest.com', label: 'Cinema Trailers', mode: 'all', genres: ['phim-ngan'] },
+  { key: 'pt_draculo', host: 'videos.draculo.net', label: 'Theater Draculo', mode: 'all', genres: ['kinh-di'] },
   { key: 'pt_fedimovie', host: 'fedimovie.com', label: 'FediMovie', mode: 'films' },
   { key: 'pt_fedivideo', host: 'fedi.video', label: 'Fedi Cinema', mode: 'films' },
-  { key: 'pt_ojamajo', host: 'player.ojamajo.moe', label: 'MahoTV Anime', mode: 'films' },
+  { key: 'pt_ojamajo', host: 'player.ojamajo.moe', label: 'MahoTV Anime', mode: 'films', genres: ['hoat-hinh'] },
   { key: 'pt_blind', host: 'peertube.blindskeleton.one', label: 'Blind Skeleton', mode: 'all' },
   { key: 'pt_po0', host: 'po0.online', label: 'PO0 Cinema', mode: 'films' },
   { key: 'pt_bass', host: 'v.basspistol.org', label: 'Basspistol Cinema', mode: 'films' },
@@ -36,17 +38,17 @@ export const PEERTUBE_INSTANCE_SOURCES = [
   { key: 'pt_kockatoo', host: 'tube.kockatoo.org', label: 'Kockatoo Cinema', mode: 'films' },
   { key: 'pt_tchncs', host: 'tube.tchncs.de', label: 'Tchncs Films', mode: 'films' },
   { key: 'pt_dsmouse', host: 'peertube.dsmouse.net', label: 'DSMouse Cinema', mode: 'films' },
-  { key: 'pt_gamer', host: 'video.gamerstavern.online', label: 'Gamers Tavern', mode: 'films' },
+  { key: 'pt_gamer', host: 'video.gamerstavern.online', label: 'Gamers Tavern', mode: 'films', genres: ['hoat-hinh'] },
   { key: 'pt_neon', host: 'neon.cybre.stream', label: 'Neon Cybrestream', mode: 'films' },
   { key: 'pt_floof', host: 'flooftube.net', label: 'FloofTube', mode: 'films' },
   { key: 'pt_anarchy', host: 'anarchy.tube', label: 'Anarchy Films', mode: 'films' },
   { key: 'pt_tilera', host: 'peertube.local.tilera.xyz', label: 'Tilera Films', mode: 'films' },
   { key: 'pt_slat', host: 'peertube.slat.org', label: 'SLAT Taiwan', mode: 'films' },
   { key: 'pt_xxiv', host: 'xxivproduction.video', label: 'XXIV Production', mode: 'films' },
-  { key: 'pt_solar', host: 'solarsystem.video', label: 'SolarSystem Doc', mode: 'all' },
+  { key: 'pt_solar', host: 'solarsystem.video', label: 'SolarSystem Doc', mode: 'all', genres: ['vu-tru-khoa-hoc', 'tai-lieu'] },
   { key: 'pt_fs1', host: 'mediathek.fs1.tv', label: 'FS1 TV Cinema', mode: 'all' },
-  { key: 'pt_kpop', host: 'k-pop.22x22.ru', label: 'K-Pop & MV', mode: 'all' },
-  { key: 'pt_zombie', host: 'tv.santic-zombie.ru', label: 'ZombieTV Indie', mode: 'all' },
+  { key: 'pt_kpop', host: 'k-pop.22x22.ru', label: 'K-Pop & MV', mode: 'all', genres: ['am-nhac'] },
+  { key: 'pt_zombie', host: 'tv.santic-zombie.ru', label: 'ZombieTV Indie', mode: 'all', genres: ['kinh-di'] },
   { key: 'pt_world', host: 'peertube.world', label: 'PeerTube World', mode: 'all' },
   { key: 'pt_dngr', host: 'peertube.dngr.us', label: 'DangerTube Archive', mode: 'all' },
   { key: 'pt_freedif', host: 'vid.freedif.org', label: 'FreeDif Cinema', mode: 'all' },
@@ -67,17 +69,6 @@ function getSearchBaseUrl() {
     throw new HttpError(503, 'PEERTUBE_SEARCH_URL is not configured', 'Service Unavailable');
   }
   return env.peerTubeSearchBaseUrl;
-}
-
-function isHttpsUrl(rawUrl) {
-  if (typeof rawUrl !== 'string') {
-    return false;
-  }
-  try {
-    return new URL(rawUrl.trim()).protocol === 'https:';
-  } catch {
-    return false;
-  }
 }
 
 function parsePeerTubeSlug(slug) {
@@ -168,7 +159,7 @@ function pickBestMp4File(files) {
   return candidates[0];
 }
 
-function mapSummaryItem(item, { source = 'peertube', sourceLabel = 'PeerTube', fallbackHost = '' } = {}) {
+function mapSummaryItem(item, { source = 'peertube', sourceLabel = 'PeerTube', fallbackHost = '', extraGenres = [] } = {}) {
   const host = String(item.account?.host || fallbackHost || '').trim().toLowerCase();
   const uuid = String(item.uuid || '').trim().toLowerCase();
   const slug = `pt:${host}~${uuid}`;
@@ -221,13 +212,7 @@ function mapSummaryItem(item, { source = 'peertube', sourceLabel = 'PeerTube', f
     source,
     sourceLabel,
     drmProtected: false,
-    genres: [
-      {
-        id: deterministicUuid('genre:phim-doc-lap'),
-        slug: 'phim-doc-lap',
-        name: 'Phim độc lập',
-      },
-    ],
+    genres: toCanonicalGenreObjects(['phim-doc-lap', ...(Array.isArray(extraGenres) ? extraGenres : [])]),
   };
 }
 
@@ -328,6 +313,7 @@ export async function getPeerTubeInstanceFilms({ sourceKey, q = '', page = 1, li
         source: cfg.key,
         sourceLabel: cfg.label,
         fallbackHost: cfg.host,
+        extraGenres: cfg.genres,
       })
     );
 
@@ -484,13 +470,7 @@ export async function getPeerTubeTitleBySlug(slug) {
     source: 'peertube',
     sourceLabel: 'PeerTube',
     drmProtected: false,
-    genres: [
-      {
-        id: deterministicUuid('genre:phim-doc-lap'),
-        slug: 'phim-doc-lap',
-        name: 'Phim độc lập',
-      },
-    ],
+    genres: toCanonicalGenreObjects(['phim-doc-lap']),
     trailerUrl: null,
     actors: [],
     directors: creatorName ? [creatorName] : [],
