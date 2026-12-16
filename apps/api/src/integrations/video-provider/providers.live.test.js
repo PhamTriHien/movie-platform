@@ -86,6 +86,10 @@ const PROVIDER_ENV_KEYS = Array.from(
     'acfunBaseUrl',
     'jisuBaseUrl',
     'iqiyiBaseUrl',
+    'bilibiliApiBaseUrl',
+    'changzhangBaseUrl',
+    'jijiBaseUrl',
+    'zy360BaseUrl',
     ...MACCMS_PROVIDER_ENV_KEYS,
   ])
 );
@@ -1787,7 +1791,7 @@ test('maccms.live supports suoni, zuid, sdzy, rycj with 4K resolution, vietnam m
   };
 
   try {
-    assert.equal(MACCMS_PROVIDER_KEYS.length, 35);
+    assert.equal(MACCMS_PROVIDER_KEYS.length, 38);
     assert.deepEqual(MACCMS_PROVIDER_KEYS.slice(0, 14), [
       'ffzy',
       'ikun',
@@ -1826,6 +1830,9 @@ test('maccms.live supports suoni, zuid, sdzy, rycj with 4K resolution, vietnam m
       'baidu',
       'jisu',
       'iqiyi',
+      'changzhang',
+      'jiji',
+      'zy360',
     ]) {
       assert.ok(MACCMS_PROVIDER_KEYS.includes(key), `Missing MacCMS provider ${key}`);
     }
@@ -2763,7 +2770,7 @@ test('odysee.live, vimeo.live, nasa.live, wikimedia.live, and acfun.live list, f
   assert.equal(VIMEO_SOURCE_KEYS.length, 12);
   assert.equal(NASA_SOURCE_KEYS.length, 6);
   assert.equal(WIKIMEDIA_SOURCE_KEYS.length, 5);
-  assert.equal(ACFUN_SOURCE_KEYS.length, 5);
+  assert.equal(ACFUN_SOURCE_KEYS.length, 8);
   assert.equal(isOdyseeSource('od_reddirt'), true);
   assert.equal(isVimeoSource('vm_scifi'), true);
   assert.equal(isNasaSource('nasa_webb'), true);
@@ -3117,6 +3124,305 @@ test('odysee.live, vimeo.live, nasa.live, wikimedia.live, and acfun.live list, f
     clearWikimediaCache();
     clearAcFunCache();
     clearAiFilmsCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    restoreProviderEnv(savedEnv);
+  }
+});
+
+test('bilibili.live, changzhang/jiji/zy360, dailymotion CN channels, acfun CN feeds, and ia_kungfu list, filter & resolve streams', async () => {
+  const {
+    BILIBILI_REFERER,
+    BILIBILI_SOURCE_KEYS,
+    BILIBILI_USER_AGENT,
+    clearBilibiliCache,
+    getBilibiliFilms,
+    getBilibiliTitleBySlug,
+    isBilibiliSource,
+    resolveBilibiliEpisodeById,
+  } = await import('./bilibili.live.js');
+  const {
+    clearMacCmsCache,
+    getMacCmsLatest,
+    getMacCmsTitleBySlug,
+    isMacCmsSlug,
+    resolveMacCmsEpisodeById,
+    searchMacCmsTitles,
+  } = await import('./maccms.live.js');
+  const { DAILYMOTION_CHANNEL_SOURCE_KEYS } = await import('./dailymotion.live.js');
+  const { ACFUN_SOURCE_KEYS } = await import('./acfun.live.js');
+  const { ARCHIVE_COLLECTION_SOURCE_KEYS } = await import('./internet-archive.live.js');
+
+  assert.equal(BILIBILI_SOURCE_KEYS.length, 27);
+  assert.equal(DAILYMOTION_CHANNEL_SOURCE_KEYS.length, 46);
+  assert.equal(ACFUN_SOURCE_KEYS.length, 8);
+  assert.equal(ARCHIVE_COLLECTION_SOURCE_KEYS.length, 26);
+  assert.equal(isBilibiliSource('bilibili'), true);
+  assert.equal(isBilibiliSource('bili_donghua_fantasy'), true);
+  assert.equal(isBilibiliSource('bili_missing'), false);
+
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedEnv = snapshotAndClearProviderEnv();
+
+  clearBilibiliCache();
+  clearMacCmsCache();
+  clearDailymotionCache();
+  clearArchiveCache();
+
+  env.bilibiliApiBaseUrl = 'https://bili.test';
+  env.changzhangBaseUrl = 'https://changzhang.test/api.php/provide/vod';
+  env.jijiBaseUrl = 'https://jiji.test/api.php/provide/vod';
+  env.zy360BaseUrl = 'https://zy360.test/api.php/provide/vod';
+  env.dailymotionApiBaseUrl = 'https://dailymotion.test';
+  env.archiveBaseUrl = 'https://archive.test';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let capturedPlayCookie = '';
+  let capturedArchiveQ = '';
+
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(url);
+
+    if (parsed.hostname === 'bili.test') {
+      if (parsed.pathname === '/x/frontend/finger/spi') {
+        return jsonResponse({ code: 0, data: { b_3: 'b3-test', b_4: 'b4-test' } });
+      }
+      if (parsed.pathname === '/pgc/season/index/result') {
+        const st = parsed.searchParams.get('season_type');
+        if (st === '2') {
+          return jsonResponse({
+            code: 0,
+            data: {
+              total: 2,
+              list: [
+                {
+                  season_id: 68594,
+                  title: 'Cinema Only Promo',
+                  cover: 'http://i0.hdslb.com/bfs/bangumi/promo.png',
+                  is_finish: 0,
+                  index_show: '2025年1月29日上映',
+                  first_ep: { ep_id: 1365752 },
+                },
+                {
+                  season_id: 32486,
+                  title: 'Heroic Sons and Daughters',
+                  cover: 'http://i0.hdslb.com/bfs/bangumi/hero.jpg',
+                  is_finish: 1,
+                  index_show: '1964年1月1日上映',
+                  first_ep: { ep_id: 313037 },
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({
+          code: 0,
+          data: {
+            total: 1,
+            list: [
+              {
+                season_id: 34357,
+                title: 'Wonder Museum S1',
+                cover: '//i0.hdslb.com/bfs/bangumi/museum.png',
+                is_finish: 1,
+                index_show: '全80集',
+                score: 9.4,
+                first_ep: { ep_id: 336801 },
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/x/web-interface/search/type') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            numResults: 1,
+            result: [
+              {
+                bvid: 'BV1GZUczAEQ4',
+                title: '<em class="keyword">微电影</em> 晴雪',
+                duration: '17:07',
+                pic: '//i2.hdslb.com/bfs/archive/qingxue.jpg',
+                pubdate: 1767225600,
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/pgc/view/web/season') {
+        return jsonResponse({
+          code: 0,
+          result: {
+            season_id: 34357,
+            type: 5,
+            title: 'Wonder Museum S1',
+            cover: 'http://i0.hdslb.com/bfs/bangumi/museum.png',
+            evaluate: 'Chinese mystery anthology',
+            publish: { is_finish: 1, pub_time: '2020-08-13 00:00:00' },
+            styles: ['悬疑', '都市'],
+            episodes: [
+              { id: 336801, cid: 223344, bvid: 'BV1ep01abcde', title: '1', duration: 900000, badge_type: 0 },
+              { id: 336802, cid: 223345, bvid: 'BV1ep02abcde', title: '2', duration: 920000, badge_type: 0 },
+              { id: 336803, cid: 223346, bvid: 'BV1vip03abcd', title: 'VIP Preview', badge: '预告', badge_type: 1 },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/pgc/player/web/playurl') {
+        capturedPlayCookie = init.headers?.cookie || '';
+        return jsonResponse({
+          code: 0,
+          result: {
+            durl: [{ url: 'http://upos-sz-mirror.bilivideo.test/upgcxcode/ep1.mp4' }],
+          },
+        });
+      }
+      if (parsed.pathname === '/x/web-interface/view') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            bvid: 'BV1GZUczAEQ4',
+            cid: 998877,
+            title: 'Microfilm QingXue',
+            pic: '//i2.hdslb.com/bfs/archive/qingxue.jpg',
+            duration: 1027,
+            pages: [{ cid: 998877, page: 1, part: 'Part 1', duration: 1027 }],
+          },
+        });
+      }
+      if (parsed.pathname === '/x/player/playurl') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            durl: [{ url: 'https://upos-sz-mirror.bilivideo.test/ugc/qingxue.mp4' }],
+          },
+        });
+      }
+    }
+
+    if (
+      parsed.hostname === 'changzhang.test' ||
+      parsed.hostname === 'jiji.test' ||
+      parsed.hostname === 'zy360.test'
+    ) {
+      const prefix =
+        parsed.hostname === 'changzhang.test'
+          ? 'cz'
+          : parsed.hostname === 'jiji.test'
+            ? 'jj'
+            : 'q3';
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 5001,
+            type_id: 201,
+            type_name: '国产剧',
+            vod_class: '古装,武侠',
+            vod_name: `${prefix} CN Drama`,
+            vod_area: '中国大陆',
+            vod_remarks: 'HD',
+            vod_pic: `https://cdn.${parsed.hostname}/5001.jpg`,
+            vod_play_from: `${prefix}m3u8`,
+            vod_play_url: `第1集$https://cdn.${parsed.hostname}/5001/index.m3u8`,
+          },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'dailymotion.test') {
+      return jsonResponse({
+        has_more: false,
+        list: [
+          {
+            id: 'x9cn001',
+            title: 'Hong Kong Action Classic',
+            duration: 5400,
+            thumbnail_720_url: 'https://img.dm.test/x9cn001.jpg',
+            created_time: 1767225600,
+          },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'archive.test' && parsed.pathname === '/advancedsearch.php') {
+      capturedArchiveQ = parsed.searchParams.get('q') || '';
+      return jsonResponse({
+        response: {
+          numFound: 1,
+          docs: [{ identifier: 'Shaolin_Kung_Fu_1979', title: 'Shaolin Kung Fu', year: '1979' }],
+        },
+      });
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const biliMovies = await getBilibiliFilms({ sourceKey: 'bili_movie' });
+    assert.deepEqual(
+      biliMovies.items.map((i) => i.slug),
+      ['bl:ss~32486']
+    );
+    assert.equal(biliMovies.items[0].posterUrl, 'https://i0.hdslb.com/bfs/bangumi/hero.jpg');
+    assert.equal(biliMovies.items[0].countryCode, 'trung-quoc');
+
+    const biliDramaDetail = await getBilibiliTitleBySlug('bl:ss~34357');
+    assert.equal(biliDramaDetail.type, 'series');
+    assert.equal(biliDramaDetail.episodes.length, 2);
+    const lazyEp = resolveBilibiliEpisodeById(biliDramaDetail.episodes[0].id);
+    const resolvedStream = await lazyEp.resolveLiveStream();
+    assert.equal(capturedPlayCookie, 'buvid3=b3-test; buvid4=b4-test');
+    assert.equal(resolvedStream.streamType, 'mp4');
+    assert.equal(
+      resolvedStream.manifestUrl,
+      'https://upos-sz-mirror.bilivideo.test/upgcxcode/ep1.mp4'
+    );
+    assert.equal(resolvedStream.headers.referer, BILIBILI_REFERER);
+    assert.equal(resolvedStream.headers['user-agent'], BILIBILI_USER_AGENT);
+
+    const biliUgc = await getBilibiliFilms({ sourceKey: 'bili_shortdrama' });
+    assert.equal(biliUgc.items[0].slug, 'bl:bv~BV1GZUczAEQ4');
+    assert.equal(biliUgc.items[0].title, '微电影 晴雪');
+    const biliUgcDetail = await getBilibiliTitleBySlug('bl:bv~BV1GZUczAEQ4');
+    const ugcResolved = await resolveBilibiliEpisodeById(biliUgcDetail.episodes[0].id).resolveLiveStream();
+    assert.equal(ugcResolved.manifestUrl, 'https://upos-sz-mirror.bilivideo.test/ugc/qingxue.mp4');
+
+    assert.equal(isMacCmsSlug('cz:5001'), true);
+    assert.equal(isMacCmsSlug('jj:5001'), true);
+    assert.equal(isMacCmsSlug('q3:5001'), true);
+    const czList = await getMacCmsLatest({ providerKey: 'changzhang', category: 'china' });
+    assert.equal(czList.items[0].slug, 'cz:5001');
+    const jjSearch = await searchMacCmsTitles({ providerKey: 'jiji', q: 'Drama' });
+    assert.equal(jjSearch.items[0].slug, 'jj:5001');
+    const q3Detail = await getMacCmsTitleBySlug('q3:5001');
+    assert.equal(
+      resolveMacCmsEpisodeById(q3Detail.episodes[0].id).manifestUrl,
+      'https://cdn.zy360.test/5001/index.m3u8'
+    );
+
+    const dmHk = await getDailymotionChannelFilms({ sourceKey: 'dm_hk_popcorn' });
+    assert.equal(dmHk.items[0].countryCode, 'hong-kong');
+    assert.equal(dmHk.items[0].countryName, 'Hồng Kông');
+    assert.deepEqual(
+      dmHk.items[0].genres.map((g) => g.slug),
+      ['hai-huoc', 'hanh-dong', 'kinh-dien']
+    );
+
+    const iaKungFu = await getArchiveCollectionFilms({ sourceKey: 'ia_kungfu' });
+    assert.ok(capturedArchiveQ.includes('Kung Fu'));
+    assert.equal(iaKungFu.items[0].countryCode, 'hong-kong');
+    assert.deepEqual(
+      iaKungFu.items[0].genres.map((g) => g.slug),
+      ['vo-thuat', 'hanh-dong', 'kinh-dien']
+    );
+  } finally {
+    clearBilibiliCache();
+    clearMacCmsCache();
+    clearDailymotionCache();
+    clearArchiveCache();
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;
     restoreProviderEnv(savedEnv);

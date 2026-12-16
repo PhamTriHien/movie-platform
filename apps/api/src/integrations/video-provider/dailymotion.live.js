@@ -11,6 +11,7 @@ import {
   slugifyVi,
   toArray,
 } from './provider-utils.js';
+import { toCanonicalGenreObjects } from './taxonomy.js';
 
 const LIST_CACHE_TTL_MS = 5 * 60 * 1000;
 const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -48,6 +49,166 @@ export const DAILYMOTION_CHANNEL_SOURCES = [
   { key: 'dm_african', username: 'betsey-mosuan', label: 'African Cinema · DM' },
   { key: 'dm_cartoons', username: 'khmersokheang', label: 'Kids Cartoons · DM' },
   { key: 'dm_mangos', username: 'sardarahsan', label: 'South Asia Cinema · DM' },
+  {
+    key: 'dm_bphim',
+    username: 'bphimb',
+    label: 'B Phim Hoa Ngữ Vietsub · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['chinh-kich', 'tinh-cam'],
+  },
+  {
+    key: 'dm_kiemhiep',
+    username: 'mrtuanphuong',
+    label: 'Kiếm Hiệp Kim Dung · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['kiem-hiep', 'vo-thuat', 'co-trang'],
+  },
+  {
+    key: 'dm_cdrama_sub',
+    username: 'chinese-series-subbed',
+    label: 'C-Drama Multi-Sub · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['tinh-cam', 'chinh-kich'],
+  },
+  {
+    key: 'dm_echodrama',
+    username: 'EchoSquareDrama',
+    label: 'Echo C-Drama · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['tinh-cam', 'chinh-kich'],
+  },
+  {
+    key: 'dm_mymood_cdrama',
+    username: 'MyMoodTV',
+    label: 'MyMood C-Drama · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['tinh-cam', 'hanh-dong'],
+  },
+  {
+    key: 'dm_cotrang_vn',
+    username: 'becohoathoa',
+    label: 'Cổ Trang Trung Quốc · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['co-trang', 'tinh-cam'],
+  },
+  {
+    key: 'dm_tamquoc',
+    username: 'duykhuongmedia',
+    label: 'Phim Bộ Trung Quốc LT · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['lich-su', 'co-trang'],
+  },
+  {
+    key: 'dm_phimbo_vn',
+    username: 'phimbodangcapvietsub',
+    label: 'Phim Bộ Hoa Ngữ Vietsub · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['chinh-kich', 'tinh-cam'],
+  },
+  {
+    key: 'dm_history_cn',
+    username: 'historyworld',
+    label: 'Lịch Sử Trung Hoa · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['lich-su', 'chien-tranh'],
+  },
+  {
+    key: 'dm_donghua3d',
+    username: 'a2zflix',
+    label: 'Hoạt Hình 3D Trung Quốc · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['hoat-hinh', 'tien-hiep'],
+  },
+  {
+    key: 'dm_thuyhu',
+    username: 'dacsanbinhdinhonline',
+    label: 'Kinh Điển Trung Hoa · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['co-trang', 'vo-thuat'],
+  },
+  {
+    key: 'dm_baothanhthien',
+    username: 'phimA-Z',
+    label: 'Cổ Trang Thuyết Minh · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['co-trang', 'bi-an'],
+  },
+  {
+    key: 'dm_hk_popcorn',
+    username: 'globalhkjeunesse',
+    label: 'Điện Ảnh Hồng Kông · DM',
+    countryCode: 'hong-kong',
+    countryName: 'Hồng Kông',
+    genres: ['hai-huoc', 'hanh-dong', 'kinh-dien'],
+  },
+  {
+    key: 'dm_hk_cinema',
+    username: 'jsw.realm',
+    label: 'Hành Động Hồng Kông · DM',
+    countryCode: 'hong-kong',
+    countryName: 'Hồng Kông',
+    genres: ['hanh-dong', 'hinh-su'],
+  },
+  {
+    key: 'dm_cdramalife',
+    username: 'wattahdrama',
+    label: 'C-Drama Full HD · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['tinh-cam', 'chinh-kich'],
+  },
+  {
+    key: 'dm_canyondrama',
+    username: 'CanyonTowerDrama',
+    label: 'Canyon Phim Ngắn TQ · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['phim-ngan', 'tinh-cam'],
+  },
+  {
+    key: 'dm_quickshort',
+    username: 'QuickShort',
+    label: 'QuickShort Phim Ngắn TQ · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['phim-ngan', 'tinh-cam'],
+  },
+  {
+    key: 'dm_reelshort',
+    username: 'reelshort-drama-shorts',
+    label: 'ReelShort Trung Quốc · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['phim-ngan', 'chinh-kich'],
+  },
+  {
+    key: 'dm_amberdrama',
+    username: 'AmberCinemaCadenza',
+    label: 'Amber Phim Ngắn TQ · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['phim-ngan', 'tinh-cam'],
+  },
+  {
+    key: 'dm_jenashort',
+    username: 'jenasubphimngan',
+    label: 'Phim Ngắn Hoa Ngữ Vietsub · DM',
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    genres: ['phim-ngan', 'tinh-cam'],
+  },
 ];
 
 const DAILYMOTION_CHANNEL_MAP = new Map(DAILYMOTION_CHANNEL_SOURCES.map((src) => [src.key, src]));
@@ -107,10 +268,19 @@ function parseCreatedTimestamp(createdTime) {
   };
 }
 
-function mapGenres(rawTags) {
+function mapGenres(rawTags, defaultGenres = null) {
   const seen = new Set();
   const genres = [];
+
+  for (const canonical of toCanonicalGenreObjects(defaultGenres)) {
+    if (seen.has(canonical.slug)) continue;
+    seen.add(canonical.slug);
+    genres.push(canonical);
+    if (genres.length >= 4) break;
+  }
+
   for (const raw of toArray(rawTags)) {
+    if (genres.length >= 4) break;
     if (typeof raw !== 'string') continue;
     const name = raw.trim();
     const slug = slugifyVi(name);
@@ -121,7 +291,6 @@ function mapGenres(rawTags) {
       slug,
       name,
     });
-    if (genres.length >= 3) break;
   }
 
   if (genres.length === 0) {
@@ -145,7 +314,16 @@ function normalizeLanguageLabel(rawLang) {
   return rawLang.trim().toUpperCase();
 }
 
-function mapSummaryItem(item, { source = 'dailymotion', sourceLabel = 'Dailymotion' } = {}) {
+function mapSummaryItem(
+  item,
+  {
+    source = 'dailymotion',
+    sourceLabel = 'Dailymotion',
+    defaultCountryCode = null,
+    defaultCountryName = null,
+    defaultGenres = null,
+  } = {}
+) {
   const videoId = String(item.id).trim();
   const slug = `dm:${videoId}`;
   const { releaseYear, releaseMonth, releaseDate, modifiedAt } = parseCreatedTimestamp(
@@ -162,10 +340,22 @@ function mapSummaryItem(item, { source = 'dailymotion', sourceLabel = 'Dailymoti
   const backdropUrl = isValidHttpUrl(item.thumbnail_1080_url)
     ? item.thumbnail_1080_url.trim()
     : posterUrl;
-  const countryCode =
+  const rawItemCountry =
     typeof item.country === 'string' && /^[a-z]{2}$/i.test(item.country.trim())
       ? item.country.trim().toLowerCase()
       : null;
+  const countryCode = defaultCountryCode || rawItemCountry;
+  const countryName =
+    defaultCountryName ||
+    (countryCode === 'vn'
+      ? 'Việt Nam'
+      : countryCode === 'trung-quoc'
+        ? 'Trung Quốc'
+        : countryCode === 'hong-kong'
+          ? 'Hồng Kông'
+          : countryCode
+            ? countryCode.toUpperCase()
+            : 'Quốc tế');
 
   return {
     id: deterministicUuid(`dailymotion:title:${videoId}`),
@@ -185,7 +375,7 @@ function mapSummaryItem(item, { source = 'dailymotion', sourceLabel = 'Dailymoti
     isUpcoming: false,
     isTheatrical: false,
     countryCode,
-    countryName: countryCode === 'vn' ? 'Việt Nam' : countryCode ? countryCode.toUpperCase() : 'Quốc tế',
+    countryName,
     ageRating: null,
     posterUrl,
     backdropUrl,
@@ -200,7 +390,7 @@ function mapSummaryItem(item, { source = 'dailymotion', sourceLabel = 'Dailymoti
     source,
     sourceLabel,
     drmProtected: false,
-    genres: mapGenres(item.tags),
+    genres: mapGenres(item.tags, defaultGenres),
   };
 }
 
@@ -329,7 +519,15 @@ export async function getDailymotionChannelFilms({ sourceKey, q = '', page = 1, 
 
   return {
     items: list
-      .map((item) => mapSummaryItem(item, { source: cfg.key, sourceLabel: cfg.label }))
+      .map((item) =>
+        mapSummaryItem(item, {
+          source: cfg.key,
+          sourceLabel: cfg.label,
+          defaultCountryCode: cfg.countryCode || null,
+          defaultCountryName: cfg.countryName || null,
+          defaultGenres: cfg.genres || null,
+        })
+      )
       .slice(0, safeLimit),
     total,
     page: safePage,

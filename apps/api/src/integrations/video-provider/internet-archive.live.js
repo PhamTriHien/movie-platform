@@ -47,6 +47,15 @@ export const ARCHIVE_COLLECTION_SOURCES = [
   { key: 'ia_nasa', collection: 'nasa', label: 'Archive NASA Vũ Trụ', genres: ['vu-tru-khoa-hoc', 'tai-lieu'] },
   { key: 'ia_movies', collection: 'moviesandfilms', label: 'Archive Điện Ảnh Tổng Hợp', genres: ['kinh-dien'] },
   { key: 'ia_sheep', collection: 'ElectricSheep', label: 'Archive Nghệ Thuật Thị Giác', genres: ['phim-ngan', 'phim-doc-lap'] },
+  {
+    key: 'ia_kungfu',
+    customQuery:
+      'collection:(feature_films OR moviesandfilms OR opensource_movies) AND (title:("Kung Fu" OR "Shaolin" OR "Bruce Lee" OR "Jackie Chan" OR "Shaw Brothers" OR "Jet Li" OR "Drunken Master" OR "Fist of Fury")) AND mediatype:movies AND format:MPEG4 AND NOT subject:adult AND NOT subject:erotica AND NOT title:erotic AND NOT title:"Dragon Ball" AND NOT title:"Mortal Kombat"',
+    label: 'Archive Võ Thuật & Hồng Kông',
+    countryCode: 'hong-kong',
+    countryName: 'Hồng Kông',
+    genres: ['vo-thuat', 'hanh-dong', 'kinh-dien'],
+  },
 ];
 
 function defaultArchiveGenres(genreSlugs = ['kinh-dien']) {
@@ -110,7 +119,16 @@ function buildDownloadUrl(identifier, fileName) {
   return `${getBaseUrl()}/download/${encodedId}/${encodedPath}`;
 }
 
-function mapDocToSummary(doc, { source = 'archive', sourceLabel = 'Kinh điển quốc tế', genres = ['kinh-dien'] } = {}) {
+function mapDocToSummary(
+  doc,
+  {
+    source = 'archive',
+    sourceLabel = 'Kinh điển quốc tế',
+    genres = ['kinh-dien'],
+    countryCode = 'us',
+    countryName = 'Quốc tế',
+  } = {}
+) {
   const identifier = String(doc.identifier).trim();
   const slug = `ia:${identifier}`;
   const title = Array.isArray(doc.title)
@@ -150,8 +168,8 @@ function mapDocToSummary(doc, { source = 'archive', sourceLabel = 'Kinh điển 
     statusLabel: 'Hoàn tất',
     isUpcoming: false,
     isTheatrical: false,
-    countryCode: 'us',
-    countryName: 'Quốc tế',
+    countryCode,
+    countryName,
     ageRating: null,
     posterUrl,
     backdropUrl: posterUrl,
@@ -196,6 +214,8 @@ async function runArchiveSearchQuery({
   source = 'archive',
   sourceLabel = 'Kinh điển quốc tế',
   genres = ['kinh-dien'],
+  countryCode = 'us',
+  countryName = 'Quốc tế',
 }) {
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 12;
@@ -231,7 +251,7 @@ async function runArchiveSearchQuery({
   return {
     items: docs
       .filter((doc) => typeof doc?.identifier === 'string' && doc.identifier.trim())
-      .map((doc) => mapDocToSummary(doc, { source, sourceLabel, genres })),
+      .map((doc) => mapDocToSummary(doc, { source, sourceLabel, genres, countryCode, countryName })),
     total,
     page: safePage,
     limit: safeLimit,
@@ -261,7 +281,9 @@ export async function getArchiveCollectionFilms({ sourceKey, q = '', page = 1, l
   }
 
   return runArchiveSearchQuery({
-    baseQuery: `collection:(${cfg.collection}) AND mediatype:(movies) AND format:(MPEG4) AND NOT subject:exploitation AND NOT subject:adult`,
+    baseQuery:
+      cfg.customQuery ||
+      `collection:(${cfg.collection}) AND mediatype:(movies) AND format:(MPEG4) AND NOT subject:exploitation AND NOT subject:adult`,
     q,
     page,
     limit,
@@ -271,6 +293,8 @@ export async function getArchiveCollectionFilms({ sourceKey, q = '', page = 1, l
     source: cfg.key,
     sourceLabel: cfg.label,
     genres: cfg.genres,
+    countryCode: cfg.countryCode || 'us',
+    countryName: cfg.countryName || 'Quốc tế',
   });
 }
 

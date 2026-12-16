@@ -590,6 +590,57 @@ const PROVIDERS = {
       animation: [1, 2, 3, 4, 5, 40],
     },
   },
+  changzhang: {
+    key: 'changzhang',
+    prefix: 'cz',
+    label: 'ChangZhang Trung Quốc HD',
+    envKey: 'changzhangBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([109]),
+    categories: {
+      latest: [201, 101, 401, 502],
+      theaters: [101, 102, 103, 106],
+      international: [202, 204, 206, 207, 208],
+      movies: [1, 101, 102, 103, 104, 105, 106, 107, 6],
+      series: [201, 203, 205, 2, 202, 204, 206, 207, 208, 5, 501, 502, 503, 504, 505, 506, 507, 508],
+      animation: [401, 4, 108, 402, 403, 404, 405],
+      china: [201, 203, 205, 401, 502],
+    },
+  },
+  jiji: {
+    key: 'jiji',
+    prefix: 'jj',
+    label: 'JiJi Trung Quốc HD',
+    envKey: 'jijiBaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([34, 38]),
+    categories: {
+      latest: [13, 14, 29, 36],
+      theaters: [6, 7, 9, 11],
+      international: [15, 16, 22, 23, 24],
+      movies: [1, 6, 7, 8, 9, 10, 11, 12, 20],
+      series: [13, 14, 21, 2, 15, 16, 22, 23, 24, 36],
+      animation: [29, 4, 37, 30, 31, 32, 33],
+      china: [13, 14, 21, 29, 36],
+    },
+  },
+  zy360: {
+    key: 'zy360',
+    prefix: 'q3',
+    label: '360ZY Trung Quốc HD',
+    envKey: 'zy360BaseUrl',
+    supportsServerSearch: true,
+    blockedTypeIds: new Set([5]),
+    categories: {
+      latest: [13, 14, 38, 46],
+      theaters: [6, 7, 9, 22],
+      international: [15, 16, 31, 32, 33],
+      movies: [1, 6, 7, 8, 9, 10, 11, 12, 20, 21, 22, 23, 24, 25, 26, 27, 28, 45],
+      series: [13, 14, 30, 2, 15, 16, 31, 32, 33, 46, 47, 48, 49, 50, 51, 52, 53],
+      animation: [38, 4, 29, 39, 40],
+      china: [13, 14, 30, 38, 46],
+    },
+  },
 };
 
 export const MACCMS_PROVIDER_KEYS = Object.keys(PROVIDERS);
@@ -608,8 +659,8 @@ export function isMacCmsSlug(slug) {
   return Object.values(PROVIDERS).some((cfg) => clean.startsWith(`${cfg.prefix}:`));
 }
 
-const responseCache = createTtlCache(700);
-const macCmsEpisodeIndex = createBoundedMap(7000);
+const responseCache = createTtlCache(800);
+const macCmsEpisodeIndex = createBoundedMap(8000);
 const summaryThumbCache = createBoundedMap(2000);
 
 const AREA_COUNTRY_RULES = [

@@ -96,6 +96,10 @@ const PROVIDER_ENV_KEYS = Array.from(
     'acfunBaseUrl',
     'jisuBaseUrl',
     'iqiyiBaseUrl',
+    'bilibiliApiBaseUrl',
+    'changzhangBaseUrl',
+    'jijiBaseUrl',
+    'zy360BaseUrl',
     ...MACCMS_PROVIDER_ENV_KEYS,
   ])
 );
@@ -280,8 +284,8 @@ test('multi-source.aggregator deduplicates, sorts latest, cross-checks nc: with 
 
   try {
     const sources = getCatalogSourcesStatus();
-    assert.equal(sources.length, 168);
-    assert.equal(new Set(sources.map((s) => s.key)).size, 168);
+    assert.equal(sources.length, 222);
+    assert.equal(new Set(sources.map((s) => s.key)).size, 222);
     assert.deepEqual(
       sources.slice(0, 21).map((s) => s.key),
       [
@@ -1691,7 +1695,7 @@ test('multi-source.aggregator integrates VSMov (Phim4K), PeerTube, and Dailymoti
 
   try {
     const sources = getCatalogSourcesStatus();
-    assert.equal(sources.length, 168);
+    assert.equal(sources.length, 222);
     assert.deepEqual(
       sources.slice(0, 21).map((s) => ({ key: s.key, label: s.label })),
       [
@@ -2757,7 +2761,7 @@ test('getAggregatedHomeCatalog deduplicates concurrent fetches and jsonCompressi
   assert.deepEqual(unzipped, largePayload);
 });
 
-test('multi-source.aggregator exposes all 168 sources and routes hgyx, okzy, pt_blender, ia_noir, and dm_phimle', async () => {
+test('multi-source.aggregator exposes all 222 sources and routes hgyx, okzy, pt_blender, ia_noir, and dm_phimle', async () => {
   const originalFetch = globalThis.fetch;
   const originalLookup = dns.lookup;
   const originalHasDb = env.hasDatabaseUrl;
@@ -2870,8 +2874,8 @@ test('multi-source.aggregator exposes all 168 sources and routes hgyx, okzy, pt_
 
   try {
     const sources = getCatalogSourcesStatus();
-    assert.equal(sources.length, 168);
-    assert.equal(new Set(sources.map((s) => s.key)).size, 168);
+    assert.equal(sources.length, 222);
+    assert.equal(new Set(sources.map((s) => s.key)).size, 222);
     const byKey = new Map(sources.map((s) => [s.key, s]));
     for (const key of ['hgyx', 'okzy', 'pt_blender', 'ia_noir', 'dm_phimle']) {
       assert.equal(byKey.get(key)?.available, true, `Expected ${key} available`);
@@ -3291,8 +3295,8 @@ test('multi-source.aggregator wires 47 new sources, 44 merged genres, source=all
 
   try {
     const statuses = getCatalogSourcesStatus();
-    assert.equal(statuses.length, 168);
-    assert.equal(new Set(statuses.map((s) => s.key)).size, 168);
+    assert.equal(statuses.length, 222);
+    assert.equal(new Set(statuses.map((s) => s.key)).size, 222);
     const statusMap = new Map(statuses.map((s) => [s.key, s]));
     for (const key of [
       'jisu',
@@ -3390,6 +3394,208 @@ test('multi-source.aggregator wires 47 new sources, 44 merged genres, source=all
     clearArchiveCache();
     clearPeerTubeCache();
     clearAiFilmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.playbackSigningSecret = originalSecret;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('multi-source.aggregator wires 222 sources, lazy Bilibili playback proxy for web & windows, and Chinese search routing', async () => {
+  const { clearBilibiliCache } = await import('./bilibili.live.js');
+  const { getLiveEpisodeSubtitles } = await import('../../modules/playback/playback.service.js');
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSecret = env.playbackSigningSecret;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  env.hasDatabaseUrl = false;
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.bilibiliApiBaseUrl = 'https://bili.test';
+  env.changzhangBaseUrl = 'https://changzhang.test/api.php/provide/vod';
+  env.jijiBaseUrl = 'https://jiji.test/api.php/provide/vod';
+  env.zy360BaseUrl = 'https://zy360.test/api.php/provide/vod';
+  env.archiveBaseUrl = 'https://archive.test';
+  env.dailymotionApiBaseUrl = 'https://dailymotion.test';
+  env.acfunBaseUrl = 'https://acfun-gen.test';
+
+  clearPhimApiCache();
+  clearBilibiliCache();
+  clearMacCmsCache();
+  clearArchiveCache();
+  clearDailymotionCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let playUrlCallCount = 0;
+  let phimDetailCalls = 0;
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname.startsWith('/phim/')) {
+        phimDetailCalls += 1;
+      }
+      return jsonResponse({ data: { items: [] } });
+    }
+    if (parsed.hostname === 'bili.test') {
+      if (parsed.pathname === '/x/frontend/finger/spi') {
+        return jsonResponse({ code: 0, data: { b_3: 'b3-ok', b_4: 'b4-ok' } });
+      }
+      if (parsed.pathname === '/pgc/season/index/result') {
+        const styleId = parsed.searchParams.get('style_id');
+        return jsonResponse({
+          code: 0,
+          data: {
+            total: 1,
+            list: [
+              {
+                season_id: styleId === '10081' ? 91081 : 90001,
+                title: styleId === '10081' ? 'Ancient Costume CN' : 'Chinese Drama Showcase',
+                cover: 'http://i0.hdslb.com/bfs/bangumi/cn.jpg',
+                is_finish: 1,
+                index_show: '全24集',
+                first_ep: { ep_id: 50001 },
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/pgc/view/web/season') {
+        return jsonResponse({
+          code: 0,
+          result: {
+            season_id: 90001,
+            type: 5,
+            title: 'Chinese Drama Showcase',
+            cover: 'http://i0.hdslb.com/bfs/bangumi/cn.jpg',
+            publish: { is_finish: 1, pub_time: '2026-01-10 00:00:00' },
+            episodes: [
+              { id: 50001, cid: 88001, bvid: 'BV1cnEp00001', title: '1', duration: 2400000, badge_type: 0 },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/pgc/player/web/playurl') {
+        playUrlCallCount += 1;
+        return jsonResponse({
+          code: 0,
+          result: {
+            durl: [{ url: 'https://upos.bilivideo.test/drama_ep1.mp4' }],
+          },
+        });
+      }
+    }
+
+    if (parsed.hostname === 'changzhang.test') {
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 7101,
+            type_id: 201,
+            type_name: '国产剧',
+            vod_name: 'ChangZhang CN Drama',
+            vod_area: '中国大陆',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.changzhang.test/7101.webp',
+            vod_play_from: 'czm3u8',
+            vod_play_url: 'HD$https://cdn.changzhang.test/7101/index.m3u8',
+          },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'archive.test' && parsed.pathname === '/advancedsearch.php') {
+      return jsonResponse({
+        response: {
+          numFound: 1,
+          docs: [{ identifier: 'Kung_Fu_Master_HK', title: 'Kung Fu Master HK', year: '1978' }],
+        },
+      });
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const statuses = getCatalogSourcesStatus();
+    assert.equal(statuses.length, 222);
+    assert.equal(new Set(statuses.map((s) => s.key)).size, 222);
+    const statusMap = new Map(statuses.map((s) => [s.key, s]));
+    for (const key of [
+      'bilibili',
+      'bili_drama_costume',
+      'bili_movie',
+      'bili_donghua',
+      'bili_shortdrama',
+      'bili_classic',
+      'changzhang',
+      'jiji',
+      'zy360',
+      'dm_bphim',
+      'dm_donghua3d',
+      'dm_hk_popcorn',
+      'ac_shortdrama',
+      'ac_aidonghua',
+      'ac_costume',
+      'ia_kungfu',
+    ]) {
+      assert.equal(statusMap.get(key)?.available, true, `Expected ${key} available`);
+    }
+
+    const detail = await getAggregatedTitleBySlug('bl:ss~90001');
+    assert.equal(playUrlCallCount, 0);
+    const epId = detail.episodes[0].id;
+
+    const winSession = await createPlaybackSession({
+      episodeId: epId,
+      deviceFingerprint: 'win-device-001',
+      platform: 'windows',
+    });
+    assert.equal(playUrlCallCount, 1);
+    assert.equal(winSession.streamType, 'mp4');
+    assert.ok(winSession.manifestUrl.includes('/v1/playback/hls-proxy?token='));
+    const claims = verifyHlsProxyToken(new URL(winSession.manifestUrl).searchParams.get('token'));
+    assert.equal(claims.url, 'https://upos.bilivideo.test/drama_ep1.mp4');
+    assert.equal(claims.headers.referer, 'https://www.bilibili.com/');
+
+    const webSession = await createPlaybackSession({
+      episodeId: epId,
+      deviceFingerprint: 'web-device-001',
+      platform: 'web',
+    });
+    assert.equal(webSession.streamType, 'mp4');
+    assert.ok(webSession.manifestUrl.includes('/v1/playback/hls-proxy?token='));
+
+    phimDetailCalls = 0;
+    await getLiveEpisodeSubtitles(epId);
+    assert.equal(phimDetailCalls, 0);
+
+    const chinaSearch = await searchAggregatedTitles({ country: 'trung-quoc', source: 'all' });
+    const chinaSlugs = chinaSearch.items.map((i) => i.slug);
+    assert.ok(chinaSlugs.includes('bl:ss~90001'));
+    assert.ok(chinaSlugs.includes('cz:7101'));
+
+    const costumeSearch = await searchAggregatedTitles({ genre: 'co-trang', source: 'all' });
+    assert.ok(costumeSearch.items.some((i) => i.slug === 'bl:ss~91081'));
+
+    const kungfuSearch = await searchAggregatedTitles({ genre: 'vo-thuat', source: 'all' });
+    assert.ok(kungfuSearch.items.some((i) => i.slug === 'ia:Kung_Fu_Master_HK'));
+
+    const home = await getAggregatedHomeCatalog();
+    assert.ok(home.rails.some((r) => r.key === 'bilibili'));
+    assert.ok(home.rails.some((r) => r.key === 'changzhang'));
+  } finally {
+    clearPhimApiCache();
+    clearBilibiliCache();
+    clearMacCmsCache();
+    clearArchiveCache();
+    clearDailymotionCache();
     clearAggregatorCache();
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;

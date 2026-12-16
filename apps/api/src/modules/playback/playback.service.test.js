@@ -368,6 +368,12 @@ test('HLS resolution cap, range proxy, strict lease ownership, revoked device bl
         headers: { 'content-type': 'image/webp; charset=utf-8' },
       });
     }
+    if (parsed.hostname === 'img.example.com' && parsed.pathname === '/bare-jpg') {
+      return new Response(Buffer.from('jpeg-bytes'), {
+        status: 200,
+        headers: { 'content-type': 'jpg' },
+      });
+    }
     if (parsed.hostname === 'img.example.com' && parsed.pathname === '/vector.svg') {
       return new Response('<svg></svg>', {
         status: 200,
@@ -499,6 +505,10 @@ test('HLS resolution cap, range proxy, strict lease ownership, revoked device bl
     const img2 = await proxyRemoteImage('https://img.example.com/redirect.jpg');
     assert.equal(img2.contentType, 'image/webp');
     assert.equal(imageFetchCount, 2);
+
+    const bareImg = await proxyRemoteImage('https://img.example.com/bare-jpg');
+    assert.equal(bareImg.contentType, 'image/jpeg');
+    assert.equal(bareImg.buffer.toString(), 'jpeg-bytes');
 
     await assert.rejects(
       () => proxyRemoteImage('https://img.example.com/vector.svg'),

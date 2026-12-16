@@ -188,6 +188,14 @@ export const env = {
   acfunBaseUrl: (process.env.ACFUN_BASE_URL ?? 'https://www.acfun.cn').trim().replace(/\/+$/, ''),
   jisuBaseUrl: (process.env.JISU_BASE_URL ?? 'https://jszyapi.com/api.php/provide/vod').trim().replace(/\/+$/, ''),
   iqiyiBaseUrl: (process.env.IQIYI_BASE_URL ?? 'https://www.iqiyizyapi.com/api.php/provide/vod').trim().replace(/\/+$/, ''),
+  bilibiliApiBaseUrl: (process.env.BILIBILI_API_URL ?? 'https://api.bilibili.com').trim().replace(/\/+$/, ''),
+  changzhangBaseUrl: (process.env.CHANGZHANG_BASE_URL ?? 'https://api.changzhang.tv/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  jijiBaseUrl: (process.env.JIJI_BASE_URL ?? 'https://caiji.jjzyapi.com/api.php/provide/vod')
+    .trim()
+    .replace(/\/+$/, ''),
+  zy360BaseUrl: (process.env.ZY360_BASE_URL ?? 'https://360zy5.com/api.php/provide/vod').trim().replace(/\/+$/, ''),
   cinemetaBaseUrl: (process.env.CINEMETA_BASE_URL || 'https://v3-cinemeta.strem.io').trim().replace(/\/+$/, ''),
   wikidataSparqlUrl: (process.env.WIKIDATA_SPARQL_URL || 'https://query.wikidata.org/sparql').trim(),
   imdbRatingsDatasetUrl: (

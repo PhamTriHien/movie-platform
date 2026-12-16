@@ -17,6 +17,25 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/gif',
 ]);
 
+const BARE_IMAGE_MIME_ALIASES = new Map([
+  ['jpg', 'image/jpeg'],
+  ['jpeg', 'image/jpeg'],
+  ['png', 'image/png'],
+  ['webp', 'image/webp'],
+  ['avif', 'image/avif'],
+  ['gif', 'image/gif'],
+  ['image/jpg', 'image/jpeg'],
+]);
+
+function normalizeImageContentType(rawContentType) {
+  const token = String(rawContentType || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  const normalized = BARE_IMAGE_MIME_ALIASES.get(token) || token;
+  return ALLOWED_IMAGE_MIME_TYPES.has(normalized) ? normalized : '';
+}
+
 const IMAGE_REQUEST_HEADERS = {
   accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
   'user-agent': 'MoviePlatformImageProxy/1.0 (https://github.com/PhamTriHien/movie-platform)',
@@ -198,11 +217,12 @@ export async function proxyRemoteImage(rawUrl) {
       }
 
       const rawContentType = response.headers.get('content-type') || '';
-      const contentType = rawContentType.split(';')[0].trim().toLowerCase();
-      if (!ALLOWED_IMAGE_MIME_TYPES.has(contentType)) {
+      const contentType = normalizeImageContentType(rawContentType);
+      if (!contentType) {
+        const rawToken = rawContentType.split(';')[0].trim().toLowerCase();
         throw new HttpError(
           415,
-          `Unsupported image content type: ${contentType || 'unknown'}`,
+          `Unsupported image content type: ${rawToken || 'unknown'}`,
           'Unsupported Media Type'
         );
       }

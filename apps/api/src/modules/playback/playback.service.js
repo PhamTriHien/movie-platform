@@ -289,6 +289,15 @@ async function createLivePlaybackSession({
     throw new HttpError(404, 'Episode not found');
   }
 
+  let resolvedEpisode = liveEpisode;
+  if (typeof liveEpisode.resolveLiveStream === 'function') {
+    const streamPatch = await liveEpisode.resolveLiveStream();
+    resolvedEpisode = {
+      ...liveEpisode,
+      ...streamPatch,
+    };
+  }
+
   pruneExpiredLiveLeases();
   let maxConcurrentStreams = 1;
   let hasPaidSub = false;
@@ -322,21 +331,21 @@ async function createLivePlaybackSession({
       maxConcurrentStreams = 1;
     }
 
-    if (!hasPaidSub && liveEpisode.titleSlug) {
-      hasRental = await hasActiveTitleRental(user.id, liveEpisode.titleSlug, { accessToken }).catch(
+    if (!hasPaidSub && resolvedEpisode.titleSlug) {
+      hasRental = await hasActiveTitleRental(user.id, resolvedEpisode.titleSlug, { accessToken }).catch(
         () => false
       );
       if (hasRental) {
-        planMaxResolution = liveEpisode.maxResolution || '1080p';
+        planMaxResolution = resolvedEpisode.maxResolution || '1080p';
       }
     }
   }
 
-  const epNum = liveEpisode.episodeNumber ?? 1;
-  const isMovie = liveEpisode.titleType === 'movie';
+  const epNum = resolvedEpisode.episodeNumber ?? 1;
+  const isMovie = resolvedEpisode.titleType === 'movie';
   const isFreePreview =
-    liveEpisode.isFreePreview !== undefined
-      ? Boolean(liveEpisode.isFreePreview)
+    resolvedEpisode.isFreePreview !== undefined
+      ? Boolean(resolvedEpisode.isFreePreview)
       : isMovie || epNum <= FREE_EPISODE_LIMIT;
 
   let unlockedByCoins = false;
@@ -380,46 +389,50 @@ async function createLivePlaybackSession({
   const sessionId = crypto.randomUUID();
   const expiresAtMs = Date.now() + LEASE_TTL_SECONDS * 1000;
   const expiresAt = new Date(expiresAtMs).toISOString();
-  const effectiveMaxResolution = capResolution(liveEpisode.maxResolution || '1080p', planMaxResolution);
+  const effectiveMaxResolution = capResolution(resolvedEpisode.maxResolution || '1080p', planMaxResolution);
 
   storeLiveLease(sessionId, {
     sessionId,
     userId: user?.id ?? null,
     profileId,
     episodeId,
-    titleId: liveEpisode.titleId,
-    titleSlug: liveEpisode.titleSlug || '',
-    episodeSlug: liveEpisode.episodeSlug || '',
-    durationSeconds: liveEpisode.durationSeconds || 0,
+    titleId: resolvedEpisode.titleId,
+    titleSlug: resolvedEpisode.titleSlug || '',
+    episodeSlug: resolvedEpisode.episodeSlug || '',
+    durationSeconds: resolvedEpisode.durationSeconds || 0,
     accessToken,
     expiresAtMs,
   });
 
   const rawSources =
-    Array.isArray(liveEpisode.sources) && liveEpisode.sources.length > 0
-      ? liveEpisode.sources
+    Array.isArray(resolvedEpisode.sources) && resolvedEpisode.sources.length > 0
+      ? resolvedEpisode.sources
       : [
           {
             id: episodeId,
             label: 'Default',
             serverName: 'Default',
-            streamType: liveEpisode.streamType || 'hls',
-            manifestUrl: liveEpisode.manifestUrl,
+            streamType: resolvedEpisode.streamType || 'hls',
+            manifestUrl: resolvedEpisode.manifestUrl,
             isDefault: true,
           },
         ];
 
+  const hasCustomHeaders = Boolean(
+    resolvedEpisode.headers && Object.keys(resolvedEpisode.headers).length > 0
+  );
+
   const sources = rawSources.map((src) => {
-    const streamType = src.streamType || liveEpisode.streamType || 'hls';
+    const streamType = src.streamType || resolvedEpisode.streamType || 'hls';
     if (streamType === 'mp4') {
       const validatedMp4 = validateLiveDirectUrl(src.manifestUrl, { requireHttps: true, label: 'MP4' });
       const proxiedUrl =
-        platform === 'web'
+        platform === 'web' || hasCustomHeaders
           ? buildProxiedHlsUrl({
               apiPublicUrl: env.apiPublicUrl,
               token: signHlsProxyToken({
                 url: validatedMp4,
-                headers: liveEpisode.headers || {},
+                headers: resolvedEpisode.headers || {},
                 sessionId,
                 episodeId,
                 maxResolution: effectiveMaxResolution,
@@ -452,7 +465,7 @@ async function createLivePlaybackSession({
 
     const hlsToken = signHlsProxyToken({
       url: src.manifestUrl,
-      headers: liveEpisode.headers || {},
+      headers: resolvedEpisode.headers || {},
       sessionId,
       episodeId,
       maxResolution: effectiveMaxResolution,
@@ -490,11 +503,11 @@ async function createLivePlaybackSession({
     resumePositionSeconds = !completed && pos >= 5 && (dur <= 0 || pos < dur * 0.95) ? pos : 0;
   }
 
-  const titleMeta = liveEpisode.titleSlug ? getCachedTitleMeta(liveEpisode.titleSlug) : null;
+  const titleMeta = resolvedEpisode.titleSlug ? getCachedTitleMeta(resolvedEpisode.titleSlug) : null;
   let subTimer = null;
   const subtitles = await Promise.race([
     resolveSubtitlesForEpisode({
-      episode: liveEpisode,
+      episode: resolvedEpisode,
       titleMeta,
       apiPublicUrl: env.apiPublicUrl,
     }).catch(() => []),
@@ -1154,7 +1167,7 @@ export async function getLiveEpisodeSubtitles(episodeId) {
   if (
     !titleMeta?.imdbId &&
     liveEpisode.titleSlug &&
-    !/^(?:ia:|pt:|ai:|od:|vm:|ns:|wm:|ac:)/i.test(liveEpisode.titleSlug)
+    !/^(?:ia:|pt:|ai:|od:|vm:|ns:|wm:|ac:|bl:)/i.test(liveEpisode.titleSlug)
   ) {
     titleMeta = await getAggregatedTitleBySlug(liveEpisode.titleSlug).catch(() => titleMeta);
   }

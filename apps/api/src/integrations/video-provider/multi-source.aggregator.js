@@ -22,6 +22,15 @@ import {
   resolveAiFilmEpisodeById,
 } from './ai-films.live.js';
 import {
+  BILIBILI_SOURCE_KEYS,
+  BILIBILI_SOURCES,
+  clearBilibiliCache,
+  getBilibiliFilms,
+  getBilibiliTitleBySlug,
+  isBilibiliSource,
+  resolveBilibiliEpisodeById,
+} from './bilibili.live.js';
+import {
   DAILYMOTION_CHANNEL_SOURCE_KEYS,
   DAILYMOTION_CHANNEL_SOURCES,
   getDailymotionChannelFilms,
@@ -153,6 +162,7 @@ const VALID_SOURCES = new Set([
   ...NASA_SOURCE_KEYS,
   ...WIKIMEDIA_SOURCE_KEYS,
   ...ACFUN_SOURCE_KEYS,
+  ...BILIBILI_SOURCE_KEYS,
   'ophim',
 ]);
 const VALID_CATEGORIES = new Set([
@@ -678,6 +688,7 @@ export function getCatalogSourcesStatus() {
   appendSources(NASA_SOURCES, Boolean(env.nasaApiBaseUrl));
   appendSources(WIKIMEDIA_SOURCES, Boolean(env.wikimediaApiBaseUrl));
   appendSources(ACFUN_SOURCES, Boolean(env.acfunBaseUrl));
+  appendSources(BILIBILI_SOURCES, Boolean(env.bilibiliApiBaseUrl));
 
   if (env.ophimBaseUrl) {
     sources.push({
@@ -938,6 +949,8 @@ async function fetchFreshHomeCatalog() {
     aiRes,
     ffzyRes,
     ikunRes,
+    bilibiliRes,
+    changzhangRes,
     taxonomiesRes,
   ] = await Promise.allSettled([
     getLivePhimApiCategory({ category: 'latest', page: 1, limit: 24 }),
@@ -999,6 +1012,12 @@ async function fetchFreshHomeCatalog() {
     env.ikunBaseUrl
       ? getMacCmsLatest({ providerKey: 'ikun', page: 1, limit: 12 })
       : Promise.resolve({ items: [] }),
+    env.bilibiliApiBaseUrl
+      ? getBilibiliFilms({ sourceKey: 'bilibili', page: 1, limit: 12 })
+      : Promise.resolve({ items: [] }),
+    env.changzhangBaseUrl
+      ? getMacCmsLatest({ providerKey: 'changzhang', category: 'china', page: 1, limit: 12 })
+      : Promise.resolve({ items: [] }),
     getLiveTaxonomies(),
   ]);
 
@@ -1057,6 +1076,8 @@ async function fetchFreshHomeCatalog() {
   const aiItems = aiRes.status === 'fulfilled' ? aiRes.value.items : [];
   const ffzyItems = ffzyRes.status === 'fulfilled' ? ffzyRes.value.items : [];
   const ikunItems = ikunRes.status === 'fulfilled' ? ikunRes.value.items : [];
+  const bilibiliItems = bilibiliRes.status === 'fulfilled' ? bilibiliRes.value.items : [];
+  const changzhangItems = changzhangRes.status === 'fulfilled' ? changzhangRes.value.items : [];
 
   if (
     latestItems.length === 0 &&
@@ -1086,7 +1107,9 @@ async function fetchFreshHomeCatalog() {
     dailymotionItems.length === 0 &&
     aiItems.length === 0 &&
     ffzyItems.length === 0 &&
-    ikunItems.length === 0
+    ikunItems.length === 0 &&
+    bilibiliItems.length === 0 &&
+    changzhangItems.length === 0
   ) {
     throw new HttpError(502, 'Unable to load live catalog from any configured provider', 'Bad Gateway');
   }
@@ -1120,6 +1143,8 @@ async function fetchFreshHomeCatalog() {
     aiItems,
     ffzyItems,
     ikunItems,
+    bilibiliItems,
+    changzhangItems,
   ]) {
     indexItems(list);
   }
@@ -1167,6 +1192,12 @@ async function fetchFreshHomeCatalog() {
   if (ikunItems.length > 0) {
     rails.push({ key: 'ikun', title: 'Phim tuyển chọn · iKun', items: ikunItems });
   }
+  if (bilibiliItems.length > 0) {
+    rails.push({ key: 'bilibili', title: 'Phim Bộ Trung Quốc · Bilibili', items: bilibiliItems });
+  }
+  if (changzhangItems.length > 0) {
+    rails.push({ key: 'changzhang', title: 'Phim Trung Quốc HD · ChangZhang', items: changzhangItems });
+  }
 
   const taxonomies =
     taxonomiesRes.status === 'fulfilled' ? taxonomiesRes.value : { genres: [], countries: [] };
@@ -1196,6 +1227,8 @@ async function fetchFreshHomeCatalog() {
       peerTubeItems[0] ??
       dailymotionItems[0] ??
       aiItems[0] ??
+      bilibiliItems[0] ??
+      changzhangItems[0] ??
       null,
     rails,
     genres: mergeCanonicalGenres(taxonomies.genres),
@@ -1560,6 +1593,7 @@ export async function getAggregatedLatestTitles({
     [isNasaSource, getNasaFilms],
     [isWikimediaSource, getWikimediaFilms],
     [isAcFunSource, getAcFunFilms],
+    [isBilibiliSource, getBilibiliFilms],
   ]) {
     if (matchesSource(cleanSource)) {
       const res = await fetchFn({ sourceKey: cleanSource, page: safePage, limit: safeLimit });
@@ -1771,6 +1805,7 @@ export async function getAggregatedTitleBySlug(slug) {
     [/^ns:/i, getNasaTitleBySlug],
     [/^wm:/i, getWikimediaTitleBySlug],
     [/^ac:/i, getAcFunTitleBySlug],
+    [/^bl:/i, getBilibiliTitleBySlug],
   ]) {
     if (pattern.test(cleanSlug)) {
       const detail = await enrichTitleDetailMetadata(await loadDetail(cleanSlug));
@@ -2203,6 +2238,30 @@ export async function searchAggregatedTitles({
     });
   }
 
+  if (isBilibiliSource(cleanSource)) {
+    const res = await getBilibiliFilms({
+      sourceKey: cleanSource,
+      q: keyword,
+      page: safePage,
+      limit: safeLimit,
+    });
+    const filtered = res.items.filter((item) => {
+      if (type && item.type !== type) return false;
+      if (genre && !matchesCanonicalGenre(item.genres, genre)) return false;
+      if (country && item.countryCode && !countryMatchesFilter(item.countryCode, country)) return false;
+      if (parsedYear !== undefined && item.releaseYear !== parsedYear) return false;
+      return true;
+    });
+    const sorted = applySearchSort(filtered, { sort: cleanSort, hasQuery }).slice(0, safeLimit);
+    indexItems(sorted);
+    return {
+      items: sorted,
+      total: type || genre || country || parsedYear !== undefined ? filtered.length : res.total,
+      page: safePage,
+      limit: safeLimit,
+    };
+  }
+
   for (const [matchesSource, fetchFn, filterByCountry] of [
     [isOdyseeSource, getOdyseeFilms, false],
     [isVimeoSource, getVimeoFilms, false],
@@ -2366,6 +2425,57 @@ export async function searchAggregatedTitles({
       tasks.push(getOdyseeFilms({ sourceKey: 'od_doc', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
     }
   }
+  if (cleanGenre === 'co-trang' && env.bilibiliApiBaseUrl) {
+    tasks.push(
+      getBilibiliFilms({
+        sourceKey: 'bili_drama_costume',
+        q: keyword,
+        page: safePage,
+        limit: Math.min(safeLimit, 12),
+      })
+    );
+  }
+  if (cleanGenre === 'tien-hiep' && env.bilibiliApiBaseUrl) {
+    tasks.push(
+      getBilibiliFilms({
+        sourceKey: 'bili_donghua_fantasy',
+        q: keyword,
+        page: safePage,
+        limit: Math.min(safeLimit, 12),
+      })
+    );
+  }
+  if (cleanGenre === 'vo-thuat' && type !== 'series' && env.archiveBaseUrl) {
+    tasks.push(
+      getArchiveCollectionFilms({
+        sourceKey: 'ia_kungfu',
+        q: keyword,
+        page: safePage,
+        limit: Math.min(safeLimit, 12),
+      })
+    );
+  }
+  if (country && countryMatchesFilter('trung-quoc', country) && !cleanGenre && !keyword) {
+    if (env.bilibiliApiBaseUrl) {
+      tasks.push(
+        getBilibiliFilms({
+          sourceKey: type === 'movie' ? 'bili_movie' : 'bilibili',
+          page: safePage,
+          limit: Math.min(safeLimit, 12),
+        })
+      );
+    }
+    if (env.changzhangBaseUrl) {
+      tasks.push(
+        getMacCmsLatest({
+          providerKey: 'changzhang',
+          category: 'china',
+          page: safePage,
+          limit: Math.min(safeLimit, 12),
+        })
+      );
+    }
+  }
 
   if (keyword && type !== 'series' && !cleanGenre && (!country || countryMatchesFilter('us', country))) {
     tasks.push(getArchiveFeatureFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 8) }));
@@ -2393,6 +2503,16 @@ export async function searchAggregatedTitles({
     if (hasAnyAiSourceConfigured()) {
       tasks.push(getAiFilms({ q: keyword, country, type, page: safePage, limit: Math.min(safeLimit, 6) }));
     }
+    if (env.bilibiliApiBaseUrl) {
+      tasks.push(
+        getBilibiliFilms({
+          sourceKey: 'bili_shortdrama',
+          q: keyword,
+          page: safePage,
+          limit: Math.min(safeLimit, 6),
+        })
+      );
+    }
     for (const [providerKey, envKey, providerLimit] of [
       ['ffzy', 'ffzyBaseUrl', 6],
       ['ikun', 'ikunBaseUrl', 6],
@@ -2410,6 +2530,9 @@ export async function searchAggregatedTitles({
       ['hongniu', 'hongniuBaseUrl', 4],
       ['jisu', 'jisuBaseUrl', 4],
       ['iqiyi', 'iqiyiBaseUrl', 4],
+      ['changzhang', 'changzhangBaseUrl', 4],
+      ['jiji', 'jijiBaseUrl', 4],
+      ['zy360', 'zy360BaseUrl', 4],
     ]) {
       if (env[envKey]) {
         tasks.push(
@@ -2657,6 +2780,7 @@ export function resolveAnyLiveEpisodeById(episodeId) {
     resolveNasaEpisodeById(episodeId) ||
     resolveWikimediaEpisodeById(episodeId) ||
     resolveAcFunEpisodeById(episodeId) ||
+    resolveBilibiliEpisodeById(episodeId) ||
     resolveAiFilmEpisodeById(episodeId) ||
     resolveMacCmsEpisodeById(episodeId) ||
     resolveOPhimEpisodeById(episodeId) ||
@@ -2683,4 +2807,5 @@ export function clearAggregatorCache() {
   clearNasaCache();
   clearWikimediaCache();
   clearAcFunCache();
+  clearBilibiliCache();
 }

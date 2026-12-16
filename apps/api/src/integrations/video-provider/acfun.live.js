@@ -35,6 +35,9 @@ export const ACFUN_SOURCES = [
   },
   { key: 'ac_doc', keyword: '纪录片', label: 'AcFun Tài Liệu', genres: ['tai-lieu'] },
   { key: 'ac_horror', keyword: '恐怖短片', label: 'AcFun Kinh Dị', genres: ['kinh-di', 'phim-ngan'] },
+  { key: 'ac_shortdrama', keyword: '短剧 全集', label: 'AcFun Đoản Kịch TQ', genres: ['phim-ngan', 'chinh-kich'] },
+  { key: 'ac_aidonghua', keyword: 'AI漫剧', label: 'AcFun AI Hoạt Hình TQ', genres: ['phim-ai', 'hoat-hinh'] },
+  { key: 'ac_costume', keyword: '古装 短剧', label: 'AcFun Cổ Trang Ngắn TQ', genres: ['co-trang', 'phim-ngan'] },
 ];
 
 const ACFUN_SOURCE_MAP = new Map(ACFUN_SOURCES.map((src) => [src.key, src]));
