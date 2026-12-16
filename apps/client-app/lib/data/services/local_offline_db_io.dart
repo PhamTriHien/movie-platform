@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../../domain/models/offline_models.dart';
+import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
 import '../../domain/models/viewer_profile.dart';
 
@@ -37,7 +38,7 @@ class LocalOfflineDb {
     _database = await factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 5,
+        version: 6,
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE $_tableName (
@@ -65,6 +66,7 @@ class LocalOfflineDb {
           await _createV5UserTables(db);
           await _createV3Tables(db);
           await _createV5ProfilesTable(db);
+          await _createV6TombstonesTable(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) {
@@ -81,10 +83,177 @@ class LocalOfflineDb {
           if (oldVersion < 5) {
             await _migrateToV5(db);
           }
+          if (oldVersion < 6) {
+            await _migrateToV6(db);
+          }
         },
       ),
     );
     return _database!;
+  }
+
+  static const String _syncTombstonesTable = 'sync_tombstones';
+  static const String _syncDirtyEntitiesKey = 'sync_dirty_entities_v1';
+
+  String _dirtyEntityKey(
+    String entityType,
+    String profileId,
+    String entityId,
+  ) {
+    return jsonEncode([entityType, profileId, entityId]);
+  }
+
+  Future<Map<String, String>> _readDirtyMapExecutor(
+    DatabaseExecutor executor,
+  ) async {
+    final rows = await executor.query(
+      _settingsTable,
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: const [_syncDirtyEntitiesKey],
+      limit: 1,
+    );
+    if (rows.isEmpty) return <String, String>{};
+    final raw = rows.first['value']?.toString();
+    if (raw == null || raw.isEmpty) return <String, String>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return decoded.map(
+          (key, value) => MapEntry(key.toString(), value?.toString() ?? ''),
+        )..removeWhere((k, v) => k.isEmpty || v.isEmpty);
+      }
+    } catch (_) {}
+    return <String, String>{};
+  }
+
+  Future<void> _writeDirtyMapExecutor(
+    DatabaseExecutor executor,
+    Map<String, String> dirtyMap,
+  ) async {
+    if (dirtyMap.isEmpty) {
+      await executor.delete(
+        _settingsTable,
+        where: 'key = ?',
+        whereArgs: const [_syncDirtyEntitiesKey],
+      );
+      return;
+    }
+    await executor.insert(
+      _settingsTable,
+      {'key': _syncDirtyEntitiesKey, 'value': jsonEncode(dirtyMap)},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> _markDirtyExecutor(
+    DatabaseExecutor executor,
+    String entityType,
+    String profileId,
+    String entityId,
+  ) async {
+    final dirtyMap = await _readDirtyMapExecutor(executor);
+    dirtyMap[_dirtyEntityKey(entityType, profileId, entityId)] =
+        DateTime.now().toUtc().toIso8601String();
+    await _writeDirtyMapExecutor(executor, dirtyMap);
+  }
+
+  Future<void> _removeDirtyEntitiesExecutor(
+    DatabaseExecutor executor, {
+    required String entityType,
+    required String profileId,
+    Iterable<String>? entityIds,
+  }) async {
+    final dirtyMap = await _readDirtyMapExecutor(executor);
+    if (dirtyMap.isEmpty) return;
+    final targetIds = entityIds?.toSet();
+    var changed = false;
+    for (final key in dirtyMap.keys.toList()) {
+      try {
+        final decoded = jsonDecode(key);
+        if (decoded is List &&
+            decoded.length == 3 &&
+            decoded[0] == entityType &&
+            decoded[1] == profileId) {
+          final eid = decoded[2]?.toString() ?? '';
+          if (targetIds == null || targetIds.contains(eid)) {
+            dirtyMap.remove(key);
+            changed = true;
+          }
+        }
+      } catch (_) {}
+    }
+    if (changed) {
+      await _writeDirtyMapExecutor(executor, dirtyMap);
+    }
+  }
+
+  Map<String, DateTime> _dirtyTimestampsForProfile(
+    Map<String, String> dirtyMap,
+    String entityType,
+    String profileId,
+  ) {
+    final result = <String, DateTime>{};
+    final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    for (final entry in dirtyMap.entries) {
+      try {
+        final decoded = jsonDecode(entry.key);
+        if (decoded is List &&
+            decoded.length == 3 &&
+            decoded[0] == entityType &&
+            decoded[1] == profileId) {
+          final eid = decoded[2]?.toString() ?? '';
+          if (eid.isNotEmpty) {
+            result[eid] =
+                DateTime.tryParse(entry.value)?.toUtc() ?? epochZero;
+          }
+        }
+      } catch (_) {}
+    }
+    return result;
+  }
+
+  Future<void> markSyncEntityClean(
+    String entityType, {
+    required String profileId,
+    required String entityId,
+    DateTime? upTo,
+  }) async {
+    final db = await _getDb();
+    await db.transaction((txn) async {
+      final dirtyMap = await _readDirtyMapExecutor(txn);
+      final key = _dirtyEntityKey(entityType, profileId, entityId);
+      final rawTs = dirtyMap[key];
+      if (rawTs == null) return;
+      if (upTo != null) {
+        final dirtyTs = DateTime.tryParse(rawTs)?.toUtc();
+        if (dirtyTs != null && dirtyTs.isAfter(upTo.toUtc())) {
+          return;
+        }
+      }
+      dirtyMap.remove(key);
+      await _writeDirtyMapExecutor(txn, dirtyMap);
+    });
+  }
+
+  Future<void> clearSyncDirtyBefore(DateTime cutoff) async {
+    final db = await _getDb();
+    final cutoffUtc = cutoff.toUtc();
+    await db.transaction((txn) async {
+      final dirtyMap = await _readDirtyMapExecutor(txn);
+      if (dirtyMap.isEmpty) return;
+      var changed = false;
+      for (final entry in dirtyMap.entries.toList()) {
+        final dirtyTs = DateTime.tryParse(entry.value)?.toUtc();
+        if (dirtyTs == null || dirtyTs.isBefore(cutoffUtc)) {
+          dirtyMap.remove(entry.key);
+          changed = true;
+        }
+      }
+      if (changed) {
+        await _writeDirtyMapExecutor(txn, dirtyMap);
+      }
+    });
   }
 
   Future<void> _createV5UserTables(Database db) async {
@@ -98,6 +267,8 @@ class LocalOfflineDb {
         title_name TEXT NOT NULL,
         episode_title TEXT NOT NULL,
         poster_url TEXT,
+        backdrop_url TEXT,
+        poster_aspect TEXT,
         position_seconds INTEGER NOT NULL,
         duration_seconds INTEGER NOT NULL,
         completed INTEGER NOT NULL DEFAULT 0,
@@ -130,13 +301,16 @@ class LocalOfflineDb {
   }
 
   Future<void> _createV5ProfilesTable(Database db) async {
+    final epochIso =
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true).toIso8601String();
     await db.execute('''
       CREATE TABLE IF NOT EXISTS $_profilesTable (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         avatar_color_hex INTEGER NOT NULL,
         is_kids INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        updated_at TEXT
       )
     ''');
     await db.insert(
@@ -146,10 +320,57 @@ class LocalOfflineDb {
         'name': 'Chính',
         'avatar_color_hex': 0xFFEAB308,
         'is_kids': 0,
-        'created_at': DateTime.now().toUtc().toIso8601String(),
+        'created_at': epochIso,
+        'updated_at': epochIso,
       },
       conflictAlgorithm: ConflictAlgorithm.ignore,
     );
+  }
+
+  Future<void> _createV6TombstonesTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $_syncTombstonesTable (
+        entity_type TEXT NOT NULL,
+        profile_id TEXT NOT NULL DEFAULT 'default',
+        entity_id TEXT NOT NULL,
+        deleted_at TEXT NOT NULL,
+        PRIMARY KEY (entity_type, profile_id, entity_id)
+      )
+    ''');
+  }
+
+  Future<Set<String>> _getTableColumns(Database db, String tableName) async {
+    final info = await db.rawQuery('PRAGMA table_info($tableName)');
+    return info
+        .map((row) => row['name']?.toString().toLowerCase() ?? '')
+        .where((name) => name.isNotEmpty)
+        .toSet();
+  }
+
+  Future<void> _migrateToV6(Database db) async {
+    final profileColumns = await _getTableColumns(db, _profilesTable);
+    if (!profileColumns.contains('updated_at')) {
+      await db.execute(
+        'ALTER TABLE $_profilesTable ADD COLUMN updated_at TEXT',
+      );
+    }
+    await db.execute(
+      'UPDATE $_profilesTable SET updated_at = created_at WHERE updated_at IS NULL',
+    );
+
+    final progressColumns = await _getTableColumns(db, _watchProgressTable);
+    if (!progressColumns.contains('backdrop_url')) {
+      await db.execute(
+        'ALTER TABLE $_watchProgressTable ADD COLUMN backdrop_url TEXT',
+      );
+    }
+    if (!progressColumns.contains('poster_aspect')) {
+      await db.execute(
+        'ALTER TABLE $_watchProgressTable ADD COLUMN poster_aspect TEXT',
+      );
+    }
+
+    await _createV6TombstonesTable(db);
   }
 
   Future<void> _migrateToV5(Database db) async {
@@ -356,29 +577,90 @@ class LocalOfflineDb {
     );
   }
 
+  Future<void> _upsertTombstoneExecutor(
+    DatabaseExecutor executor,
+    SyncTombstone tombstone,
+  ) async {
+    final rows = await executor.query(
+      _syncTombstonesTable,
+      columns: ['deleted_at'],
+      where: 'entity_type = ? AND profile_id = ? AND entity_id = ?',
+      whereArgs: [tombstone.entityType, tombstone.profileId, tombstone.entityId],
+      limit: 1,
+    );
+    if (rows.isNotEmpty) {
+      final existingDeleted = DateTime.tryParse(
+        rows.first['deleted_at']?.toString() ?? '',
+      )?.toUtc();
+      if (existingDeleted != null &&
+          existingDeleted.isAfter(tombstone.deletedAt.toUtc())) {
+        return;
+      }
+    }
+    await executor.insert(
+      _syncTombstonesTable,
+      {
+        'entity_type': tombstone.entityType,
+        'profile_id': tombstone.profileId,
+        'entity_id': tombstone.entityId,
+        'deleted_at': tombstone.deletedAt.toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> _deleteTombstoneExecutor(
+    DatabaseExecutor executor, {
+    required String entityType,
+    required String profileId,
+    required String entityId,
+  }) async {
+    await executor.delete(
+      _syncTombstonesTable,
+      where: 'entity_type = ? AND profile_id = ? AND entity_id = ?',
+      whereArgs: [entityType, profileId, entityId],
+    );
+  }
+
   Future<void> upsertWatchProgress(
     ContinueWatchingItem item, {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
     final db = await _getDb();
-    await db.insert(
-      _watchProgressTable,
-      {
-        'profile_id': profileId,
-        'episode_id': item.episodeId,
-        'title_id': item.titleId,
-        'title_slug': item.titleSlug,
-        'episode_slug': item.episodeSlug,
-        'title_name': item.title,
-        'episode_title': item.episodeTitle,
-        'poster_url': item.posterUrl,
-        'position_seconds': item.positionSeconds,
-        'duration_seconds': item.durationSeconds,
-        'completed': item.completed ? 1 : 0,
-        'updated_at': item.updatedAt.toUtc().toIso8601String(),
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await db.transaction((txn) async {
+      await txn.insert(
+        _watchProgressTable,
+        {
+          'profile_id': profileId,
+          'episode_id': item.episodeId,
+          'title_id': item.titleId,
+          'title_slug': item.titleSlug,
+          'episode_slug': item.episodeSlug,
+          'title_name': item.title,
+          'episode_title': item.episodeTitle,
+          'poster_url': item.posterUrl,
+          'backdrop_url': item.backdropUrl,
+          'poster_aspect': item.posterAspect,
+          'position_seconds': item.positionSeconds,
+          'duration_seconds': item.durationSeconds,
+          'completed': item.completed ? 1 : 0,
+          'updated_at': item.updatedAt.toUtc().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await _deleteTombstoneExecutor(
+        txn,
+        entityType: SyncTombstone.typeWatchProgress,
+        profileId: profileId,
+        entityId: item.episodeId,
+      );
+      await _markDirtyExecutor(
+        txn,
+        SyncTombstone.typeWatchProgress,
+        profileId,
+        item.episodeId,
+      );
+    });
   }
 
   Future<List<ContinueWatchingItem>> listContinueWatching({
@@ -447,29 +729,61 @@ class LocalOfflineDb {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
     final db = await _getDb();
-    await db.delete(
-      _watchProgressTable,
-      where: 'profile_id = ? AND episode_id = ?',
-      whereArgs: [profileId, episodeId],
-    );
+    await db.transaction((txn) async {
+      await txn.delete(
+        _watchProgressTable,
+        where: 'profile_id = ? AND episode_id = ?',
+        whereArgs: [profileId, episodeId],
+      );
+      await _upsertTombstoneExecutor(
+        txn,
+        SyncTombstone(
+          entityType: SyncTombstone.typeWatchProgress,
+          profileId: profileId,
+          entityId: episodeId,
+          deletedAt: DateTime.now().toUtc(),
+        ),
+      );
+      await _removeDirtyEntitiesExecutor(
+        txn,
+        entityType: SyncTombstone.typeWatchProgress,
+        profileId: profileId,
+        entityIds: [episodeId],
+      );
+    });
   }
 
   Future<void> upsertWatchlist(
     TitleSummary title, {
     String profileId = ViewerProfile.defaultProfileId,
+    DateTime? savedAt,
   }) async {
     final db = await _getDb();
-    await db.insert(
-      _watchlistTable,
-      {
-        'profile_id': profileId,
-        'title_id': title.id,
-        'slug': title.slug,
-        'payload_json': jsonEncode(title.toJson()),
-        'saved_at': DateTime.now().toUtc().toIso8601String(),
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await db.transaction((txn) async {
+      await txn.insert(
+        _watchlistTable,
+        {
+          'profile_id': profileId,
+          'title_id': title.id,
+          'slug': title.slug,
+          'payload_json': jsonEncode(title.toJson()),
+          'saved_at': (savedAt ?? DateTime.now().toUtc()).toUtc().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await _deleteTombstoneExecutor(
+        txn,
+        entityType: SyncTombstone.typeWatchlist,
+        profileId: profileId,
+        entityId: title.id,
+      );
+      await _markDirtyExecutor(
+        txn,
+        SyncTombstone.typeWatchlist,
+        profileId,
+        title.id,
+      );
+    });
   }
 
   Future<void> removeWatchlist(
@@ -477,14 +791,31 @@ class LocalOfflineDb {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
     final db = await _getDb();
-    await db.delete(
-      _watchlistTable,
-      where: 'profile_id = ? AND title_id = ?',
-      whereArgs: [profileId, titleId],
-    );
+    await db.transaction((txn) async {
+      await txn.delete(
+        _watchlistTable,
+        where: 'profile_id = ? AND title_id = ?',
+        whereArgs: [profileId, titleId],
+      );
+      await _upsertTombstoneExecutor(
+        txn,
+        SyncTombstone(
+          entityType: SyncTombstone.typeWatchlist,
+          profileId: profileId,
+          entityId: titleId,
+          deletedAt: DateTime.now().toUtc(),
+        ),
+      );
+      await _removeDirtyEntitiesExecutor(
+        txn,
+        entityType: SyncTombstone.typeWatchlist,
+        profileId: profileId,
+        entityIds: [titleId],
+      );
+    });
   }
 
-  Future<List<TitleSummary>> listWatchlist({
+  Future<List<TimestampedWatchlistItem>> listWatchlistWithTimestamps({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
     final db = await _getDb();
@@ -494,16 +825,31 @@ class LocalOfflineDb {
       whereArgs: [profileId],
       orderBy: 'saved_at DESC',
     );
-    final result = <TitleSummary>[];
+    final result = <TimestampedWatchlistItem>[];
     for (final row in rows) {
       final rawJson = row['payload_json'] as String?;
       if (rawJson == null || rawJson.isEmpty) continue;
       try {
         final decoded = jsonDecode(rawJson) as Map<String, dynamic>;
-        result.add(TitleSummary.fromJson(decoded));
+        final savedAt =
+            DateTime.tryParse(row['saved_at']?.toString() ?? '')?.toUtc() ??
+                DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+        result.add(
+          TimestampedWatchlistItem(
+            title: TitleSummary.fromJson(decoded),
+            savedAt: savedAt,
+          ),
+        );
       } catch (_) {}
     }
     return result;
+  }
+
+  Future<List<TitleSummary>> listWatchlist({
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    final items = await listWatchlistWithTimestamps(profileId: profileId);
+    return items.map((item) => item.title).toList(growable: false);
   }
 
   Future<bool> isInWatchlist(
@@ -524,37 +870,69 @@ class LocalOfflineDb {
   Future<void> addSearchQuery(
     String query, {
     String profileId = ViewerProfile.defaultProfileId,
+    DateTime? searchedAt,
   }) async {
     final normalized = query.trim();
     if (normalized.isEmpty) return;
     final db = await _getDb();
-    await db.insert(
-      _searchHistoryTable,
-      {
-        'profile_id': profileId,
-        'query': normalized,
-        'searched_at': DateTime.now().toUtc().toIso8601String(),
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await db.transaction((txn) async {
+      await txn.insert(
+        _searchHistoryTable,
+        {
+          'profile_id': profileId,
+          'query': normalized,
+          'searched_at':
+              (searchedAt ?? DateTime.now().toUtc()).toUtc().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await _deleteTombstoneExecutor(
+        txn,
+        entityType: SyncTombstone.typeSearchHistory,
+        profileId: profileId,
+        entityId: normalized,
+      );
+      await _markDirtyExecutor(
+        txn,
+        SyncTombstone.typeSearchHistory,
+        profileId,
+        normalized,
+      );
+    });
   }
 
-  Future<List<String>> listSearchHistory({
+  Future<List<TimestampedSearchHistoryItem>> listSearchHistoryWithTimestamps({
     int limit = 12,
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
     final db = await _getDb();
     final rows = await db.query(
       _searchHistoryTable,
-      columns: ['query'],
+      columns: ['query', 'searched_at'],
       where: 'profile_id = ?',
       whereArgs: [profileId],
       orderBy: 'searched_at DESC',
       limit: limit,
     );
-    return rows
-        .map((row) => row['query'] as String)
-        .toList(growable: false);
+    return rows.map((row) {
+      return TimestampedSearchHistoryItem(
+        query: row['query'] as String,
+        searchedAt:
+            DateTime.tryParse(row['searched_at']?.toString() ?? '')?.toUtc() ??
+                DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      );
+    }).toList(growable: false);
+  }
+
+  Future<List<String>> listSearchHistory({
+    int limit = 12,
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    final items = await listSearchHistoryWithTimestamps(
+      limit: limit,
+      profileId: profileId,
+    );
+    return items.map((item) => item.query).toList(growable: false);
   }
 
   Future<void> deleteSearchQuery(
@@ -564,33 +942,123 @@ class LocalOfflineDb {
     final normalized = query.trim();
     if (normalized.isEmpty) return;
     final db = await _getDb();
-    await db.delete(
-      _searchHistoryTable,
-      where: 'profile_id = ? AND query = ?',
-      whereArgs: [profileId, normalized],
-    );
+    await db.transaction((txn) async {
+      await txn.delete(
+        _searchHistoryTable,
+        where: 'profile_id = ? AND query = ?',
+        whereArgs: [profileId, normalized],
+      );
+      await _upsertTombstoneExecutor(
+        txn,
+        SyncTombstone(
+          entityType: SyncTombstone.typeSearchHistory,
+          profileId: profileId,
+          entityId: normalized,
+          deletedAt: DateTime.now().toUtc(),
+        ),
+      );
+      await _removeDirtyEntitiesExecutor(
+        txn,
+        entityType: SyncTombstone.typeSearchHistory,
+        profileId: profileId,
+        entityIds: [normalized],
+      );
+    });
   }
 
   Future<void> clearSearchHistory({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
     final db = await _getDb();
-    await db.delete(
-      _searchHistoryTable,
-      where: 'profile_id = ?',
-      whereArgs: [profileId],
-    );
+    final deletedAt = DateTime.now().toUtc();
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        _searchHistoryTable,
+        columns: ['query'],
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      for (final row in rows) {
+        final queryText = row['query']?.toString().trim() ?? '';
+        if (queryText.isEmpty) continue;
+        await _upsertTombstoneExecutor(
+          txn,
+          SyncTombstone(
+            entityType: SyncTombstone.typeSearchHistory,
+            profileId: profileId,
+            entityId: queryText,
+            deletedAt: deletedAt,
+          ),
+        );
+      }
+      await txn.delete(
+        _searchHistoryTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      await _removeDirtyEntitiesExecutor(
+        txn,
+        entityType: SyncTombstone.typeSearchHistory,
+        profileId: profileId,
+      );
+    });
   }
 
   Future<void> clearAllWatchProgress({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
     final db = await _getDb();
-    await db.delete(
-      _watchProgressTable,
-      where: 'profile_id = ?',
-      whereArgs: [profileId],
+    final deletedAt = DateTime.now().toUtc();
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        _watchProgressTable,
+        columns: ['episode_id'],
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      for (final row in rows) {
+        final episodeId = row['episode_id']?.toString().trim() ?? '';
+        if (episodeId.isEmpty) continue;
+        await _upsertTombstoneExecutor(
+          txn,
+          SyncTombstone(
+            entityType: SyncTombstone.typeWatchProgress,
+            profileId: profileId,
+            entityId: episodeId,
+            deletedAt: deletedAt,
+          ),
+        );
+      }
+      await txn.delete(
+        _watchProgressTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      await _removeDirtyEntitiesExecutor(
+        txn,
+        entityType: SyncTombstone.typeWatchProgress,
+        profileId: profileId,
+      );
+    });
+  }
+
+  Future<List<SyncTombstone>> listSyncTombstones() async {
+    final db = await _getDb();
+    final rows = await db.query(
+      _syncTombstonesTable,
+      orderBy: 'deleted_at DESC',
     );
+    return rows.map((row) {
+      return SyncTombstone(
+        entityType: row['entity_type']?.toString() ?? '',
+        profileId:
+            row['profile_id']?.toString() ?? ViewerProfile.defaultProfileId,
+        entityId: row['entity_id']?.toString() ?? '',
+        deletedAt:
+            DateTime.tryParse(row['deleted_at']?.toString() ?? '')?.toUtc() ??
+                DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      );
+    }).toList(growable: false);
   }
 
   Future<List<ViewerProfile>> listViewerProfiles() async {
@@ -600,12 +1068,14 @@ class LocalOfflineDb {
       orderBy: 'created_at ASC',
     );
     if (rows.isEmpty) {
+      final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
       final fallback = ViewerProfile(
         id: ViewerProfile.defaultProfileId,
         name: 'Chính',
         avatarColorHex: 0xFFEAB308,
         isKids: false,
-        createdAt: DateTime.now().toUtc(),
+        createdAt: epochZero,
+        updatedAt: epochZero,
       );
       await db.insert(
         _profilesTable,
@@ -624,13 +1094,16 @@ class LocalOfflineDb {
       await txn.delete(_watchlistTable);
       await txn.delete(_searchHistoryTable);
       await txn.delete(_profilesTable);
+      await txn.delete(_syncTombstonesTable);
       await txn.delete(
         _settingsTable,
-        where: 'key IN (?, ?, ?)',
+        where: 'key IN (?, ?, ?, ?, ?)',
         whereArgs: const [
           'app_settings_v1',
           'active_viewer_profile_id_v1',
           'settings_updated_at_v1',
+          'cloud_sync_last_synced_at_v1',
+          _syncDirtyEntitiesKey,
         ],
       );
     });
@@ -638,6 +1111,7 @@ class LocalOfflineDb {
 
   Future<void> replaceViewerProfiles(List<ViewerProfile> profiles) async {
     final db = await _getDb();
+    final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     final nextProfiles = profiles.isNotEmpty
         ? profiles
         : [
@@ -646,12 +1120,133 @@ class LocalOfflineDb {
               name: 'Chính',
               avatarColorHex: 0xFFEAB308,
               isKids: false,
-              createdAt: DateTime.now().toUtc(),
+              createdAt: epochZero,
+              updatedAt: epochZero,
             ),
           ];
     await db.transaction((txn) async {
       await txn.delete(_profilesTable);
       for (final profile in nextProfiles) {
+        await txn.insert(
+          _profilesTable,
+          profile.toDbMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+  }
+
+  Future<void> mergeViewerProfiles(
+    List<ViewerProfile> remoteProfiles, {
+    required DateTime syncStartedAt,
+    List<SyncTombstone> tombstones = const [],
+    bool pruneMissingBeforeSync = false,
+  }) async {
+    final db = await _getDb();
+    final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    await db.transaction((txn) async {
+      for (final t in tombstones) {
+        if (t.entityType == SyncTombstone.typeViewerProfile &&
+            t.entityId.isNotEmpty &&
+            t.entityId != ViewerProfile.defaultProfileId) {
+          await _upsertTombstoneExecutor(txn, t);
+        }
+      }
+
+      final tombRows = await txn.query(
+        _syncTombstonesTable,
+        where: 'entity_type = ?',
+        whereArgs: const [SyncTombstone.typeViewerProfile],
+      );
+      final deletedByProfileId = <String, DateTime>{
+        for (final row in tombRows)
+          if (row['entity_id'] != null)
+            row['entity_id'] as String:
+                DateTime.tryParse(row['deleted_at']?.toString() ?? '')?.toUtc() ??
+                    epochZero,
+      };
+
+      final existingRows = await txn.query(_profilesTable);
+      final localById = <String, ViewerProfile>{
+        for (final row in existingRows)
+          ViewerProfile.fromDbMap(row).id: ViewerProfile.fromDbMap(row),
+      };
+
+      final staleTombstones = <String>{};
+      for (final entry in localById.entries.toList()) {
+        if (entry.key == ViewerProfile.defaultProfileId) continue;
+        final deletedAt = deletedByProfileId[entry.key];
+        if (deletedAt != null) {
+          if (!entry.value.updatedAt.isAfter(deletedAt)) {
+            localById.remove(entry.key);
+            await txn.delete(_watchProgressTable, where: 'profile_id = ?', whereArgs: [entry.key]);
+            await txn.delete(_watchlistTable, where: 'profile_id = ?', whereArgs: [entry.key]);
+            await txn.delete(_searchHistoryTable, where: 'profile_id = ?', whereArgs: [entry.key]);
+          } else {
+            staleTombstones.add(entry.key);
+          }
+        }
+      }
+
+      final merged = <String, ViewerProfile>{};
+      if (!pruneMissingBeforeSync) {
+        merged.addAll(localById);
+      } else {
+        for (final entry in localById.entries) {
+          if (entry.key == ViewerProfile.defaultProfileId ||
+              !entry.value.updatedAt.isBefore(syncStartedAt.toUtc())) {
+            merged[entry.key] = entry.value;
+          }
+        }
+      }
+
+      for (final remote in remoteProfiles) {
+        final deletedAt = remote.id == ViewerProfile.defaultProfileId
+            ? null
+            : deletedByProfileId[remote.id];
+        if (deletedAt != null && !remote.updatedAt.isAfter(deletedAt)) {
+          continue;
+        }
+        if (deletedAt != null && remote.updatedAt.isAfter(deletedAt)) {
+          staleTombstones.add(remote.id);
+        }
+        final local = localById[remote.id];
+        if (local == null) {
+          merged[remote.id] = remote;
+        } else if (local.updatedAt.isAfter(remote.updatedAt)) {
+          merged[remote.id] = local;
+        } else if (remote.updatedAt.isAfter(local.updatedAt)) {
+          merged[remote.id] = remote;
+        } else if (!local.updatedAt.isBefore(syncStartedAt.toUtc())) {
+          merged[remote.id] = local;
+        } else {
+          merged[remote.id] = remote;
+        }
+      }
+
+      if (!merged.containsKey(ViewerProfile.defaultProfileId)) {
+        merged[ViewerProfile.defaultProfileId] = localById[ViewerProfile.defaultProfileId] ??
+            ViewerProfile(
+              id: ViewerProfile.defaultProfileId,
+              name: 'Chính',
+              avatarColorHex: 0xFFEAB308,
+              isKids: false,
+              createdAt: epochZero,
+              updatedAt: epochZero,
+            );
+      }
+
+      for (final entityId in staleTombstones) {
+        await _deleteTombstoneExecutor(
+          txn,
+          entityType: SyncTombstone.typeViewerProfile,
+          profileId: ViewerProfile.defaultProfileId,
+          entityId: entityId,
+        );
+      }
+
+      await txn.delete(_profilesTable);
+      for (final profile in merged.values) {
         await txn.insert(
           _profilesTable,
           profile.toDbMap(),
@@ -684,6 +1279,146 @@ class LocalOfflineDb {
             'title_name': item.title,
             'episode_title': item.episodeTitle,
             'poster_url': item.posterUrl,
+            'backdrop_url': item.backdropUrl,
+            'poster_aspect': item.posterAspect,
+            'position_seconds': item.positionSeconds,
+            'duration_seconds': item.durationSeconds,
+            'completed': item.completed ? 1 : 0,
+            'updated_at': item.updatedAt.toUtc().toIso8601String(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+  }
+
+  Future<void> mergeProfileContinueWatching(
+    String profileId,
+    List<ContinueWatchingItem> remoteItems, {
+    required DateTime syncStartedAt,
+    List<SyncTombstone> tombstones = const [],
+    bool pruneMissingBeforeSync = false,
+  }) async {
+    final db = await _getDb();
+    final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    await db.transaction((txn) async {
+      for (final t in tombstones) {
+        if (t.entityType == SyncTombstone.typeWatchProgress &&
+            t.profileId == profileId &&
+            t.entityId.isNotEmpty) {
+          await _upsertTombstoneExecutor(txn, t);
+        }
+      }
+
+      final tombRows = await txn.query(
+        _syncTombstonesTable,
+        where: 'entity_type = ? AND profile_id = ?',
+        whereArgs: [SyncTombstone.typeWatchProgress, profileId],
+      );
+      final deletedByEpisodeId = <String, DateTime>{
+        for (final row in tombRows)
+          if (row['entity_id'] != null)
+            row['entity_id'] as String:
+                DateTime.tryParse(row['deleted_at']?.toString() ?? '')?.toUtc() ??
+                    epochZero,
+      };
+
+      final existingRows = await txn.query(
+        _watchProgressTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      final localById = <String, ContinueWatchingItem>{
+        for (final row in existingRows)
+          _mapWatchProgressRow(row).episodeId: _mapWatchProgressRow(row),
+      };
+
+      final staleTombstones = <String>{};
+      for (final entry in localById.entries.toList()) {
+        final deletedAt = deletedByEpisodeId[entry.key];
+        if (deletedAt != null) {
+          if (!entry.value.updatedAt.toUtc().isAfter(deletedAt)) {
+            localById.remove(entry.key);
+          } else {
+            staleTombstones.add(entry.key);
+          }
+        }
+      }
+
+      final dirtyMap = await _readDirtyMapExecutor(txn);
+      final dirtyIds = _dirtyTimestampsForProfile(
+        dirtyMap,
+        SyncTombstone.typeWatchProgress,
+        profileId,
+      );
+      final merged = <String, ContinueWatchingItem>{};
+      if (!pruneMissingBeforeSync) {
+        merged.addAll(localById);
+      } else {
+        for (final entry in localById.entries) {
+          if (!entry.value.updatedAt.toUtc().isBefore(syncStartedAt.toUtc()) ||
+              dirtyIds.containsKey(entry.key)) {
+            merged[entry.key] = entry.value;
+          }
+        }
+      }
+
+      for (final remote in remoteItems) {
+        final remoteUpdated = remote.updatedAt.toUtc();
+        final deletedAt = deletedByEpisodeId[remote.episodeId];
+        if (deletedAt != null && !remoteUpdated.isAfter(deletedAt)) {
+          continue;
+        }
+        if (deletedAt != null && remoteUpdated.isAfter(deletedAt)) {
+          staleTombstones.add(remote.episodeId);
+        }
+        final local = localById[remote.episodeId];
+        if (local == null) {
+          merged[remote.episodeId] = remote;
+          continue;
+        }
+        final localUpdated = local.updatedAt.toUtc();
+        final preferLocal = localUpdated.isAfter(remoteUpdated) ||
+            (!remoteUpdated.isAfter(localUpdated) &&
+                (!localUpdated.isBefore(syncStartedAt.toUtc()) ||
+                    local.positionSeconds >= remote.positionSeconds));
+        final winner = preferLocal ? local : remote;
+        final other = preferLocal ? remote : local;
+        merged[remote.episodeId] = winner.copyWith(
+          posterUrl: winner.posterUrl ?? other.posterUrl,
+          backdropUrl: winner.backdropUrl ?? other.backdropUrl,
+          posterAspect: winner.posterAspect ?? other.posterAspect,
+        );
+      }
+
+      for (final entityId in staleTombstones) {
+        await _deleteTombstoneExecutor(
+          txn,
+          entityType: SyncTombstone.typeWatchProgress,
+          profileId: profileId,
+          entityId: entityId,
+        );
+      }
+
+      await txn.delete(
+        _watchProgressTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      for (final item in merged.values) {
+        await txn.insert(
+          _watchProgressTable,
+          {
+            'profile_id': profileId,
+            'episode_id': item.episodeId,
+            'title_id': item.titleId,
+            'title_slug': item.titleSlug,
+            'episode_slug': item.episodeSlug,
+            'title_name': item.title,
+            'episode_title': item.episodeTitle,
+            'poster_url': item.posterUrl,
+            'backdrop_url': item.backdropUrl,
+            'poster_aspect': item.posterAspect,
             'position_seconds': item.positionSeconds,
             'duration_seconds': item.durationSeconds,
             'completed': item.completed ? 1 : 0,
@@ -724,6 +1459,148 @@ class LocalOfflineDb {
     });
   }
 
+  Future<void> mergeProfileWatchlist(
+    String profileId,
+    List<TimestampedWatchlistItem> remoteItems, {
+    required DateTime syncStartedAt,
+    List<SyncTombstone> tombstones = const [],
+    bool pruneMissingBeforeSync = false,
+  }) async {
+    final db = await _getDb();
+    final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    await db.transaction((txn) async {
+      for (final t in tombstones) {
+        if (t.entityType == SyncTombstone.typeWatchlist &&
+            t.profileId == profileId &&
+            t.entityId.isNotEmpty) {
+          await _upsertTombstoneExecutor(txn, t);
+        }
+      }
+
+      final tombRows = await txn.query(
+        _syncTombstonesTable,
+        where: 'entity_type = ? AND profile_id = ?',
+        whereArgs: [SyncTombstone.typeWatchlist, profileId],
+      );
+      final deletedByTitleId = <String, DateTime>{
+        for (final row in tombRows)
+          if (row['entity_id'] != null)
+            row['entity_id'] as String:
+                DateTime.tryParse(row['deleted_at']?.toString() ?? '')?.toUtc() ??
+                    epochZero,
+      };
+
+      final existingRows = await txn.query(
+        _watchlistTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      final localById = <String, TimestampedWatchlistItem>{};
+      for (final row in existingRows) {
+        final rawJson = row['payload_json'] as String?;
+        if (rawJson == null || rawJson.isEmpty) continue;
+        try {
+          final title = TitleSummary.fromJson(
+            jsonDecode(rawJson) as Map<String, dynamic>,
+          );
+          final savedAt =
+              DateTime.tryParse(row['saved_at']?.toString() ?? '')?.toUtc() ??
+                  epochZero;
+          localById[title.id] = TimestampedWatchlistItem(
+            title: title,
+            savedAt: savedAt,
+          );
+        } catch (_) {}
+      }
+
+      final staleTombstones = <String>{};
+      for (final entry in localById.entries.toList()) {
+        final deletedAt = deletedByTitleId[entry.key];
+        if (deletedAt != null) {
+          if (!entry.value.savedAt.toUtc().isAfter(deletedAt)) {
+            localById.remove(entry.key);
+          } else {
+            staleTombstones.add(entry.key);
+          }
+        }
+      }
+
+      final dirtyMap = await _readDirtyMapExecutor(txn);
+      final dirtyIds = _dirtyTimestampsForProfile(
+        dirtyMap,
+        SyncTombstone.typeWatchlist,
+        profileId,
+      );
+      final merged = <String, TimestampedWatchlistItem>{};
+      if (!pruneMissingBeforeSync) {
+        merged.addAll(localById);
+      } else {
+        for (final entry in localById.entries) {
+          if (!entry.value.savedAt.toUtc().isBefore(syncStartedAt.toUtc()) ||
+              dirtyIds.containsKey(entry.key)) {
+            merged[entry.key] = entry.value;
+          }
+        }
+      }
+
+      for (final remote in remoteItems) {
+        final remoteSaved = remote.savedAt.toUtc();
+        final deletedAt = deletedByTitleId[remote.title.id];
+        if (deletedAt != null && !remoteSaved.isAfter(deletedAt)) {
+          continue;
+        }
+        if (deletedAt != null && remoteSaved.isAfter(deletedAt)) {
+          staleTombstones.add(remote.title.id);
+        }
+        final local = localById[remote.title.id];
+        if (local == null) {
+          merged[remote.title.id] = remote;
+        } else if (!remote.hasExplicitTimestamp) {
+          merged[remote.title.id] =
+              !local.savedAt.toUtc().isBefore(syncStartedAt.toUtc())
+                  ? local
+                  : remote;
+        } else if (local.savedAt.toUtc().isAfter(remoteSaved)) {
+          merged[remote.title.id] = local;
+        } else if (remoteSaved.isAfter(local.savedAt.toUtc())) {
+          merged[remote.title.id] = remote;
+        } else if (!local.savedAt.toUtc().isBefore(syncStartedAt.toUtc())) {
+          merged[remote.title.id] = local;
+        } else {
+          merged[remote.title.id] = remote;
+        }
+      }
+
+      for (final entityId in staleTombstones) {
+        await _deleteTombstoneExecutor(
+          txn,
+          entityType: SyncTombstone.typeWatchlist,
+          profileId: profileId,
+          entityId: entityId,
+        );
+      }
+
+      await txn.delete(
+        _watchlistTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      for (final item in merged.values) {
+        await txn.insert(
+          _watchlistTable,
+          {
+            'profile_id': profileId,
+            'title_id': item.title.id,
+            'slug': item.title.slug,
+            'payload_json': jsonEncode(item.title.toJson()),
+            'saved_at': item.savedAt.toUtc().toIso8601String(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+  }
+
   Future<void> replaceProfileSearchHistory(
     String profileId,
     List<String> queries,
@@ -757,13 +1634,173 @@ class LocalOfflineDb {
     });
   }
 
+  Future<void> mergeProfileSearchHistory(
+    String profileId,
+    List<TimestampedSearchHistoryItem> remoteItems, {
+    required DateTime syncStartedAt,
+    List<SyncTombstone> tombstones = const [],
+    bool pruneMissingBeforeSync = false,
+  }) async {
+    final db = await _getDb();
+    final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    await db.transaction((txn) async {
+      for (final t in tombstones) {
+        if (t.entityType == SyncTombstone.typeSearchHistory &&
+            t.profileId == profileId &&
+            t.entityId.isNotEmpty) {
+          await _upsertTombstoneExecutor(txn, t);
+        }
+      }
+
+      final tombRows = await txn.query(
+        _syncTombstonesTable,
+        where: 'entity_type = ? AND profile_id = ?',
+        whereArgs: [SyncTombstone.typeSearchHistory, profileId],
+      );
+      final deletedByQuery = <String, DateTime>{
+        for (final row in tombRows)
+          if (row['entity_id'] != null)
+            row['entity_id'] as String:
+                DateTime.tryParse(row['deleted_at']?.toString() ?? '')?.toUtc() ??
+                    epochZero,
+      };
+
+      final existingRows = await txn.query(
+        _searchHistoryTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      final localByQuery = <String, TimestampedSearchHistoryItem>{};
+      for (final row in existingRows) {
+        final queryText = (row['query']?.toString() ?? '').trim();
+        if (queryText.isEmpty) continue;
+        final searchedAt =
+            DateTime.tryParse(row['searched_at']?.toString() ?? '')?.toUtc() ??
+                epochZero;
+        localByQuery[queryText] = TimestampedSearchHistoryItem(
+          query: queryText,
+          searchedAt: searchedAt,
+        );
+      }
+
+      final staleTombstones = <String>{};
+      for (final entry in localByQuery.entries.toList()) {
+        final deletedAt = deletedByQuery[entry.key];
+        if (deletedAt != null) {
+          if (!entry.value.searchedAt.toUtc().isAfter(deletedAt)) {
+            localByQuery.remove(entry.key);
+          } else {
+            staleTombstones.add(entry.key);
+          }
+        }
+      }
+
+      final dirtyMap = await _readDirtyMapExecutor(txn);
+      final dirtyIds = _dirtyTimestampsForProfile(
+        dirtyMap,
+        SyncTombstone.typeSearchHistory,
+        profileId,
+      );
+      final merged = <String, TimestampedSearchHistoryItem>{};
+      if (!pruneMissingBeforeSync) {
+        merged.addAll(localByQuery);
+      } else {
+        for (final entry in localByQuery.entries) {
+          if (!entry.value.searchedAt
+                  .toUtc()
+                  .isBefore(syncStartedAt.toUtc()) ||
+              dirtyIds.containsKey(entry.key)) {
+            merged[entry.key] = entry.value;
+          }
+        }
+      }
+
+      for (final remote in remoteItems) {
+        final q = remote.query.trim();
+        if (q.isEmpty) continue;
+        final remoteSearched = remote.searchedAt.toUtc();
+        final deletedAt = deletedByQuery[q];
+        if (deletedAt != null && !remoteSearched.isAfter(deletedAt)) {
+          continue;
+        }
+        if (deletedAt != null && remoteSearched.isAfter(deletedAt)) {
+          staleTombstones.add(q);
+        }
+        final local = localByQuery[q];
+        if (local == null) {
+          merged[q] = TimestampedSearchHistoryItem(
+            query: q,
+            searchedAt: remoteSearched,
+            hasExplicitTimestamp: remote.hasExplicitTimestamp,
+          );
+        } else if (!remote.hasExplicitTimestamp) {
+          merged[q] = !local.searchedAt.toUtc().isBefore(syncStartedAt.toUtc())
+              ? local
+              : TimestampedSearchHistoryItem(
+                  query: q,
+                  searchedAt: remoteSearched,
+                  hasExplicitTimestamp: false,
+                );
+        } else if (local.searchedAt.toUtc().isAfter(remoteSearched)) {
+          merged[q] = local;
+        } else if (remoteSearched.isAfter(local.searchedAt.toUtc())) {
+          merged[q] = TimestampedSearchHistoryItem(
+            query: q,
+            searchedAt: remoteSearched,
+          );
+        } else {
+          merged[q] = !local.searchedAt.toUtc().isBefore(syncStartedAt.toUtc())
+              ? local
+              : TimestampedSearchHistoryItem(
+                  query: q,
+                  searchedAt: remoteSearched,
+                );
+        }
+      }
+
+      for (final entityId in staleTombstones) {
+        await _deleteTombstoneExecutor(
+          txn,
+          entityType: SyncTombstone.typeSearchHistory,
+          profileId: profileId,
+          entityId: entityId,
+        );
+      }
+
+      await txn.delete(
+        _searchHistoryTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      for (final item in merged.values) {
+        await txn.insert(
+          _searchHistoryTable,
+          {
+            'profile_id': profileId,
+            'query': item.query,
+            'searched_at': item.searchedAt.toUtc().toIso8601String(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+  }
+
   Future<void> upsertViewerProfile(ViewerProfile profile) async {
     final db = await _getDb();
-    await db.insert(
-      _profilesTable,
-      profile.toDbMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await db.transaction((txn) async {
+      await txn.insert(
+        _profilesTable,
+        profile.toDbMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await _deleteTombstoneExecutor(
+        txn,
+        entityType: SyncTombstone.typeViewerProfile,
+        profileId: ViewerProfile.defaultProfileId,
+        entityId: profile.id,
+      );
+    });
   }
 
   Future<void> deleteViewerProfile(String profileId) async {
@@ -772,6 +1809,15 @@ class LocalOfflineDb {
     }
     final db = await _getDb();
     await db.transaction((txn) async {
+      await _upsertTombstoneExecutor(
+        txn,
+        SyncTombstone(
+          entityType: SyncTombstone.typeViewerProfile,
+          profileId: ViewerProfile.defaultProfileId,
+          entityId: profileId,
+          deletedAt: DateTime.now().toUtc(),
+        ),
+      );
       await txn.delete(
         _profilesTable,
         where: 'id = ?',
@@ -791,6 +1837,21 @@ class LocalOfflineDb {
         _searchHistoryTable,
         where: 'profile_id = ?',
         whereArgs: [profileId],
+      );
+      await _removeDirtyEntitiesExecutor(
+        txn,
+        entityType: SyncTombstone.typeWatchProgress,
+        profileId: profileId,
+      );
+      await _removeDirtyEntitiesExecutor(
+        txn,
+        entityType: SyncTombstone.typeWatchlist,
+        profileId: profileId,
+      );
+      await _removeDirtyEntitiesExecutor(
+        txn,
+        entityType: SyncTombstone.typeSearchHistory,
+        profileId: profileId,
       );
     });
   }
@@ -826,6 +1887,8 @@ class LocalOfflineDb {
       title: row['title_name'] as String,
       episodeTitle: row['episode_title'] as String,
       posterUrl: row['poster_url'] as String?,
+      backdropUrl: row['backdrop_url'] as String?,
+      posterAspect: row['poster_aspect'] as String?,
       positionSeconds: (row['position_seconds'] as num).toInt(),
       durationSeconds: (row['duration_seconds'] as num).toInt(),
       completed: ((row['completed'] as num?)?.toInt() ?? 0) != 0,

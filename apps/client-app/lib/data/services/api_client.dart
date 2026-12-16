@@ -70,6 +70,42 @@ class ApiClient {
     return trimmed;
   }
 
+  String resolveApiUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return trimmed;
+
+    if (trimmed.startsWith('/v1/') ||
+        trimmed == '/v1' ||
+        trimmed.startsWith('/v1?')) {
+      return '$currentBaseUrl$trimmed';
+    }
+
+    final parsed = Uri.tryParse(trimmed);
+    if (parsed == null || !parsed.hasScheme || parsed.userInfo.isNotEmpty) {
+      return trimmed;
+    }
+
+    final scheme = parsed.scheme.toLowerCase();
+    final host = parsed.host.toLowerCase();
+    final isLoopback4000 = (scheme == 'http' || scheme == 'https') &&
+        (host == 'localhost' || host == '127.0.0.1') &&
+        parsed.port == 4000;
+    if (!isLoopback4000) {
+      return trimmed;
+    }
+
+    final suffix = trimmed.substring(parsed.origin.length);
+    if (suffix.isEmpty) {
+      return currentBaseUrl;
+    }
+    if (suffix.startsWith('/') ||
+        suffix.startsWith('?') ||
+        suffix.startsWith('#')) {
+      return '$currentBaseUrl$suffix';
+    }
+    return '$currentBaseUrl/$suffix';
+  }
+
   Uri buildUri(String path, [Map<String, String>? queryParameters]) {
     final normalizedPath = path.startsWith('/') ? path : '/$path';
     final uri = Uri.parse('$currentBaseUrl$normalizedPath');
@@ -84,6 +120,7 @@ class ApiClient {
     Map<String, String>? queryParameters,
     Map<String, String>? headers,
     bool authenticated = true,
+    Duration? timeout,
   }) async {
     return _sendJson(
       method: 'GET',
@@ -91,6 +128,7 @@ class ApiClient {
       queryParameters: queryParameters,
       headers: headers,
       authenticated: authenticated,
+      timeout: timeout,
     );
   }
 
@@ -100,6 +138,7 @@ class ApiClient {
     Map<String, String>? queryParameters,
     Map<String, String>? headers,
     bool authenticated = true,
+    Duration? timeout,
   }) async {
     return _sendJson(
       method: 'POST',
@@ -108,6 +147,7 @@ class ApiClient {
       queryParameters: queryParameters,
       headers: headers,
       authenticated: authenticated,
+      timeout: timeout,
     );
   }
 
@@ -117,6 +157,7 @@ class ApiClient {
     Map<String, String>? queryParameters,
     Map<String, String>? headers,
     bool authenticated = true,
+    Duration? timeout,
   }) async {
     return _sendJson(
       method: 'PUT',
@@ -125,6 +166,7 @@ class ApiClient {
       queryParameters: queryParameters,
       headers: headers,
       authenticated: authenticated,
+      timeout: timeout,
     );
   }
 
@@ -134,6 +176,7 @@ class ApiClient {
     Map<String, String>? queryParameters,
     Map<String, String>? headers,
     bool authenticated = true,
+    Duration? timeout,
   }) async {
     return _sendJson(
       method: 'PATCH',
@@ -142,6 +185,7 @@ class ApiClient {
       queryParameters: queryParameters,
       headers: headers,
       authenticated: authenticated,
+      timeout: timeout,
     );
   }
 
@@ -151,6 +195,7 @@ class ApiClient {
     Map<String, String>? queryParameters,
     Map<String, String>? headers,
     bool authenticated = true,
+    Duration? timeout,
   }) async {
     return _sendJson(
       method: 'DELETE',
@@ -159,6 +204,7 @@ class ApiClient {
       queryParameters: queryParameters,
       headers: headers,
       authenticated: authenticated,
+      timeout: timeout,
     );
   }
 
@@ -169,7 +215,9 @@ class ApiClient {
     Map<String, String>? headers,
     Object? body,
     required bool authenticated,
+    Duration? timeout,
   }) async {
+    final effectiveTimeout = timeout ?? _timeout;
     final uri = buildUri(path, queryParameters);
     final requestHeaders = <String, String>{
       'Accept': 'application/json',
@@ -191,23 +239,23 @@ class ApiClient {
         case 'GET':
           response = await _httpClient
               .get(uri, headers: requestHeaders)
-              .timeout(_timeout);
+              .timeout(effectiveTimeout);
         case 'POST':
           response = await _httpClient
               .post(uri, headers: requestHeaders, body: encodedBody)
-              .timeout(_timeout);
+              .timeout(effectiveTimeout);
         case 'PUT':
           response = await _httpClient
               .put(uri, headers: requestHeaders, body: encodedBody)
-              .timeout(_timeout);
+              .timeout(effectiveTimeout);
         case 'PATCH':
           response = await _httpClient
               .patch(uri, headers: requestHeaders, body: encodedBody)
-              .timeout(_timeout);
+              .timeout(effectiveTimeout);
         case 'DELETE':
           response = await _httpClient
               .delete(uri, headers: requestHeaders, body: encodedBody)
-              .timeout(_timeout);
+              .timeout(effectiveTimeout);
         default:
           throw ApiException(
             statusCode: 0,

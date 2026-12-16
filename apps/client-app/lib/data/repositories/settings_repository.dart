@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../../core/user_activity_bus.dart';
 import '../../domain/models/app_settings.dart';
 import '../../domain/models/viewer_profile.dart';
 import '../../domain/ports/auth_session_port.dart';
@@ -15,6 +16,7 @@ class SettingsRepository extends ChangeNotifier {
     this._activeProfileIdProvider,
     this._apiClient,
     this._authSession,
+    this.activityBus,
   });
 
   static const settingsKey = 'app_settings_v1';
@@ -24,6 +26,7 @@ class SettingsRepository extends ChangeNotifier {
   final String Function()? _activeProfileIdProvider;
   final ApiClient? _apiClient;
   final AuthSessionPort? _authSession;
+  final UserActivityBus? activityBus;
   AppSettings _current = const AppSettings();
 
   bool get _canSyncRemote =>
@@ -64,6 +67,7 @@ class SettingsRepository extends ChangeNotifier {
 
   Future<void> clearWatchHistory() async {
     await _localDb.clearAllWatchProgress(profileId: _activeProfileId);
+    activityBus?.notifyWatchProgressChanged();
     if (_canSyncRemote) {
       unawaited(_clearRemoteWatchHistory(_activeProfileId));
     }
@@ -71,6 +75,7 @@ class SettingsRepository extends ChangeNotifier {
 
   Future<void> clearSearchHistory() async {
     await _localDb.clearSearchHistory(profileId: _activeProfileId);
+    activityBus?.notifySearchHistoryChanged();
     if (_canSyncRemote) {
       unawaited(_clearRemoteSearchHistory(_activeProfileId));
     }

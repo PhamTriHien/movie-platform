@@ -62,15 +62,26 @@ export function createApp() {
     skip: (req) => {
       const pathOnly = req.path || '';
       const original = req.originalUrl || '';
+      const isGet = req.method === 'GET';
       return (
         pathOnly.startsWith('/health') ||
         pathOnly.startsWith('/billing/webhooks') ||
         pathOnly.startsWith('/catalog/image-proxy') ||
         pathOnly.startsWith('/playback/hls-proxy') ||
+        pathOnly.startsWith('/playback/embed-frame') ||
+        pathOnly.startsWith('/playback/ai-dub/tts') ||
+        pathOnly.startsWith('/playback/subtitles/vtt') ||
+        pathOnly.startsWith('/playback/subtitles/cached') ||
+        (isGet && pathOnly.startsWith('/playback/subtitles/auto-generate')) ||
         original.startsWith('/v1/health') ||
         original.startsWith('/v1/billing/webhooks') ||
         original.startsWith('/v1/catalog/image-proxy') ||
-        original.startsWith('/v1/playback/hls-proxy')
+        original.startsWith('/v1/playback/hls-proxy') ||
+        original.startsWith('/v1/playback/embed-frame') ||
+        original.startsWith('/v1/playback/ai-dub/tts') ||
+        original.startsWith('/v1/playback/subtitles/vtt') ||
+        original.startsWith('/v1/playback/subtitles/cached') ||
+        (isGet && original.startsWith('/v1/playback/subtitles/auto-generate'))
       );
     },
   });
@@ -94,6 +105,8 @@ export function createApp() {
     drmLicenseHandler
   );
 
+  app.use('/v1/playback/subtitles/vietsub', express.json({ limit: '4mb' }));
+  app.use('/v1/playback/ai-dub/cues', express.json({ limit: '4mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   const openApiDocument = loadOpenApiSpec();

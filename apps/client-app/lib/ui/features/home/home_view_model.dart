@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
@@ -19,11 +20,16 @@ class HomeViewModel extends ChangeNotifier {
     this.commercialRepository,
     this.coinRepository,
     this.userSyncRepository,
+    this.activityBus,
   }) {
     _lastProfileId = profileRepository?.activeProfileId;
     _lastIsKids = profileRepository?.isKidsMode ?? false;
     _wasSignedIn = _authSession.isSignedIn;
     _lastSyncVersion = userSyncRepository?.syncVersion ?? 0;
+    _lastProgressVersion = activityBus?.watchProgressVersion ?? 0;
+    _lastWatchlistVersion = activityBus?.watchlistVersion ?? 0;
+    _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
+    _lastNotificationsVersion = activityBus?.notificationsVersion ?? 0;
     if (_lastIsKids) {
       selectedLatestCategory = 'animation';
     }
@@ -31,6 +37,7 @@ class HomeViewModel extends ChangeNotifier {
     profileRepository?.addListener(_onProfileChanged);
     coinRepository?.addListener(_onCoinChanged);
     userSyncRepository?.addListener(_onSyncChanged);
+    activityBus?.addListener(_onActivityBusChanged);
   }
 
   final CatalogRepository _catalogRepository;
@@ -39,10 +46,58 @@ class HomeViewModel extends ChangeNotifier {
   final CommercialRepository? commercialRepository;
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
   String? _lastProfileId;
   bool _lastIsKids = false;
   bool _wasSignedIn = false;
   int _lastSyncVersion = 0;
+  int _lastProgressVersion = 0;
+  int _lastWatchlistVersion = 0;
+  int _lastEntitlementVersion = 0;
+  int _lastNotificationsVersion = 0;
+
+  void _onActivityBusChanged() {
+    if (_disposed) return;
+    final bus = activityBus;
+    if (bus == null) return;
+    final progressChanged = bus.watchProgressVersion != _lastProgressVersion;
+    final watchlistChanged = bus.watchlistVersion != _lastWatchlistVersion;
+    final entitlementChanged = bus.entitlementVersion != _lastEntitlementVersion;
+    final notificationsChanged =
+        bus.notificationsVersion != _lastNotificationsVersion;
+
+    _lastProgressVersion = bus.watchProgressVersion;
+    _lastWatchlistVersion = bus.watchlistVersion;
+    _lastEntitlementVersion = bus.entitlementVersion;
+    _lastNotificationsVersion = bus.notificationsVersion;
+
+    if (progressChanged || watchlistChanged) {
+      _refreshActivityAndRecommendations();
+    }
+    if (entitlementChanged) {
+      final wallet = coinRepository?.currentWallet;
+      if (wallet != null) {
+        if (coinBalance != wallet.balance) {
+          coinBalance = wallet.balance;
+          _notifyHeaderState();
+        }
+      } else if (_authSession.isSignedIn) {
+        refreshCoinBalance();
+      }
+    }
+    if (notificationsChanged) {
+      refreshUnreadNotifications();
+    }
+  }
+
+  Future<void> _refreshActivityAndRecommendations() async {
+    await _loadUserActivity();
+    if (_disposed) return;
+    await _loadRecommendations();
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
 
   bool get isSignedIn => _authSession.isSignedIn;
 
@@ -87,10 +142,25 @@ class HomeViewModel extends ChangeNotifier {
     final repo = userSyncRepository;
     if (repo == null || repo.syncVersion == _lastSyncVersion) return;
     _lastSyncVersion = repo.syncVersion;
+    final bus = activityBus;
+    if (bus != null) {
+      _lastProgressVersion = bus.watchProgressVersion;
+      _lastWatchlistVersion = bus.watchlistVersion;
+      _lastEntitlementVersion = bus.entitlementVersion;
+      _lastNotificationsVersion = bus.notificationsVersion;
+    }
     _loadUserActivity().then((_) {
       if (!_disposed) notifyListeners();
     });
-    refreshCoinBalance();
+    final wallet = coinRepository?.currentWallet;
+    if (wallet != null) {
+      if (coinBalance != wallet.balance) {
+        coinBalance = wallet.balance;
+        _notifyHeaderState();
+      }
+    } else if (_authSession.isSignedIn) {
+      refreshCoinBalance();
+    }
   }
 
   void _onCoinChanged() {
@@ -115,7 +185,7 @@ class HomeViewModel extends ChangeNotifier {
         selectedLatestCategory = 'latest';
       }
       _rebuildDerivedCatalog();
-      load();
+      load(forceRefresh: true);
     } else {
       _notifyHeaderState();
     }
@@ -135,6 +205,7 @@ class HomeViewModel extends ChangeNotifier {
     (key: 'series', label: 'Phim bộ'),
     (key: 'animation', label: 'Hoạt hình'),
     (key: 'tv-shows', label: 'TV Shows'),
+    (key: 'archive', label: 'Kinh điển'),
   ];
 
   bool isLoading = false;
@@ -158,6 +229,8 @@ class HomeViewModel extends ChangeNotifier {
   int? coinBalance;
   int _latestRequestEpoch = 0;
   int _loadEpoch = 0;
+  int _activityEpoch = 0;
+  int _recommendationsEpoch = 0;
   bool _disposed = false;
 
   List<TitleSummary> get heroItems => _cachedHeroItems;
@@ -209,6 +282,7 @@ class HomeViewModel extends ChangeNotifier {
                 ? HomeRail(
                     key: rail.key,
                     title: rail.title,
+                    cardAspect: rail.cardAspect,
                     items: rail.items
                         .where(isKidsSafeTitle)
                         .toList(growable: false),
@@ -228,7 +302,7 @@ class HomeViewModel extends ChangeNotifier {
   }
 
   Future<void> load({bool forceRefresh = false}) async {
-    if (isRefreshing) return;
+    if (isRefreshing && !forceRefresh) return;
     final requestEpoch = ++_loadEpoch;
     errorMessage = null;
     if (catalog == null) {
@@ -425,24 +499,22 @@ class HomeViewModel extends ChangeNotifier {
   }
 
   Future<void> _loadUserActivity() async {
+    final epoch = ++_activityEpoch;
     final includeRemote = _authSession.isSignedIn;
     try {
       final results = await Future.wait<dynamic>([
         _catalogRepository.fetchContinueWatching(includeRemote: includeRemote),
         _catalogRepository.fetchWatchlist(includeRemote: includeRemote),
       ]);
-      if (_disposed) return;
+      if (_disposed || epoch != _activityEpoch) return;
       continueWatching = results[0] as List<ContinueWatchingItem>;
       watchlist = results[1] as List<TitleSummary>;
       watchlistIds = watchlist.map((t) => t.id).toSet();
-    } catch (_) {
-      continueWatching = const [];
-      watchlist = const [];
-      watchlistIds = const {};
-    }
+    } catch (_) {}
   }
 
   Future<void> _loadRecommendations() async {
+    final epoch = ++_recommendationsEpoch;
     final genreCounts = <String, int>{};
     final countryCounts = <String, int>{};
     final excludeSlugs = <String>{};
@@ -502,17 +574,12 @@ class HomeViewModel extends ChangeNotifier {
         excludeSlugs: excludeSlugs.take(40).toList(),
         limit: 16,
       );
-      if (_disposed) return;
+      if (_disposed || epoch != _recommendationsEpoch) return;
       recommendedTitles = isKidsMode
           ? response.items.where(isKidsSafeTitle).toList(growable: false)
           : response.items;
       recommendationReasonGenres = response.reasonGenres;
-    } catch (_) {
-      if (!_disposed) {
-        recommendedTitles = const [];
-        recommendationReasonGenres = const [];
-      }
-    }
+    } catch (_) {}
   }
 
   @override
@@ -522,6 +589,7 @@ class HomeViewModel extends ChangeNotifier {
     profileRepository?.removeListener(_onProfileChanged);
     coinRepository?.removeListener(_onCoinChanged);
     userSyncRepository?.removeListener(_onSyncChanged);
+    activityBus?.removeListener(_onActivityBusChanged);
     headerStateVersion.dispose();
     latestSectionVersion.dispose();
     super.dispose();

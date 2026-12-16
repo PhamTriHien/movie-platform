@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/offline_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
@@ -15,13 +16,17 @@ class LibraryViewModel extends ChangeNotifier {
     required this._authSession,
     this.profileRepository,
     this.userSyncRepository,
+    this.activityBus,
   }) {
     _wasSignedIn = _authSession.isSignedIn;
     _lastProfileId = profileRepository?.activeProfileId;
     _lastSyncVersion = userSyncRepository?.syncVersion ?? 0;
+    _lastProgressVersion = activityBus?.watchProgressVersion ?? 0;
+    _lastWatchlistVersion = activityBus?.watchlistVersion ?? 0;
     _authSession.addListener(_onAuthChanged);
     profileRepository?.addListener(_onProfileChanged);
     userSyncRepository?.addListener(_onSyncChanged);
+    activityBus?.addListener(_onActivityBusChanged);
   }
 
   final CatalogRepository _catalogRepository;
@@ -29,9 +34,25 @@ class LibraryViewModel extends ChangeNotifier {
   final AuthSessionPort _authSession;
   final ProfileRepository? profileRepository;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
+  int _lastProgressVersion = 0;
+  int _lastWatchlistVersion = 0;
   bool _wasSignedIn = false;
   String? _lastProfileId;
   int _lastSyncVersion = 0;
+
+  void _onActivityBusChanged() {
+    if (_disposed) return;
+    final bus = activityBus;
+    if (bus == null) return;
+    final progressChanged = bus.watchProgressVersion != _lastProgressVersion;
+    final watchlistChanged = bus.watchlistVersion != _lastWatchlistVersion;
+    _lastProgressVersion = bus.watchProgressVersion;
+    _lastWatchlistVersion = bus.watchlistVersion;
+    if (progressChanged || watchlistChanged) {
+      load();
+    }
+  }
 
   void _onAuthChanged() {
     if (_disposed) return;
@@ -56,6 +77,11 @@ class LibraryViewModel extends ChangeNotifier {
     final repo = userSyncRepository;
     if (repo == null || repo.syncVersion == _lastSyncVersion) return;
     _lastSyncVersion = repo.syncVersion;
+    final bus = activityBus;
+    if (bus != null) {
+      _lastProgressVersion = bus.watchProgressVersion;
+      _lastWatchlistVersion = bus.watchlistVersion;
+    }
     load();
   }
 
@@ -184,6 +210,7 @@ class LibraryViewModel extends ChangeNotifier {
     _authSession.removeListener(_onAuthChanged);
     profileRepository?.removeListener(_onProfileChanged);
     userSyncRepository?.removeListener(_onSyncChanged);
+    activityBus?.removeListener(_onActivityBusChanged);
     super.dispose();
   }
 }

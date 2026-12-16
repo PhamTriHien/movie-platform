@@ -4,17 +4,25 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { env } from '../../config/env.js';
-import { getLiveTitleBySlug } from '../../integrations/video-provider/phimapi.live.js';
+import {
+  clearAggregatorCache,
+  getAggregatedTitleBySlug,
+} from '../../integrations/video-provider/multi-source.aggregator.js';
+import { clearPhimApiCache, getLiveTitleBySlug } from '../../integrations/video-provider/phimapi.live.js';
 import {
   clearBillingPlansCacheForTests,
+  getTitleRentalStatus,
   getUserSubscriptionStatus,
   grantSubscriptionDays,
+  hasActiveTitleRental,
 } from '../billing/billing.service.js';
 import { createPlaybackSession } from '../playback/playback.service.js';
 import {
   completeAdReward,
   getWalletSummary,
+  hasUnlockedEpisode,
   listRewardItems,
+  listUnlockedEpisodesForTitle,
   mergeGuestWalletToUser,
   performDailyCheckIn,
   redeemRewardItem,
@@ -370,6 +378,143 @@ test('mergeGuestWalletToUser allows at most one distinct guest device coin merge
     env.supabaseRestEnabled = originalSupabaseRest;
     env.supabaseUrl = originalUrl;
     env.supabasePublishableKey = originalKey;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('canonicalTitleSlug matches coin unlocks and title rentals across nc:/vs: mirrors and resolves missing episodeNumber', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'movie-coins-canonical-'));
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSupabaseRest = env.supabaseRestEnabled;
+  const originalPhimApiBase = env.phimApiBaseUrl;
+  const originalNguoncBase = env.nguoncBaseUrl;
+  const originalVsmovBase = env.vsmovBaseUrl;
+  const originalOphimBase = env.ophimBaseUrl;
+  const originalFetch = globalThis.fetch;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  env.vsmovBaseUrl = 'https://vsmov.test';
+  env.ophimBaseUrl = '';
+  clearPhimApiCache();
+  clearAggregatorCache();
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test' && parsed.pathname === '/phim/kanojo-wa') {
+      return jsonResponse({
+        status: true,
+        movie: {
+          slug: 'kanojo-wa',
+          name: 'Kanojo Wa',
+          type: 'series',
+          poster_url: 'https://cdn.example.com/kanojo.jpg',
+          category: [],
+          country: [],
+        },
+        episodes: [
+          {
+            server_name: 'Vietsub #1',
+            server_data: [1, 2, 3, 4, 5].map((n) => ({
+              slug: `tap-${n}`,
+              name: `Tập ${n}`,
+              link_m3u8: `https://cdn.example.com/kanojo/${n}.m3u8`,
+            })),
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const detail = await getAggregatedTitleBySlug('kanojo-wa');
+    const ep5 = detail.episodes.find((ep) => ep.episodeNumber === 5);
+    assert.ok(ep5);
+
+    const fp = 'canon-guest-fp-1';
+    await performDailyCheckIn({ deviceFingerprint: fp });
+    const ad = await startAdReward({ deviceFingerprint: fp, minWatchSecondsOverride: 1 });
+    await new Promise((r) => setTimeout(r, 30));
+    await completeAdReward({ deviceFingerprint: fp, tokenId: ad.tokenId });
+
+    const unlockRes = await unlockEpisodeWithCoins({
+      deviceFingerprint: fp,
+      episodeId: ep5.id,
+    });
+    assert.equal(unlockRes.unlocked, true);
+    assert.equal(unlockRes.alreadyUnlocked, false);
+    assert.equal(unlockRes.coinsSpent, 20);
+    assert.equal(unlockRes.wallet.balance, 10);
+
+    const mirrorUnlocked = await hasUnlockedEpisode({
+      deviceFingerprint: fp,
+      episodeId: 'nguonc:different-mirror-id',
+      titleSlug: 'nc:kanojo-wa',
+      episodeNumber: 5,
+    });
+    assert.equal(mirrorUnlocked, true);
+
+    const listed = await listUnlockedEpisodesForTitle({
+      deviceFingerprint: fp,
+      titleSlug: 'vs:kanojo-wa',
+    });
+    assert.ok(listed.unlockedEpisodeIds.includes(ep5.id));
+    assert.deepEqual(listed.unlockedEpisodeNumbers, [5]);
+
+    const secondUnlock = await unlockEpisodeWithCoins({
+      deviceFingerprint: fp,
+      episodeId: 'nguonc:different-mirror-id',
+      titleSlug: 'nc:kanojo-wa',
+      episodeNumber: 5,
+    });
+    assert.equal(secondUnlock.alreadyUnlocked, true);
+    assert.equal(secondUnlock.coinsSpent, 0);
+    assert.equal(secondUnlock.wallet.balance, 10);
+
+    const rentalUserId = 'rental-user-canon-1';
+    fs.writeFileSync(
+      path.join(tmpDir, 'billing-local.json'),
+      JSON.stringify({
+        vouchers: [],
+        redemptions: [],
+        rentals: [
+          {
+            id: 'rent-1',
+            userId: rentalUserId,
+            titleSlug: 'nc:rent-canonical-film',
+            status: 'active',
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        ],
+        referrals: [],
+        referralRedemptions: [],
+        subscriptions: [],
+        transactions: [],
+      })
+    );
+
+    assert.equal(await hasActiveTitleRental(rentalUserId, 'vs:rent-canonical-film'), true);
+    const rentalStatus = await getTitleRentalStatus({
+      userId: rentalUserId,
+      slug: 'rent-canonical-film',
+    });
+    assert.equal(rentalStatus.rented, true);
+  } finally {
+    clearPhimApiCache();
+    clearAggregatorCache();
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalSupabaseRest;
+    env.phimApiBaseUrl = originalPhimApiBase;
+    env.nguoncBaseUrl = originalNguoncBase;
+    env.vsmovBaseUrl = originalVsmovBase;
+    env.ophimBaseUrl = originalOphimBase;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -19,6 +19,9 @@ class Media3PlayerFactory(
     private var activeView: Media3PlayerPlatformView? = null
     private var pendingLoadArgs: Map<String, Any?>? = null
     private var pendingSubtitleStyleArgs: Map<String, Any?>? = null
+    private var pendingExternalSubtitleArgs: Map<String, Any?>? = null
+    private var pendingSelectSubtitleArgs: Map<String, Any?>? = null
+    private var pendingSubtitleDelayMs: Long? = null
     private var eventSink: EventChannel.EventSink? = null
 
     init {
@@ -45,6 +48,21 @@ class Media3PlayerFactory(
             pendingLoadArgs = null
             view.load(queued)
         }
+        val queuedExtSub = pendingExternalSubtitleArgs
+        if (queuedExtSub != null) {
+            pendingExternalSubtitleArgs = null
+            view.addExternalSubtitle(queuedExtSub)
+        }
+        val queuedSelectSub = pendingSelectSubtitleArgs
+        if (queuedSelectSub != null) {
+            pendingSelectSubtitleArgs = null
+            view.selectSubtitle(queuedSelectSub)
+        }
+        val queuedDelayMs = pendingSubtitleDelayMs
+        if (queuedDelayMs != null) {
+            pendingSubtitleDelayMs = null
+            view.setSubtitleDelay(queuedDelayMs)
+        }
         return view
     }
 
@@ -60,6 +78,9 @@ class Media3PlayerFactory(
                     view.load(mapped)
                 } else {
                     pendingLoadArgs = mapped
+                    pendingExternalSubtitleArgs = null
+                    pendingSelectSubtitleArgs = null
+                    pendingSubtitleDelayMs = null
                 }
                 result.success(null)
             }
@@ -87,8 +108,16 @@ class Media3PlayerFactory(
                 result.success(null)
             }
             "selectSubtitle" -> {
-                val languageCode = call.argument<String>("languageCode")
-                activeView?.selectSubtitle(languageCode)
+                val rawArgs = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
+                val mapped = rawArgs.entries
+                    .filter { it.key is String }
+                    .associate { (it.key as String) to it.value }
+                val view = activeView
+                if (view != null) {
+                    view.selectSubtitle(mapped)
+                } else {
+                    pendingSelectSubtitleArgs = mapped
+                }
                 result.success(null)
             }
             "addExternalSubtitle" -> {
@@ -96,7 +125,12 @@ class Media3PlayerFactory(
                 val mapped = rawArgs.entries
                     .filter { it.key is String }
                     .associate { (it.key as String) to it.value }
-                activeView?.addExternalSubtitle(mapped)
+                val view = activeView
+                if (view != null) {
+                    view.addExternalSubtitle(mapped)
+                } else {
+                    pendingExternalSubtitleArgs = mapped
+                }
                 result.success(null)
             }
             "setSubtitleStyle" -> {
@@ -114,7 +148,12 @@ class Media3PlayerFactory(
             }
             "setSubtitleDelay" -> {
                 val delayMs = (call.argument<Number>("delayMs"))?.toLong() ?: 0L
-                activeView?.setSubtitleDelay(delayMs)
+                val view = activeView
+                if (view != null) {
+                    view.setSubtitleDelay(delayMs)
+                } else {
+                    pendingSubtitleDelayMs = delayMs
+                }
                 result.success(null)
             }
             "selectVideoQuality" -> {
@@ -136,6 +175,10 @@ class Media3PlayerFactory(
             }
             "dispose" -> {
                 pendingLoadArgs = null
+                pendingSubtitleStyleArgs = null
+                pendingExternalSubtitleArgs = null
+                pendingSelectSubtitleArgs = null
+                pendingSubtitleDelayMs = null
                 activeView?.dispose()
                 activeView = null
                 result.success(null)

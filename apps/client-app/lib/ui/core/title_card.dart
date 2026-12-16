@@ -1,3 +1,5 @@
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
@@ -6,17 +8,67 @@ import 'app_theme.dart';
 import 'fade_in_network_image.dart';
 import 'proxied_image_url.dart';
 
+class FramedBackdropImage extends StatelessWidget {
+  const FramedBackdropImage({
+    super.key,
+    required this.url,
+    this.cacheWidth,
+    this.cacheHeight,
+    this.filterQuality = FilterQuality.medium,
+    required this.errorBuilder,
+  });
+
+  final String url;
+  final int? cacheWidth;
+  final int? cacheHeight;
+  final FilterQuality filterQuality;
+  final ImageErrorWidgetBuilder errorBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ImageFiltered(
+          imageFilter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: FadeInNetworkImage(
+            url: url,
+            fit: BoxFit.cover,
+            cacheWidth: cacheWidth,
+            cacheHeight: cacheHeight,
+            filterQuality: FilterQuality.low,
+            errorBuilder: errorBuilder,
+          ),
+        ),
+        ColoredBox(
+          color: Colors.black.withValues(alpha: 0.45),
+        ),
+        FadeInNetworkImage(
+          url: url,
+          fit: BoxFit.contain,
+          cacheWidth: cacheWidth,
+          cacheHeight: cacheHeight,
+          filterQuality: filterQuality,
+          errorBuilder: errorBuilder,
+        ),
+      ],
+    );
+  }
+}
+
 class TitleCard extends StatefulWidget {
   const TitleCard({
     super.key,
     required this.title,
     required this.onTap,
     this.width = 148,
+    this.aspectRatio = 2 / 3,
   });
 
   final TitleSummary title;
   final VoidCallback onTap;
   final double width;
+  final double aspectRatio;
 
   @override
   State<TitleCard> createState() => _TitleCardState();
@@ -32,10 +84,15 @@ class _TitleCardState extends State<TitleCard> {
   }
 
   String? _bottomBadgeText(TitleSummary title) {
+    final ep = title.episodeCurrent?.trim();
+    final quality = title.quality?.trim();
+    final hasEp = ep != null && ep.isNotEmpty;
+    final hasQuality = quality != null && quality.isNotEmpty;
+    final omitFull = hasEp && hasQuality && ep.toLowerCase() == 'full';
+
     final parts = <String>[
-      if (title.episodeCurrent != null && title.episodeCurrent!.isNotEmpty)
-        title.episodeCurrent!,
-      if (title.quality != null && title.quality!.isNotEmpty) title.quality!,
+      if (hasEp && !omitFull) ep,
+      if (hasQuality) quality,
     ];
     if (parts.isEmpty) return null;
     return parts.join(' · ');
@@ -62,15 +119,32 @@ class _TitleCardState extends State<TitleCard> {
     final hasExplicitWidth = widget.width.isFinite && widget.width > 0;
 
     Widget buildPosterImage(double resolvedWidth) {
-      final targetW = (resolvedWidth * dpr).round().clamp(220, 480);
-      final targetH = (resolvedWidth * 1.5 * dpr).round().clamp(240, 720);
+      final isLandscapeCard = widget.aspectRatio >= 1.2;
+      final useFramedLandscape =
+          title.isLandscapePoster && widget.aspectRatio < 1.0;
+      final targetW = (resolvedWidth * dpr).round().clamp(220, 640);
+      final minH = (220 / widget.aspectRatio).round().clamp(120, 240);
+      final targetH =
+          (resolvedWidth / widget.aspectRatio * dpr).round().clamp(minH, 720);
+      final rawArtwork = (isLandscapeCard &&
+              (title.posterUrl == null || title.posterUrl!.trim().isEmpty))
+          ? title.backdropUrl
+          : title.posterUrl;
       final posterUrl = resolveDisplayImageUrl(
-        title.posterUrl,
+        rawArtwork,
         maxWidth: kIsWeb ? targetW : null,
-        maxHeight: kIsWeb ? targetH : null,
-        fit: kIsWeb ? 'cover' : null,
+        maxHeight: kIsWeb && !useFramedLandscape ? targetH : null,
+        fit: kIsWeb ? (useFramedLandscape ? 'inside' : 'cover') : null,
       );
       if (posterUrl == null) return const _PosterFallback();
+      if (useFramedLandscape) {
+        return FramedBackdropImage(
+          url: posterUrl,
+          cacheWidth: kIsWeb ? null : targetW,
+          filterQuality: kIsWeb ? FilterQuality.low : FilterQuality.medium,
+          errorBuilder: (_, _, _) => const _PosterFallback(),
+        );
+      }
       return FadeInNetworkImage(
         url: posterUrl,
         fit: BoxFit.cover,
@@ -262,7 +336,7 @@ class _TitleCardState extends State<TitleCard> {
       );
 
       return AspectRatio(
-        aspectRatio: 2 / 3,
+        aspectRatio: widget.aspectRatio,
         child: Stack(
           fit: StackFit.expand,
           children: [

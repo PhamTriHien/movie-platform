@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../domain/models/commercial_models.dart';
 import '../../app_router.dart';
@@ -11,9 +12,11 @@ class NotificationsScreen extends StatefulWidget {
   const NotificationsScreen({
     super.key,
     required this.commercialRepository,
+    this.activityBus,
   });
 
   final CommercialRepository commercialRepository;
+  final UserActivityBus? activityBus;
 
   @override
   State<NotificationsScreen> createState() => _NotificationsScreenState();
@@ -25,11 +28,39 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
   String? _errorMessage;
   List<AppNotificationItem> _items = const [];
   int _unreadCount = 0;
+  int _lastNotificationsVersion = 0;
 
   @override
   void initState() {
     super.initState();
+    _lastNotificationsVersion = widget.activityBus?.notificationsVersion ?? 0;
+    widget.activityBus?.addListener(_onActivityBusChanged);
     _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant NotificationsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.activityBus != widget.activityBus) {
+      oldWidget.activityBus?.removeListener(_onActivityBusChanged);
+      _lastNotificationsVersion = widget.activityBus?.notificationsVersion ?? 0;
+      widget.activityBus?.addListener(_onActivityBusChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.activityBus?.removeListener(_onActivityBusChanged);
+    super.dispose();
+  }
+
+  void _onActivityBusChanged() {
+    final bus = widget.activityBus;
+    if (!mounted || bus == null) return;
+    if (bus.notificationsVersion != _lastNotificationsVersion) {
+      _lastNotificationsVersion = bus.notificationsVersion;
+      _load();
+    }
   }
 
   Future<void> _load() async {
@@ -140,6 +171,13 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        leading: !Navigator.of(context).canPop()
+            ? IconButton(
+                tooltip: 'Trang chủ',
+                onPressed: () => context.go('/'),
+                icon: const Icon(Icons.arrow_back),
+              )
+            : null,
         title: Text(
           _unreadCount > 0 ? 'Thông báo ($_unreadCount)' : 'Thông báo',
         ),

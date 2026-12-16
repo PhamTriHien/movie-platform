@@ -3,13 +3,28 @@ import { HttpError } from '../../common/errors.js';
 import { createJsonStore } from '../../common/json-store.js';
 import { env } from '../../config/env.js';
 import { query, withTransaction } from '../../database/db.js';
-import { isSupabaseRestEnabled, supabaseRestRequest } from '../../database/supabase-rest.js';
+import { isSupabaseRestEnabled, supabaseRestRequest, supabaseRpc } from '../../database/supabase-rest.js';
+import {
+  localizeCatalogTitles,
+  needsVietnameseTitleTranslation,
+} from '../../integrations/metadata/title-translation.service.js';
+import { getCachedTitleMeta } from '../../integrations/video-provider/multi-source.aggregator.js';
+import {
+  derivePosterAspect,
+  formatReadableSlugFallback,
+  normalizeProgressEpisodeTitle,
+  normalizeTitleSummary,
+} from '../../integrations/video-provider/source-normalizer.js';
 import { mapTitleSummaryRow } from '../catalog/catalog.service.js';
 import { getWalletSummary, mergeGuestWalletToUser } from '../coins/coins.service.js';
+
+export const WATCH_COMPLETION_RATIO = 0.95;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROFILE_ID_RE = /^[a-zA-Z0-9_-]{1,40}$/;
 const DEFAULT_AVATAR_COLOR_HEX = 4293571336;
+const TOMBSTONE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const TOMBSTONE_MAX_ENTRIES = 1000;
 
 const activityStore = createJsonStore(
   () => path.join(env.dataDir, 'activity-local.json'),
@@ -19,6 +34,7 @@ const activityStore = createJsonStore(
     searchHistory: {},
     watchProgress: {},
     watchlist: {},
+    tombstones: {},
   })
 );
 
@@ -75,6 +91,12 @@ function useSupabaseCloud(accessToken) {
 }
 
 function mapWatchProgressRow(row) {
+  const rawBackdrop = row.backdrop_url ?? row.backdropUrl;
+  const rawAspect = row.poster_aspect ?? row.posterAspect;
+  const backdropUrl =
+    typeof rawBackdrop === 'string' && rawBackdrop.trim() ? rawBackdrop.trim() : null;
+  const posterAspect =
+    typeof rawAspect === 'string' && rawAspect.trim() ? rawAspect.trim() : null;
   return {
     episodeId: row.episode_id ?? row.episodeId,
     titleId: row.title_id ?? row.titleId,
@@ -83,12 +105,67 @@ function mapWatchProgressRow(row) {
     title: row.title_name ?? row.title ?? '',
     episodeTitle: row.episode_title ?? row.episodeTitle ?? '',
     posterUrl: row.poster_url ?? row.posterUrl ?? null,
+    ...(backdropUrl ? { backdropUrl } : {}),
+    ...(posterAspect ? { posterAspect } : {}),
     positionSeconds: Number(row.position_seconds ?? row.positionSeconds ?? 0),
     durationSeconds: Number(row.duration_seconds ?? row.durationSeconds ?? 0),
     completed: Boolean(row.completed),
     updatedAt: toIso(row.updated_at ?? row.updatedAt, new Date(0).toISOString()),
     profileId: row.profile_id ?? row.profileId ?? 'default',
   };
+}
+
+async function normalizeContinueWatchingItems(items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return [];
+  }
+
+  const enriched = items.map((item) => {
+    const slug = typeof item.titleSlug === 'string' ? item.titleSlug.trim() : '';
+    const cachedMeta = slug ? getCachedTitleMeta(slug) : null;
+    const rawTitle = typeof item.title === 'string' ? item.title.trim() : '';
+    const resolvedTitle =
+      rawTitle ||
+      (typeof cachedMeta?.title === 'string' ? cachedMeta.title.trim() : '') ||
+      formatReadableSlugFallback(slug);
+    const resolvedPosterUrl = item.posterUrl || cachedMeta?.posterUrl || null;
+    const resolvedBackdropUrl = item.backdropUrl || cachedMeta?.backdropUrl || null;
+    const resolvedPosterAspect =
+      item.posterAspect || derivePosterAspect({ slug, source: cachedMeta?.source, posterUrl: resolvedPosterUrl });
+
+    return {
+      ...item,
+      slug: slug || item.titleSlug,
+      source: cachedMeta?.source ?? item.source,
+      title: resolvedTitle,
+      episodeTitle: normalizeProgressEpisodeTitle(
+        item.episodeTitle,
+        item.episodeSlug,
+        resolvedTitle
+      ),
+      posterUrl: resolvedPosterUrl,
+      ...(resolvedBackdropUrl ? { backdropUrl: resolvedBackdropUrl } : {}),
+      ...(resolvedPosterAspect ? { posterAspect: resolvedPosterAspect } : {}),
+    };
+  });
+
+  const needsTranslate = enriched.some((item) => needsVietnameseTitleTranslation(item.title));
+  const localized = needsTranslate
+    ? await localizeCatalogTitles(enriched, { timeoutMs: 1200, maxUncached: 20 }).catch(() => enriched)
+    : enriched;
+
+  return localized.map(({ slug: _slug, source: _source, originalTitle: _orig, ...rest }) => rest);
+}
+
+async function normalizeWatchlistItems(items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return [];
+  }
+  const normalized = items.map((item) => normalizeTitleSummary(item));
+  const needsTranslate = normalized.some((item) => needsVietnameseTitleTranslation(item.title));
+  return needsTranslate
+    ? await localizeCatalogTitles(normalized, { timeoutMs: 1200, maxUncached: 20 }).catch(() => normalized)
+    : normalized;
 }
 
 function mapWatchlistRow(row) {
@@ -146,10 +223,115 @@ function ensureLocalUserBucket(state, userId) {
   if (!state.searchHistory || typeof state.searchHistory !== 'object') state.searchHistory = {};
   if (!state.watchProgress || typeof state.watchProgress !== 'object') state.watchProgress = {};
   if (!state.watchlist || typeof state.watchlist !== 'object') state.watchlist = {};
+  if (!state.tombstones || typeof state.tombstones !== 'object') state.tombstones = {};
   if (!Array.isArray(state.profiles[userId])) state.profiles[userId] = [];
   if (!Array.isArray(state.searchHistory[userId])) state.searchHistory[userId] = [];
   if (!Array.isArray(state.watchProgress[userId])) state.watchProgress[userId] = [];
   if (!Array.isArray(state.watchlist[userId])) state.watchlist[userId] = [];
+  if (!Array.isArray(state.tombstones[userId])) state.tombstones[userId] = [];
+}
+
+function normalizeTombstoneEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawType = raw.entityType ?? raw.entity_type;
+  const rawId = raw.entityId ?? raw.entity_id;
+  const entityType = typeof rawType === 'string' ? rawType.trim() : '';
+  const entityId = typeof rawId === 'string' ? rawId.trim() : '';
+  if (!entityType || entityType.length > 64 || !entityId || entityId.length > 200) {
+    return null;
+  }
+  let profileId = 'default';
+  try {
+    profileId = normalizeProfileId(raw.profileId ?? raw.profile_id);
+  } catch {
+    return null;
+  }
+  const deletedAt = toIso(raw.deletedAt ?? raw.deleted_at, null);
+  if (!deletedAt) return null;
+  return { entityType, profileId, entityId, deletedAt };
+}
+
+function tombstoneKey(entry) {
+  return `${entry.entityType}::${entry.profileId}::${entry.entityId}`;
+}
+
+function pruneTombstones(entries, nowMs = Date.now()) {
+  if (!Array.isArray(entries)) return [];
+  const cutoffMs = nowMs - TOMBSTONE_MAX_AGE_MS;
+  const deduped = new Map();
+  for (const raw of entries) {
+    const normalized = normalizeTombstoneEntry(raw);
+    if (!normalized) continue;
+    const ts = toTimestampMs(normalized.deletedAt);
+    if (ts < cutoffMs) continue;
+    const key = tombstoneKey(normalized);
+    const prev = deduped.get(key);
+    if (!prev || ts > toTimestampMs(prev.deletedAt)) {
+      deduped.set(key, normalized);
+    }
+  }
+  return Array.from(deduped.values())
+    .sort((a, b) => toTimestampMs(b.deletedAt) - toTimestampMs(a.deletedAt))
+    .slice(0, TOMBSTONE_MAX_ENTRIES);
+}
+
+function upsertLocalTombstones(state, userId, entries) {
+  ensureLocalUserBucket(state, userId);
+  state.tombstones[userId] = pruneTombstones([...state.tombstones[userId], ...entries]);
+}
+
+async function recordSyncTombstones({ userId, tombstones, accessToken = null }) {
+  const cleanUserId = normalizeUserId(userId);
+  const pruned = pruneTombstones(tombstones);
+  if (pruned.length === 0) return;
+
+  if (useSupabaseCloud(accessToken)) {
+    try {
+      await supabaseRestRequest('sync_tombstones', {
+        method: 'POST',
+        query: { on_conflict: 'user_id,entity_type,profile_id,entity_id' },
+        body: pruned.map((entry) => ({
+          user_id: cleanUserId,
+          entity_type: entry.entityType,
+          profile_id: entry.profileId,
+          entity_id: entry.entityId,
+          deleted_at: entry.deletedAt,
+        })),
+        accessToken,
+        prefer: 'resolution=merge-duplicates,return=representation',
+      });
+    } catch (err) {
+      if (err?.statusCode !== 404) {
+        throw err;
+      }
+    }
+    return;
+  }
+
+  if (env.hasDatabaseUrl) {
+    await withTransaction(async (client) => {
+      for (const entry of pruned) {
+        await client.query(
+          `INSERT INTO movie.sync_tombstones (user_id, entity_type, profile_id, entity_id, deleted_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (user_id, entity_type, profile_id, entity_id)
+           DO UPDATE SET deleted_at = GREATEST(movie.sync_tombstones.deleted_at, EXCLUDED.deleted_at)`,
+          [cleanUserId, entry.entityType, entry.profileId, entry.entityId, entry.deletedAt]
+        );
+      }
+      await client.query(
+        `DELETE FROM movie.sync_tombstones
+         WHERE user_id = $1 AND deleted_at < now() - interval '30 days'`,
+        [cleanUserId]
+      );
+    });
+    return;
+  }
+
+  await activityStore.mutate((state) => {
+    upsertLocalTombstones(state, cleanUserId, pruned);
+    return true;
+  });
 }
 
 function buildDefaultProfile(userId) {
@@ -191,7 +373,7 @@ export async function listContinueWatching(userIdOrOpts, opts = {}) {
       query: queryParams,
       accessToken,
     });
-    return (Array.isArray(rows) ? rows : []).map(mapWatchProgressRow);
+    return normalizeContinueWatchingItems((Array.isArray(rows) ? rows : []).map(mapWatchProgressRow));
   }
 
   if (env.hasDatabaseUrl) {
@@ -205,7 +387,7 @@ export async function listContinueWatching(userIdOrOpts, opts = {}) {
       [userId, profileId, limit]
     );
     if (liveRes.rowCount > 0 || profileId !== 'default') {
-      return liveRes.rows.map(mapWatchProgressRow);
+      return normalizeContinueWatchingItems(liveRes.rows.map(mapWatchProgressRow));
     }
 
     const legacyRes = await query(
@@ -224,16 +406,17 @@ export async function listContinueWatching(userIdOrOpts, opts = {}) {
        LIMIT $2`,
       [userId, limit]
     );
-    return legacyRes.rows.map(mapWatchProgressRow);
+    return normalizeContinueWatchingItems(legacyRes.rows.map(mapWatchProgressRow));
   }
 
   const state = await activityStore.read();
   const list = Array.isArray(state.watchProgress?.[userId]) ? state.watchProgress[userId] : [];
-  return list
+  const mapped = list
     .filter((item) => item.profileId === profileId && (includeCompleted || !item.completed))
     .sort((a, b) => toTimestampMs(b.updatedAt) - toTimestampMs(a.updatedAt))
     .slice(0, limit)
     .map(mapWatchProgressRow);
+  return normalizeContinueWatchingItems(mapped);
 }
 
 export async function getWatchProgressByEpisode({
@@ -316,6 +499,8 @@ export async function upsertWatchProgress({
   title = '',
   episodeTitle = '',
   posterUrl = null,
+  backdropUrl = null,
+  posterAspect = null,
   positionSeconds,
   durationSeconds,
   completed = null,
@@ -335,15 +520,21 @@ export async function upsertWatchProgress({
     throw new HttpError(400, 'durationSeconds must be a non-negative integer');
   }
 
-  const resolvedTitleSlug =
-    typeof titleSlug === 'string' && titleSlug.trim() ? titleSlug.trim().slice(0, 200) : '';
-  const resolvedTitleId =
-    typeof titleId === 'string' && titleId.trim()
-      ? titleId.trim().slice(0, 200)
-      : resolvedTitleSlug || cleanEpisodeId;
-  const resolvedCompleted =
-    typeof completed === 'boolean' ? completed : dur > 0 && pos >= Math.floor(dur * 0.9);
+  const hasExplicitTitleSlug = typeof titleSlug === 'string' && Boolean(titleSlug.trim());
+  const hasExplicitTitleId = typeof titleId === 'string' && Boolean(titleId.trim());
+  const resolvedTitleSlug = hasExplicitTitleSlug ? titleSlug.trim().slice(0, 200) : '';
+  const resolvedTitleId = hasExplicitTitleId
+    ? titleId.trim().slice(0, 200)
+    : resolvedTitleSlug || cleanEpisodeId;
+  const hasExplicitCompleted = typeof completed === 'boolean';
+  const resolvedCompleted = hasExplicitCompleted
+    ? completed
+    : dur > 0 && pos >= Math.round(dur * WATCH_COMPLETION_RATIO);
   const updatedAtIso = toIso(updatedAt, new Date().toISOString());
+  const cleanBackdropUrl =
+    typeof backdropUrl === 'string' && backdropUrl.trim() ? backdropUrl.trim() : null;
+  const cleanPosterAspect =
+    typeof posterAspect === 'string' && posterAspect.trim() ? posterAspect.trim() : null;
 
   const record = {
     user_id: cleanUserId,
@@ -360,21 +551,98 @@ export async function upsertWatchProgress({
     completed: resolvedCompleted,
     updated_at: updatedAtIso,
   };
+  const optionalPresentation = {
+    ...(cleanBackdropUrl ? { backdropUrl: cleanBackdropUrl } : {}),
+    ...(cleanPosterAspect ? { posterAspect: cleanPosterAspect } : {}),
+  };
 
   if (useSupabaseCloud(accessToken)) {
+    try {
+      const rpcSaved = await supabaseRpc(
+        'rpc_upsert_watch_progress',
+        {
+          p_profile_id: cleanProfileId,
+          p_episode_id: cleanEpisodeId,
+          p_title_id: hasExplicitTitleId ? resolvedTitleId : resolvedTitleSlug,
+          p_title_slug: resolvedTitleSlug,
+          p_episode_slug: record.episode_slug,
+          p_title_name: record.title_name,
+          p_episode_title: record.episode_title,
+          p_poster_url: record.poster_url,
+          p_position_seconds: pos,
+          p_duration_seconds: dur,
+          p_completed: hasExplicitCompleted ? completed : null,
+          p_updated_at: updatedAtIso,
+        },
+        { accessToken }
+      );
+      if (rpcSaved && typeof rpcSaved === 'object') {
+        const mapped = mapWatchProgressRow({ ...optionalPresentation, ...rpcSaved });
+        const stale = toTimestampMs(mapped.updatedAt) > toTimestampMs(updatedAtIso);
+        return { saved: !stale, ...(stale ? { stale: true } : {}), item: mapped };
+      }
+    } catch (err) {
+      const missingRpc =
+        err?.statusCode === 404 ||
+        /rpc_upsert_watch_progress|PGRST202|Could not find the function/i.test(err?.message || '');
+      if (!missingRpc) {
+        throw err;
+      }
+    }
+
+    const existingRows = await supabaseRestRequest('live_watch_progress', {
+      method: 'GET',
+      query: {
+        user_id: `eq.${cleanUserId}`,
+        profile_id: `eq.${cleanProfileId}`,
+        episode_id: `eq.${cleanEpisodeId}`,
+        limit: '1',
+      },
+      accessToken,
+    });
+    const existing = Array.isArray(existingRows) ? existingRows[0] : existingRows;
+    if (existing && toTimestampMs(existing.updated_at) > toTimestampMs(updatedAtIso)) {
+      return {
+        saved: false,
+        stale: true,
+        item: mapWatchProgressRow({ ...optionalPresentation, ...existing }),
+      };
+    }
+
+    const mergedDuration = existing ? Math.max(Number(existing.duration_seconds || 0), dur) : dur;
+    const mergedCompleted = hasExplicitCompleted
+      ? completed
+      : mergedDuration > 0 && pos >= Math.round(mergedDuration * WATCH_COMPLETION_RATIO);
+    const mergedRecord = existing
+      ? {
+          ...record,
+          title_id: hasExplicitTitleId ? resolvedTitleId : existing.title_id || resolvedTitleId,
+          title_slug: resolvedTitleSlug || existing.title_slug || resolvedTitleId,
+          episode_slug: record.episode_slug || existing.episode_slug || '',
+          title_name: record.title_name || existing.title_name || '',
+          episode_title: record.episode_title || existing.episode_title || '',
+          poster_url: record.poster_url || existing.poster_url || null,
+          duration_seconds: mergedDuration,
+          completed: mergedCompleted,
+        }
+      : record;
+
     const rows = await supabaseRestRequest('live_watch_progress', {
       method: 'POST',
       query: { on_conflict: 'user_id,profile_id,episode_id' },
-      body: record,
+      body: mergedRecord,
       accessToken,
       prefer: 'resolution=merge-duplicates,return=representation',
     });
     const saved = Array.isArray(rows) ? rows[0] : rows;
-    return { saved: true, item: mapWatchProgressRow(saved || record) };
+    return {
+      saved: true,
+      item: mapWatchProgressRow({ ...optionalPresentation, ...(saved || mergedRecord) }),
+    };
   }
 
   if (env.hasDatabaseUrl) {
-    await query(
+    const upsertRes = await query(
       `INSERT INTO movie.live_watch_progress (
          user_id, profile_id, episode_id, title_id, title_slug, episode_slug,
          title_name, episode_title, poster_url, position_seconds, duration_seconds, completed, updated_at
@@ -382,16 +650,25 @@ export async function upsertWatchProgress({
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        ON CONFLICT (user_id, profile_id, episode_id)
        DO UPDATE SET
-         title_id = EXCLUDED.title_id,
-         title_slug = EXCLUDED.title_slug,
+         title_id = CASE WHEN $14 THEN EXCLUDED.title_id ELSE COALESCE(NULLIF(movie.live_watch_progress.title_id, ''), EXCLUDED.title_id) END,
+         title_slug = CASE WHEN $15 THEN EXCLUDED.title_slug ELSE COALESCE(NULLIF(movie.live_watch_progress.title_slug, ''), EXCLUDED.title_slug) END,
          episode_slug = COALESCE(NULLIF(EXCLUDED.episode_slug, ''), movie.live_watch_progress.episode_slug),
          title_name = COALESCE(NULLIF(EXCLUDED.title_name, ''), movie.live_watch_progress.title_name),
          episode_title = COALESCE(NULLIF(EXCLUDED.episode_title, ''), movie.live_watch_progress.episode_title),
-         poster_url = COALESCE(EXCLUDED.poster_url, movie.live_watch_progress.poster_url),
+         poster_url = COALESCE(NULLIF(EXCLUDED.poster_url, ''), movie.live_watch_progress.poster_url),
          position_seconds = EXCLUDED.position_seconds,
          duration_seconds = GREATEST(movie.live_watch_progress.duration_seconds, EXCLUDED.duration_seconds),
-         completed = EXCLUDED.completed,
-         updated_at = EXCLUDED.updated_at`,
+         completed = CASE
+           WHEN $16 THEN EXCLUDED.completed
+           ELSE GREATEST(movie.live_watch_progress.duration_seconds, EXCLUDED.duration_seconds) > 0
+             AND EXCLUDED.position_seconds >= ROUND(
+               GREATEST(movie.live_watch_progress.duration_seconds, EXCLUDED.duration_seconds) * $17
+             )::integer
+         END,
+         updated_at = EXCLUDED.updated_at
+       WHERE movie.live_watch_progress.updated_at <= EXCLUDED.updated_at
+       RETURNING episode_id, title_id, title_slug, episode_slug, title_name, episode_title,
+                 poster_url, position_seconds, duration_seconds, completed, updated_at, profile_id`,
       [
         record.user_id,
         record.profile_id,
@@ -406,10 +683,31 @@ export async function upsertWatchProgress({
         record.duration_seconds,
         record.completed,
         record.updated_at,
+        hasExplicitTitleId,
+        hasExplicitTitleSlug,
+        hasExplicitCompleted,
+        WATCH_COMPLETION_RATIO,
       ]
     );
 
-    if (UUID_RE.test(cleanEpisodeId)) {
+    if (upsertRes.rowCount === 0) {
+      const existingRes = await query(
+        `SELECT episode_id, title_id, title_slug, episode_slug, title_name, episode_title,
+                poster_url, position_seconds, duration_seconds, completed, updated_at, profile_id
+         FROM movie.live_watch_progress
+         WHERE user_id = $1 AND profile_id = $2 AND episode_id = $3
+         LIMIT 1`,
+        [cleanUserId, cleanProfileId, cleanEpisodeId]
+      );
+      const existingRow = existingRes.rows[0];
+      return {
+        saved: false,
+        stale: true,
+        item: mapWatchProgressRow({ ...optionalPresentation, ...(existingRow || record) }),
+      };
+    }
+
+    if (cleanProfileId === 'default' && UUID_RE.test(cleanEpisodeId)) {
       const epResult = await query(
         `SELECT title_id FROM movie.episodes WHERE id = $1 AND status = 'published'`,
         [cleanEpisodeId]
@@ -425,14 +723,34 @@ export async function upsertWatchProgress({
            DO UPDATE SET
              position_seconds = EXCLUDED.position_seconds,
              duration_seconds = GREATEST(movie.watch_progress.duration_seconds, EXCLUDED.duration_seconds),
-             completed = EXCLUDED.completed,
-             updated_at = EXCLUDED.updated_at`,
-          [cleanUserId, cleanEpisodeId, episode.title_id, pos, dur, resolvedCompleted, updatedAtIso]
+             completed = CASE
+               WHEN $8 THEN EXCLUDED.completed
+               ELSE GREATEST(movie.watch_progress.duration_seconds, EXCLUDED.duration_seconds) > 0
+                 AND EXCLUDED.position_seconds >= ROUND(
+                   GREATEST(movie.watch_progress.duration_seconds, EXCLUDED.duration_seconds) * $9
+                 )::integer
+             END,
+             updated_at = EXCLUDED.updated_at
+           WHERE movie.watch_progress.updated_at <= EXCLUDED.updated_at`,
+          [
+            cleanUserId,
+            cleanEpisodeId,
+            episode.title_id,
+            pos,
+            dur,
+            resolvedCompleted,
+            updatedAtIso,
+            hasExplicitCompleted,
+            WATCH_COMPLETION_RATIO,
+          ]
         );
       }
     }
 
-    return { saved: true, item: mapWatchProgressRow(record) };
+    return {
+      saved: true,
+      item: mapWatchProgressRow({ ...optionalPresentation, ...upsertRes.rows[0] }),
+    };
   }
 
   return activityStore.mutate((state) => {
@@ -441,14 +759,35 @@ export async function upsertWatchProgress({
     const idx = list.findIndex(
       (item) => item.profileId === cleanProfileId && item.episodeId === cleanEpisodeId
     );
-    const mapped = mapWatchProgressRow(record);
+    const incoming = mapWatchProgressRow({ ...record, ...optionalPresentation });
     if (idx >= 0) {
-      mapped.durationSeconds = Math.max(Number(list[idx].durationSeconds || 0), mapped.durationSeconds);
-      list[idx] = mapped;
-    } else {
-      list.unshift(mapped);
+      const existing = list[idx];
+      if (toTimestampMs(existing.updatedAt) > toTimestampMs(incoming.updatedAt)) {
+        return { saved: false, stale: true, item: mapWatchProgressRow(existing) };
+      }
+      const mergedDuration = Math.max(Number(existing.durationSeconds || 0), dur);
+      const mergedCompleted = hasExplicitCompleted
+        ? completed
+        : mergedDuration > 0 && pos >= Math.round(mergedDuration * WATCH_COMPLETION_RATIO);
+      const merged = mapWatchProgressRow({
+        ...existing,
+        ...incoming,
+        titleId: hasExplicitTitleId ? incoming.titleId : existing.titleId || incoming.titleId,
+        titleSlug: resolvedTitleSlug || existing.titleSlug || incoming.titleSlug,
+        episodeSlug: incoming.episodeSlug || existing.episodeSlug || '',
+        title: incoming.title || existing.title || '',
+        episodeTitle: incoming.episodeTitle || existing.episodeTitle || '',
+        posterUrl: incoming.posterUrl || existing.posterUrl || null,
+        backdropUrl: incoming.backdropUrl || existing.backdropUrl || null,
+        posterAspect: incoming.posterAspect || existing.posterAspect || null,
+        durationSeconds: mergedDuration,
+        completed: mergedCompleted,
+      });
+      list[idx] = merged;
+      return { saved: true, item: merged };
     }
-    return { saved: true, item: mapped };
+    list.unshift(incoming);
+    return { saved: true, item: incoming };
   });
 }
 
@@ -456,11 +795,20 @@ export async function deleteWatchProgress({
   userId,
   profileId = 'default',
   episodeId,
+  deletedAt = null,
+  recordTombstone = true,
   accessToken = null,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
   const cleanEpisodeId = normalizeStringId(episodeId, 'episodeId');
+  const deletedAtIso = toIso(deletedAt, new Date().toISOString());
+  const tombstoneEntry = {
+    entityType: 'watch_progress',
+    profileId: cleanProfileId,
+    entityId: cleanEpisodeId,
+    deletedAt: deletedAtIso,
+  };
 
   if (useSupabaseCloud(accessToken)) {
     await supabaseRestRequest('live_watch_progress', {
@@ -472,6 +820,9 @@ export async function deleteWatchProgress({
       },
       accessToken,
     });
+    if (recordTombstone) {
+      await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry], accessToken });
+    }
     return { removed: true };
   }
 
@@ -487,6 +838,9 @@ export async function deleteWatchProgress({
         cleanEpisodeId,
       ]);
     }
+    if (recordTombstone) {
+      await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry] });
+    }
     return { removed: true };
   }
 
@@ -495,6 +849,9 @@ export async function deleteWatchProgress({
     state.watchProgress[cleanUserId] = state.watchProgress[cleanUserId].filter(
       (item) => !(item.profileId === cleanProfileId && item.episodeId === cleanEpisodeId)
     );
+    if (recordTombstone) {
+      upsertLocalTombstones(state, cleanUserId, [tombstoneEntry]);
+    }
     return true;
   });
   return { removed: true };
@@ -503,10 +860,19 @@ export async function deleteWatchProgress({
 export async function clearWatchProgress({
   userId,
   profileId = 'default',
+  deletedAt = null,
+  recordTombstone = true,
   accessToken = null,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
+  const deletedAtIso = toIso(deletedAt, new Date().toISOString());
+  const tombstoneEntry = {
+    entityType: 'watch_progress',
+    profileId: cleanProfileId,
+    entityId: '*',
+    deletedAt: deletedAtIso,
+  };
 
   if (useSupabaseCloud(accessToken)) {
     await supabaseRestRequest('live_watch_progress', {
@@ -517,6 +883,9 @@ export async function clearWatchProgress({
       },
       accessToken,
     });
+    if (recordTombstone) {
+      await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry], accessToken });
+    }
     return { cleared: true };
   }
 
@@ -528,6 +897,9 @@ export async function clearWatchProgress({
     if (cleanProfileId === 'default') {
       await query(`DELETE FROM movie.watch_progress WHERE user_id = $1`, [cleanUserId]);
     }
+    if (recordTombstone) {
+      await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry] });
+    }
     return { cleared: true };
   }
 
@@ -536,6 +908,9 @@ export async function clearWatchProgress({
     state.watchProgress[cleanUserId] = state.watchProgress[cleanUserId].filter(
       (item) => item.profileId !== cleanProfileId
     );
+    if (recordTombstone) {
+      upsertLocalTombstones(state, cleanUserId, [tombstoneEntry]);
+    }
     return true;
   });
   return { cleared: true };
@@ -560,7 +935,7 @@ export async function listWatchlist(userIdOrOpts, opts = {}) {
       },
       accessToken,
     });
-    return (Array.isArray(rows) ? rows : []).map(mapWatchlistRow);
+    return normalizeWatchlistItems((Array.isArray(rows) ? rows : []).map(mapWatchlistRow));
   }
 
   if (env.hasDatabaseUrl) {
@@ -572,7 +947,7 @@ export async function listWatchlist(userIdOrOpts, opts = {}) {
       [userId, profileId]
     );
     if (liveRes.rowCount > 0 || profileId !== 'default') {
-      return liveRes.rows.map(mapWatchlistRow);
+      return normalizeWatchlistItems(liveRes.rows.map(mapWatchlistRow));
     }
 
     const legacyRes = await query(
@@ -606,15 +981,17 @@ export async function listWatchlist(userIdOrOpts, opts = {}) {
        ORDER BY w.created_at DESC`,
       [userId]
     );
-    return legacyRes.rows.map(mapTitleSummaryRow);
+    return normalizeWatchlistItems(legacyRes.rows.map(mapTitleSummaryRow));
   }
 
   const state = await activityStore.read();
   const list = Array.isArray(state.watchlist?.[userId]) ? state.watchlist[userId] : [];
-  return list
-    .filter((item) => item.profileId === profileId)
-    .sort((a, b) => toTimestampMs(b.savedAt) - toTimestampMs(a.savedAt))
-    .map(mapWatchlistRow);
+  return normalizeWatchlistItems(
+    list
+      .filter((item) => item.profileId === profileId)
+      .sort((a, b) => toTimestampMs(b.savedAt) - toTimestampMs(a.savedAt))
+      .map(mapWatchlistRow)
+  );
 }
 
 export async function addToWatchlist({
@@ -684,7 +1061,8 @@ export async function addToWatchlist({
        DO UPDATE SET
          title_slug = EXCLUDED.title_slug,
          title_json = EXCLUDED.title_json,
-         saved_at = EXCLUDED.saved_at`,
+         saved_at = EXCLUDED.saved_at
+       WHERE movie.live_watchlist.saved_at <= EXCLUDED.saved_at`,
       [cleanUserId, cleanProfileId, cleanTitleId, resolvedSlug, JSON.stringify(titleJson), savedAtIso]
     );
 
@@ -719,6 +1097,9 @@ export async function addToWatchlist({
       (item) => item.profileId === cleanProfileId && item.id === cleanTitleId
     );
     if (idx >= 0) {
+      if (toTimestampMs(list[idx].savedAt) > toTimestampMs(mapped.savedAt)) {
+        return true;
+      }
       list[idx] = mapped;
     } else {
       list.unshift(mapped);
@@ -733,14 +1114,23 @@ export async function removeFromWatchlist({
   userId,
   profileId = 'default',
   titleId,
+  deletedAt = null,
+  recordTombstone = true,
   accessToken = null,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
   const cleanTitleId = normalizeStringId(titleId, 'titleId');
+  const deletedAtIso = toIso(deletedAt, new Date().toISOString());
+  const baseTombstone = {
+    entityType: 'watchlist',
+    profileId: cleanProfileId,
+    entityId: cleanTitleId,
+    deletedAt: deletedAtIso,
+  };
 
   if (useSupabaseCloud(accessToken)) {
-    await supabaseRestRequest('live_watchlist', {
+    const deletedRows = await supabaseRestRequest('live_watchlist', {
       method: 'DELETE',
       query: {
         user_id: `eq.${cleanUserId}`,
@@ -748,14 +1138,28 @@ export async function removeFromWatchlist({
         or: `(title_id.eq.${cleanTitleId},title_slug.eq.${cleanTitleId})`,
       },
       accessToken,
+      prefer: 'return=representation',
     });
+    if (recordTombstone) {
+      const entries = [baseTombstone];
+      for (const row of Array.isArray(deletedRows) ? deletedRows : []) {
+        if (row?.title_id && row.title_id !== cleanTitleId) {
+          entries.push({ ...baseTombstone, entityId: row.title_id });
+        }
+        if (row?.title_slug && row.title_slug !== cleanTitleId) {
+          entries.push({ ...baseTombstone, entityId: row.title_slug });
+        }
+      }
+      await recordSyncTombstones({ userId: cleanUserId, tombstones: entries, accessToken });
+    }
     return { removed: true };
   }
 
   if (env.hasDatabaseUrl) {
-    await query(
+    const delRes = await query(
       `DELETE FROM movie.live_watchlist
-       WHERE user_id = $1 AND profile_id = $2 AND (title_id = $3 OR title_slug = $3)`,
+       WHERE user_id = $1 AND profile_id = $2 AND (title_id = $3 OR title_slug = $3)
+       RETURNING title_id, title_slug`,
       [cleanUserId, cleanProfileId, cleanTitleId]
     );
     if (UUID_RE.test(cleanTitleId) && cleanProfileId === 'default') {
@@ -764,14 +1168,40 @@ export async function removeFromWatchlist({
         cleanTitleId,
       ]);
     }
+    if (recordTombstone) {
+      const entries = [baseTombstone];
+      for (const row of delRes.rows) {
+        if (row.title_id && row.title_id !== cleanTitleId) {
+          entries.push({ ...baseTombstone, entityId: row.title_id });
+        }
+        if (row.title_slug && row.title_slug !== cleanTitleId) {
+          entries.push({ ...baseTombstone, entityId: row.title_slug });
+        }
+      }
+      await recordSyncTombstones({ userId: cleanUserId, tombstones: entries });
+    }
     return { removed: true };
   }
 
   await activityStore.mutate((state) => {
     ensureLocalUserBucket(state, cleanUserId);
-    state.watchlist[cleanUserId] = state.watchlist[cleanUserId].filter(
-      (item) => !(item.profileId === cleanProfileId && (item.id === cleanTitleId || item.slug === cleanTitleId))
-    );
+    const entries = [baseTombstone];
+    state.watchlist[cleanUserId] = state.watchlist[cleanUserId].filter((item) => {
+      const matched =
+        item.profileId === cleanProfileId && (item.id === cleanTitleId || item.slug === cleanTitleId);
+      if (matched && recordTombstone) {
+        if (item.id && item.id !== cleanTitleId) {
+          entries.push({ ...baseTombstone, entityId: item.id });
+        }
+        if (item.slug && item.slug !== cleanTitleId) {
+          entries.push({ ...baseTombstone, entityId: item.slug });
+        }
+      }
+      return !matched;
+    });
+    if (recordTombstone) {
+      upsertLocalTombstones(state, cleanUserId, entries);
+    }
     return true;
   });
 
@@ -896,9 +1326,20 @@ export async function upsertViewerProfile({
          avatar_color_hex = EXCLUDED.avatar_color_hex,
          is_kids = EXCLUDED.is_kids,
          updated_at = EXCLUDED.updated_at
+       WHERE movie.viewer_profiles.updated_at <= EXCLUDED.updated_at
        RETURNING profile_id, name, avatar_color_hex, is_kids, created_at, updated_at`,
       [cleanUserId, cleanProfileId, cleanName, safeColor, safeKids, updatedAtIso]
     );
+    if (res.rowCount === 0) {
+      const existingRes = await query(
+        `SELECT profile_id, name, avatar_color_hex, is_kids, created_at, updated_at
+         FROM movie.viewer_profiles
+         WHERE user_id = $1 AND profile_id = $2
+         LIMIT 1`,
+        [cleanUserId, cleanProfileId]
+      );
+      return mapViewerProfileRow(existingRes.rows[0]);
+    }
     return mapViewerProfileRow(res.rows[0]);
   }
 
@@ -906,6 +1347,9 @@ export async function upsertViewerProfile({
     ensureLocalUserBucket(state, cleanUserId);
     const list = state.profiles[cleanUserId];
     const idx = list.findIndex((p) => (p.profileId || p.id) === cleanProfileId);
+    if (idx >= 0 && toTimestampMs(list[idx].updatedAt) > toTimestampMs(updatedAtIso)) {
+      return mapViewerProfileRow(list[idx]);
+    }
     const createdAt = idx >= 0 ? list[idx].createdAt : updatedAtIso;
     const saved = mapViewerProfileRow({
       profile_id: cleanProfileId,
@@ -924,12 +1368,25 @@ export async function upsertViewerProfile({
   });
 }
 
-export async function deleteViewerProfile({ userId, profileId, accessToken = null }) {
+export async function deleteViewerProfile({
+  userId,
+  profileId,
+  deletedAt = null,
+  recordTombstone = true,
+  accessToken = null,
+}) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
   if (cleanProfileId === 'default') {
     throw new HttpError(400, 'Cannot delete default viewer profile');
   }
+  const deletedAtIso = toIso(deletedAt, new Date().toISOString());
+  const tombstoneEntry = {
+    entityType: 'viewer_profile',
+    profileId: cleanProfileId,
+    entityId: cleanProfileId,
+    deletedAt: deletedAtIso,
+  };
 
   if (useSupabaseCloud(accessToken)) {
     const deletedRows = await supabaseRestRequest('viewer_profiles', {
@@ -958,6 +1415,9 @@ export async function deleteViewerProfile({ userId, profileId, accessToken = nul
         accessToken,
       }),
     ]);
+    if (recordTombstone) {
+      await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry], accessToken });
+    }
     return { deleted: true };
   }
 
@@ -982,6 +1442,15 @@ export async function deleteViewerProfile({ userId, profileId, accessToken = nul
         cleanUserId,
         cleanProfileId,
       ]);
+      if (recordTombstone) {
+        await client.query(
+          `INSERT INTO movie.sync_tombstones (user_id, entity_type, profile_id, entity_id, deleted_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (user_id, entity_type, profile_id, entity_id)
+           DO UPDATE SET deleted_at = GREATEST(movie.sync_tombstones.deleted_at, EXCLUDED.deleted_at)`,
+          [cleanUserId, tombstoneEntry.entityType, tombstoneEntry.profileId, tombstoneEntry.entityId, tombstoneEntry.deletedAt]
+        );
+      }
       return { deleted: true };
     });
     return res;
@@ -1005,6 +1474,9 @@ export async function deleteViewerProfile({ userId, profileId, accessToken = nul
     state.searchHistory[cleanUserId] = state.searchHistory[cleanUserId].filter(
       (item) => item.profileId !== cleanProfileId
     );
+    if (recordTombstone) {
+      upsertLocalTombstones(state, cleanUserId, [tombstoneEntry]);
+    }
     return { deleted: true };
   });
 }
@@ -1093,14 +1565,29 @@ export async function updateUserAppSettings({
          active_profile_id = EXCLUDED.active_profile_id,
          kids_pin_hash = EXCLUDED.kids_pin_hash,
          updated_at = EXCLUDED.updated_at
+       WHERE movie.user_app_settings.updated_at <= EXCLUDED.updated_at
        RETURNING settings_json, active_profile_id, kids_pin_hash, updated_at`,
       [cleanUserId, JSON.stringify(nextSettings), nextActiveProfileId, nextKidsPinHash, updatedAtIso]
     );
+    if (res.rowCount === 0) {
+      const existingRes = await query(
+        `SELECT settings_json, active_profile_id, kids_pin_hash, updated_at
+         FROM movie.user_app_settings
+         WHERE user_id = $1
+         LIMIT 1`,
+        [cleanUserId]
+      );
+      return mapSettingsRow(existingRes.rows[0]);
+    }
     return mapSettingsRow(res.rows[0]);
   }
 
   return activityStore.mutate((state) => {
     ensureLocalUserBucket(state, cleanUserId);
+    const existing = state.settings?.[cleanUserId];
+    if (existing && toTimestampMs(existing.updatedAt) > toTimestampMs(updatedAtIso)) {
+      return mapSettingsRow(existing);
+    }
     const saved = mapSettingsRow({
       settings: nextSettings,
       activeProfileId: nextActiveProfileId,
@@ -1197,7 +1684,8 @@ export async function addSearchHistory({
       `INSERT INTO movie.user_search_history (user_id, profile_id, query, searched_at)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (user_id, profile_id, query)
-       DO UPDATE SET searched_at = EXCLUDED.searched_at`,
+       DO UPDATE SET searched_at = EXCLUDED.searched_at
+       WHERE movie.user_search_history.searched_at <= EXCLUDED.searched_at`,
       [cleanUserId, cleanProfileId, cleanQuery, searchedAtIso]
     );
     return { saved: true, query: cleanQuery, searchedAt: searchedAtIso };
@@ -1215,6 +1703,9 @@ export async function addSearchHistory({
       searchedAt: searchedAtIso,
     };
     if (idx >= 0) {
+      if (toTimestampMs(list[idx].searchedAt) > toTimestampMs(entry.searchedAt)) {
+        return true;
+      }
       list[idx] = entry;
     } else {
       list.unshift(entry);
@@ -1229,11 +1720,20 @@ export async function clearSearchHistory({
   userId,
   profileId = 'default',
   queryText = null,
+  deletedAt = null,
+  recordTombstone = true,
   accessToken = null,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
   const cleanQuery = typeof queryText === 'string' && queryText.trim() ? queryText.trim() : null;
+  const deletedAtIso = toIso(deletedAt, new Date().toISOString());
+  const tombstoneEntry = {
+    entityType: 'search_history',
+    profileId: cleanProfileId,
+    entityId: cleanQuery || '*',
+    deletedAt: deletedAtIso,
+  };
 
   if (useSupabaseCloud(accessToken)) {
     const queryParams = {
@@ -1248,6 +1748,9 @@ export async function clearSearchHistory({
       query: queryParams,
       accessToken,
     });
+    if (recordTombstone) {
+      await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry], accessToken });
+    }
     return { cleared: true };
   }
 
@@ -1263,6 +1766,9 @@ export async function clearSearchHistory({
         [cleanUserId, cleanProfileId]
       );
     }
+    if (recordTombstone) {
+      await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry] });
+    }
     return { cleared: true };
   }
 
@@ -1273,6 +1779,9 @@ export async function clearSearchHistory({
       if (cleanQuery) return item.query !== cleanQuery;
       return false;
     });
+    if (recordTombstone) {
+      upsertLocalTombstones(state, cleanUserId, [tombstoneEntry]);
+    }
     return true;
   });
   return { cleared: true };
@@ -1280,29 +1789,42 @@ export async function clearSearchHistory({
 
 async function fetchAllUserCloudData(userId, accessToken) {
   if (useSupabaseCloud(accessToken)) {
-    const [profiles, settingsRows, progressRows, watchlistRows, historyRows] = await Promise.all([
-      listViewerProfiles({ userId, accessToken }),
-      supabaseRestRequest('user_app_settings', {
-        method: 'GET',
-        query: { user_id: `eq.${userId}`, limit: '1' },
-        accessToken,
-      }),
-      supabaseRestRequest('live_watch_progress', {
-        method: 'GET',
-        query: { user_id: `eq.${userId}`, order: 'updated_at.desc', limit: '500' },
-        accessToken,
-      }),
-      supabaseRestRequest('live_watchlist', {
-        method: 'GET',
-        query: { user_id: `eq.${userId}`, order: 'saved_at.desc', limit: '500' },
-        accessToken,
-      }),
-      supabaseRestRequest('user_search_history', {
-        method: 'GET',
-        query: { user_id: `eq.${userId}`, order: 'searched_at.desc', limit: '500' },
-        accessToken,
-      }),
-    ]);
+    const [profiles, settingsRows, progressRows, watchlistRows, historyRows, tombstoneRows] =
+      await Promise.all([
+        listViewerProfiles({ userId, accessToken }),
+        supabaseRestRequest('user_app_settings', {
+          method: 'GET',
+          query: { user_id: `eq.${userId}`, limit: '1' },
+          accessToken,
+        }),
+        supabaseRestRequest('live_watch_progress', {
+          method: 'GET',
+          query: { user_id: `eq.${userId}`, order: 'updated_at.desc', limit: '500' },
+          accessToken,
+        }),
+        supabaseRestRequest('live_watchlist', {
+          method: 'GET',
+          query: { user_id: `eq.${userId}`, order: 'saved_at.desc', limit: '500' },
+          accessToken,
+        }),
+        supabaseRestRequest('user_search_history', {
+          method: 'GET',
+          query: { user_id: `eq.${userId}`, order: 'searched_at.desc', limit: '500' },
+          accessToken,
+        }),
+        supabaseRestRequest('sync_tombstones', {
+          method: 'GET',
+          query: {
+            user_id: `eq.${userId}`,
+            order: 'deleted_at.desc',
+            limit: String(TOMBSTONE_MAX_ENTRIES),
+          },
+          accessToken,
+        }).catch((err) => {
+          if (err?.statusCode === 404) return [];
+          throw err;
+        }),
+      ]);
 
     return {
       profiles,
@@ -1314,34 +1836,44 @@ async function fetchAllUserCloudData(userId, accessToken) {
         query: r.query,
         searchedAt: toIso(r.searched_at, new Date(0).toISOString()),
       })),
+      tombstones: pruneTombstones(Array.isArray(tombstoneRows) ? tombstoneRows : []),
     };
   }
 
   if (env.hasDatabaseUrl) {
-    const [profiles, settingsRes, progressRes, watchlistRes, historyRes] = await Promise.all([
-      listViewerProfiles({ userId }),
-      query(
-        `SELECT settings_json, active_profile_id, kids_pin_hash, updated_at
-         FROM movie.user_app_settings WHERE user_id = $1 LIMIT 1`,
-        [userId]
-      ),
-      query(
-        `SELECT episode_id, title_id, title_slug, episode_slug, title_name, episode_title,
-                poster_url, position_seconds, duration_seconds, completed, updated_at, profile_id
-         FROM movie.live_watch_progress WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 500`,
-        [userId]
-      ),
-      query(
-        `SELECT title_id, title_slug, title_json, saved_at, profile_id
-         FROM movie.live_watchlist WHERE user_id = $1 ORDER BY saved_at DESC LIMIT 500`,
-        [userId]
-      ),
-      query(
-        `SELECT profile_id, query, searched_at
-         FROM movie.user_search_history WHERE user_id = $1 ORDER BY searched_at DESC LIMIT 500`,
-        [userId]
-      ),
-    ]);
+    const [profiles, settingsRes, progressRes, watchlistRes, historyRes, tombstonesRes] =
+      await Promise.all([
+        listViewerProfiles({ userId }),
+        query(
+          `SELECT settings_json, active_profile_id, kids_pin_hash, updated_at
+           FROM movie.user_app_settings WHERE user_id = $1 LIMIT 1`,
+          [userId]
+        ),
+        query(
+          `SELECT episode_id, title_id, title_slug, episode_slug, title_name, episode_title,
+                  poster_url, position_seconds, duration_seconds, completed, updated_at, profile_id
+           FROM movie.live_watch_progress WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 500`,
+          [userId]
+        ),
+        query(
+          `SELECT title_id, title_slug, title_json, saved_at, profile_id
+           FROM movie.live_watchlist WHERE user_id = $1 ORDER BY saved_at DESC LIMIT 500`,
+          [userId]
+        ),
+        query(
+          `SELECT profile_id, query, searched_at
+           FROM movie.user_search_history WHERE user_id = $1 ORDER BY searched_at DESC LIMIT 500`,
+          [userId]
+        ),
+        query(
+          `SELECT entity_type, profile_id, entity_id, deleted_at
+           FROM movie.sync_tombstones
+           WHERE user_id = $1 AND deleted_at >= now() - interval '30 days'
+           ORDER BY deleted_at DESC
+           LIMIT $2`,
+          [userId, TOMBSTONE_MAX_ENTRIES]
+        ),
+      ]);
 
     return {
       profiles,
@@ -1353,6 +1885,7 @@ async function fetchAllUserCloudData(userId, accessToken) {
         query: r.query,
         searchedAt: toIso(r.searched_at, new Date(0).toISOString()),
       })),
+      tombstones: pruneTombstones(tombstonesRes.rows),
     };
   }
 
@@ -1372,6 +1905,7 @@ async function fetchAllUserCloudData(userId, accessToken) {
       query: r.query,
       searchedAt: toIso(r.searchedAt, new Date(0).toISOString()),
     })),
+    tombstones: pruneTombstones(Array.isArray(state.tombstones?.[userId]) ? state.tombstones[userId] : []),
   };
 }
 
@@ -1406,10 +1940,122 @@ export async function syncUserBootstrap({
   watchProgress = [],
   watchlist = [],
   searchHistory = [],
+  tombstones = [],
   accessToken = null,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cloud = await fetchAllUserCloudData(cleanUserId, accessToken);
+
+  const cloudTombstonesMap = new Map(
+    (cloud.tombstones || []).map((t) => [tombstoneKey(t), t])
+  );
+  const localTombstones = pruneTombstones(tombstones);
+  const newerLocalTombstones = localTombstones.filter((localT) => {
+    const existingCloudT = cloudTombstonesMap.get(tombstoneKey(localT));
+    return !existingCloudT || toTimestampMs(localT.deletedAt) > toTimestampMs(existingCloudT.deletedAt);
+  });
+
+  if (newerLocalTombstones.length > 0) {
+    await recordSyncTombstones({
+      userId: cleanUserId,
+      tombstones: newerLocalTombstones,
+      accessToken,
+    });
+  }
+
+  const mergedTombstonesMap = new Map(cloudTombstonesMap);
+  for (const localT of localTombstones) {
+    const key = tombstoneKey(localT);
+    const prev = mergedTombstonesMap.get(key);
+    if (!prev || toTimestampMs(localT.deletedAt) > toTimestampMs(prev.deletedAt)) {
+      mergedTombstonesMap.set(key, localT);
+    }
+  }
+
+  function getDeletionTs(entityType, profileId, entityId) {
+    const exact = mergedTombstonesMap.get(`${entityType}::${profileId}::${entityId}`);
+    const wildcard = mergedTombstonesMap.get(`${entityType}::${profileId}::*`);
+    const profileDel =
+      entityType !== 'viewer_profile' && profileId !== 'default'
+        ? mergedTombstonesMap.get(`viewer_profile::${profileId}::${profileId}`)
+        : null;
+    return Math.max(
+      toTimestampMs(exact?.deletedAt),
+      toTimestampMs(wildcard?.deletedAt),
+      toTimestampMs(profileDel?.deletedAt)
+    );
+  }
+
+  const survivingCloudProfiles = [];
+  for (const cp of cloud.profiles) {
+    const delTs =
+      cp.profileId !== 'default' ? getDeletionTs('viewer_profile', cp.profileId, cp.profileId) : 0;
+    if (delTs > toTimestampMs(cp.updatedAt)) {
+      await deleteViewerProfile({
+        userId: cleanUserId,
+        profileId: cp.profileId,
+        recordTombstone: false,
+        accessToken,
+      }).catch(() => {});
+      continue;
+    }
+    survivingCloudProfiles.push(cp);
+  }
+  cloud.profiles = survivingCloudProfiles;
+
+  const survivingCloudProgress = [];
+  for (const wp of cloud.watchProgress) {
+    const delTs = getDeletionTs('watch_progress', wp.profileId, wp.episodeId);
+    if (delTs > toTimestampMs(wp.updatedAt)) {
+      await deleteWatchProgress({
+        userId: cleanUserId,
+        profileId: wp.profileId,
+        episodeId: wp.episodeId,
+        recordTombstone: false,
+        accessToken,
+      }).catch(() => {});
+      continue;
+    }
+    survivingCloudProgress.push(wp);
+  }
+  cloud.watchProgress = survivingCloudProgress;
+
+  const survivingCloudWatchlist = [];
+  for (const wl of cloud.watchlist) {
+    const delTs = Math.max(
+      getDeletionTs('watchlist', wl.profileId, wl.id),
+      wl.slug ? getDeletionTs('watchlist', wl.profileId, wl.slug) : 0
+    );
+    if (delTs > toTimestampMs(wl.savedAt)) {
+      await removeFromWatchlist({
+        userId: cleanUserId,
+        profileId: wl.profileId,
+        titleId: wl.id,
+        recordTombstone: false,
+        accessToken,
+      }).catch(() => {});
+      continue;
+    }
+    survivingCloudWatchlist.push(wl);
+  }
+  cloud.watchlist = survivingCloudWatchlist;
+
+  const survivingCloudHistory = [];
+  for (const hist of cloud.searchHistory) {
+    const delTs = getDeletionTs('search_history', hist.profileId, hist.query);
+    if (delTs > toTimestampMs(hist.searchedAt)) {
+      await clearSearchHistory({
+        userId: cleanUserId,
+        profileId: hist.profileId,
+        queryText: hist.query,
+        recordTombstone: false,
+        accessToken,
+      }).catch(() => {});
+      continue;
+    }
+    survivingCloudHistory.push(hist);
+  }
+  cloud.searchHistory = survivingCloudHistory;
 
   const cloudProfilesById = new Map(cloud.profiles.map((p) => [p.profileId, p]));
   const localProfiles = Array.isArray(profiles) ? profiles : [];
@@ -1423,6 +2069,9 @@ export async function syncUserBootstrap({
     const existing = cloudProfilesById.get(pid);
     const localTs = toTimestampMs(rawProfile.updatedAt ?? rawProfile.updated_at);
     const cloudTs = toTimestampMs(existing?.updatedAt);
+    if (pid !== 'default' && getDeletionTs('viewer_profile', pid, pid) > localTs) {
+      continue;
+    }
     if (!existing || localTs > cloudTs) {
       await upsertViewerProfile({
         userId: cleanUserId,
@@ -1467,7 +2116,7 @@ export async function syncUserBootstrap({
     ? cloud.appSettings.activeProfileId
     : 'default';
   const mergedActiveProfileId =
-    candidateLocalActive && (localSettingsNewer || candidateCloudActive === 'default')
+    candidateLocalActive && localSettingsNewer
       ? candidateLocalActive
       : candidateCloudActive;
 
@@ -1505,6 +2154,8 @@ export async function syncUserBootstrap({
       title: entry.title ?? entry.title_name ?? '',
       episodeTitle: entry.episodeTitle ?? entry.episode_title ?? '',
       posterUrl: entry.posterUrl ?? entry.poster_url ?? null,
+      backdropUrl: entry.backdropUrl ?? entry.backdrop_url ?? null,
+      posterAspect: entry.posterAspect ?? entry.poster_aspect ?? null,
       positionSeconds: pos,
       durationSeconds: dur,
       completed: typeof entry.completed === 'boolean' ? entry.completed : null,
@@ -1513,9 +2164,12 @@ export async function syncUserBootstrap({
   });
 
   for (const item of localProgressItems) {
+    const localTs = toTimestampMs(item.updatedAt);
+    if (getDeletionTs('watch_progress', item.profileId, item.episodeId) > localTs) {
+      continue;
+    }
     const key = `${item.profileId}::${item.episodeId}`;
     const existing = cloudProgressMap.get(key);
-    const localTs = toTimestampMs(item.updatedAt);
     const cloudTs = toTimestampMs(existing?.updatedAt);
     if (
       !existing ||
@@ -1562,9 +2216,16 @@ export async function syncUserBootstrap({
   });
 
   for (const item of localWatchlistItems) {
+    const localTs = toTimestampMs(item.savedAt);
+    const delTs = Math.max(
+      getDeletionTs('watchlist', item.profileId, item.titleId),
+      item.titleSlug ? getDeletionTs('watchlist', item.profileId, item.titleSlug) : 0
+    );
+    if (delTs > localTs) {
+      continue;
+    }
     const key = `${item.profileId}::${item.titleId}`;
     const existing = cloudWatchlistMap.get(key);
-    const localTs = toTimestampMs(item.savedAt);
     const cloudTs = toTimestampMs(existing?.savedAt);
     if (!existing || localTs > cloudTs) {
       await addToWatchlist({
@@ -1599,9 +2260,12 @@ export async function syncUserBootstrap({
   });
 
   for (const item of localHistoryItems) {
+    const localTs = toTimestampMs(item.searchedAt);
+    if (getDeletionTs('search_history', item.profileId, item.queryText) > localTs) {
+      continue;
+    }
     const key = `${item.profileId}::${item.queryText}`;
     const existing = cloudHistoryMap.get(key);
-    const localTs = toTimestampMs(item.searchedAt);
     const cloudTs = toTimestampMs(existing?.searchedAt);
     if (!existing || localTs > cloudTs) {
       await addSearchHistory({
@@ -1627,6 +2291,10 @@ export async function syncUserBootstrap({
       };
 
   const refreshed = await fetchAllUserCloudData(cleanUserId, accessToken);
+  const [normalizedProgress, normalizedWatchlist] = await Promise.all([
+    normalizeContinueWatchingItems(refreshed.watchProgress),
+    normalizeWatchlistItems(refreshed.watchlist),
+  ]);
   const searchHistoryByProfile = {};
   for (const p of refreshed.profiles) {
     searchHistoryByProfile[p.profileId] = [];
@@ -1651,9 +2319,10 @@ export async function syncUserBootstrap({
     settings: savedSettings.settings,
     hasKidsPin: savedSettings.hasKidsPin,
     kidsPinHash: savedSettings.kidsPinHash,
-    watchProgress: refreshed.watchProgress,
-    watchlist: refreshed.watchlist,
+    watchProgress: normalizedProgress,
+    watchlist: normalizedWatchlist,
     searchHistoryByProfile,
+    tombstones: refreshed.tombstones,
     wallet: walletMergeResult.wallet,
     mergedCoins: walletMergeResult.mergedCoins,
     mergedUnlocks: walletMergeResult.mergedUnlocks,
@@ -1690,6 +2359,13 @@ export async function purgeUserActivityData({ userId, accessToken = null }) {
         query: { user_id: `eq.${cleanUserId}` },
         accessToken,
       }),
+      supabaseRestRequest('sync_tombstones', {
+        method: 'DELETE',
+        query: { user_id: `eq.${cleanUserId}` },
+        accessToken,
+      }).catch((err) => {
+        if (err?.statusCode !== 404) throw err;
+      }),
     ]);
     return;
   }
@@ -1701,6 +2377,7 @@ export async function purgeUserActivityData({ userId, accessToken = null }) {
       await client.query(`DELETE FROM movie.user_search_history WHERE user_id = $1`, [cleanUserId]);
       await client.query(`DELETE FROM movie.live_watch_progress WHERE user_id = $1`, [cleanUserId]);
       await client.query(`DELETE FROM movie.live_watchlist WHERE user_id = $1`, [cleanUserId]);
+      await client.query(`DELETE FROM movie.sync_tombstones WHERE user_id = $1`, [cleanUserId]);
       await client.query(`DELETE FROM movie.watch_progress WHERE user_id = $1`, [cleanUserId]);
       await client.query(`DELETE FROM movie.watchlist WHERE user_id = $1`, [cleanUserId]);
     });
@@ -1713,6 +2390,7 @@ export async function purgeUserActivityData({ userId, accessToken = null }) {
     if (state.searchHistory && typeof state.searchHistory === 'object') delete state.searchHistory[cleanUserId];
     if (state.watchProgress && typeof state.watchProgress === 'object') delete state.watchProgress[cleanUserId];
     if (state.watchlist && typeof state.watchlist === 'object') delete state.watchlist[cleanUserId];
+    if (state.tombstones && typeof state.tombstones === 'object') delete state.tombstones[cleanUserId];
     return true;
   });
 }

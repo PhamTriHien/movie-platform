@@ -251,6 +251,7 @@ class OfflineRepository {
         '/v1/offline/authorize',
         body: {
           'episodeId': episode.id,
+          'titleSlug': title.slug,
           'deviceFingerprint': fingerprint,
           'platform': platform,
           'deviceName': _authSession.getDeviceName(),

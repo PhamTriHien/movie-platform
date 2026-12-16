@@ -18,7 +18,9 @@ class IoAiDubbingEngine implements AiDubbingEngine {
 
   mk.Player? _player;
   StreamSubscription<bool>? _completedSub;
+  StreamSubscription<String>? _errorSub;
   VoidCallback? _onCompleted;
+  VoidCallback? _onError;
   io.HttpClient? _httpClient;
   io.Directory? _cacheDir;
   final Map<String, _IoCachedAudio> _fileCache = <String, _IoCachedAudio>{};
@@ -29,11 +31,23 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   double _activeAppliedRate = 1.0;
   int _playToken = 0;
   int _activeToken = 0;
+  bool _isPaused = false;
   bool _disposed = false;
   bool _unavailable = false;
 
   double _effectiveClientRate() =>
       (_baseRate / _activeAppliedRate).clamp(0.5, 2.5).toDouble();
+
+  void _handlePlaybackCompleted() {
+    if (_disposed || _activeToken == 0 || _activeToken != _playToken) {
+      return;
+    }
+    _activeToken = 0;
+    final cb = _onCompleted;
+    _onCompleted = null;
+    _onError = null;
+    cb?.call();
+  }
 
   mk.Player? _ensurePlayer() {
     if (_disposed || _unavailable) return null;
@@ -45,14 +59,19 @@ class IoAiDubbingEngine implements AiDubbingEngine {
         ),
       );
       _completedSub = player.stream.completed.listen((completed) {
-        if (completed &&
+        if (completed) {
+          _handlePlaybackCompleted();
+        }
+      });
+      _errorSub = player.stream.error.listen((error) {
+        if (error.isNotEmpty &&
             !_disposed &&
             _activeToken != 0 &&
             _activeToken == _playToken) {
-          _activeToken = 0;
-          final cb = _onCompleted;
-          _onCompleted = null;
-          cb?.call();
+          final errorCb = _onError;
+          _onError = null;
+          errorCb?.call();
+          _handlePlaybackCompleted();
         }
       });
       _player = player;
@@ -78,8 +97,8 @@ class IoAiDubbingEngine implements AiDubbingEngine {
         if (uri == null || !uri.hasScheme) return null;
         final client = _httpClient ??= (io.HttpClient()
           ..connectionTimeout = const Duration(seconds: 6));
-        final req = await client.getUrl(uri);
-        final res = await req.close().timeout(const Duration(seconds: 9));
+        final req = await client.getUrl(uri).timeout(const Duration(seconds: 18));
+        final res = await req.close().timeout(const Duration(seconds: 18));
         if (res.statusCode < 200 || res.statusCode >= 300) {
           await res.drain<void>();
           return null;
@@ -90,7 +109,8 @@ class IoAiDubbingEngine implements AiDubbingEngine {
             ? parsedRate.clamp(0.5, 2.5).toDouble()
             : 1.0;
 
-        final bytes = await consolidateHttpClientResponseBytes(res);
+        final bytes = await consolidateHttpClientResponseBytes(res)
+            .timeout(const Duration(seconds: 18));
         if (_disposed || bytes.isEmpty) return null;
 
         final dir = _cacheDir ??= io.Directory.systemTemp.createTempSync('movie_ai_dub_');
@@ -133,28 +153,53 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     required double volume,
     VoidCallback? onCompleted,
     VoidCallback? onAutoplayBlocked,
+    VoidCallback? onError,
   }) async {
-    if (_disposed || url.trim().isEmpty) return;
+    if (_disposed || url.trim().isEmpty) {
+      if (!_disposed) {
+        onCompleted?.call();
+      }
+      return;
+    }
     final player = _ensurePlayer();
     if (player == null) {
+      onError?.call();
       onCompleted?.call();
       return;
     }
     final token = ++_playToken;
+    _activeToken = 0;
+    _onCompleted = null;
+    _onError = null;
+    _isPaused = false;
     _baseRate = rate.clamp(0.5, 2.5);
 
     final cached = await _fetchAudioEntry(url);
     if (_disposed || token != _playToken) return;
+    if (cached == null) {
+      onError?.call();
+      onCompleted?.call();
+      return;
+    }
 
     _activeToken = token;
     _onCompleted = onCompleted;
-    _activeAppliedRate = cached?.appliedRate ?? 1.0;
-    final mediaTarget = cached != null ? Uri.file(cached.filePath).toString() : url;
+    _onError = onError;
+    _activeAppliedRate = cached.appliedRate;
+    final mediaTarget = Uri.file(cached.filePath).toString();
 
-    await player.setVolume(volume.clamp(0.0, 1.0) * 100.0);
-    await player.setRate(_effectiveClientRate());
-    if (_disposed || token != _playToken) return;
-    await player.open(mk.Media(mediaTarget), play: true);
+    try {
+      await player.setVolume(volume.clamp(0.0, 1.0) * 100.0);
+      await player.setRate(_effectiveClientRate());
+      if (_disposed || token != _playToken) return;
+      await player.open(mk.Media(mediaTarget), play: !_isPaused);
+    } catch (_) {
+      if (_disposed || token != _playToken) return;
+      final errorCb = _onError;
+      _onError = null;
+      errorCb?.call();
+      _handlePlaybackCompleted();
+    }
   }
 
   @override
@@ -179,29 +224,37 @@ class IoAiDubbingEngine implements AiDubbingEngine {
 
   @override
   Future<void> pause() async {
+    _isPaused = true;
     await _player?.pause();
   }
 
   @override
   Future<void> resume() async {
+    _isPaused = false;
     await _player?.play();
   }
 
   @override
   Future<void> stop() async {
+    _isPaused = false;
     _playToken += 1;
     _activeToken = 0;
     _onCompleted = null;
+    _onError = null;
     await _player?.stop();
   }
 
   @override
   Future<void> dispose() async {
     _disposed = true;
+    _isPaused = false;
     _activeToken = 0;
     _onCompleted = null;
+    _onError = null;
     await _completedSub?.cancel();
     _completedSub = null;
+    await _errorSub?.cancel();
+    _errorSub = null;
     await _player?.dispose();
     _player = null;
     _httpClient?.close(force: true);

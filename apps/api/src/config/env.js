@@ -22,6 +22,22 @@ const databaseUrl = (process.env.DATABASE_URL || '').trim();
 const configuredDataDir = (process.env.DATA_DIR || '').trim();
 const supabaseUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
 const supabasePublishableKey = (process.env.SUPABASE_PUBLISHABLE_KEY || '').trim();
+const explicitApiPublicUrl = (process.env.API_PUBLIC_URL || '').trim();
+const explicitLlmProvider = (process.env.TRANSLATION_LLM_PROVIDER || '').trim().toLowerCase();
+const translationLlmProvider =
+  explicitLlmProvider || (process.env.GEMINI_API_KEY ? 'gemini' : 'openai');
+const translationLlmApiKey = (
+  process.env.TRANSLATION_LLM_API_KEY ||
+  (explicitLlmProvider === 'openai'
+    ? process.env.OPENAI_API_KEY || ''
+    : explicitLlmProvider === 'gemini'
+      ? process.env.GEMINI_API_KEY || ''
+      : process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || '')
+).trim();
+const translationLlmModel = (
+  process.env.TRANSLATION_LLM_MODEL ||
+  (translationLlmProvider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini')
+).trim();
 
 export const env = {
   nodeEnv: (process.env.NODE_ENV || 'development').trim(),
@@ -224,29 +240,22 @@ export const env = {
   meilisearchHost: (process.env.MEILISEARCH_HOST || '').trim().replace(/\/+$/, ''),
   meilisearchApiKey: (process.env.MEILISEARCH_API_KEY || '').trim(),
   playbackSigningSecret: (process.env.PLAYBACK_SIGNING_SECRET || '').trim(),
-  apiPublicUrl: (process.env.API_PUBLIC_URL || 'http://localhost:4000').trim().replace(/\/+$/, ''),
+  apiPublicUrl: (explicitApiPublicUrl || 'http://localhost:4000').replace(/\/+$/, ''),
+  hasExplicitApiPublicUrl: Boolean(explicitApiPublicUrl),
   asrPythonBin: (process.env.ASR_PYTHON_BIN || 'python').trim(),
-  asrWhisperModel: (process.env.ASR_WHISPER_MODEL || 'small').trim(),
+  asrWhisperModel: (process.env.ASR_WHISPER_MODEL || 'base').trim(),
+  asrDevice: (process.env.ASR_DEVICE || 'auto').trim(),
+  asrComputeType: (process.env.ASR_COMPUTE_TYPE || 'int8').trim(),
+  asrBeamSize: Number(process.env.ASR_BEAM_SIZE || 1),
   asrMaxDurationSeconds: Number(process.env.ASR_MAX_DURATION_SECONDS || 5400),
   ttsNeuralEnabled: (process.env.TTS_NEURAL_ENABLED || 'true').trim().toLowerCase() !== 'false',
-  translationLlmProvider: (
-    process.env.TRANSLATION_LLM_PROVIDER ||
-    (process.env.GEMINI_API_KEY ? 'gemini' : 'openai')
-  )
-    .trim()
-    .toLowerCase(),
-  translationLlmApiKey: (
-    process.env.TRANSLATION_LLM_API_KEY ||
-    process.env.GEMINI_API_KEY ||
-    ''
-  ).trim(),
+  ttsNeuralTimeoutMs: Number(process.env.TTS_NEURAL_TIMEOUT_MS || 18000),
+  translationLlmProvider,
+  translationLlmApiKey,
   translationLlmBaseUrl: (process.env.TRANSLATION_LLM_BASE_URL || '')
     .trim()
     .replace(/\/+$/, ''),
-  translationLlmModel: (
-    process.env.TRANSLATION_LLM_MODEL ||
-    (process.env.GEMINI_API_KEY ? 'gemini-2.5-flash' : 'gpt-4o-mini')
-  ).trim(),
+  translationLlmModel,
   vastTagUrl: (process.env.VAST_TAG_URL || '').trim(),
   payos: {
     clientId: (process.env.PAYOS_CLIENT_ID || '').trim(),

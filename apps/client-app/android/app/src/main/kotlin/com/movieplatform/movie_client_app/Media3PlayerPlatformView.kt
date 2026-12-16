@@ -8,6 +8,7 @@ import android.os.Looper
 import android.util.Base64
 import android.util.TypedValue
 import android.view.View
+import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -17,6 +18,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
@@ -26,12 +28,15 @@ import androidx.media3.session.MediaSession
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.platform.PlatformView
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(UnstableApi::class)
@@ -41,13 +46,21 @@ class Media3PlayerPlatformView(
     private val eventSinkProvider: () -> EventChannel.EventSink?,
 ) : PlatformView {
 
+    private val rootContainer: FrameLayout = FrameLayout(context)
     private val playerView: PlayerView = PlayerView(context).apply {
         useController = false
+    }
+    private val customSubtitleView: SubtitleView = SubtitleView(context).apply {
+        setApplyEmbeddedStyles(false)
+        setApplyEmbeddedFontSizes(false)
+        isClickable = false
+        isFocusable = false
     }
 
     private var exoPlayer: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val subtitleExecutor: ExecutorService = Executors.newCachedThreadPool()
     private var isDisposed = false
     private var selectedQualityId: String = "auto"
     private var availableQualities: List<Map<String, Any?>> = listOf(
@@ -63,14 +76,24 @@ class Media3PlayerPlatformView(
     private var activeSubtitleFormat: String? = null
     private var cachedSubtitleUrl: String? = null
     private var cachedSubtitleRawText: String? = null
+    private var activeOverlayCues: List<OverlayCue> = emptyList()
+    private var lastRenderedCueKey: String? = null
     private var subtitleDelayMs: Long = 0L
-    private val subtitleShiftGeneration = AtomicInteger(0)
+    private val subtitleLoadGeneration = AtomicInteger(0)
 
     private data class SubtitleTrackRecord(
+        val id: String,
         val url: String,
         val lang: String,
         val label: String,
         val format: String,
+        val isDefault: Boolean = false,
+    )
+
+    private data class OverlayCue(
+        val startMs: Long,
+        val endMs: Long,
+        val text: String,
     )
 
     private data class AudioTrackEntry(
@@ -91,7 +114,24 @@ class Media3PlayerPlatformView(
         }
     }
 
+    private val subtitleTickerRunnable = object : Runnable {
+        override fun run() {
+            if (isDisposed) return
+            updateOverlaySubtitleCues()
+            if (exoPlayer?.isPlaying == true && activeOverlayCues.isNotEmpty()) {
+                mainHandler.postDelayed(this, 120L)
+            }
+        }
+    }
+
     init {
+        val fillParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        )
+        rootContainer.addView(playerView, fillParams)
+        applySubtitleViewStyle(customSubtitleView, 22f, Color.WHITE, 0.65f)
+        rootContainer.addView(customSubtitleView, fillParams)
         createPlayer()
     }
 
@@ -106,15 +146,29 @@ class Media3PlayerPlatformView(
         }
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                updateOverlaySubtitleCues()
                 emitCurrentState()
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 emitCurrentState()
                 mainHandler.removeCallbacks(progressRunnable)
+                mainHandler.removeCallbacks(subtitleTickerRunnable)
+                updateOverlaySubtitleCues()
                 if (isPlaying && !isDisposed) {
                     mainHandler.post(progressRunnable)
+                    if (activeOverlayCues.isNotEmpty()) {
+                        mainHandler.post(subtitleTickerRunnable)
+                    }
                 }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                updateOverlaySubtitleCues(overridePositionMs = newPosition.positionMs)
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -198,52 +252,33 @@ class Media3PlayerPlatformView(
             mediaItemBuilder.setDrmConfiguration(drmBuilder.build())
         }
 
-        val subtitleConfigs = mutableListOf<MediaItem.SubtitleConfiguration>()
         val trackedSubtitles = mutableListOf<SubtitleTrackRecord>()
         var defaultSubtitle: SubtitleTrackRecord? = null
         for (item in rawSubtitles) {
             val map = item as? Map<*, *> ?: continue
-            val subUrl = map["url"] as? String ?: continue
-            val lang = map["languageCode"] as? String ?: "und"
-            val label = map["label"] as? String ?: lang
-            val format = map["format"] as? String ?: "vtt"
-            val mimeType = when (format.lowercase()) {
-                "srt" -> MimeTypes.APPLICATION_SUBRIP
-                "ass" -> MimeTypes.TEXT_SSA
-                else -> MimeTypes.TEXT_VTT
-            }
+            val subUrl = (map["url"] as? String)?.trim().orEmpty()
+            val id = (map["id"] as? String)?.trim().orEmpty()
+            val lang = (map["languageCode"] as? String)?.trim().takeUnless { it.isNullOrEmpty() } ?: "und"
+            val label = (map["label"] as? String)?.trim().takeUnless { it.isNullOrEmpty() } ?: lang
+            val format = inferSubtitleFormat(map["format"] as? String, subUrl)
             val isDefault = map["isDefault"] == true
             val record = SubtitleTrackRecord(
+                id = id,
                 url = subUrl,
                 lang = lang,
                 label = label,
-                format = format.lowercase(),
+                format = format,
+                isDefault = isDefault,
             )
             trackedSubtitles.add(record)
             if (isDefault && defaultSubtitle == null) {
                 defaultSubtitle = record
             }
-            val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
-                .setMimeType(mimeType)
-                .setLanguage(lang)
-                .setLabel(label)
-                .setSelectionFlags(if (isDefault) C.SELECTION_FLAG_DEFAULT else 0)
-                .build()
-            subtitleConfigs.add(subConfig)
         }
         loadedSubtitleTracks = trackedSubtitles
-        val initialSub = defaultSubtitle ?: trackedSubtitles.firstOrNull()
-        activeSubtitleUrl = initialSub?.url
-        activeSubtitleLang = initialSub?.lang
-        activeSubtitleLabel = initialSub?.label
-        activeSubtitleFormat = initialSub?.format
         cachedSubtitleUrl = null
         cachedSubtitleRawText = null
         subtitleDelayMs = 0L
-        subtitleShiftGeneration.incrementAndGet()
-        if (subtitleConfigs.isNotEmpty()) {
-            mediaItemBuilder.setSubtitleConfigurations(subtitleConfigs)
-        }
 
         val player = exoPlayer ?: return
         selectedAudioTrackId = null
@@ -251,6 +286,7 @@ class Media3PlayerPlatformView(
         audioTrackEntries = emptyList()
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             .build()
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
         val mediaSource = mediaSourceFactory.createMediaSource(mediaItemBuilder.build())
@@ -260,6 +296,12 @@ class Media3PlayerPlatformView(
         }
         player.prepare()
         player.playWhenReady = true
+
+        if (defaultSubtitle != null && defaultSubtitle.url.isNotEmpty()) {
+            activateOverlaySubtitle(defaultSubtitle)
+        } else {
+            clearOverlaySubtitles()
+        }
     }
 
     fun play() {
@@ -272,6 +314,7 @@ class Media3PlayerPlatformView(
 
     fun seekTo(positionMs: Long) {
         exoPlayer?.seekTo(positionMs)
+        updateOverlaySubtitleCues(overridePositionMs = positionMs)
         emitCurrentState()
     }
 
@@ -285,251 +328,432 @@ class Media3PlayerPlatformView(
         emitCurrentState()
     }
 
-    fun selectSubtitle(languageCode: String?) {
+    fun selectSubtitle(args: Map<String, Any?>) {
+        val id = (args["id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val url = (args["url"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val languageCode = (args["languageCode"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val label = (args["label"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val rawFormat = (args["format"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (id == null && url == null && languageCode == null && label == null) {
+            clearOverlaySubtitles()
+            disableInternalTextTrack()
+            return
+        }
+
+        if (url != null) {
+            val record = SubtitleTrackRecord(
+                id = id ?: "",
+                url = url,
+                lang = languageCode ?: "und",
+                label = label ?: languageCode ?: "Phụ đề",
+                format = inferSubtitleFormat(rawFormat, url),
+            )
+            loadedSubtitleTracks = upsertSubtitleRecord(loadedSubtitleTracks, record)
+            subtitleDelayMs = 0L
+            activateOverlaySubtitle(record)
+            return
+        }
+
+        val matched = loadedSubtitleTracks.firstOrNull { id != null && it.id == id }
+            ?: loadedSubtitleTracks.firstOrNull { languageCode != null && it.lang == languageCode }
+            ?: loadedSubtitleTracks.firstOrNull { label != null && it.label == label }
+
+        if (matched != null && matched.url.isNotEmpty()) {
+            subtitleDelayMs = 0L
+            activateOverlaySubtitle(matched)
+            return
+        }
+
+        clearOverlaySubtitles()
+        if (languageCode != null) {
+            enableInternalTextTrack(languageCode)
+        } else {
+            disableInternalTextTrack()
+        }
+    }
+
+    fun addExternalSubtitle(args: Map<String, Any?>) {
+        val rawUrl = (args["url"] as? String)?.trim() ?: return
+        if (rawUrl.isEmpty()) return
+
+        val id = (args["id"] as? String)?.trim().orEmpty()
+        val lang = (args["languageCode"] as? String)?.trim().takeUnless { it.isNullOrEmpty() } ?: "ext"
+        val label = (args["label"] as? String)?.trim().takeUnless { it.isNullOrEmpty() } ?: "Phụ đề ngoài"
+        val format = inferSubtitleFormat(args["format"] as? String, rawUrl)
+
+        val extRecord = SubtitleTrackRecord(
+            id = id,
+            url = rawUrl,
+            lang = lang,
+            label = label,
+            format = format,
+            isDefault = true,
+        )
+        loadedSubtitleTracks = upsertSubtitleRecord(loadedSubtitleTracks, extRecord)
+        if (activeSubtitleUrl != rawUrl) {
+            cachedSubtitleUrl = null
+            cachedSubtitleRawText = null
+        }
+        subtitleDelayMs = 0L
+        activateOverlaySubtitle(extRecord)
+    }
+
+    fun setSubtitleDelay(delayMs: Long) {
+        subtitleDelayMs = delayMs.coerceIn(-10_000L, 10_000L)
+        lastRenderedCueKey = null
+        updateOverlaySubtitleCues()
+    }
+
+    private fun upsertSubtitleRecord(
+        existing: List<SubtitleTrackRecord>,
+        incoming: SubtitleTrackRecord,
+    ): List<SubtitleTrackRecord> {
+        val filtered = existing.filterNot { item ->
+            (incoming.id.isNotEmpty() && item.id == incoming.id) ||
+                item.url == incoming.url ||
+                (item.label == incoming.label && item.lang == incoming.lang)
+        }
+        return filtered + incoming
+    }
+
+    private fun inferSubtitleFormat(formatArg: String?, sourceUrl: String): String {
+        val fmt = formatArg?.trim()?.lowercase(Locale.ROOT)
+        if (!fmt.isNullOrEmpty()) return fmt
+        val cleanPath = sourceUrl.substringBefore('?').lowercase(Locale.ROOT)
+        return when {
+            cleanPath.endsWith(".srt") -> "srt"
+            cleanPath.endsWith(".ass") || cleanPath.endsWith(".ssa") -> "ass"
+            else -> "vtt"
+        }
+    }
+
+    private fun disableInternalTextTrack() {
+        val player = exoPlayer ?: return
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .build()
+        playerView.subtitleView?.setCues(emptyList())
+    }
+
+    private fun enableInternalTextTrack(languageCode: String) {
         val player = exoPlayer ?: return
         val builder = player.trackSelectionParameters.buildUpon()
-        if (languageCode.isNullOrEmpty()) {
-            activeSubtitleUrl = null
-            activeSubtitleLang = null
-            activeSubtitleLabel = null
-            activeSubtitleFormat = null
-            subtitleDelayMs = 0L
-            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-        } else {
-            val matchedTrack = loadedSubtitleTracks.firstOrNull { it.lang == languageCode }
-            if (matchedTrack != null) {
-                if (activeSubtitleUrl != matchedTrack.url) {
-                    cachedSubtitleUrl = null
-                    cachedSubtitleRawText = null
-                    subtitleDelayMs = 0L
-                }
-                activeSubtitleUrl = matchedTrack.url
-                activeSubtitleLang = matchedTrack.lang
-                activeSubtitleLabel = matchedTrack.label
-                activeSubtitleFormat = matchedTrack.format
-            }
-            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            builder.setPreferredTextLanguage(languageCode)
-            for (group in player.currentTracks.groups) {
-                if (group.type == C.TRACK_TYPE_TEXT && group.length > 0) {
-                    val format = group.getTrackFormat(0)
-                    if (format.language == languageCode) {
-                        builder.setOverrideForType(
-                            TrackSelectionOverride(group.mediaTrackGroup, 0),
-                        )
-                        break
-                    }
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setPreferredTextLanguage(languageCode)
+        for (group in player.currentTracks.groups) {
+            if (group.type == C.TRACK_TYPE_TEXT && group.length > 0) {
+                val format = group.getTrackFormat(0)
+                if (format.language == languageCode) {
+                    builder.setOverrideForType(
+                        TrackSelectionOverride(group.mediaTrackGroup, 0),
+                    )
+                    break
                 }
             }
         }
         player.trackSelectionParameters = builder.build()
     }
 
-    fun addExternalSubtitle(args: Map<String, Any?>) {
-        val player = exoPlayer ?: return
-        val currentItem = player.currentMediaItem ?: return
-        val rawUrl = (args["url"] as? String)?.trim() ?: return
-        if (rawUrl.isEmpty()) return
-
-        val lang = (args["languageCode"] as? String)?.trim().takeUnless { it.isNullOrEmpty() } ?: "ext"
-        val label = (args["label"] as? String)?.trim().takeUnless { it.isNullOrEmpty() } ?: "Phụ đề ngoài"
-        val format = (args["format"] as? String)?.trim()?.lowercase()
-            ?: if (rawUrl.lowercase().endsWith(".srt")) "srt"
-            else if (rawUrl.lowercase().endsWith(".ass") || rawUrl.lowercase().endsWith(".ssa")) "ass"
-            else "vtt"
-
-        val mimeType = when (format) {
-            "srt" -> MimeTypes.APPLICATION_SUBRIP
-            "ass", "ssa" -> MimeTypes.TEXT_SSA
-            else -> MimeTypes.TEXT_VTT
-        }
-
-        val subUri = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://") || rawUrl.startsWith("file://") || rawUrl.startsWith("content://")) {
-            Uri.parse(rawUrl)
-        } else {
-            Uri.fromFile(File(rawUrl))
-        }
-
-        val extRecord = SubtitleTrackRecord(
-            url = rawUrl,
-            lang = lang,
-            label = label,
-            format = format,
-        )
-        loadedSubtitleTracks = loadedSubtitleTracks.filterNot { it.url == rawUrl } + extRecord
-        activeSubtitleUrl = rawUrl
-        activeSubtitleLang = lang
-        activeSubtitleLabel = label
-        activeSubtitleFormat = format
-        cachedSubtitleUrl = null
-        cachedSubtitleRawText = null
+    private fun clearOverlaySubtitles() {
+        subtitleLoadGeneration.incrementAndGet()
+        mainHandler.removeCallbacks(subtitleTickerRunnable)
+        activeSubtitleUrl = null
+        activeSubtitleLang = null
+        activeSubtitleLabel = null
+        activeSubtitleFormat = null
+        activeOverlayCues = emptyList()
+        lastRenderedCueKey = null
         subtitleDelayMs = 0L
-        subtitleShiftGeneration.incrementAndGet()
-
-        val subConfig = MediaItem.SubtitleConfiguration.Builder(subUri)
-            .setMimeType(mimeType)
-            .setLanguage(lang)
-            .setLabel(label)
-            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-            .build()
-
-        val existingConfigs = currentItem.localConfiguration?.subtitleConfigurations ?: emptyList()
-        val updatedConfigs = existingConfigs.filterNot { it.uri == subUri } + subConfig
-
-        val savedPosition = player.currentPosition.coerceAtLeast(0L)
-        val wasPlaying = player.playWhenReady
-
-        val updatedItem = currentItem.buildUpon()
-            .setSubtitleConfigurations(updatedConfigs)
-            .build()
-
-        player.setMediaItem(updatedItem, savedPosition)
-        player.prepare()
-        player.playWhenReady = wasPlaying
-
-        val paramsBuilder = player.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .setPreferredTextLanguage(lang)
-        player.trackSelectionParameters = paramsBuilder.build()
+        customSubtitleView.setCues(emptyList())
     }
 
-    fun setSubtitleDelay(delayMs: Long) {
-        val clampedDelayMs = delayMs.coerceIn(-10_000L, 10_000L)
-        subtitleDelayMs = clampedDelayMs
+    private fun activateOverlaySubtitle(record: SubtitleTrackRecord) {
+        disableInternalTextTrack()
+        mainHandler.removeCallbacks(subtitleTickerRunnable)
+        activeSubtitleUrl = record.url
+        activeSubtitleLang = record.lang
+        activeSubtitleLabel = record.label
+        activeSubtitleFormat = record.format
+        activeOverlayCues = emptyList()
+        lastRenderedCueKey = null
+        customSubtitleView.setCues(emptyList())
 
-        val sourceUrl = activeSubtitleUrl?.trim()
-        if (sourceUrl.isNullOrEmpty()) return
+        val generation = subtitleLoadGeneration.incrementAndGet()
+        val sourceUrl = record.url
+        val formatHint = record.format
 
-        val lowerUrl = sourceUrl.lowercase(Locale.ROOT)
-        val format = activeSubtitleFormat?.lowercase(Locale.ROOT)
-            ?: if (lowerUrl.endsWith(".srt")) "srt" else if (lowerUrl.endsWith(".ass") || lowerUrl.endsWith(".ssa")) "ass" else "vtt"
-        if (format != "srt" && format != "vtt") return
+        subtitleExecutor.execute {
+            if (isDisposed || generation != subtitleLoadGeneration.get()) return@execute
+            val rawText = loadSubtitleText(sourceUrl) ?: return@execute
+            if (isDisposed || generation != subtitleLoadGeneration.get()) return@execute
+            val parsedCues = parseSubtitleCues(rawText, formatHint)
+            if (isDisposed || generation != subtitleLoadGeneration.get()) return@execute
 
-        val generation = subtitleShiftGeneration.incrementAndGet()
-        val lang = activeSubtitleLang ?: "und"
-        val label = activeSubtitleLabel ?: "Phụ đề"
-
-        Thread {
-            if (isDisposed || generation != subtitleShiftGeneration.get()) return@Thread
-
-            val rawText = loadSubtitleText(sourceUrl) ?: return@Thread
-            if (isDisposed || generation != subtitleShiftGeneration.get()) return@Thread
-
-            val shiftedText = if (clampedDelayMs == 0L) {
-                rawText
-            } else {
-                shiftSubtitleTimestamps(rawText, format, clampedDelayMs)
-            }
-
-            val ext = if (format == "srt") "srt" else "vtt"
-            val outFile = File(context.cacheDir, "shifted_sub.$ext")
-            try {
-                outFile.writeText(shiftedText, Charsets.UTF_8)
-            } catch (_: Exception) {
-                return@Thread
-            }
-
-            val shiftedUri = Uri.fromFile(outFile)
-            val mimeType = if (format == "srt") MimeTypes.APPLICATION_SUBRIP else MimeTypes.TEXT_VTT
             mainHandler.post {
-                if (isDisposed || generation != subtitleShiftGeneration.get()) return@post
-                val player = exoPlayer ?: return@post
-                val currentItem = player.currentMediaItem ?: return@post
-
-                val subConfig = MediaItem.SubtitleConfiguration.Builder(shiftedUri)
-                    .setMimeType(mimeType)
-                    .setLanguage(lang)
-                    .setLabel(label)
-                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                    .build()
-
-                val existingConfigs = currentItem.localConfiguration?.subtitleConfigurations ?: emptyList()
-                val updatedConfigs = existingConfigs.filterNot {
-                    it.language == lang || it.uri == shiftedUri
-                } + subConfig
-
-                val savedPosition = player.currentPosition.coerceAtLeast(0L)
-                val wasPlaying = player.playWhenReady
-
-                val updatedItem = currentItem.buildUpon()
-                    .setSubtitleConfigurations(updatedConfigs)
-                    .build()
-
-                player.setMediaItem(updatedItem, savedPosition)
-                player.prepare()
-                player.playWhenReady = wasPlaying
-
-                val paramsBuilder = player.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                    .setPreferredTextLanguage(lang)
-                player.trackSelectionParameters = paramsBuilder.build()
+                if (isDisposed || generation != subtitleLoadGeneration.get()) return@post
+                activeOverlayCues = parsedCues
+                lastRenderedCueKey = null
+                updateOverlaySubtitleCues()
+                mainHandler.removeCallbacks(subtitleTickerRunnable)
+                if (exoPlayer?.isPlaying == true && parsedCues.isNotEmpty()) {
+                    mainHandler.post(subtitleTickerRunnable)
+                }
             }
-        }.start()
+        }
+    }
+
+    private fun updateOverlaySubtitleCues(overridePositionMs: Long? = null) {
+        val cues = activeOverlayCues
+        if (cues.isEmpty()) {
+            if (lastRenderedCueKey != "") {
+                lastRenderedCueKey = ""
+                customSubtitleView.setCues(emptyList())
+            }
+            return
+        }
+        val currentPos = (overridePositionMs ?: exoPlayer?.currentPosition ?: 0L).coerceAtLeast(0L)
+        val effectivePos = currentPos - subtitleDelayMs
+        val matched = mutableListOf<OverlayCue>()
+        for (cue in cues) {
+            if (cue.startMs > effectivePos) {
+                break
+            }
+            if (effectivePos <= cue.endMs) {
+                matched.add(cue)
+            }
+        }
+        val key = if (matched.isEmpty()) {
+            ""
+        } else {
+            matched.joinToString("\u0000") { "${it.startMs}:${it.endMs}:${it.text}" }
+        }
+        if (key == lastRenderedCueKey) return
+        lastRenderedCueKey = key
+        val media3Cues = matched.map { cue ->
+            Cue.Builder()
+                .setText(cue.text)
+                .build()
+        }
+        customSubtitleView.setCues(media3Cues)
     }
 
     private fun loadSubtitleText(sourceUrl: String): String? {
         if (cachedSubtitleUrl == sourceUrl && cachedSubtitleRawText != null) {
             return cachedSubtitleRawText
         }
-        val text: String? = try {
+        val bytes: ByteArray? = try {
             when {
                 sourceUrl.startsWith("http://") || sourceUrl.startsWith("https://") -> {
-                    val conn = (URL(sourceUrl).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 8000
-                        readTimeout = 8000
-                        requestMethod = "GET"
-                    }
-                    try {
-                        if (conn.responseCode in 200..299) {
-                            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                        } else {
-                            null
-                        }
-                    } finally {
-                        conn.disconnect()
-                    }
+                    fetchHttpBytes(sourceUrl)
                 }
                 sourceUrl.startsWith("file://") -> {
                     val filePath = Uri.parse(sourceUrl).path
-                    if (filePath != null) File(filePath).readText(Charsets.UTF_8) else null
+                    if (filePath != null) File(filePath).readBytes() else null
                 }
                 sourceUrl.startsWith("content://") -> {
                     context.contentResolver.openInputStream(Uri.parse(sourceUrl))
-                        ?.bufferedReader(Charsets.UTF_8)
-                        ?.use { it.readText() }
+                        ?.use { it.readBytes() }
                 }
                 else -> {
                     val file = File(sourceUrl)
-                    if (file.exists()) file.readText(Charsets.UTF_8) else null
+                    if (file.exists()) file.readBytes() else null
                 }
             }
         } catch (_: Exception) {
             null
         }
-        if (text != null) {
-            cachedSubtitleUrl = sourceUrl
-            cachedSubtitleRawText = text
-        }
+        if (bytes == null || bytes.isEmpty()) return null
+        val text = decodeSubtitleBytes(bytes)
+        cachedSubtitleUrl = sourceUrl
+        cachedSubtitleRawText = text
         return text
     }
 
-    private fun shiftSubtitleTimestamps(rawText: String, format: String, delayMs: Long): String {
-        val pattern = if (format == "srt") {
-            Regex("""(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})""")
-        } else {
-            Regex("""((?:\d{2}:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d{2}:)?\d{2}:\d{2}\.\d{3})""")
-        }
-        val useComma = format == "srt"
-        return pattern.replace(rawText) { match ->
-            val startMs = parseCueTimestampMs(match.groupValues[1])
-            val endMs = parseCueTimestampMs(match.groupValues[2])
-            if (startMs == null || endMs == null) {
-                match.value
-            } else {
-                val shiftedStart = (startMs + delayMs).coerceAtLeast(0L)
-                val shiftedEnd = (endMs + delayMs).coerceAtLeast(shiftedStart)
-                "${formatCueTimestampMs(shiftedStart, useComma)} --> ${formatCueTimestampMs(shiftedEnd, useComma)}"
+    private fun fetchHttpBytes(initialUrl: String): ByteArray? {
+        var currentUrl = initialUrl
+        for (hop in 0 until 4) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 8000
+                instanceFollowRedirects = true
+                requestMethod = "GET"
             }
+            try {
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")?.trim()
+                    if (location.isNullOrEmpty()) return null
+                    currentUrl = URL(URL(currentUrl), location).toString()
+                    continue
+                }
+                if (code !in 200..299) return null
+                return conn.inputStream.use { it.readBytes() }
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return null
+    }
+
+    private fun decodeSubtitleBytes(bytes: ByteArray): String {
+        val raw = if (bytes.size >= 2 &&
+            ((bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) ||
+                (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()))
+        ) {
+            String(bytes, Charsets.UTF_16)
+        } else {
+            try {
+                val decoder = Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+            } catch (_: Exception) {
+                String(bytes, Charsets.ISO_8859_1)
+            }
+        }
+        return raw.removePrefix("\uFEFF")
+    }
+
+    private fun parseSubtitleCues(rawText: String, formatHint: String): List<OverlayCue> {
+        val normalized = rawText
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+
+        val isAss = formatHint == "ass" ||
+            formatHint == "ssa" ||
+            normalized.contains("[Events]", ignoreCase = true) ||
+            normalized.lineSequence().any { it.trimStart().startsWith("Dialogue:", ignoreCase = true) }
+
+        val parsed = if (isAss) {
+            parseAssCues(normalized)
+        } else {
+            parseVttOrSrtCues(normalized)
+        }
+        return parsed.sortedBy { it.startMs }
+    }
+
+    private fun parseVttOrSrtCues(normalized: String): List<OverlayCue> {
+        val cues = mutableListOf<OverlayCue>()
+        val timeRegex = Regex(
+            """((?:\d{1,3}:)?\d{2}:\d{2}[,\.]\d{1,3})\s*-->\s*((?:\d{1,3}:)?\d{2}:\d{2}[,\.]\d{1,3})""",
+        )
+        val blocks = normalized.split(Regex("""\n\s*\n+"""))
+        for (block in blocks) {
+            val lines = block.lines().map { it.trimEnd() }.dropWhile { it.isBlank() }
+            if (lines.isEmpty()) continue
+
+            var timeLineIdx = -1
+            for (i in 0 until minOf(lines.size, 3)) {
+                if (timeRegex.containsMatchIn(lines[i])) {
+                    timeLineIdx = i
+                    break
+                }
+            }
+            if (timeLineIdx < 0) continue
+            if (timeLineIdx == 0) {
+                val head = lines[0].trim().uppercase(Locale.ROOT)
+                if (head.startsWith("WEBVTT") ||
+                    head.startsWith("NOTE") ||
+                    head.startsWith("STYLE") ||
+                    head.startsWith("REGION")
+                ) {
+                    continue
+                }
+            }
+
+            val match = timeRegex.find(lines[timeLineIdx]) ?: continue
+            val startMs = parseCueTimestampMs(match.groupValues[1]) ?: continue
+            val endMs = parseCueTimestampMs(match.groupValues[2]) ?: continue
+            val rawBody = lines.drop(timeLineIdx + 1).joinToString("\n")
+            val cleanBody = cleanSubtitleText(rawBody)
+            if (cleanBody.isNotEmpty() && endMs >= startMs) {
+                cues.add(OverlayCue(startMs = startMs, endMs = endMs, text = cleanBody))
+            }
+        }
+        return cues
+    }
+
+    private fun parseAssCues(normalized: String): List<OverlayCue> {
+        val cues = mutableListOf<OverlayCue>()
+        var inEvents = false
+        var startCol = 1
+        var endCol = 2
+        var textCol = 9
+        var columnCount = 10
+
+        for (rawLine in normalized.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("[") && line.endsWith("]")) {
+                inEvents = line.equals("[Events]", ignoreCase = true)
+                continue
+            }
+            if (!inEvents) continue
+            if (line.startsWith("Format:", ignoreCase = true)) {
+                val cols = line.substringAfter(':').split(',').map { it.trim().lowercase(Locale.ROOT) }
+                if (cols.isNotEmpty()) {
+                    columnCount = cols.size
+                    val sIdx = cols.indexOf("start")
+                    val eIdx = cols.indexOf("end")
+                    val tIdx = cols.indexOf("text")
+                    if (sIdx >= 0) startCol = sIdx
+                    if (eIdx >= 0) endCol = eIdx
+                    if (tIdx >= 0) textCol = tIdx
+                }
+                continue
+            }
+            if (line.startsWith("Dialogue:", ignoreCase = true)) {
+                val payload = line.substringAfter(':').trimStart()
+                val parts = payload.split(',', limit = maxOf(columnCount, textCol + 1))
+                if (parts.size <= maxOf(startCol, maxOf(endCol, textCol))) continue
+                val startMs = parseAssTimestampMs(parts[startCol]) ?: continue
+                val endMs = parseAssTimestampMs(parts[endCol]) ?: continue
+                val body = parts[textCol]
+                    .replace("\\N", "\n")
+                    .replace("\\n", "\n")
+                    .replace("\\h", " ")
+                val cleanBody = cleanSubtitleText(body)
+                if (cleanBody.isNotEmpty() && endMs >= startMs) {
+                    cues.add(OverlayCue(startMs = startMs, endMs = endMs, text = cleanBody))
+                }
+            }
+        }
+        return cues
+    }
+
+    private fun cleanSubtitleText(raw: String): String {
+        return raw
+            .replace(Regex("""\{[^}]*\}"""), "")
+            .replace(Regex("""<[^>]+>"""), "")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+            .trim()
+    }
+
+    private fun parseAssTimestampMs(raw: String): Long? {
+        val parts = raw.trim().split(':')
+        if (parts.size != 3) return null
+        return try {
+            val hours = parts[0].toLong()
+            val minutes = parts[1].toLong()
+            val secParts = parts[2].split('.')
+            val seconds = secParts[0].toLong()
+            val centisStr = if (secParts.size > 1) secParts[1].padEnd(2, '0').take(2) else "00"
+            val millis = centisStr.toLong() * 10L
+            ((hours * 3600L) + (minutes * 60L) + seconds) * 1000L + millis
+        } catch (_: NumberFormatException) {
+            null
         }
     }
 
@@ -543,39 +767,30 @@ class Media3PlayerPlatformView(
             val secParts = parts.last().split('.')
             if (secParts.size != 2) return null
             val seconds = secParts[0].toLong()
-            val millis = secParts[1].toLong()
+            val millisStr = secParts[1].padEnd(3, '0').take(3)
+            val millis = millisStr.toLong()
             ((hours * 3600L) + (minutes * 60L) + seconds) * 1000L + millis
         } catch (_: NumberFormatException) {
             null
         }
     }
 
-    private fun formatCueTimestampMs(totalMs: Long, useComma: Boolean): String {
-        val clamped = totalMs.coerceAtLeast(0L)
-        val hours = clamped / 3_600_000L
-        val minutes = (clamped % 3_600_000L) / 60_000L
-        val seconds = (clamped % 60_000L) / 1_000L
-        val millis = clamped % 1_000L
-        val sep = if (useComma) ',' else '.'
-        return String.format(
-            Locale.ROOT,
-            "%02d:%02d:%02d%c%03d",
-            hours,
-            minutes,
-            seconds,
-            sep,
-            millis,
-        )
-    }
-
     fun setSubtitleStyle(args: Map<String, Any?>) {
-        val subtitleView = playerView.subtitleView ?: return
         val fontSize = (args["fontSize"] as? Number)?.toFloat()?.coerceIn(12f, 40f) ?: 22f
         val colorHex = (args["colorHex"] as? Number)?.toLong()?.toInt() ?: Color.WHITE
         val opacity = (args["backgroundOpacity"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.65f
+        playerView.subtitleView?.let { applySubtitleViewStyle(it, fontSize, colorHex, opacity) }
+        applySubtitleViewStyle(customSubtitleView, fontSize, colorHex, opacity)
+    }
+
+    private fun applySubtitleViewStyle(
+        subtitleView: SubtitleView,
+        fontSize: Float,
+        colorHex: Int,
+        opacity: Float,
+    ) {
         val bgAlpha = (opacity * 255f).toInt().coerceIn(0, 255)
         val bgColor = Color.argb(bgAlpha, 0, 0, 0)
-
         val captionStyle = CaptionStyleCompat(
             colorHex,
             bgColor,
@@ -736,12 +951,15 @@ class Media3PlayerPlatformView(
         )
     }
 
-    override fun getView(): View = playerView
+    override fun getView(): View = rootContainer
 
     override fun dispose() {
         if (isDisposed) return
         isDisposed = true
+        subtitleLoadGeneration.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
+        subtitleExecutor.shutdownNow()
+        customSubtitleView.setCues(emptyList())
         playerView.player = null
         mediaSession?.release()
         mediaSession = null

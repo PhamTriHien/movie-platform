@@ -195,29 +195,31 @@ class TitleCardSkeleton extends StatelessWidget {
   const TitleCardSkeleton({
     super.key,
     this.width = 148,
+    this.aspectRatio = 2 / 3,
   });
 
   final double width;
+  final double aspectRatio;
 
   @override
   Widget build(BuildContext context) {
     return SizedBox(
       width: width,
-      child: const Column(
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           AspectRatio(
-            aspectRatio: 2 / 3,
-            child: SkeletonBox(borderRadius: 10),
+            aspectRatio: aspectRatio,
+            child: const SkeletonBox(borderRadius: 10),
           ),
-          SizedBox(height: 8),
-          FractionallySizedBox(
+          const SizedBox(height: 8),
+          const FractionallySizedBox(
             widthFactor: 0.85,
             alignment: Alignment.centerLeft,
             child: SkeletonBox(height: 14, borderRadius: 4),
           ),
-          SizedBox(height: 6),
-          FractionallySizedBox(
+          const SizedBox(height: 6),
+          const FractionallySizedBox(
             widthFactor: 0.45,
             alignment: Alignment.centerLeft,
             child: SkeletonBox(height: 12, borderRadius: 4),

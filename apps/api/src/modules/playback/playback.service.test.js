@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
+import { createApp } from '../../app.js';
 import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
 import {
@@ -13,15 +15,27 @@ import {
   proxyRemoteImage,
 } from '../../integrations/media-proxy/image-proxy.service.js';
 import { parseResolutionHeight, rewriteHlsManifest } from '../../integrations/video-provider/external-hls.provider.js';
-import { getLiveTitleBySlug } from '../../integrations/video-provider/phimapi.live.js';
+import {
+  clearAggregatorCache,
+  getAggregatedTitleBySlug,
+  resolveAnyLiveEpisodeById,
+} from '../../integrations/video-provider/multi-source.aggregator.js';
+import { clearPhimApiCache, getLiveTitleBySlug } from '../../integrations/video-provider/phimapi.live.js';
 import { getWatchProgressByEpisode, upsertWatchProgress } from '../activity/activity.service.js';
 import { registerUserDevice, revokeUserDevice } from '../auth/devices.service.js';
-import { signHlsProxyToken, verifyHlsProxyToken } from './playback-token.service.js';
 import {
+  signEmbedFrameToken,
+  signHlsProxyToken,
+  verifyEmbedFrameToken,
+  verifyHlsProxyToken,
+} from './playback-token.service.js';
+import {
+  buildPlaybackCapabilities,
   createPlaybackSession,
   proxyHlsRequest,
   releasePlaybackSession,
   renewPlaybackSession,
+  serveSignedEmbedFrame,
 } from './playback.service.js';
 
 function jsonResponse(body, status = 200) {
@@ -693,5 +707,226 @@ test('proxyRemoteImage resizes and converts images to WebP via sharp with varian
     clearImageProxyCache();
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('renewPlaybackSession preserves lease episode metadata and uses 95% completion threshold', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'movie-playback-hb-meta-'));
+  const originalFetch = globalThis.fetch;
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSupabaseRest = env.supabaseRestEnabled;
+  const originalSecret = env.playbackSigningSecret;
+  const originalPhimApiBase = env.phimApiBaseUrl;
+  const originalNguoncBase = env.nguoncBaseUrl;
+  const originalVsmovBase = env.vsmovBaseUrl;
+  const originalOphimBase = env.ophimBaseUrl;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = '';
+  env.vsmovBaseUrl = '';
+  env.ophimBaseUrl = '';
+  clearPhimApiCache();
+  clearAggregatorCache();
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test' && parsed.pathname === '/phim/hb-metadata-film') {
+      return jsonResponse({
+        status: true,
+        movie: {
+          slug: 'hb-metadata-film',
+          name: 'Heartbeat Metadata Film',
+          type: 'single',
+          poster_url: 'https://cdn.example.com/hb-poster.jpg',
+          category: [],
+          country: [],
+        },
+        episodes: [
+          {
+            server_name: 'Vietsub #1',
+            server_data: [
+              {
+                slug: 'full',
+                name: 'Full',
+                link_m3u8: 'https://cdn.example.com/hb/master.m3u8',
+              },
+            ],
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const detail = await getAggregatedTitleBySlug('hb-metadata-film');
+    const ep = detail.episodes[0];
+    const indexedEp = resolveAnyLiveEpisodeById(ep.id);
+    assert.equal(indexedEp?.titleName, 'Heartbeat Metadata Film');
+    assert.equal(indexedEp?.episodeTitle, 'Full');
+    assert.equal(indexedEp?.posterUrl, 'https://cdn.example.com/hb-poster.jpg');
+
+    const user = { id: 'user-pb-hb-1', email: 'hb@test.local' };
+    const session = await createPlaybackSession({
+      user,
+      episodeId: ep.id,
+      titleSlug: 'hb-metadata-film',
+      profileId: 'kids-hb',
+      deviceFingerprint: 'dev-hb-1',
+      platform: 'windows',
+    });
+
+    await renewPlaybackSession({
+      user,
+      sessionId: session.sessionId,
+      positionSeconds: 949,
+      durationSeconds: 1000,
+    });
+
+    const almostDone = await getWatchProgressByEpisode({
+      userId: user.id,
+      profileId: 'kids-hb',
+      episodeId: ep.id,
+    });
+    assert.equal(almostDone.positionSeconds, 949);
+    assert.equal(almostDone.completed, false);
+    assert.equal(almostDone.title, 'Heartbeat Metadata Film');
+    assert.equal(almostDone.episodeTitle, 'Full');
+    assert.equal(almostDone.posterUrl, 'https://cdn.example.com/hb-poster.jpg');
+
+    await renewPlaybackSession({
+      user,
+      sessionId: session.sessionId,
+      positionSeconds: 950,
+      durationSeconds: 1000,
+    });
+
+    const completed = await getWatchProgressByEpisode({
+      userId: user.id,
+      profileId: 'kids-hb',
+      episodeId: ep.id,
+    });
+    assert.equal(completed.positionSeconds, 950);
+    assert.equal(completed.completed, true);
+
+    await releasePlaybackSession({ user, sessionId: session.sessionId });
+
+    const restarted = await createPlaybackSession({
+      user,
+      episodeId: ep.id,
+      titleSlug: 'hb-metadata-film',
+      profileId: 'kids-hb',
+      deviceFingerprint: 'dev-hb-1',
+      platform: 'windows',
+    });
+    assert.equal(restarted.resumePositionSeconds, 0);
+  } finally {
+    clearPhimApiCache();
+    clearAggregatorCache();
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalSupabaseRest;
+    env.playbackSigningSecret = originalSecret;
+    env.phimApiBaseUrl = originalPhimApiBase;
+    env.nguoncBaseUrl = originalNguoncBase;
+    env.vsmovBaseUrl = originalVsmovBase;
+    env.ophimBaseUrl = originalOphimBase;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 3A: buildPlaybackCapabilities, signed embed-frame tokens, and GET /v1/playback/embed-frame HTML route', async () => {
+  assert.deepEqual(
+    buildPlaybackCapabilities({
+      activeStreamType: 'hls',
+      sources: [{ streamType: 'hls' }],
+      drm: null,
+      platform: 'windows',
+    }),
+    {
+      supportsNativeControls: true,
+      supportsSubtitles: true,
+      supportsAiDubbing: true,
+      supportsDownload: true,
+      supportsWatchParty: true,
+      supportsProgressTracking: true,
+    }
+  );
+
+  assert.deepEqual(
+    buildPlaybackCapabilities({
+      activeStreamType: 'embed',
+      sources: [{ streamType: 'embed' }],
+      drm: null,
+      platform: 'windows',
+    }),
+    {
+      supportsNativeControls: false,
+      supportsSubtitles: false,
+      supportsAiDubbing: false,
+      supportsDownload: false,
+      supportsWatchParty: false,
+      supportsProgressTracking: false,
+    }
+  );
+
+  assert.equal(
+    buildPlaybackCapabilities({
+      activeStreamType: 'hls',
+      sources: [{ streamType: 'hls' }],
+      drm: null,
+      platform: 'web',
+    }).supportsDownload,
+    false
+  );
+
+  const originalSecret = env.playbackSigningSecret;
+  env.playbackSigningSecret = 'stage3a-embed-test-secret-key-minimum-32-chars';
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const token = signEmbedFrameToken({
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      title: 'Demo Embed Title',
+      sessionId: 'sess-1',
+      episodeId: 'ep-1',
+    });
+    const decoded = verifyEmbedFrameToken(token);
+    assert.equal(decoded.url, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.throws(() => verifyEmbedFrameToken(`${token}tampered`), /Invalid|tampered|expired/i);
+
+    const rendered = serveSignedEmbedFrame(token);
+    assert.ok(rendered.includes('youtube-nocookie.com/embed/dQw4w9WgXcQ'));
+    assert.ok(rendered.includes('strict-origin-when-cross-origin'));
+
+    const missingRes = await fetch(`${baseUrl}/v1/playback/embed-frame`);
+    assert.equal(missingRes.status, 400);
+
+    const invalidRes = await fetch(`${baseUrl}/v1/playback/embed-frame?token=bad.token.value`);
+    assert.equal(invalidRes.status, 401);
+
+    const validRes = await fetch(
+      `${baseUrl}/v1/playback/embed-frame?token=${encodeURIComponent(token)}`
+    );
+    assert.equal(validRes.status, 200);
+    assert.ok((validRes.headers.get('content-type') || '').includes('text/html'));
+    assert.equal(validRes.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+    assert.equal(validRes.headers.get('x-frame-options'), null);
+    const htmlBody = await validRes.text();
+    assert.ok(htmlBody.includes('youtube-nocookie.com/embed/dQw4w9WgXcQ'));
+  } finally {
+    env.playbackSigningSecret = originalSecret;
+    await new Promise((resolve) => server.close(resolve));
   }
 });

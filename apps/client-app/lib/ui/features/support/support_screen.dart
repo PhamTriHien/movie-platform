@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../domain/models/commercial_models.dart';
@@ -131,7 +132,16 @@ class _SupportScreenState extends State<SupportScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Hỗ trợ & Pháp lý')),
+      appBar: AppBar(
+        leading: !Navigator.of(context).canPop()
+            ? IconButton(
+                tooltip: 'Trang chủ',
+                onPressed: () => context.go('/'),
+                icon: const Icon(Icons.arrow_back),
+              )
+            : null,
+        title: const Text('Hỗ trợ & Pháp lý'),
+      ),
       body: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 920),

@@ -25,27 +25,33 @@ class WebAiDubbingEngine implements AiDubbingEngine {
   final Map<String, _CachedWebAudio> _blobUrlCache = <String, _CachedWebAudio>{};
   final Map<String, Future<_CachedWebAudio?>> _inFlightPrefetch =
       <String, Future<_CachedWebAudio?>>{};
+  final List<String> _deferredRevokeUrls = <String>[];
   VoidCallback? _onCompleted;
   VoidCallback? _onAutoplayBlocked;
+  VoidCallback? _onError;
   VoidCallback? _cleanupListeners;
   double _targetRate = 1.0;
   double _activeAppliedRate = 1.0;
   bool _targetPreservePitch = true;
   int _playToken = 0;
   int _activeAudioToken = 0;
+  bool _isPaused = false;
   bool _disposed = false;
 
   double _effectiveClientRate() =>
       (_targetRate / _activeAppliedRate).clamp(0.5, 2.5).toDouble();
 
-  void _completeActiveAudio() {
+  void _completeActiveAudio({bool isError = false}) {
     if (_disposed || _activeAudioToken == 0 || _activeAudioToken != _playToken) {
       return;
     }
     _activeAudioToken = 0;
+    final errCb = isError ? _onError : null;
     final cb = _onCompleted;
     _onCompleted = null;
     _onAutoplayBlocked = null;
+    _onError = null;
+    errCb?.call();
     cb?.call();
   }
 
@@ -79,7 +85,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
 
     void handleError(web.Event _) {
       if ((_audio?.src ?? '').isEmpty) return;
-      _completeActiveAudio();
+      _completeActiveAudio(isError: true);
     }
 
     final metaJs = handleLoadedMetadata.toJS;
@@ -107,8 +113,19 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       return inFlight;
     }
     final task = () async {
+      final abortController = web.AbortController();
+      final timeoutTimer = Timer(const Duration(seconds: 15), () {
+        try {
+          abortController.abort();
+        } catch (_) {}
+      });
       try {
-        final response = await web.window.fetch(url.toJS).toDart;
+        final response = await web.window
+            .fetch(
+              url.toJS,
+              web.RequestInit(signal: abortController.signal),
+            )
+            .toDart;
         if (!response.ok) return null;
         final rawRate = response.headers.get('x-tts-applied-rate');
         final parsedRate = rawRate != null ? double.tryParse(rawRate.trim()) : null;
@@ -122,9 +139,13 @@ class WebAiDubbingEngine implements AiDubbingEngine {
           final oldestKey = _blobUrlCache.keys.first;
           final oldestEntry = _blobUrlCache.remove(oldestKey);
           if (oldestEntry != null) {
-            try {
-              web.URL.revokeObjectURL(oldestEntry.blobUrl);
-            } catch (_) {}
+            if (_audio?.src != oldestEntry.blobUrl) {
+              try {
+                web.URL.revokeObjectURL(oldestEntry.blobUrl);
+              } catch (_) {}
+            } else {
+              _deferredRevokeUrls.add(oldestEntry.blobUrl);
+            }
           }
         }
         final entry = _CachedWebAudio(objectUrl, appliedRate);
@@ -133,6 +154,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       } catch (_) {
         return null;
       } finally {
+        timeoutTimer.cancel();
         _inFlightPrefetch.remove(url);
       }
     }();
@@ -167,23 +189,39 @@ class WebAiDubbingEngine implements AiDubbingEngine {
     required double volume,
     VoidCallback? onCompleted,
     VoidCallback? onAutoplayBlocked,
+    VoidCallback? onError,
   }) async {
-    if (_disposed || url.trim().isEmpty) return;
+    if (_disposed || url.trim().isEmpty) {
+      if (!_disposed) {
+        onCompleted?.call();
+      }
+      return;
+    }
     final token = ++_playToken;
     _activeAudioToken = 0;
+    _onCompleted = null;
+    _onAutoplayBlocked = null;
+    _onError = null;
+    _isPaused = false;
     _targetRate = rate.clamp(0.5, 2.5);
     _targetPreservePitch = preservePitch;
 
     final fetched = await _fetchAudioEntry(url);
     if (_disposed || token != _playToken) return;
+    if (fetched == null) {
+      onError?.call();
+      onCompleted?.call();
+      return;
+    }
 
-    final resolvedSrc = fetched?.blobUrl ?? url;
-    _activeAppliedRate = fetched?.appliedRate ?? 1.0;
+    final resolvedSrc = fetched.blobUrl;
+    _activeAppliedRate = fetched.appliedRate;
     final effective = _effectiveClientRate();
 
     _activeAudioToken = token;
     _onCompleted = onCompleted;
     _onAutoplayBlocked = onAutoplayBlocked;
+    _onError = onError;
 
     final el = _ensureAudio();
     try {
@@ -195,10 +233,17 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       el.currentTime = 0;
       el.playbackRate = effective;
       el.preservesPitchFlag = preservePitch;
+      if (_isPaused) {
+        return;
+      }
       await el.play().toDart;
       if (!_disposed && token == _playToken) {
-        el.playbackRate = _effectiveClientRate();
-        el.preservesPitchFlag = preservePitch;
+        if (_isPaused) {
+          el.pause();
+        } else {
+          el.playbackRate = _effectiveClientRate();
+          el.preservesPitchFlag = preservePitch;
+        }
       }
     } catch (err) {
       if (_disposed || token != _playToken) return;
@@ -208,9 +253,10 @@ class WebAiDubbingEngine implements AiDubbingEngine {
         final blockedCb = _onAutoplayBlocked;
         _onCompleted = null;
         _onAutoplayBlocked = null;
+        _onError = null;
         blockedCb?.call();
       } else {
-        _completeActiveAudio();
+        _completeActiveAudio(isError: true);
       }
     }
   }
@@ -247,11 +293,13 @@ class WebAiDubbingEngine implements AiDubbingEngine {
 
   @override
   Future<void> pause() async {
+    _isPaused = true;
     _audio?.pause();
   }
 
   @override
   Future<void> resume() async {
+    _isPaused = false;
     final el = _audio;
     if (el == null || _disposed) return;
     if (el.src.isNotEmpty && el.paused && !el.ended) {
@@ -265,15 +313,23 @@ class WebAiDubbingEngine implements AiDubbingEngine {
 
   @override
   Future<void> stop() async {
+    _isPaused = false;
     _playToken += 1;
     _activeAudioToken = 0;
     _onCompleted = null;
     _onAutoplayBlocked = null;
+    _onError = null;
     final el = _audio;
     if (el != null) {
       el.pause();
       el.removeAttribute('src');
     }
+    for (final url in _deferredRevokeUrls) {
+      try {
+        web.URL.revokeObjectURL(url);
+      } catch (_) {}
+    }
+    _deferredRevokeUrls.clear();
   }
 
   @override
@@ -281,6 +337,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
     _disposed = true;
     _onCompleted = null;
     _onAutoplayBlocked = null;
+    _onError = null;
     await stop();
     _cleanupListeners?.call();
     _cleanupListeners = null;

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   clearTitleTranslationCache,
   detectTitleSourceLanguage,
@@ -8,6 +9,7 @@ import {
   VI_DIACRITIC_RE,
 } from '../metadata/title-translation.service.js';
 import { HttpError } from '../../common/errors.js';
+import { createJsonStore } from '../../common/json-store.js';
 import { env } from '../../config/env.js';
 import {
   clearMetadataEnrichmentCache,
@@ -62,6 +64,7 @@ import {
 import {
   getMacCmsLatest,
   getMacCmsTitleBySlug,
+  hasMacCmsCategory,
   hasMacCmsServerSearch,
   isMacCmsSlug,
   MACCMS_PROVIDER_KEYS,
@@ -140,6 +143,12 @@ import {
   resolveVsmovGenreSlug,
 } from './taxonomy.js';
 import {
+  derivePlaybackMode,
+  derivePosterAspect,
+  normalizeTitleDetail,
+  normalizeTitleSummary,
+} from './source-normalizer.js';
+import {
   clearVimeoCache,
   getVimeoFilms,
   getVimeoTitleBySlug,
@@ -201,6 +210,7 @@ const VALID_SOURCES = new Set([
   ...BILIBILI_SOURCE_KEYS,
   ...K20_SOURCE_KEYS,
   ...YOUTUBE_SOURCE_KEYS,
+  'youtube',
   'ophim',
 ]);
 const VALID_CATEGORIES = new Set([
@@ -242,7 +252,160 @@ function upsertSearchableCatalog(item) {
   }
   searchableTitleCatalog.set(item.slug, snapshot);
 }
-const aggregatedEpisodeIndex = createBoundedMap(1000);
+const EPISODE_INDEX_LIMIT = 10000;
+const EPISODE_SLUG_FLUSH_DEBOUNCE_MS = 150;
+const aggregatedEpisodeIndex = createBoundedMap(EPISODE_INDEX_LIMIT);
+const episodeSlugStore = createJsonStore(
+  () => path.join(env.dataDir, 'episode-slug-index.json'),
+  () => ({})
+);
+const persistedEpisodeSlugIndex = new Map();
+const episodeRehydrateInFlight = new Map();
+let slugIndexLoaded = false;
+let slugIndexLoadedDataDir = null;
+let slugIndexLoadPromise = null;
+let slugIndexFlushTimer = null;
+let slugIndexDirty = false;
+let slugIndexFlushInFlight = null;
+
+function resetSlugIndexRuntimeState() {
+  if (slugIndexFlushTimer) {
+    clearTimeout(slugIndexFlushTimer);
+    slugIndexFlushTimer = null;
+  }
+  persistedEpisodeSlugIndex.clear();
+  episodeRehydrateInFlight.clear();
+  slugIndexDirty = false;
+  slugIndexLoaded = false;
+  slugIndexLoadedDataDir = null;
+  slugIndexLoadPromise = null;
+}
+
+function setBoundedEpisodeSlugEntry(map, episodeId, titleSlug) {
+  if (map.has(episodeId)) {
+    map.delete(episodeId);
+  } else if (map.size >= EPISODE_INDEX_LIMIT) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  map.set(episodeId, titleSlug);
+}
+
+function recordEpisodeSlugMapping(episodeId, titleSlug) {
+  const cleanEp = typeof episodeId === 'string' ? episodeId.trim() : '';
+  const cleanSlug = typeof titleSlug === 'string' ? titleSlug.trim() : '';
+  if (!cleanEp || !cleanSlug) {
+    return false;
+  }
+  if (persistedEpisodeSlugIndex.get(cleanEp) === cleanSlug) {
+    return false;
+  }
+  setBoundedEpisodeSlugEntry(persistedEpisodeSlugIndex, cleanEp, cleanSlug);
+  slugIndexDirty = true;
+  return true;
+}
+
+async function ensureEpisodeSlugIndexLoaded() {
+  const targetDir = env.dataDir;
+  if (slugIndexLoaded && slugIndexLoadedDataDir === targetDir) {
+    return;
+  }
+  if (slugIndexLoadedDataDir !== null && slugIndexLoadedDataDir !== targetDir) {
+    resetSlugIndexRuntimeState();
+  }
+  if (!slugIndexLoadPromise) {
+    const readDir = targetDir;
+    slugIndexLoadPromise = (async () => {
+      try {
+        const raw = await episodeSlugStore.read();
+        if (env.dataDir !== readDir) {
+          return;
+        }
+        const sourceObj =
+          raw && typeof raw === 'object' && !Array.isArray(raw)
+            ? raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)
+              ? raw.entries
+              : raw
+            : {};
+        const inMemoryEntries = Array.from(persistedEpisodeSlugIndex.entries());
+        persistedEpisodeSlugIndex.clear();
+        for (const [epId, slug] of Object.entries(sourceObj)) {
+          if (typeof epId === 'string' && epId.trim() && typeof slug === 'string' && slug.trim()) {
+            setBoundedEpisodeSlugEntry(persistedEpisodeSlugIndex, epId.trim(), slug.trim());
+          }
+        }
+        for (const [epId, slug] of inMemoryEntries) {
+          setBoundedEpisodeSlugEntry(persistedEpisodeSlugIndex, epId, slug);
+        }
+        slugIndexLoaded = true;
+        slugIndexLoadedDataDir = readDir;
+      } catch {
+        slugIndexLoaded = true;
+        slugIndexLoadedDataDir = readDir;
+      } finally {
+        slugIndexLoadPromise = null;
+      }
+    })();
+  }
+  await slugIndexLoadPromise;
+}
+
+function scheduleEpisodeSlugIndexFlush() {
+  if (slugIndexFlushTimer) {
+    return;
+  }
+  slugIndexFlushTimer = setTimeout(() => {
+    slugIndexFlushTimer = null;
+    void flushEpisodeSlugIndex().catch(() => {});
+  }, EPISODE_SLUG_FLUSH_DEBOUNCE_MS);
+  if (typeof slugIndexFlushTimer.unref === 'function') {
+    slugIndexFlushTimer.unref();
+  }
+}
+
+export async function flushEpisodeSlugIndex() {
+  if (slugIndexFlushTimer) {
+    clearTimeout(slugIndexFlushTimer);
+    slugIndexFlushTimer = null;
+  }
+  if (slugIndexFlushInFlight) {
+    await slugIndexFlushInFlight;
+  }
+  if (!slugIndexDirty) {
+    return;
+  }
+  const run = (async () => {
+    while (slugIndexDirty) {
+      slugIndexDirty = false;
+      const snapshot = Array.from(persistedEpisodeSlugIndex.entries());
+      await episodeSlugStore.mutate((state) => {
+        for (const [epId, slug] of snapshot) {
+          if (Object.hasOwn(state, epId)) {
+            delete state[epId];
+          }
+          state[epId] = slug;
+        }
+        const keys = Object.keys(state);
+        if (keys.length > EPISODE_INDEX_LIMIT) {
+          const excess = keys.length - EPISODE_INDEX_LIMIT;
+          for (let i = 0; i < excess; i += 1) {
+            delete state[keys[i]];
+          }
+        }
+      });
+    }
+  })();
+  slugIndexFlushInFlight = run;
+  try {
+    await run;
+  } finally {
+    if (slugIndexFlushInFlight === run) {
+      slugIndexFlushInFlight = null;
+    }
+  }
+}
 
 function buildSourceTargetLangMap() {
   const map = new Map([
@@ -373,6 +536,8 @@ function toSearchableSnapshot(item) {
     modifiedAt: item.modifiedAt ?? null,
     source: item.source ?? null,
     sourceLabel: item.sourceLabel ?? null,
+    posterAspect: item.posterAspect ?? derivePosterAspect(item),
+    playbackMode: item.playbackMode ?? derivePlaybackMode(item),
     drmProtected: Boolean(item.drmProtected),
     genres: Array.isArray(item.genres) ? item.genres : [],
   };
@@ -394,6 +559,8 @@ function indexTitleSummary(item) {
     title: item.title ?? existing.title ?? null,
     originalTitle: item.originalTitle ?? existing.originalTitle ?? null,
     synopsis: item.synopsis ?? existing.synopsis ?? null,
+    posterUrl: item.posterUrl ?? existing.posterUrl ?? null,
+    backdropUrl: item.backdropUrl ?? existing.backdropUrl ?? null,
     countryName: item.countryName ?? existing.countryName ?? null,
     genres: nextGenres,
     releaseYear: item.releaseYear ?? existing.releaseYear ?? null,
@@ -411,6 +578,74 @@ function indexTitleSummary(item) {
   });
 }
 
+export function indexTitleDetail(detail) {
+  if (!detail || !detail.slug) {
+    return;
+  }
+  indexTitleSummary(detail);
+  const cleanSlug = String(detail.slug).trim();
+  const titleName = typeof detail.title === 'string' ? detail.title.trim() : '';
+  const posterUrl = detail.posterUrl || detail.backdropUrl || null;
+  const allEpisodes = [
+    ...(Array.isArray(detail.episodes) ? detail.episodes : []),
+    ...(Array.isArray(detail.seasons)
+      ? detail.seasons.flatMap((s) => (Array.isArray(s?.episodes) ? s.episodes : []))
+      : []),
+  ];
+
+  let updatedSlugIndex = false;
+  for (const ep of allEpisodes) {
+    const epId = typeof ep?.id === 'string' ? ep.id.trim() : '';
+    if (!epId) continue;
+    if (recordEpisodeSlugMapping(epId, cleanSlug)) {
+      updatedSlugIndex = true;
+    }
+    const existing = resolveAnyLiveEpisodeById(epId);
+    const nextTitleName = titleName || existing?.titleName || '';
+    const nextEpTitle =
+      typeof ep.title === 'string' && ep.title.trim()
+        ? ep.title.trim()
+        : existing?.episodeTitle || ep.episodeTitle || '';
+    const nextPoster = posterUrl || existing?.posterUrl || ep.posterUrl || null;
+    if (existing) {
+      if (
+        existing.titleName !== nextTitleName ||
+        existing.episodeTitle !== nextEpTitle ||
+        existing.posterUrl !== nextPoster
+      ) {
+        aggregatedEpisodeIndex.set(epId, {
+          ...existing,
+          titleName: nextTitleName,
+          episodeTitle: nextEpTitle,
+          posterUrl: nextPoster,
+        });
+      }
+    } else if (
+      (Array.isArray(ep.sources) && ep.sources.length > 0) ||
+      typeof ep.hlsUrl === 'string' ||
+      typeof ep.mp4Url === 'string' ||
+      typeof ep.manifestUrl === 'string' ||
+      typeof ep.resolveLiveStream === 'function'
+    ) {
+      aggregatedEpisodeIndex.set(epId, {
+        ...ep,
+        episodeId: ep.episodeId || epId,
+        titleId: detail.id || ep.titleId || null,
+        titleSlug: cleanSlug,
+        titleName: nextTitleName,
+        titleType: detail.type || ep.titleType || 'movie',
+        episodeSlug: ep.slug || ep.episodeSlug || '',
+        episodeTitle: nextEpTitle,
+        posterUrl: nextPoster,
+      });
+    }
+  }
+
+  if (updatedSlugIndex) {
+    scheduleEpisodeSlugIndexFlush();
+  }
+}
+
 function indexItems(items) {
   if (!Array.isArray(items)) return;
   for (const item of items) {
@@ -418,8 +653,12 @@ function indexItems(items) {
   }
 }
 
-function rawSlugKey(slug) {
+export function canonicalTitleSlug(slug) {
   return String(slug || '').replace(/^(?:nc|vs|op):/i, '').trim().toLowerCase();
+}
+
+function rawSlugKey(slug) {
+  return canonicalTitleSlug(slug);
 }
 
 function mergeAndDeduplicateItems(primaryItems, secondaryItems) {
@@ -807,8 +1046,404 @@ async function mapWithConcurrency(items, concurrency, mapper) {
   return results;
 }
 
+const FEATURED_SOURCE_KEYS = new Set([
+  'phimapi',
+  'nguonc',
+  'vsmov',
+  'k20_anime',
+  'suoni',
+  'zuid',
+  'rycj',
+  'modu',
+  'changzhang',
+  'bilibili',
+  'yt_muse_vn',
+  'yt_vtv_giaitri',
+  'dailymotion',
+  'peertube',
+  'archive',
+  'ai',
+  'odysee',
+  'vimeo',
+]);
+
+function inferPeerTubeLang(host) {
+  const clean = String(host || '').toLowerCase();
+  if (/peervideo\.ru|santic-zombie\.ru|22x22\.ru/.test(clean)) return 'ru';
+  if (/slat\.org/.test(clean)) return 'zh';
+  if (/\.fr$|tedomum|domainepublic|indymotion|futuretic|cemea/.test(clean)) return 'fr';
+  if (/kh-berlin|tchncs/.test(clean)) return 'de';
+  if (/kinowolnosc/.test(clean)) return 'pl';
+  if (/peertube\.uno/.test(clean)) return 'it';
+  return 'en';
+}
+
+function inferArchiveLang(item) {
+  switch (item?.countryCode) {
+    case 'nga':
+      return 'ru';
+    case 'nhat-ban':
+      return 'ja';
+    case 'han-quoc':
+      return 'ko';
+    case 'thai-lan':
+      return 'th';
+    case 'duc':
+      return 'de';
+    case 'phap':
+      return 'fr';
+    case 'ha-lan':
+      return 'nl';
+    case 'hong-kong':
+      return 'zh';
+    default:
+      return 'en';
+  }
+}
+
+function inferDailymotionLang(item) {
+  const label = String(item?.label || '');
+  if (
+    item?.countryCode === 'viet-nam' ||
+    /vietsub|lồng tiếng|thuyết minh|việt|vtv|thvl|uslt/i.test(label)
+  ) {
+    return 'vi';
+  }
+  if (
+    item?.countryCode === 'trung-quoc' ||
+    item?.countryCode === 'hong-kong' ||
+    item?.countryCode === 'dai-loan'
+  ) {
+    return 'zh';
+  }
+  if (item?.countryCode === 'nhat-ban') return 'ja';
+  if (item?.countryCode === 'han-quoc') return 'ko';
+  if (item?.countryCode === 'thai-lan') return 'th';
+  return 'en';
+}
+
+function inferYouTubeLang(item) {
+  const langLower = String(item?.lang || '').toLowerCase();
+  if (
+    item?.countryCode === 'viet-nam' ||
+    langLower.includes('việt') ||
+    langLower === 'vietsub' ||
+    langLower === 'lồng tiếng'
+  ) {
+    return 'vi';
+  }
+  if (item?.countryCode === 'han-quoc') return 'ko';
+  if (item?.countryCode === 'nhat-ban') return 'ja';
+  if (item?.countryCode === 'nga') return 'ru';
+  if (item?.countryCode === 'phap') return 'fr';
+  return 'en';
+}
+
+function buildSourceMetaByKey() {
+  const map = new Map();
+  const register = (key, meta) => {
+    map.set(key, {
+      ...meta,
+      isFeatured: FEATURED_SOURCE_KEYS.has(key),
+    });
+  };
+
+  register('phimapi', {
+    family: 'vi-cinema',
+    familyLabel: 'Phim Việt & Quốc Tế',
+    contentLanguage: 'vi',
+    playbackMode: 'native',
+    posterAspect: 'portrait',
+    parentSource: null,
+  });
+  register('nguonc', {
+    family: 'vi-cinema',
+    familyLabel: 'Phim Việt & Quốc Tế',
+    contentLanguage: 'vi',
+    playbackMode: 'hybrid',
+    posterAspect: 'portrait',
+    parentSource: null,
+  });
+  register('vsmov', {
+    family: 'vi-cinema',
+    familyLabel: 'Phim Việt & Quốc Tế',
+    contentLanguage: 'vi',
+    playbackMode: 'hybrid',
+    posterAspect: 'portrait',
+    parentSource: null,
+  });
+  register('ophim', {
+    family: 'vi-cinema',
+    familyLabel: 'Phim Việt & Quốc Tế',
+    contentLanguage: 'vi',
+    playbackMode: 'native',
+    posterAspect: 'portrait',
+    parentSource: null,
+  });
+
+  for (const key of MACCMS_PROVIDER_KEYS) {
+    register(key, {
+      family: 'maccms',
+      familyLabel: 'Kho Phim Châu Á & 4K',
+      contentLanguage: 'zh',
+      playbackMode: 'hybrid',
+      posterAspect: 'portrait',
+      parentSource: null,
+    });
+  }
+
+  register('archive', {
+    family: 'archive',
+    familyLabel: 'Kho Kinh Điển (Archive)',
+    contentLanguage: 'en',
+    playbackMode: 'native',
+    posterAspect: 'landscape',
+    parentSource: null,
+  });
+  for (const item of ARCHIVE_COLLECTION_SOURCES) {
+    register(item.key, {
+      family: 'archive',
+      familyLabel: 'Kho Kinh Điển (Archive)',
+      contentLanguage: inferArchiveLang(item),
+      playbackMode: 'native',
+      posterAspect: 'landscape',
+      parentSource: 'archive',
+    });
+  }
+
+  register('peertube', {
+    family: 'peertube',
+    familyLabel: 'PeerTube Độc Lập',
+    contentLanguage: 'en',
+    playbackMode: 'hybrid',
+    posterAspect: 'landscape',
+    parentSource: null,
+  });
+  for (const item of PEERTUBE_INSTANCE_SOURCES) {
+    register(item.key, {
+      family: 'peertube',
+      familyLabel: 'PeerTube Độc Lập',
+      contentLanguage: inferPeerTubeLang(item.host),
+      playbackMode: 'hybrid',
+      posterAspect: 'landscape',
+      parentSource: 'peertube',
+    });
+  }
+
+  register('dailymotion', {
+    family: 'dailymotion',
+    familyLabel: 'Dailymotion',
+    contentLanguage: 'vi',
+    playbackMode: 'embed',
+    posterAspect: 'landscape',
+    parentSource: null,
+  });
+  for (const item of DAILYMOTION_CHANNEL_SOURCES) {
+    register(item.key, {
+      family: 'dailymotion',
+      familyLabel: 'Dailymotion',
+      contentLanguage: inferDailymotionLang(item),
+      playbackMode: 'embed',
+      posterAspect: 'landscape',
+      parentSource: 'dailymotion',
+    });
+  }
+
+  register('ai', {
+    family: 'ai-cinema',
+    familyLabel: 'Phim AI Tuyển Chọn',
+    contentLanguage: 'multi',
+    playbackMode: 'hybrid',
+    posterAspect: 'landscape',
+    parentSource: null,
+  });
+
+  for (const item of ODYSEE_SOURCES) {
+    register(item.key, {
+      family: 'odysee',
+      familyLabel: 'Odysee',
+      contentLanguage: 'en',
+      playbackMode: 'hybrid',
+      posterAspect: 'landscape',
+      parentSource: item.key === 'odysee' ? null : 'odysee',
+    });
+  }
+
+  for (const item of VIMEO_SOURCES) {
+    register(item.key, {
+      family: 'vimeo',
+      familyLabel: 'Vimeo Tuyển Chọn',
+      contentLanguage: 'en',
+      playbackMode: 'embed',
+      posterAspect: 'landscape',
+      parentSource: item.key === 'vimeo' ? null : 'vimeo',
+    });
+  }
+
+  for (const item of NASA_SOURCES) {
+    register(item.key, {
+      family: 'nasa',
+      familyLabel: 'NASA & Vũ Trụ',
+      contentLanguage: 'en',
+      playbackMode: 'native',
+      posterAspect: 'landscape',
+      parentSource: item.key === 'nasa' ? null : 'nasa',
+    });
+  }
+
+  for (const item of WIKIMEDIA_SOURCES) {
+    register(item.key, {
+      family: 'wikimedia',
+      familyLabel: 'Wikimedia Kinh Điển',
+      contentLanguage: 'en',
+      playbackMode: 'native',
+      posterAspect: 'landscape',
+      parentSource: item.key === 'wikimedia' ? null : 'wikimedia',
+    });
+  }
+
+  for (const item of ACFUN_SOURCES) {
+    register(item.key, {
+      family: 'acfun',
+      familyLabel: 'AcFun',
+      contentLanguage: 'zh',
+      playbackMode: 'native',
+      posterAspect: 'landscape',
+      parentSource: item.key === 'acfun' ? null : 'acfun',
+    });
+  }
+
+  for (const item of BILIBILI_SOURCES) {
+    register(item.key, {
+      family: 'bilibili',
+      familyLabel: 'Bilibili & Hoa Ngữ',
+      contentLanguage: item.countryCode === 'nhat-ban' ? 'ja' : 'zh',
+      playbackMode: 'hybrid',
+      posterAspect: item.mode === 'ugc' ? 'landscape' : 'portrait',
+      parentSource: item.key === 'bilibili' ? null : 'bilibili',
+    });
+  }
+
+  for (const item of K20_SOURCES) {
+    register(item.key, {
+      family: 'anime-vi',
+      familyLabel: 'Anime Vietsub',
+      contentLanguage: 'vi',
+      playbackMode: 'native',
+      posterAspect: 'portrait',
+      parentSource: item.key === 'k20_anime' ? null : 'k20_anime',
+    });
+  }
+
+  register('youtube', {
+    family: 'youtube',
+    familyLabel: 'YouTube Chính Thức',
+    contentLanguage: 'multi',
+    playbackMode: 'embed',
+    posterAspect: 'landscape',
+    parentSource: null,
+  });
+  for (const item of YOUTUBE_SOURCES) {
+    register(item.key, {
+      family: 'youtube',
+      familyLabel: 'YouTube Chính Thức',
+      contentLanguage: inferYouTubeLang(item),
+      playbackMode: 'embed',
+      posterAspect: 'landscape',
+      parentSource: 'youtube',
+    });
+  }
+
+  return map;
+}
+
+const SOURCE_META_BY_KEY = buildSourceMetaByKey();
+
+function withSourceMeta(entry) {
+  const meta = SOURCE_META_BY_KEY.get(entry.key) || {
+    family: 'other',
+    familyLabel: 'Nguồn Khác',
+    contentLanguage: 'multi',
+    playbackMode: 'native',
+    posterAspect: 'portrait',
+    isFeatured: false,
+    parentSource: null,
+  };
+  return {
+    ...entry,
+    family: meta.family,
+    familyLabel: meta.familyLabel,
+    contentLanguage: meta.contentLanguage,
+    playbackMode: meta.playbackMode,
+    posterAspect: meta.posterAspect,
+    isFeatured: meta.isFeatured,
+    parentSource: meta.parentSource,
+  };
+}
+
+export function matchesSourceFilter(itemSource, cleanSource) {
+  const requested = typeof cleanSource === 'string' ? cleanSource.trim().toLowerCase() : 'all';
+  if (!requested || requested === 'all') {
+    return true;
+  }
+  const actual = typeof itemSource === 'string' ? itemSource.trim().toLowerCase() : '';
+  if (!actual) {
+    return false;
+  }
+  if (actual === requested) {
+    return true;
+  }
+  const meta = SOURCE_META_BY_KEY.get(actual);
+  if (!meta) {
+    return false;
+  }
+  return meta.parentSource === requested || meta.family === requested;
+}
+
+export function matchesCategoryFilter(item, cleanCategory) {
+  if (!item || typeof item !== 'object') {
+    return false;
+  }
+  const cat = typeof cleanCategory === 'string' ? cleanCategory.trim().toLowerCase() : 'latest';
+  switch (cat) {
+    case '':
+    case 'latest':
+    case 'top-rated':
+      return true;
+    case 'movies':
+      return item.type === 'movie';
+    case 'series':
+      return item.type === 'series';
+    case 'animation':
+      return matchesCanonicalGenre(item.genres, 'hoat-hinh');
+    case 'tv-shows':
+      return (
+        matchesCanonicalGenre(item.genres, 'tv-shows') ||
+        matchesCanonicalGenre(item.genres, 'truyen-hinh-thuc-te')
+      );
+    case 'vietnam':
+      return Boolean(item.countryCode) && countryMatchesFilter(item.countryCode, 'viet-nam');
+    case 'international':
+      return !item.countryCode || !countryMatchesFilter(item.countryCode, 'viet-nam');
+    case 'theaters':
+      return Boolean(item.isTheatrical);
+    case 'upcoming':
+      return Boolean(item.isUpcoming || item.status === 'upcoming');
+    case 'archive': {
+      const slug = String(item.slug || '').toLowerCase();
+      return (
+        item.source === 'archive' ||
+        isArchiveCollectionSource(item.source) ||
+        slug.startsWith('ia:')
+      );
+    }
+    default:
+      return true;
+  }
+}
+
 export function getCatalogSourcesStatus() {
-  const sources = [
+  const rawSources = [
     {
       key: 'phimapi',
       label: 'KKPhim',
@@ -937,10 +1572,10 @@ export function getCatalogSourcesStatus() {
     },
   ];
 
-  const coreKeys = new Set(sources.map((s) => s.key));
+  const coreKeys = new Set(rawSources.map((s) => s.key));
   for (const meta of MACCMS_PROVIDERS_META) {
     if (coreKeys.has(meta.key)) continue;
-    sources.push({
+    rawSources.push({
       key: meta.key,
       label: meta.label,
       available: Boolean(env[meta.envKey]),
@@ -950,7 +1585,7 @@ export function getCatalogSourcesStatus() {
 
   const appendSources = (list, available) => {
     for (const item of list) {
-      sources.push({
+      rawSources.push({
         key: item.key,
         label: item.label,
         available,
@@ -972,7 +1607,7 @@ export function getCatalogSourcesStatus() {
   appendSources(YOUTUBE_SOURCES, Boolean(env.youtubeFeedBaseUrl));
 
   if (env.ophimBaseUrl) {
-    sources.push({
+    rawSources.push({
       key: 'ophim',
       label: 'OPhim',
       available: true,
@@ -980,7 +1615,7 @@ export function getCatalogSourcesStatus() {
     });
   }
 
-  return sources;
+  return rawSources.map(withSourceMeta);
 }
 
 const UPCOMING_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -1071,14 +1706,14 @@ async function localizeHomeRails(lists) {
   });
   const bySlug = new Map();
   for (let i = 0; i < uniqueItems.length; i += 1) {
-    const loc = localizedUnique[i];
+    const loc = normalizeTitleSummary(localizedUnique[i]);
     if (loc?.slug) {
       bySlug.set(loc.slug, loc);
     }
   }
   return lists.map((list) =>
     Array.isArray(list)
-      ? list.map((item) => (item?.slug && bySlug.get(item.slug)) || item)
+      ? list.map((item) => (item?.slug && bySlug.get(item.slug)) || normalizeTitleSummary(item))
       : list
   );
 }
@@ -1086,8 +1721,9 @@ async function localizeHomeRails(lists) {
 async function finalizeLatestResult(res, localizeOptions = undefined) {
   const items = Array.isArray(res?.items) ? res.items : [];
   const localized = items.length > 0 ? await localizeCatalogTitles(items, localizeOptions) : [];
-  indexItems(localized);
-  return { ...res, items: localized };
+  const normalized = localized.map((item) => normalizeTitleSummary(item));
+  indexItems(normalized);
+  return { ...res, items: normalized };
 }
 
 async function fetchVietnameseCatalog({ page = 1, limit = 24 } = {}) {
@@ -1575,60 +2211,43 @@ async function fetchFreshHomeCatalog(expectedGeneration = homeCatalogGeneration)
   }
 
   const rails = [];
-  if (localizedLatest.length > 0) rails.push({ key: 'latest', title: 'Mới phát hành', items: localizedLatest });
-  if (localizedUpcoming.length > 0) {
-    rails.push({ key: 'upcoming', title: 'Phim sắp ra mắt · Công chiếu', items: localizedUpcoming });
-  }
-  if (localizedTheaters.length > 0) rails.push({ key: 'theaters', title: 'Phim chiếu rạp', items: localizedTheaters });
-  if (localizedVietnam.length > 0) rails.push({ key: 'vietnam', title: 'Phim Việt Nam', items: localizedVietnam });
-  if (localizedInternational.length > 0) {
-    rails.push({ key: 'international', title: 'Phim quốc tế chọn lọc', items: localizedInternational });
-  }
-  if (localizedMovies.length > 0) rails.push({ key: 'movies', title: 'Phim lẻ chọn lọc', items: localizedMovies });
-  if (localizedSeries.length > 0) rails.push({ key: 'series', title: 'Phim bộ đặc sắc', items: localizedSeries });
-  if (localizedAnimation.length > 0) rails.push({ key: 'animation', title: 'Hoạt hình', items: localizedAnimation });
-  if (localizedTvShows.length > 0) rails.push({ key: 'tv-shows', title: 'TV Shows', items: localizedTvShows });
-  if (localizedVsmov.length > 0) rails.push({ key: 'vsmov', title: 'Phim4K chọn lọc', items: localizedVsmov });
-  if (localizedSuoni.length > 0) rails.push({ key: 'suoni', title: 'Phim 4K · SuoNi', items: localizedSuoni });
-  if (localizedZuid.length > 0) rails.push({ key: 'zuid', title: 'Netflix & 4K · ZuiDa', items: localizedZuid });
-  if (localizedNiuniu.length > 0) rails.push({ key: 'niuniu', title: 'Phim 4K · NiuNiu', items: localizedNiuniu });
-  if (localizedWujin.length > 0) rails.push({ key: 'wujin', title: 'Netflix & Quốc tế · WuJin', items: localizedWujin });
-  if (localizedRycj.length > 0) rails.push({ key: 'rycj', title: 'Điện ảnh · RuYi', items: localizedRycj });
-  if (localizedSdzy.length > 0) rails.push({ key: 'sdzy', title: 'Phim 4K · ShanDian', items: localizedSdzy });
-  if (localizedBfzy.length > 0) rails.push({ key: 'bfzy', title: 'Điện ảnh · BaoFeng', items: localizedBfzy });
-  if (localizedLzi.length > 0) rails.push({ key: 'lzi', title: 'Phim chọn lọc · LiangZi', items: localizedLzi });
-  if (localizedDytt.length > 0) rails.push({ key: 'dytt', title: 'Phim rạp · DYTT', items: localizedDytt });
-  if (localizedModu.length > 0) rails.push({ key: 'modu', title: 'Anime & Phim · MoDu', items: localizedModu });
-  if (localizedYzzy.length > 0) rails.push({ key: 'yzzy', title: 'Phim Full HD · YouZhi', items: localizedYzzy });
-  if (localizedHongniu.length > 0) rails.push({ key: 'hongniu', title: 'Phim bộ & Lẻ · HongNiu', items: localizedHongniu });
-  if (localizedArchive.length > 0) rails.push({ key: 'archive', title: 'Kinh điển quốc tế', items: localizedArchive });
-  if (localizedPeerTube.length > 0) {
-    rails.push({ key: 'peertube', title: 'Phim độc lập · PeerTube', items: localizedPeerTube });
-  }
-  if (localizedDailymotion.length > 0) {
-    rails.push({ key: 'dailymotion', title: 'Phim chọn lọc · Dailymotion', items: localizedDailymotion });
-  }
-  if (localizedAi.length > 0) {
-    rails.push({ key: 'ai', title: 'Phim AI chọn lọc', items: localizedAi });
-  }
-  if (localizedFfzy.length > 0) {
-    rails.push({ key: 'ffzy', title: 'Phim Châu Á · FeiFan', items: localizedFfzy });
-  }
-  if (localizedIkun.length > 0) {
-    rails.push({ key: 'ikun', title: 'Phim tuyển chọn · iKun', items: localizedIkun });
-  }
-  if (localizedBilibili.length > 0) {
-    rails.push({ key: 'bilibili', title: 'Phim Bộ Trung Quốc · Bilibili', items: localizedBilibili });
-  }
-  if (localizedChangzhang.length > 0) {
-    rails.push({ key: 'changzhang', title: 'Phim Trung Quốc HD · ChangZhang', items: localizedChangzhang });
-  }
-  if (localizedK20Anime.length > 0) {
-    rails.push({ key: 'k20_anime', title: 'K20 AnimeVietsub HD', items: localizedK20Anime });
-  }
-  if (localizedYtMuse.length > 0) {
-    rails.push({ key: 'yt_muse_vn', title: 'YouTube Bản Quyền · Anime & Phim Việt', items: localizedYtMuse });
-  }
+  const pushRail = (key, title, items, cardAspect = 'portrait') => {
+    if (Array.isArray(items) && items.length > 0) {
+      rails.push({ key, title, cardAspect, items });
+    }
+  };
+  pushRail('latest', 'Mới phát hành', localizedLatest, 'portrait');
+  pushRail('upcoming', 'Phim sắp ra mắt · Công chiếu', localizedUpcoming, 'portrait');
+  pushRail('theaters', 'Phim chiếu rạp', localizedTheaters, 'portrait');
+  pushRail('vietnam', 'Phim Việt Nam', localizedVietnam, 'portrait');
+  pushRail('international', 'Phim quốc tế chọn lọc', localizedInternational, 'portrait');
+  pushRail('movies', 'Phim lẻ chọn lọc', localizedMovies, 'portrait');
+  pushRail('series', 'Phim bộ đặc sắc', localizedSeries, 'portrait');
+  pushRail('animation', 'Hoạt hình', localizedAnimation, 'portrait');
+  pushRail('tv-shows', 'TV Shows', localizedTvShows, 'portrait');
+  pushRail('vsmov', 'Phim4K chọn lọc', localizedVsmov, 'portrait');
+  pushRail('suoni', 'Phim 4K · SuoNi', localizedSuoni, 'portrait');
+  pushRail('zuid', 'Netflix & 4K · ZuiDa', localizedZuid, 'portrait');
+  pushRail('niuniu', 'Phim 4K · NiuNiu', localizedNiuniu, 'portrait');
+  pushRail('wujin', 'Netflix & Quốc tế · WuJin', localizedWujin, 'portrait');
+  pushRail('rycj', 'Điện ảnh · RuYi', localizedRycj, 'portrait');
+  pushRail('sdzy', 'Phim 4K · ShanDian', localizedSdzy, 'portrait');
+  pushRail('bfzy', 'Điện ảnh · BaoFeng', localizedBfzy, 'portrait');
+  pushRail('lzi', 'Phim chọn lọc · LiangZi', localizedLzi, 'portrait');
+  pushRail('dytt', 'Phim rạp · DYTT', localizedDytt, 'portrait');
+  pushRail('modu', 'Anime & Phim · MoDu', localizedModu, 'portrait');
+  pushRail('yzzy', 'Phim Full HD · YouZhi', localizedYzzy, 'portrait');
+  pushRail('hongniu', 'Phim bộ & Lẻ · HongNiu', localizedHongniu, 'portrait');
+  pushRail('archive', 'Kinh điển quốc tế', localizedArchive, 'landscape');
+  pushRail('peertube', 'Phim độc lập · PeerTube', localizedPeerTube, 'landscape');
+  pushRail('dailymotion', 'Phim chọn lọc · Dailymotion', localizedDailymotion, 'landscape');
+  pushRail('ai', 'Phim AI chọn lọc', localizedAi, 'landscape');
+  pushRail('ffzy', 'Phim Châu Á · FeiFan', localizedFfzy, 'portrait');
+  pushRail('ikun', 'Phim tuyển chọn · iKun', localizedIkun, 'portrait');
+  pushRail('bilibili', 'Phim Bộ Trung Quốc · Bilibili', localizedBilibili, 'portrait');
+  pushRail('changzhang', 'Phim Trung Quốc HD · ChangZhang', localizedChangzhang, 'portrait');
+  pushRail('k20_anime', 'K20 AnimeVietsub HD', localizedK20Anime, 'portrait');
+  pushRail('yt_muse_vn', 'YouTube Bản Quyền · Anime & Phim Việt', localizedYtMuse, 'landscape');
 
   const taxonomies =
     taxonomiesRes.status === 'fulfilled' ? taxonomiesRes.value : { genres: [], countries: [] };
@@ -1789,7 +2408,8 @@ export async function getAggregatedUpcomingCatalog({ year, month, page = 1, limi
       includeCinemetaFallback: true,
       cinemetaLimit: 30,
     });
-    pool = await localizeCatalogTitles(datedPool);
+    const localizedUpcoming = await localizeCatalogTitles(datedPool);
+    pool = localizedUpcoming.map((item) => normalizeTitleSummary(item));
     indexItems(pool);
     homeCache.set(cacheKey, pool, UPCOMING_CACHE_TTL_MS);
   }
@@ -1817,9 +2437,48 @@ export async function getAggregatedUpcomingCatalog({ year, month, page = 1, limi
   };
 }
 
-export async function getAggregatedTopRatedTitles({ page = 1, limit = 24 } = {}) {
+function sortItemsByBayesianRating(items) {
+  const enriched = enrichItemsWithDatasetRatings(items);
+  return enriched
+    .map((item) => ({ item, score: computeBayesianScore(item) }))
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const votesDiff = (b.item.voteCount ?? 0) - (a.item.voteCount ?? 0);
+      if (votesDiff !== 0) return votesDiff;
+      const ratingDiff = (b.item.rating ?? 0) - (a.item.rating ?? 0);
+      if (ratingDiff !== 0) return ratingDiff;
+      return parseModifiedTime(b.item.modifiedAt) - parseModifiedTime(a.item.modifiedAt);
+    })
+    .map((entry) => entry.item);
+}
+
+export async function getAggregatedTopRatedTitles({ source = 'all', page = 1, limit = 24 } = {}) {
+  const cleanSource = typeof source === 'string' && source.trim() ? source.trim().toLowerCase() : 'all';
+  if (!VALID_SOURCES.has(cleanSource)) {
+    throw new HttpError(400, `Invalid source filter: ${cleanSource}`);
+  }
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
+
+  if (cleanSource !== 'all') {
+    const fetchLimit = Math.min(100, Math.max(48, safePage * safeLimit));
+    const sourceRes = await getAggregatedLatestTitles({
+      source: cleanSource,
+      category: 'latest',
+      page: 1,
+      limit: fetchLimit,
+    });
+    const sortedRanked = sortItemsByBayesianRating(sourceRes.items || []);
+    const normalized = sortedRanked.map((item) => normalizeTitleSummary(item));
+    const offset = (safePage - 1) * safeLimit;
+    return {
+      items: normalized.slice(offset, offset + safeLimit),
+      total: normalized.length,
+      page: safePage,
+      limit: safeLimit,
+    };
+  }
+
   const cacheKey = 'aggregated:top-rated:v1';
 
   let ranked = homeCache.get(cacheKey);
@@ -1839,20 +2498,9 @@ export async function getAggregatedTopRatedTitles({ page = 1, limit = 24 } = {})
       }
     }
 
-    const enriched = enrichItemsWithDatasetRatings(combined);
-    const sortedRanked = enriched
-      .map((item) => ({ item, score: computeBayesianScore(item) }))
-      .sort((a, b) => {
-        if (b.score !== a.score) return b.score - a.score;
-        const votesDiff = (b.item.voteCount ?? 0) - (a.item.voteCount ?? 0);
-        if (votesDiff !== 0) return votesDiff;
-        const ratingDiff = (b.item.rating ?? 0) - (a.item.rating ?? 0);
-        if (ratingDiff !== 0) return ratingDiff;
-        return parseModifiedTime(b.item.modifiedAt) - parseModifiedTime(a.item.modifiedAt);
-      })
-      .map((entry) => entry.item);
-
-    ranked = await localizeCatalogTitles(sortedRanked);
+    const sortedRanked = sortItemsByBayesianRating(combined);
+    const localized = await localizeCatalogTitles(sortedRanked);
+    ranked = localized.map((item) => normalizeTitleSummary(item));
     indexItems(ranked);
     homeCache.set(cacheKey, ranked, HOME_CACHE_TTL_MS);
   }
@@ -1862,6 +2510,26 @@ export async function getAggregatedTopRatedTitles({ page = 1, limit = 24 } = {})
   return {
     items,
     total: ranked.length,
+    page: safePage,
+    limit: safeLimit,
+  };
+}
+
+async function finalizeFilteredCategoryResult(
+  fetchPool,
+  { cleanCategory, safePage, safeLimit, useExpandedFilter }
+) {
+  if (!useExpandedFilter) {
+    return finalizeLatestResult(await fetchPool(safePage, safeLimit));
+  }
+  const expandedLimit = Math.min(100, Math.max(safeLimit * 3, 48));
+  const rawRes = await fetchPool(1, expandedLimit);
+  const finalized = await finalizeLatestResult(rawRes);
+  const filtered = finalized.items.filter((item) => matchesCategoryFilter(item, cleanCategory));
+  const offset = (safePage - 1) * safeLimit;
+  return {
+    items: filtered.slice(offset, offset + safeLimit),
+    total: filtered.length,
     page: safePage,
     limit: safeLimit,
   };
@@ -1887,7 +2555,7 @@ export async function getAggregatedLatestTitles({
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
 
   if (cleanCategory === 'top-rated') {
-    return getAggregatedTopRatedTitles({ page: safePage, limit: safeLimit });
+    return getAggregatedTopRatedTitles({ source: cleanSource, page: safePage, limit: safeLimit });
   }
 
   if (cleanSource === 'phimapi') {
@@ -1989,59 +2657,88 @@ export async function getAggregatedLatestTitles({
   }
 
   if (cleanSource === 'archive') {
-    return finalizeLatestResult(await getArchiveFeatureFilms({ page: safePage, limit: safeLimit }));
+    const needsFilter = cleanCategory !== 'latest' && cleanCategory !== 'archive';
+    return finalizeFilteredCategoryResult(
+      (reqPage, reqLimit) => getArchiveFeatureFilms({ page: reqPage, limit: reqLimit }),
+      { cleanCategory, safePage, safeLimit, useExpandedFilter: needsFilter }
+    );
   }
 
   if (cleanSource === 'peertube') {
-    return finalizeLatestResult(await getPeerTubeFilms({ page: safePage, limit: safeLimit }));
+    const needsFilter = cleanCategory !== 'latest';
+    return finalizeFilteredCategoryResult(
+      (reqPage, reqLimit) => getPeerTubeFilms({ page: reqPage, limit: reqLimit }),
+      { cleanCategory, safePage, safeLimit, useExpandedFilter: needsFilter }
+    );
   }
 
   if (cleanSource === 'dailymotion') {
-    return finalizeLatestResult(await getDailymotionFilms({ page: safePage, limit: safeLimit }));
+    const needsFilter = cleanCategory !== 'latest';
+    return finalizeFilteredCategoryResult(
+      (reqPage, reqLimit) => getDailymotionFilms({ page: reqPage, limit: reqLimit }),
+      { cleanCategory, safePage, safeLimit, useExpandedFilter: needsFilter }
+    );
   }
 
   if (cleanSource === 'ai') {
-    return finalizeLatestResult(await getAiFilms({ page: safePage, limit: safeLimit }));
+    const needsFilter = cleanCategory !== 'latest';
+    return finalizeFilteredCategoryResult(
+      (reqPage, reqLimit) => getAiFilms({ page: reqPage, limit: reqLimit }),
+      { cleanCategory, safePage, safeLimit, useExpandedFilter: needsFilter }
+    );
   }
 
   if (MACCMS_PROVIDER_KEYS.includes(cleanSource)) {
-    return finalizeLatestResult(
-      await getMacCmsLatest({
-        providerKey: cleanSource,
-        category: cleanCategory,
-        page: safePage,
-        limit: safeLimit,
-      })
+    const upstreamSupportsCategory =
+      cleanCategory === 'latest' || hasMacCmsCategory(cleanSource, cleanCategory);
+    return finalizeFilteredCategoryResult(
+      (reqPage, reqLimit) =>
+        getMacCmsLatest({
+          providerKey: cleanSource,
+          category: cleanCategory,
+          page: reqPage,
+          limit: reqLimit,
+        }),
+      { cleanCategory, safePage, safeLimit, useExpandedFilter: !upstreamSupportsCategory }
     );
   }
 
   if (isPeerTubeInstanceSource(cleanSource)) {
-    return finalizeLatestResult(
-      await getPeerTubeInstanceFilms({
-        sourceKey: cleanSource,
-        page: safePage,
-        limit: safeLimit,
-      })
+    const needsFilter = cleanCategory !== 'latest';
+    return finalizeFilteredCategoryResult(
+      (reqPage, reqLimit) =>
+        getPeerTubeInstanceFilms({
+          sourceKey: cleanSource,
+          page: reqPage,
+          limit: reqLimit,
+        }),
+      { cleanCategory, safePage, safeLimit, useExpandedFilter: needsFilter }
     );
   }
 
   if (isArchiveCollectionSource(cleanSource)) {
-    return finalizeLatestResult(
-      await getArchiveCollectionFilms({
-        sourceKey: cleanSource,
-        page: safePage,
-        limit: safeLimit,
-      })
+    const needsFilter = cleanCategory !== 'latest' && cleanCategory !== 'archive';
+    return finalizeFilteredCategoryResult(
+      (reqPage, reqLimit) =>
+        getArchiveCollectionFilms({
+          sourceKey: cleanSource,
+          page: reqPage,
+          limit: reqLimit,
+        }),
+      { cleanCategory, safePage, safeLimit, useExpandedFilter: needsFilter }
     );
   }
 
   if (isDailymotionChannelSource(cleanSource)) {
-    return finalizeLatestResult(
-      await getDailymotionChannelFilms({
-        sourceKey: cleanSource,
-        page: safePage,
-        limit: safeLimit,
-      })
+    const needsFilter = cleanCategory !== 'latest';
+    return finalizeFilteredCategoryResult(
+      (reqPage, reqLimit) =>
+        getDailymotionChannelFilms({
+          sourceKey: cleanSource,
+          page: reqPage,
+          limit: reqLimit,
+        }),
+      { cleanCategory, safePage, safeLimit, useExpandedFilter: needsFilter }
     );
   }
 
@@ -2056,14 +2753,29 @@ export async function getAggregatedLatestTitles({
     [isYouTubeSource, getYouTubeFilms],
   ]) {
     if (matchesSource(cleanSource)) {
-      return finalizeLatestResult(
-        await fetchFn({ sourceKey: cleanSource, page: safePage, limit: safeLimit })
+      const needsFilter = cleanCategory !== 'latest';
+      return finalizeFilteredCategoryResult(
+        (reqPage, reqLimit) => fetchFn({ sourceKey: cleanSource, page: reqPage, limit: reqLimit }),
+        { cleanCategory, safePage, safeLimit, useExpandedFilter: needsFilter }
       );
     }
   }
 
+  if (cleanSource === 'youtube') {
+    const needsFilter = cleanCategory !== 'latest';
+    return finalizeFilteredCategoryResult(
+      (reqPage, reqLimit) =>
+        getYouTubeFilms({ sourceKey: 'yt_muse_vn', page: reqPage, limit: reqLimit }),
+      { cleanCategory, safePage, safeLimit, useExpandedFilter: needsFilter }
+    );
+  }
+
   if (cleanSource === 'ophim') {
-    return finalizeLatestResult(await getOPhimLatest({ page: safePage, limit: safeLimit }));
+    const needsFilter = cleanCategory !== 'latest';
+    return finalizeFilteredCategoryResult(
+      (reqPage, reqLimit) => getOPhimLatest({ page: reqPage, limit: reqLimit }),
+      { cleanCategory, safePage, safeLimit, useExpandedFilter: needsFilter }
+    );
   }
 
   if (cleanCategory === 'archive') {
@@ -2143,6 +2855,20 @@ function mergeSecondaryWithPhimApi(
     return secondaryDetail;
   }
 
+  const isNguonCPoster =
+    typeof secondaryDetail.posterUrl === 'string' &&
+    /img\.nguonc\.com/i.test(secondaryDetail.posterUrl);
+  const bestPosterUrl =
+    (!secondaryDetail.posterUrl || isNguonCPoster) && phimApiDetail.posterUrl
+      ? phimApiDetail.posterUrl
+      : secondaryDetail.posterUrl || phimApiDetail.posterUrl || null;
+  const hasDistinctSecondaryBackdrop =
+    Boolean(secondaryDetail.backdropUrl) &&
+    secondaryDetail.backdropUrl !== secondaryDetail.posterUrl;
+  const bestBackdropUrl = hasDistinctSecondaryBackdrop
+    ? secondaryDetail.backdropUrl
+    : phimApiDetail.backdropUrl || secondaryDetail.backdropUrl || null;
+
   const hasPhimEpisodes = Array.isArray(phimApiDetail.episodes) && phimApiDetail.episodes.length > 0;
   let mergedEpisodes = secondaryDetail.episodes || [];
   let seasons = secondaryDetail.seasons;
@@ -2177,6 +2903,9 @@ function mergeSecondaryWithPhimApi(
 
       aggregatedEpisodeIndex.set(secondaryEp.id, {
         ...existingRecord,
+        titleName: secondaryDetail.title || phimApiDetail.title || existingRecord.titleName || '',
+        episodeTitle: secondaryEp.title || existingRecord.episodeTitle || '',
+        posterUrl: bestPosterUrl || existingRecord.posterUrl || null,
         manifestUrl: combinedSources[0].manifestUrl,
         streamType: combinedSources[0].streamType,
         sources: combinedSources,
@@ -2196,20 +2925,6 @@ function mergeSecondaryWithPhimApi(
           }))
         : secondaryDetail.seasons;
   }
-
-  const isNguonCPoster =
-    typeof secondaryDetail.posterUrl === 'string' &&
-    /img\.nguonc\.com/i.test(secondaryDetail.posterUrl);
-  const bestPosterUrl =
-    (!secondaryDetail.posterUrl || isNguonCPoster) && phimApiDetail.posterUrl
-      ? phimApiDetail.posterUrl
-      : secondaryDetail.posterUrl || phimApiDetail.posterUrl || null;
-  const hasDistinctSecondaryBackdrop =
-    Boolean(secondaryDetail.backdropUrl) &&
-    secondaryDetail.backdropUrl !== secondaryDetail.posterUrl;
-  const bestBackdropUrl = hasDistinctSecondaryBackdrop
-    ? secondaryDetail.backdropUrl
-    : phimApiDetail.backdropUrl || secondaryDetail.backdropUrl || null;
 
   return {
     ...secondaryDetail,
@@ -2258,6 +2973,108 @@ function mergeSecondaryWithPhimApi(
   };
 }
 
+function populateRelatedTitlesFallback(detail) {
+  if (!detail || (Array.isArray(detail.relatedTitles) && detail.relatedTitles.length > 0)) {
+    return detail;
+  }
+  const detailSlugKey = canonicalTitleSlug(detail.slug);
+  const detailRawKey = rawSlugKey(detail.slug);
+  const detailSource = typeof detail.source === 'string' ? detail.source.trim().toLowerCase() : '';
+  const detailFamily = SOURCE_META_BY_KEY.get(detailSource)?.family || detailSource;
+  const detailAspect = derivePosterAspect(detail);
+  const detailGenreSlugs = new Set(
+    Array.isArray(detail.genres) ? detail.genres.map((g) => g?.slug).filter(Boolean) : []
+  );
+
+  const pool = new Map();
+  const collectCandidate = (item) => {
+    if (!item || typeof item !== 'object' || !item.slug) return;
+    if (canonicalTitleSlug(item.slug) === detailSlugKey) return;
+    if (detailRawKey && rawSlugKey(item.slug) === detailRawKey) return;
+    if (!pool.has(item.slug)) {
+      pool.set(item.slug, item);
+    }
+  };
+
+  for (const item of searchableTitleCatalog.values()) {
+    collectCandidate(item);
+  }
+  const cachedHomeRails = homeCatalogCacheEntry?.data?.rails;
+  if (Array.isArray(cachedHomeRails)) {
+    for (const rail of cachedHomeRails) {
+      if (Array.isArray(rail?.items)) {
+        for (const item of rail.items) {
+          collectCandidate(item);
+        }
+      }
+    }
+  }
+  const cachedTopRated = homeCache.get('aggregated:top-rated:v1');
+  if (Array.isArray(cachedTopRated)) {
+    for (const item of cachedTopRated) {
+      collectCandidate(item);
+    }
+  }
+
+  if (pool.size === 0) {
+    return detail;
+  }
+
+  const ranked = [];
+  for (const candidate of pool.values()) {
+    const candSource = typeof candidate.source === 'string' ? candidate.source.trim().toLowerCase() : '';
+    const candFamily = SOURCE_META_BY_KEY.get(candSource)?.family || candSource;
+    let genreOverlap = 0;
+    if (detailGenreSlugs.size > 0 && Array.isArray(candidate.genres)) {
+      for (const g of candidate.genres) {
+        if (g?.slug && detailGenreSlugs.has(g.slug)) {
+          genreOverlap += 1;
+        }
+      }
+    }
+    const sameSource = Boolean(detailSource && candSource && candSource === detailSource);
+    const sameFamily = Boolean(detailFamily && candFamily && candFamily === detailFamily);
+    const sameAspect = derivePosterAspect(candidate) === detailAspect;
+    const sameType = Boolean(detail.type && candidate.type && candidate.type === detail.type);
+
+    let score = 0;
+    if (sameSource) score += 6;
+    else if (sameFamily) score += 4;
+    if (genreOverlap > 0) score += Math.min(genreOverlap, 3) * 3;
+    if (sameAspect) score += 2;
+    if (sameType) score += 1;
+    if (
+      detail.countryCode &&
+      candidate.countryCode &&
+      countryMatchesFilter(candidate.countryCode, detail.countryCode)
+    ) {
+      score += 1;
+    }
+    ranked.push({ candidate, score });
+  }
+
+  ranked.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return parseModifiedTime(b.candidate.modifiedAt) - parseModifiedTime(a.candidate.modifiedAt);
+  });
+
+  return {
+    ...detail,
+    relatedTitles: ranked.slice(0, 12).map((entry) => normalizeTitleSummary(entry.candidate)),
+  };
+}
+
+async function finalizeTitleDetail(rawDetail) {
+  const enriched = await enrichTitleDetailMetadata(rawDetail);
+  const withRelated = populateRelatedTitlesFallback(enriched);
+  const normalized = normalizeTitleDetail(withRelated, {
+    resolveEpisode: resolveAnyLiveEpisodeById,
+  });
+  const localized = await localizeTitleDetail(normalized);
+  indexTitleDetail(localized);
+  return localized;
+}
+
 export async function getAggregatedTitleBySlug(slug) {
   if (!slug || typeof slug !== 'string') {
     throw new HttpError(400, 'Title slug is required');
@@ -2279,20 +3096,12 @@ export async function getAggregatedTitleBySlug(slug) {
     [/^yt:/i, getYouTubeTitleBySlug],
   ]) {
     if (pattern.test(cleanSlug)) {
-      const detail = await localizeTitleDetail(
-        await enrichTitleDetailMetadata(await loadDetail(cleanSlug))
-      );
-      indexTitleSummary(detail);
-      return detail;
+      return finalizeTitleDetail(await loadDetail(cleanSlug));
     }
   }
 
   if (isMacCmsSlug(cleanSlug)) {
-    const detail = await localizeTitleDetail(
-      await enrichTitleDetailMetadata(await getMacCmsTitleBySlug(cleanSlug))
-    );
-    indexTitleSummary(detail);
-    return detail;
+    return finalizeTitleDetail(await getMacCmsTitleBySlug(cleanSlug));
   }
 
   if (/^nc:/i.test(cleanSlug)) {
@@ -2304,9 +3113,7 @@ export async function getAggregatedTitleBySlug(slug) {
 
     if (ncRes.status !== 'fulfilled') {
       if (phimRes.status === 'fulfilled') {
-        const enriched = await localizeTitleDetail(await enrichTitleDetailMetadata(phimRes.value));
-        indexTitleSummary(enriched);
-        return enriched;
+        return finalizeTitleDetail(phimRes.value);
       }
       throw ncRes.reason;
     }
@@ -2316,9 +3123,7 @@ export async function getAggregatedTitleBySlug(slug) {
       phimRes.status === 'fulfilled' ? phimRes.value : null,
       resolveNguonCEpisodeById
     );
-    const enriched = await localizeTitleDetail(await enrichTitleDetailMetadata(merged));
-    indexTitleSummary(enriched);
-    return enriched;
+    return finalizeTitleDetail(merged);
   }
 
   if (/^vs:/i.test(cleanSlug)) {
@@ -2330,9 +3135,7 @@ export async function getAggregatedTitleBySlug(slug) {
 
     if (vsRes.status !== 'fulfilled') {
       if (phimRes.status === 'fulfilled') {
-        const enriched = await localizeTitleDetail(await enrichTitleDetailMetadata(phimRes.value));
-        indexTitleSummary(enriched);
-        return enriched;
+        return finalizeTitleDetail(phimRes.value);
       }
       throw vsRes.reason;
     }
@@ -2342,9 +3145,7 @@ export async function getAggregatedTitleBySlug(slug) {
       phimRes.status === 'fulfilled' ? phimRes.value : null,
       resolveVsmovEpisodeById
     );
-    const enriched = await localizeTitleDetail(await enrichTitleDetailMetadata(merged));
-    indexTitleSummary(enriched);
-    return enriched;
+    return finalizeTitleDetail(merged);
   }
 
   try {
@@ -2370,9 +3171,7 @@ export async function getAggregatedTitleBySlug(slug) {
         // Non-fatal NguonC synopsis fallback
       }
     }
-    const enriched = await localizeTitleDetail(await enrichTitleDetailMetadata(phimDetail));
-    indexTitleSummary(enriched);
-    return enriched;
+    return await finalizeTitleDetail(phimDetail);
   } catch (err) {
     if (err instanceof HttpError && err.statusCode === 400) {
       throw err;
@@ -2380,30 +3179,20 @@ export async function getAggregatedTitleBySlug(slug) {
   }
 
   try {
-    const ncDetail = await localizeTitleDetail(
-      await enrichTitleDetailMetadata(await getNguonCTitleBySlug(cleanSlug, { prefixSlug: false }))
-    );
-    indexTitleSummary(ncDetail);
-    return ncDetail;
+    return await finalizeTitleDetail(await getNguonCTitleBySlug(cleanSlug, { prefixSlug: false }));
   } catch {
     // Fallback to VSMov / optional OPhim mirror
   }
 
   try {
-    const vsDetail = await localizeTitleDetail(
-      await enrichTitleDetailMetadata(await getVsmovTitleBySlug(cleanSlug, { prefixSlug: false }))
-    );
-    indexTitleSummary(vsDetail);
-    return vsDetail;
+    return await finalizeTitleDetail(await getVsmovTitleBySlug(cleanSlug, { prefixSlug: false }));
   } catch {
     // Fallback to optional OPhim mirror
   }
 
   const ophimDetail = await getOPhimTitleBySlug(cleanSlug);
   if (ophimDetail) {
-    const enriched = await localizeTitleDetail(await enrichTitleDetailMetadata(ophimDetail));
-    indexTitleSummary(enriched);
-    return enriched;
+    return finalizeTitleDetail(ophimDetail);
   }
 
   throw new HttpError(404, 'Title not found');
@@ -2442,7 +3231,8 @@ async function finalizeMovieSourceSearch(
     return true;
   });
   const localized = await localizeCatalogTitles(filtered, { maxUncached: 60 });
-  const sorted = applySearchSort(localized, { sort, hasQuery, queryVariants }).slice(0, safeLimit);
+  const normalized = localized.map((item) => normalizeTitleSummary(item));
+  const sorted = applySearchSort(normalized, { sort, hasQuery, queryVariants }).slice(0, safeLimit);
   indexItems(sorted);
   const useFilteredTotal =
     Boolean(genre) ||
@@ -2496,7 +3286,7 @@ function searchIndexedCatalog({
   const cleanSource = typeof source === 'string' && source.trim() ? source.trim().toLowerCase() : 'all';
   const hits = [];
   for (const item of searchableTitleCatalog.values()) {
-    if (cleanSource !== 'all' && item.source !== cleanSource) continue;
+    if (!matchesSourceFilter(item.source, cleanSource)) continue;
     if (type && item.type !== type) continue;
     if (genre && !matchesCanonicalGenre(item.genres, genre)) continue;
     if (country && (!item.countryCode || !countryMatchesFilter(item.countryCode, country))) continue;
@@ -2640,8 +3430,13 @@ async function fetchLocalPoolForSource({
         rawPool.push(...outcome.value.items);
       }
     }
-  } else if (isYouTubeSource(cleanSource)) {
-    const res = await getYouTubeFilms({ sourceKey: cleanSource, q: '', page: 1, limit: 50 });
+  } else if (cleanSource === 'youtube' || isYouTubeSource(cleanSource)) {
+    const res = await getYouTubeFilms({
+      sourceKey: cleanSource === 'youtube' ? 'yt_muse_vn' : cleanSource,
+      q: '',
+      page: 1,
+      limit: 50,
+    });
     rawPool.push(...(res.items || []));
   } else if (isK20Source(cleanSource)) {
     const res = await getK20Films({ sourceKey: cleanSource, q: '', page: 1, limit: 50 });
@@ -2657,7 +3452,9 @@ async function fetchLocalPoolForSource({
   const dedupedPool = mergeAndDeduplicateItems([], rawPool).filter(
     (item) => !type || item.type === type
   );
-  const localizedPool = await localizeCatalogTitles(dedupedPool, { maxUncached: 60 });
+  const localizedPool = (await localizeCatalogTitles(dedupedPool, { maxUncached: 60 })).map((item) =>
+    normalizeTitleSummary(item)
+  );
   const indexedHits =
     safePage === 1
       ? searchIndexedCatalog({
@@ -2690,7 +3487,10 @@ async function fetchLocalPoolForSource({
     queryVariants: queryInfo.variants,
   });
   const useClientOffset =
-    isYouTubeSource(cleanSource) || isK20Source(cleanSource) || isWikimediaSource(cleanSource);
+    cleanSource === 'youtube' ||
+    isYouTubeSource(cleanSource) ||
+    isK20Source(cleanSource) ||
+    isWikimediaSource(cleanSource);
   const offset = useClientOffset ? (safePage - 1) * safeLimit : 0;
   const pageItems = sorted.slice(offset, offset + safeLimit);
   indexItems(pageItems);
@@ -2813,13 +3613,23 @@ export async function searchAggregatedTitles({
   if (cleanCategory) {
     let categoryResult;
     if (cleanCategory === 'upcoming') {
-      categoryResult = await getAggregatedUpcomingCatalog({
-        year: parsedYear,
-        page: 1,
-        limit: 100,
-      });
+      if (cleanSource !== 'all' && cleanSource !== 'phimapi') {
+        categoryResult = await getAggregatedLatestTitles({
+          source: cleanSource,
+          category: 'upcoming',
+          page: 1,
+          limit: 100,
+        });
+      } else {
+        categoryResult = await getAggregatedUpcomingCatalog({
+          year: parsedYear,
+          page: 1,
+          limit: 100,
+        });
+      }
     } else if (cleanCategory === 'top-rated') {
       categoryResult = await getAggregatedTopRatedTitles({
+        source: cleanSource,
         page: 1,
         limit: 100,
       });
@@ -2842,7 +3652,7 @@ export async function searchAggregatedTitles({
       typeof country === 'string' && country.trim() ? country.trim().toLowerCase() : undefined;
 
     const filtered = pool.filter((item) => {
-      if (cleanSource !== 'all' && item.source && item.source !== cleanSource) {
+      if (cleanSource !== 'all' && item.source && !matchesSourceFilter(item.source, cleanSource)) {
         return false;
       }
       if (hasQuery) {
@@ -2900,7 +3710,9 @@ export async function searchAggregatedTitles({
       page: safePage,
       limit: safeLimit,
     });
-    const localized = await localizeCatalogTitles(res.items, hasQuery ? { maxUncached: 60 } : undefined);
+    const localized = (
+      await localizeCatalogTitles(res.items, hasQuery ? { maxUncached: 60 } : undefined)
+    ).map((item) => normalizeTitleSummary(item));
     const sorted = applySearchSort(localized, {
       sort: cleanSort,
       hasQuery,
@@ -2925,7 +3737,9 @@ export async function searchAggregatedTitles({
       if (parsedYear !== undefined && item.releaseYear !== parsedYear) return false;
       return true;
     });
-    const localized = await localizeCatalogTitles(filtered, hasQuery ? { maxUncached: 60 } : undefined);
+    const localized = (
+      await localizeCatalogTitles(filtered, hasQuery ? { maxUncached: 60 } : undefined)
+    ).map((item) => normalizeTitleSummary(item));
     const sorted = applySearchSort(localized, {
       sort: cleanSort,
       hasQuery,
@@ -2954,7 +3768,9 @@ export async function searchAggregatedTitles({
       if (parsedYear !== undefined && item.releaseYear !== parsedYear) return false;
       return true;
     });
-    const localized = await localizeCatalogTitles(filtered, hasQuery ? { maxUncached: 60 } : undefined);
+    const localized = (
+      await localizeCatalogTitles(filtered, hasQuery ? { maxUncached: 60 } : undefined)
+    ).map((item) => normalizeTitleSummary(item));
     const sorted = applySearchSort(localized, {
       sort: cleanSort,
       hasQuery,
@@ -3107,7 +3923,14 @@ export async function searchAggregatedTitles({
   for (const [matchesSource, fetchFn] of [
     [isBilibiliSource, getBilibiliFilms],
     [isK20Source, getK20Films],
-    [isYouTubeSource, getYouTubeFilms],
+    [
+      (s) => s === 'youtube' || isYouTubeSource(s),
+      (opts) =>
+        getYouTubeFilms({
+          ...opts,
+          sourceKey: opts.sourceKey === 'youtube' ? 'yt_muse_vn' : opts.sourceKey,
+        }),
+    ],
   ]) {
     if (!matchesSource(cleanSource)) continue;
     const ctx = await resolveSourceSearchContext(cleanSource, keyword);
@@ -3139,10 +3962,9 @@ export async function searchAggregatedTitles({
       if (parsedYear !== undefined && item.releaseYear !== parsedYear) return false;
       return true;
     });
-    const localized = await localizeCatalogTitles(
-      filtered,
-      hasQuery ? { maxUncached: 60 } : undefined
-    );
+    const localized = (
+      await localizeCatalogTitles(filtered, hasQuery ? { maxUncached: 60 } : undefined)
+    ).map((item) => normalizeTitleSummary(item));
     const sorted = applySearchSort(localized, {
       sort: cleanSort,
       hasQuery,
@@ -3231,10 +4053,9 @@ export async function searchAggregatedTitles({
       if (parsedYear !== undefined && item.releaseYear !== parsedYear) return false;
       return true;
     });
-    const localized = await localizeCatalogTitles(
-      filtered,
-      hasQuery ? { maxUncached: 60 } : undefined
-    );
+    const localized = (
+      await localizeCatalogTitles(filtered, hasQuery ? { maxUncached: 60 } : undefined)
+    ).map((item) => normalizeTitleSummary(item));
     const sorted = applySearchSort(localized, {
       sort: cleanSort,
       hasQuery,
@@ -3282,10 +4103,9 @@ export async function searchAggregatedTitles({
       if (parsedYear !== undefined && item.releaseYear !== parsedYear) return false;
       return true;
     });
-    const localized = await localizeCatalogTitles(
-      filtered,
-      hasQuery ? { maxUncached: 60 } : undefined
-    );
+    const localized = (
+      await localizeCatalogTitles(filtered, hasQuery ? { maxUncached: 60 } : undefined)
+    ).map((item) => normalizeTitleSummary(item));
     const sorted = applySearchSort(localized, {
       sort: cleanSort,
       hasQuery,
@@ -3313,10 +4133,9 @@ export async function searchAggregatedTitles({
       if (parsedYear !== undefined && item.releaseYear !== parsedYear) return false;
       return true;
     });
-    const localized = await localizeCatalogTitles(
-      filtered,
-      hasQuery ? { maxUncached: 60 } : undefined
-    );
+    const localized = (
+      await localizeCatalogTitles(filtered, hasQuery ? { maxUncached: 60 } : undefined)
+    ).map((item) => normalizeTitleSummary(item));
     const sorted = applySearchSort(localized, {
       sort: cleanSort,
       hasQuery,
@@ -3762,7 +4581,9 @@ export async function searchAggregatedTitles({
   });
 
   if (hasQuery) {
-    const localized = await localizeCatalogTitles(filtered, { maxUncached: 60 });
+    const localized = (await localizeCatalogTitles(filtered, { maxUncached: 60 })).map((item) =>
+      normalizeTitleSummary(item)
+    );
     const sorted = applySearchSort(localized, {
       sort: cleanSort,
       hasQuery: true,
@@ -3779,7 +4600,9 @@ export async function searchAggregatedTitles({
   }
 
   const sorted = applySearchSort(filtered, { sort: cleanSort, hasQuery: false });
-  const finalItems = await localizeCatalogTitles(sorted.slice(0, safeLimit));
+  const finalItems = (await localizeCatalogTitles(sorted.slice(0, safeLimit))).map((item) =>
+    normalizeTitleSummary(item)
+  );
   indexItems(finalItems);
 
   return {
@@ -3871,7 +4694,9 @@ export async function getPersonalizedRecommendations({
     .slice(0, safeLimit)
     .map((entry) => entry.item);
 
-  const localizedScored = await localizeCatalogTitles(scored);
+  const localizedScored = (await localizeCatalogTitles(scored)).map((item) =>
+    normalizeTitleSummary(item)
+  );
   indexItems(localizedScored);
   return {
     items: localizedScored,
@@ -3997,6 +4822,57 @@ export function resolveAnyLiveEpisodeById(episodeId) {
   );
 }
 
+async function rehydrateTitleBySlugDeduped(slug) {
+  let inflight = episodeRehydrateInFlight.get(slug);
+  if (!inflight) {
+    inflight = Promise.resolve()
+      .then(() => getAggregatedTitleBySlug(slug))
+      .catch(() => null)
+      .finally(() => {
+        if (episodeRehydrateInFlight.get(slug) === inflight) {
+          episodeRehydrateInFlight.delete(slug);
+        }
+      });
+    episodeRehydrateInFlight.set(slug, inflight);
+  }
+  await inflight;
+}
+
+export async function resolveAnyLiveEpisodeByIdAsync(episodeId, { titleSlug } = {}) {
+  if (!episodeId || typeof episodeId !== 'string') {
+    return null;
+  }
+  const cleanId = episodeId.trim();
+  if (!cleanId) {
+    return null;
+  }
+  const immediate = resolveAnyLiveEpisodeById(cleanId);
+  if (immediate) {
+    return immediate;
+  }
+
+  await ensureEpisodeSlugIndexLoaded();
+  const explicitSlug = typeof titleSlug === 'string' && titleSlug.trim() ? titleSlug.trim() : null;
+  const persistedSlug = persistedEpisodeSlugIndex.get(cleanId) || null;
+  const targetSlug = explicitSlug || persistedSlug;
+  if (!targetSlug) {
+    return null;
+  }
+
+  await rehydrateTitleBySlugDeduped(targetSlug);
+  const rehydrated = resolveAnyLiveEpisodeById(cleanId);
+  if (rehydrated) {
+    return rehydrated;
+  }
+
+  if (explicitSlug && persistedSlug && persistedSlug !== explicitSlug) {
+    await rehydrateTitleBySlugDeduped(persistedSlug);
+    return resolveAnyLiveEpisodeById(cleanId);
+  }
+
+  return null;
+}
+
 export function getCachedTitleMeta(slug) {
   if (!slug || typeof slug !== 'string') {
     return null;
@@ -4013,6 +4889,7 @@ export function clearAggregatorCache() {
   titleMetaIndex.clear();
   searchableTitleCatalog.clear();
   aggregatedEpisodeIndex.clear();
+  resetSlugIndexRuntimeState();
   clearTitleTranslationCache();
   clearMetadataEnrichmentCache();
   clearOdyseeCache();

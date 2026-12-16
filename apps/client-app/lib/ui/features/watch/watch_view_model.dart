@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../../../core/platform/platform_info.dart';
 
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
@@ -62,14 +63,36 @@ class WatchViewModel extends ChangeNotifier {
     this.commercialRepository,
     this.watchPartyRepository,
     this.coinRepository,
+    this.activityBus,
   }) : _aiDubbingEngine = aiDubbingEngine ?? createAiDubbingEngine() {
+    _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
     coinRepository?.addListener(_onCoinRepositoryChanged);
+    activityBus?.addListener(_onActivityBusChanged);
+  }
+
+  void _onActivityBusChanged() {
+    if (_disposed) return;
+    final bus = activityBus;
+    if (bus == null || bus.entitlementVersion == _lastEntitlementVersion) {
+      return;
+    }
+    _lastEntitlementVersion = bus.entitlementVersion;
+    final slugValue = detail?.slug ?? slug;
+    if (slugValue.isNotEmpty) {
+      unawaited(_loadCoinContext(slugValue));
+    }
   }
 
   void _onCoinRepositoryChanged() {
     if (_disposed) return;
     final wallet = coinRepository?.currentWallet;
-    if (wallet == null) return;
+    if (wallet == null) {
+      coinBalance = null;
+      unlockedEpisodeIds.clear();
+      unlockedEpisodeNumbers.clear();
+      notifyListeners();
+      return;
+    }
     coinBalance = wallet.balance;
     if (wallet.unlockedEpisodeIds.isNotEmpty) {
       unlockedEpisodeIds.addAll(wallet.unlockedEpisodeIds);
@@ -93,6 +116,8 @@ class WatchViewModel extends ChangeNotifier {
   final CommercialRepository? commercialRepository;
   final WatchPartyRepository? watchPartyRepository;
   final CoinRepository? coinRepository;
+  final UserActivityBus? activityBus;
+  int _lastEntitlementVersion = 0;
 
   AppPlayerEngine get playerEngine => _playerEngine;
 
@@ -116,6 +141,7 @@ class WatchViewModel extends ChangeNotifier {
   double _lastNonZeroVolume = 1.0;
   double _userTargetVolume = 1.0;
   bool _isOriginalAudioDucked = false;
+  bool _isRestoringDuckVolume = false;
   String? errorMessage;
   TitleDetail? detail;
   EpisodeItem? currentEpisode;
@@ -132,6 +158,7 @@ class WatchViewModel extends ChangeNotifier {
   double? aiSubtitleProgress;
   String? _activeAiSubtitleJobId;
   int _lastAppliedAiSubRevision = 0;
+  int _consecutiveAiSubPollErrors = 0;
   bool _isPollingAiSubtitles = false;
   Timer? _aiSubtitlePollTimer;
   List<List<double>> _coveredAiSubtitleRanges = const [];
@@ -141,6 +168,7 @@ class WatchViewModel extends ChangeNotifier {
   double aiDubSpeechRate = kDefaultAiDubSpeechRate;
   AiDubState aiDubState = AiDubState.idle;
   String? aiDubError;
+  int _consecutiveAiDubTtsErrors = 0;
   bool aiDubAutoplayBlocked = false;
   bool _isAiDubSpeaking = false;
   String? _activeSpokenCueKey;
@@ -200,6 +228,7 @@ class WatchViewModel extends ChangeNotifier {
   int adCountdownSeconds = 0;
   Timer? _unlockAdTimer;
   final Set<String> unlockedEpisodeIds = <String>{};
+  final Set<int> unlockedEpisodeNumbers = <int>{};
   int? coinBalance;
 
   WatchPartyRoom? watchPartyRoom;
@@ -226,6 +255,16 @@ class WatchViewModel extends ChangeNotifier {
   Timer? _sleepTimer;
   VaultProxySession? _vaultSession;
   bool _disposed = false;
+  int _playbackEpoch = 0;
+  int _subtitleSearchEpoch = 0;
+  int _subtitleImportEpoch = 0;
+  int _aiDubCueLoadEpoch = 0;
+  int _episodeCommentsEpoch = 0;
+  int _reviewsEpoch = 0;
+  String? _loadedMediaEpisodeId;
+  bool _engineInitialized = false;
+  Duration? _pendingResumePosition;
+  Future<void>? _inFlightExitFlush;
   bool _isAiDubEnginePaused = false;
   bool _wasPlaying = false;
   bool _brightnessAdjusted = false;
@@ -268,6 +307,18 @@ class WatchViewModel extends ChangeNotifier {
         );
   }
 
+  String _resolvePlayableUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.startsWith('/v1/') ||
+        trimmed == '/v1' ||
+        trimmed.startsWith('/v1?')) {
+      final base =
+          _authSession.apiBaseUrl.trim().replaceFirst(RegExp(r'/+$'), '');
+      return '$base$trimmed';
+    }
+    return trimmed;
+  }
+
   String? get activeEmbedUrl {
     final streamType =
         (activeSource?.streamType ?? activeSession?.streamType ?? '').toLowerCase();
@@ -275,20 +326,59 @@ class WatchViewModel extends ChangeNotifier {
 
     final source = activeSource;
     if (source != null) {
-      if (source.directManifestUrl.isNotEmpty) {
-        return source.directManifestUrl;
-      }
       if (source.manifestUrl.isNotEmpty) {
-        return source.manifestUrl;
+        return _resolvePlayableUrl(source.manifestUrl);
+      }
+      if (source.directManifestUrl.isNotEmpty) {
+        return _resolvePlayableUrl(source.directManifestUrl);
       }
     }
 
     final session = activeSession;
     if (session == null) return null;
-    if (session.directManifestUrl.isNotEmpty) {
-      return session.directManifestUrl;
+    if (session.manifestUrl.isNotEmpty) {
+      return _resolvePlayableUrl(session.manifestUrl);
     }
-    return session.manifestUrl.isNotEmpty ? session.manifestUrl : null;
+    return session.directManifestUrl.isNotEmpty
+        ? _resolvePlayableUrl(session.directManifestUrl)
+        : null;
+  }
+
+  String? get activeDirectEmbedFallbackUrl {
+    final streamType =
+        (activeSource?.streamType ?? activeSession?.streamType ?? '').toLowerCase();
+    if (streamType != 'embed') return null;
+
+    final sourceDirect = activeSource?.directManifestUrl.trim();
+    if (sourceDirect != null && sourceDirect.isNotEmpty) {
+      return _resolvePlayableUrl(sourceDirect);
+    }
+    final sessionDirect = activeSession?.directManifestUrl.trim();
+    if (sessionDirect != null && sessionDirect.isNotEmpty) {
+      return _resolvePlayableUrl(sessionDirect);
+    }
+    return null;
+  }
+
+  PlaybackCapabilities get capabilities {
+    if (offlineRecord != null) return PlaybackCapabilities.offlineLocal();
+    final session = activeSession;
+    if (session != null) {
+      final streamIsEmbed =
+          (activeSource?.streamType ?? session.streamType).toLowerCase() ==
+              'embed';
+      if (streamIsEmbed && session.capabilities.supportsNativeControls) {
+        return PlaybackCapabilities.fallback(
+          isEmbed: true,
+          isWeb: PlatformInfo.isWeb,
+        );
+      }
+      return session.capabilities;
+    }
+    return PlaybackCapabilities.fallback(
+      isEmbed: activeEmbedUrl != null,
+      isWeb: PlatformInfo.isWeb,
+    );
   }
 
   List<VideoQualityOption> get videoQualities => playerSnapshot.videoQualities;
@@ -320,14 +410,16 @@ class WatchViewModel extends ChangeNotifier {
     if (detail?.type != TitleType.series) return false;
     if (hasUnlimitedEpisodesAccess) return false;
     if (ep.isFreePreview || ep.episodeNumber <= freeEpisodeLimit) return false;
-    return !unlockedEpisodeIds.contains(ep.id);
+    return !unlockedEpisodeIds.contains(ep.id) &&
+        !unlockedEpisodeNumbers.contains(ep.episodeNumber);
   }
 
   bool isEpisodeUnlockedByCoins(EpisodeItem ep) {
     if (detail?.type != TitleType.series) return false;
     if (hasUnlimitedEpisodesAccess) return false;
     if (ep.isFreePreview || ep.episodeNumber <= freeEpisodeLimit) return false;
-    return unlockedEpisodeIds.contains(ep.id);
+    return unlockedEpisodeIds.contains(ep.id) ||
+        unlockedEpisodeNumbers.contains(ep.episodeNumber);
   }
 
   bool get isAutoNextCountdownActive => autoNextCountdownSeconds != null;
@@ -336,7 +428,11 @@ class WatchViewModel extends ChangeNotifier {
       adElapsedSeconds >= activeAdSlot!.skipAfterSeconds;
 
   bool get isInIntroWindow {
-    if (offlineRecord != null || activeAdSlot != null) return false;
+    if (!capabilities.supportsNativeControls ||
+        offlineRecord != null ||
+        activeAdSlot != null) {
+      return false;
+    }
     final posSec = playerSnapshot.position.inSeconds;
     final markers = activeSession?.skipMarkers;
     if (markers?.introEndSeconds != null) {
@@ -361,7 +457,11 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   bool get isInOutroWindow {
-    if (offlineRecord != null || activeAdSlot != null) return false;
+    if (!capabilities.supportsNativeControls ||
+        offlineRecord != null ||
+        activeAdSlot != null) {
+      return false;
+    }
     if (nextEpisode == null || isAutoNextCountdownActive) return false;
     final outroStart = activeSession?.skipMarkers?.outroStartSeconds;
     if (outroStart == null) return false;
@@ -372,9 +472,10 @@ class WatchViewModel extends ChangeNotifier {
       isLoading ||
       errorMessage != null ||
       lockedEpisodeDetails != null ||
-      playerSnapshot.status == PlayerStatus.error ||
-      isAutoNextCountdownActive ||
-      !playerSnapshot.isPlaying;
+      (capabilities.supportsNativeControls &&
+          (playerSnapshot.status == PlayerStatus.error ||
+              isAutoNextCountdownActive ||
+              !playerSnapshot.isPlaying));
 
   bool get areControlsVisible =>
       !isTouchLocked && (showControls || isHudPinned);
@@ -419,32 +520,41 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   Future<void> initialize() async {
+    final epoch = ++_playbackEpoch;
     isLoading = true;
     errorMessage = null;
     showControls = true;
 
-    final settings = settingsRepository?.current;
-    if (settings != null) {
-      autoNextEnabled = settings.autoPlayNext;
-      _subtitleStyle = _styleFromSettings(settings);
-      settingsRepository?.addListener(_onSettingsChanged);
-    }
-    notifyListeners();
+    if (!_engineInitialized) {
+      _engineInitialized = true;
+      final settings = settingsRepository?.current;
+      if (settings != null) {
+        autoNextEnabled = settings.autoPlayNext;
+        _subtitleStyle = _styleFromSettings(settings);
+        settingsRepository?.addListener(_onSettingsChanged);
+      }
+      notifyListeners();
 
-    await _playerEngine.initialize();
-    await _playerEngine.setSubtitleStyle(_subtitleStyle);
-    _snapshotSub = _playerEngine.snapshotStream.listen(_onPlayerSnapshot);
+      await _playerEngine.initialize();
+      if (_disposed || epoch != _playbackEpoch) return;
+      await _playerEngine.setSubtitleStyle(_subtitleStyle);
+      if (_disposed || epoch != _playbackEpoch) return;
+      _snapshotSub ??= _playerEngine.snapshotStream.listen(_onPlayerSnapshot);
+    } else {
+      notifyListeners();
+    }
 
     try {
       if (offlineId != null && offlineId!.isNotEmpty) {
-        await _loadOffline(offlineId!);
+        await _loadOffline(offlineId!, expectedEpoch: epoch);
       } else {
-        await _loadOnline();
+        await _loadOnline(expectedEpoch: epoch);
       }
     } catch (e) {
+      if (_disposed || epoch != _playbackEpoch) return;
       errorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _playbackEpoch) {
         isLoading = false;
         notifyListeners();
       }
@@ -453,8 +563,22 @@ class WatchViewModel extends ChangeNotifier {
 
   void _onPlayerSnapshot(PlayerSnapshot snapshot) {
     final prevStatus = _lastStatus;
+    final prevVolume = playerSnapshot.volume;
     _lastStatus = snapshot.status;
     playerSnapshot = snapshot;
+    if (snapshot.position > Duration.zero) {
+      _pendingResumePosition = null;
+    }
+
+    if (!_isOriginalAudioDucked &&
+        !_isRestoringDuckVolume &&
+        (snapshot.volume - prevVolume).abs() > 0.001) {
+      final normalized = snapshot.volume.clamp(0.0, 1.0);
+      _userTargetVolume = normalized;
+      if (normalized > 0.01) {
+        _lastNonZeroVolume = normalized;
+      }
+    }
 
     if (!_startupTelemetrySent && snapshot.status == PlayerStatus.playing) {
       _startupTelemetrySent = true;
@@ -604,6 +728,9 @@ class WatchViewModel extends ChangeNotifier {
     required String pathOrUrl,
     String label = 'Phụ đề ngoài',
   }) async {
+    if (!capabilities.supportsSubtitles) {
+      throw StateError('Nguồn phát hiện tại không hỗ trợ phụ đề.');
+    }
     final trimmed = pathOrUrl.trim();
     if (trimmed.isEmpty) {
       throw ArgumentError('Đường dẫn phụ đề không được để trống.');
@@ -653,6 +780,7 @@ class WatchViewModel extends ChangeNotifier {
     subtitleDelaySeconds = 0.0;
     onUserInteraction();
     await _playerEngine.addExternalSubtitle(track);
+    await _playerEngine.setSubtitleDelay(0.0);
     if (!_disposed) {
       notifyListeners();
     }
@@ -680,57 +808,117 @@ class WatchViewModel extends ChangeNotifier {
   String _subtitleIdentityKey(SubtitleTrack track) =>
       '${track.languageCode.trim().toLowerCase()}|${track.label.trim().toLowerCase()}';
 
+  Map<String, dynamic> _buildSubtitleContext() {
+    final d = detail;
+    return {
+      'titleSlug': slug,
+      if (d != null) ...{
+        'title': d.title,
+        if (d.originalTitle != null && d.originalTitle!.trim().isNotEmpty)
+          'originalTitle': d.originalTitle!.trim(),
+        if (d.synopsis != null && d.synopsis!.trim().isNotEmpty)
+          'synopsis': d.synopsis!.trim(),
+        if (d.countryName != null && d.countryName!.trim().isNotEmpty)
+          'countryName': d.countryName!.trim(),
+        if (d.genres.isNotEmpty)
+          'genres': d.genres.map((g) => g.name).toList(growable: false),
+      },
+    };
+  }
+
+  Future<List<SubtitleTrack>> _applyDiscoveredSubtitles(
+    List<SubtitleTrack> fetched,
+  ) async {
+    final existingUrls = {
+      ...(activeSession?.subtitles ?? const <SubtitleTrack>[]).map((s) => s.url),
+      ...externalSubtitles.map((s) => s.url),
+    };
+    final existingKeys = {
+      ...(activeSession?.subtitles ?? const <SubtitleTrack>[])
+          .map(_subtitleIdentityKey),
+      ...externalSubtitles.map(_subtitleIdentityKey),
+    };
+    final deduped = <SubtitleTrack>[];
+    for (final track in fetched) {
+      final identityKey = _subtitleIdentityKey(track);
+      if (!existingUrls.contains(track.url) &&
+          !existingKeys.contains(identityKey)) {
+        existingUrls.add(track.url);
+        existingKeys.add(identityKey);
+        deduped.add(track);
+      }
+    }
+    _discoveredSubtitles = deduped;
+
+    final merged = allSubtitles;
+    if (selectedSubtitle == null && merged.isNotEmpty) {
+      final preferred = merged.cast<SubtitleTrack?>().firstWhere(
+            (s) =>
+                s != null &&
+                (s.languageCode.toLowerCase().startsWith('vi') || s.isDefault),
+            orElse: () => merged.first,
+          );
+      if (preferred != null) {
+        selectedSubtitle = preferred;
+        await _playerEngine.selectSubtitle(preferred);
+      }
+    }
+    if (!_disposed && isAiDubbingEnabled && selectedSubtitle != null) {
+      await _loadCuesForSelectedSubtitle();
+    }
+    return merged;
+  }
+
+  Future<void> _discoverSubtitlesInBackground(String episodeId) async {
+    if (!capabilities.supportsSubtitles) return;
+    try {
+      final fetched = await _playbackRepository.fetchEpisodeSubtitles(
+        episodeId,
+        titleSlug: slug,
+      );
+      if (_disposed ||
+          !capabilities.supportsSubtitles ||
+          currentEpisode?.id != episodeId ||
+          fetched.isEmpty) {
+        return;
+      }
+      await _applyDiscoveredSubtitles(fetched);
+      if (!_disposed) {
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
   Future<List<SubtitleTrack>> refreshAutoVietsub() async {
     final ep = currentEpisode;
-    if (ep == null || isSearchingSubtitles) {
+    if (ep == null || !capabilities.supportsSubtitles) {
       return allSubtitles;
     }
+    final epoch = ++_subtitleSearchEpoch;
     isSearchingSubtitles = true;
     notifyListeners();
     try {
-      final fetched = await _playbackRepository.fetchEpisodeSubtitles(ep.id);
-      if (_disposed) return allSubtitles;
-      final existingUrls = {
-        ...(activeSession?.subtitles ?? const <SubtitleTrack>[]).map((s) => s.url),
-        ...externalSubtitles.map((s) => s.url),
-      };
-      final existingKeys = {
-        ...(activeSession?.subtitles ?? const <SubtitleTrack>[])
-            .map(_subtitleIdentityKey),
-        ...externalSubtitles.map(_subtitleIdentityKey),
-      };
-      final deduped = <SubtitleTrack>[];
-      for (final track in fetched) {
-        final identityKey = _subtitleIdentityKey(track);
-        if (!existingUrls.contains(track.url) &&
-            !existingKeys.contains(identityKey)) {
-          existingUrls.add(track.url);
-          existingKeys.add(identityKey);
-          deduped.add(track);
-        }
+      final fetched = await _playbackRepository.fetchEpisodeSubtitles(
+        ep.id,
+        titleSlug: slug,
+      );
+      if (_disposed ||
+          epoch != _subtitleSearchEpoch ||
+          currentEpisode?.id != ep.id) {
+        return allSubtitles;
       }
-      _discoveredSubtitles = deduped;
-
-      final merged = allSubtitles;
-      if (selectedSubtitle == null && merged.isNotEmpty) {
-        final preferred = merged.cast<SubtitleTrack?>().firstWhere(
-              (s) =>
-                  s != null &&
-                  (s.languageCode.toLowerCase().startsWith('vi') || s.isDefault),
-              orElse: () => merged.first,
-            );
-        if (preferred != null) {
-          selectedSubtitle = preferred;
-          await _playerEngine.selectSubtitle(preferred);
-        }
+      final applied = await _applyDiscoveredSubtitles(fetched);
+      if (_disposed ||
+          epoch != _subtitleSearchEpoch ||
+          currentEpisode?.id != ep.id) {
+        return allSubtitles;
       }
-      if (isAiDubbingEnabled && selectedSubtitle != null) {
-        await _loadCuesForSelectedSubtitle();
-      }
-      return merged;
+      return applied;
+    } catch (_) {
+      return allSubtitles;
     } finally {
-      isSearchingSubtitles = false;
-      if (!_disposed) {
+      if (!_disposed && epoch == _subtitleSearchEpoch) {
+        isSearchingSubtitles = false;
         notifyListeners();
       }
     }
@@ -739,19 +927,62 @@ class WatchViewModel extends ChangeNotifier {
   Future<SubtitleTrack> importAndTranslateVietsub({
     String? url,
     String? content,
+    String? localFilePath,
     String? label,
     bool translateToVi = true,
   }) async {
+    if (!capabilities.supportsSubtitles) {
+      throw StateError('Nguồn phát hiện tại không hỗ trợ phụ đề.');
+    }
+    final epoch = ++_subtitleImportEpoch;
+    final targetEpisodeId = currentEpisode?.id;
     isTranslatingSubtitle = true;
     onUserInteraction();
     notifyListeners();
     try {
+      var resolvedUrl = url?.trim();
+      var resolvedContent = content;
+      final candidateLocal = (localFilePath != null &&
+              localFilePath.trim().isNotEmpty)
+          ? localFilePath.trim()
+          : (resolvedContent == null &&
+                  resolvedUrl != null &&
+                  resolvedUrl.isNotEmpty &&
+                  !resolvedUrl.startsWith('http://') &&
+                  !resolvedUrl.startsWith('https://'))
+              ? resolvedUrl
+              : null;
+
+      if (candidateLocal != null) {
+        final localText = await PlatformInfo.readLocalFileText(candidateLocal);
+        if (_disposed ||
+            epoch != _subtitleImportEpoch ||
+            currentEpisode?.id != targetEpisodeId) {
+          throw StateError('Đã chuyển tập trong khi đọc phụ đề.');
+        }
+        if (localText == null || localText.trim().isEmpty) {
+          throw StateError(
+            PlatformInfo.isWeb
+                ? 'Trình duyệt Web chỉ hỗ trợ phụ đề dạng liên kết (https://...).'
+                : 'Không thể đọc tệp phụ đề trên thiết bị.',
+          );
+        }
+        resolvedContent = localText;
+        resolvedUrl = null;
+      }
+
       final track = await _playbackRepository.createVietsubTrack(
-        url: url,
-        content: content,
+        url: resolvedUrl,
+        content: resolvedContent,
         label: label,
         translateToVi: translateToVi,
+        context: _buildSubtitleContext(),
       );
+      if (_disposed ||
+          epoch != _subtitleImportEpoch ||
+          currentEpisode?.id != targetEpisodeId) {
+        return track;
+      }
       externalSubtitles = [
         ...externalSubtitles.where((s) => s.url != track.url),
         track,
@@ -759,13 +990,24 @@ class WatchViewModel extends ChangeNotifier {
       selectedSubtitle = track;
       subtitleDelaySeconds = 0.0;
       await _playerEngine.addExternalSubtitle(track);
+      if (_disposed ||
+          epoch != _subtitleImportEpoch ||
+          currentEpisode?.id != targetEpisodeId) {
+        return track;
+      }
+      await _playerEngine.setSubtitleDelay(0.0);
+      if (_disposed ||
+          epoch != _subtitleImportEpoch ||
+          currentEpisode?.id != targetEpisodeId) {
+        return track;
+      }
       if (isAiDubbingEnabled) {
         await _loadCuesForSelectedSubtitle();
       }
       return track;
     } finally {
-      isTranslatingSubtitle = false;
-      if (!_disposed) {
+      if (!_disposed && epoch == _subtitleImportEpoch) {
+        isTranslatingSubtitle = false;
         notifyListeners();
       }
     }
@@ -776,6 +1018,7 @@ class WatchViewModel extends ChangeNotifier {
     _aiSubtitlePollTimer = null;
     _activeAiSubtitleJobId = null;
     _lastAppliedAiSubRevision = 0;
+    _consecutiveAiSubPollErrors = 0;
     _isPollingAiSubtitles = false;
     isGeneratingAiSubtitles = false;
     if (clearStatus) {
@@ -783,6 +1026,38 @@ class WatchViewModel extends ChangeNotifier {
       aiSubtitleProgress = null;
       _coveredAiSubtitleRanges = const [];
       _lastAutoRetargetAt = null;
+    }
+  }
+
+  bool _isTransientAiSubPollError(Object error) {
+    if (error is TimeoutException) return true;
+    if (error is DomainApiException) {
+      final code = error.statusCode;
+      if (code == 404 || code == 422 || code == 400 || code == 401 || code == 403) {
+        return false;
+      }
+      return code == 408 || code == 0 || code == 429 || code >= 500;
+    }
+    return false;
+  }
+
+  Future<void> cancelAutoVietsub() async {
+    final jobId = _activeAiSubtitleJobId;
+    _cancelAiSubtitleGeneration(clearStatus: false);
+    aiSubtitleProgress = null;
+    aiSubtitleStatusMessage = 'Đã hủy tạo phụ đề AI.';
+    if (isAiDubbingEnabled && selectedSubtitle == null) {
+      aiDubState = AiDubState.noSubtitles;
+      aiDubError =
+          'Chưa có phụ đề để đọc. Hãy bấm Tìm Vietsub hoặc Nạp phụ đề ngoài.';
+    }
+    if (!_disposed) {
+      notifyListeners();
+    }
+    if (jobId != null && jobId.isNotEmpty) {
+      try {
+        await _playbackRepository.cancelAutoGenerateVietsub(jobId);
+      } catch (_) {}
     }
   }
 
@@ -855,6 +1130,7 @@ class WatchViewModel extends ChangeNotifier {
       selectedSubtitle = track;
       subtitleDelaySeconds = 0.0;
       await _playerEngine.addExternalSubtitle(track);
+      await _playerEngine.setSubtitleDelay(0.0);
 
       if (!_disposed && isAiDubbingEnabled) {
         _aiDubCues = snapshot.cues;
@@ -876,7 +1152,10 @@ class WatchViewModel extends ChangeNotifier {
     int? forceStartSeconds,
   }) async {
     final ep = currentEpisode;
-    if (ep == null || activeEmbedUrl != null || offlineRecord != null) {
+    if (ep == null ||
+        !capabilities.supportsSubtitles ||
+        !capabilities.supportsAiDubbing ||
+        offlineRecord != null) {
       aiSubtitleStatusMessage =
           'Nguồn phát hiện tại không hỗ trợ nhận diện âm thanh trực tiếp.';
       if (isAiDubbingEnabled && selectedSubtitle == null) {
@@ -919,10 +1198,12 @@ class WatchViewModel extends ChangeNotifier {
       final snapshot = await _playbackRepository.startAutoGenerateVietsub(
         episodeId: ep.id,
         sourceId: selectedSourceId,
+        titleSlug: slug,
         startSeconds: forceStartSeconds ?? playerSnapshot.position.inSeconds,
       );
       if (_disposed || currentEpisode?.id != ep.id) return false;
       _activeAiSubtitleJobId = snapshot.jobId;
+      _consecutiveAiSubPollErrors = 0;
       await _applyAiSubtitleSnapshot(snapshot);
 
       if (!snapshot.isTerminal && _activeAiSubtitleJobId == snapshot.jobId) {
@@ -941,9 +1222,15 @@ class WatchViewModel extends ChangeNotifier {
               final next = await _playbackRepository
                   .fetchAutoGenerateVietsubStatus(jobId);
               if (_disposed || _activeAiSubtitleJobId != jobId) return;
+              _consecutiveAiSubPollErrors = 0;
               await _applyAiSubtitleSnapshot(next);
             } catch (e) {
               if (_disposed || _activeAiSubtitleJobId != jobId) return;
+              _consecutiveAiSubPollErrors += 1;
+              if (_isTransientAiSubPollError(e) &&
+                  _consecutiveAiSubPollErrors <= 5) {
+                return;
+              }
               _cancelAiSubtitleGeneration(clearStatus: false);
               aiSubtitleStatusMessage = e.toString();
               if (isAiDubbingEnabled && selectedSubtitle == null) {
@@ -1067,11 +1354,27 @@ class WatchViewModel extends ChangeNotifier {
       await _resetAiDubState(disable: true);
       return;
     }
+    if (!capabilities.supportsAiDubbing) {
+      await _resetAiDubState(disable: true);
+      aiDubError = 'Nguồn phát hiện tại không hỗ trợ lồng tiếng AI.';
+      if (!_disposed) notifyListeners();
+      return;
+    }
 
     unawaited(_aiDubbingEngine.prime());
     isAiDubbingEnabled = true;
     aiDubError = null;
     aiDubAutoplayBlocked = false;
+    _consecutiveAiDubTtsErrors = 0;
+    if (aiDubState == AiDubState.error) {
+      _spokenCueKeys.clear();
+      _lastSpokenCueStartSeconds = -1.0;
+      _lastSpokenCueEndSeconds = -1.0;
+      _lastSpokenNormalizedText = null;
+      _isAiDubSpeaking = false;
+      _activeSpokenCueKey = null;
+      aiDubActiveCueText = null;
+    }
     notifyListeners();
 
     if (selectedSubtitle == null) {
@@ -1101,7 +1404,8 @@ class WatchViewModel extends ChangeNotifier {
         !_isPositionCoveredByAiSubtitles(posSec);
 
     if (selectedSubtitle == null || needsRetarget) {
-      if (activeEmbedUrl == null &&
+      if (capabilities.supportsSubtitles &&
+          capabilities.supportsAiDubbing &&
           currentEpisode != null &&
           offlineRecord == null) {
         await generateAutoVietsubFromAudio(
@@ -1123,6 +1427,7 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   Future<bool> _loadCuesForSelectedSubtitle() async {
+    final epoch = ++_aiDubCueLoadEpoch;
     final track = selectedSubtitle;
     if (track == null) {
       _aiDubCues = const [];
@@ -1148,14 +1453,35 @@ class WatchViewModel extends ChangeNotifier {
     try {
       final isViTrack = track.languageCode.toLowerCase().startsWith('vi') ||
           track.label.toLowerCase().contains('việt');
+      final trimmedUrl = track.url.trim();
+      final isRemoteHttp = trimmedUrl.startsWith('http://') ||
+          trimmedUrl.startsWith('https://');
+      String? localText;
+      if (!isRemoteHttp && !trimmedUrl.startsWith('content://')) {
+        localText = await PlatformInfo.readLocalFileText(trimmedUrl);
+        if (_disposed || epoch != _aiDubCueLoadEpoch) return false;
+        if (localText == null || localText.trim().isEmpty) {
+          if (!_disposed && isAiDubbingEnabled) {
+            aiDubState = AiDubState.error;
+            aiDubError = 'Không thể đọc tệp phụ đề cục bộ để lồng tiếng.';
+            notifyListeners();
+          }
+          return false;
+        }
+      }
       final cues = await _playbackRepository.fetchAiDubCues(
-        vttUrl: track.url,
+        vttUrl: localText != null ? null : trimmedUrl,
+        vttText: localText,
         translateToVi: !isViTrack,
+        context: _buildSubtitleContext(),
       );
-      if (_disposed || !isAiDubbingEnabled) return false;
+      if (_disposed || epoch != _aiDubCueLoadEpoch || !isAiDubbingEnabled) {
+        return false;
+      }
       _aiDubCues = cues;
       _loadedDubCueUrl = track.url;
       _aiDubPlaybackEpoch += 1;
+      _consecutiveAiDubTtsErrors = 0;
       _activeSpokenCueKey = null;
       _lastSpokenCueStartSeconds = -1.0;
       _lastSpokenCueEndSeconds = -1.0;
@@ -1174,7 +1500,7 @@ class WatchViewModel extends ChangeNotifier {
       notifyListeners();
       return true;
     } catch (e) {
-      if (!_disposed) {
+      if (!_disposed && epoch == _aiDubCueLoadEpoch) {
         aiDubState = AiDubState.error;
         aiDubError = e.toString();
         notifyListeners();
@@ -1225,9 +1551,20 @@ class WatchViewModel extends ChangeNotifier {
     if (_isOriginalAudioDucked == duck) return;
     _isOriginalAudioDucked = duck;
     if (_userTargetVolume <= 0.001) return;
-    final target =
-        duck ? (_userTargetVolume * aiDubOriginalDuckRatio) : _userTargetVolume;
-    await _playerEngine.setVolume(target.clamp(0.0, 1.0));
+    final target = (duck
+            ? (_userTargetVolume * aiDubOriginalDuckRatio)
+            : _userTargetVolume)
+        .clamp(0.0, 1.0);
+    if (!duck) {
+      _isRestoringDuckVolume = true;
+    }
+    try {
+      await _playerEngine.setVolume(target);
+    } finally {
+      if (!duck) {
+        _isRestoringDuckVolume = false;
+      }
+    }
   }
 
   void _syncAiDubWithSnapshot(PlayerSnapshot snapshot) {
@@ -1236,7 +1573,8 @@ class WatchViewModel extends ChangeNotifier {
         _activeAiSubtitleJobId != null &&
         _coveredAiSubtitleRanges.isNotEmpty &&
         !_isPositionCoveredByAiSubtitles(posSec) &&
-        activeEmbedUrl == null &&
+        capabilities.supportsSubtitles &&
+        capabilities.supportsAiDubbing &&
         offlineRecord == null &&
         (_lastAutoRetargetAt == null ||
             DateTime.now().difference(_lastAutoRetargetAt!).inSeconds >= 6)) {
@@ -1248,7 +1586,8 @@ class WatchViewModel extends ChangeNotifier {
       );
     }
 
-    if (!isAiDubbingEnabled ||
+    if (!capabilities.supportsAiDubbing ||
+        !isAiDubbingEnabled ||
         aiDubState != AiDubState.active ||
         _aiDubCues.isEmpty) {
       _lastObservedPosition = snapshot.position;
@@ -1349,6 +1688,7 @@ class WatchViewModel extends ChangeNotifier {
 
     final key = nextKey;
     final epoch = _aiDubPlaybackEpoch;
+    var cueFailed = false;
     _spokenCueKeys.add(key);
     _activeSpokenCueKey = key;
     _lastSpokenCueStartSeconds = nextToSpeak.startSeconds;
@@ -1375,16 +1715,38 @@ class WatchViewModel extends ChangeNotifier {
         rate: rate,
         preservePitch: aiDubVoice.preservePitch,
         volume: aiDubVolume,
+        onError: () {
+          if (_disposed ||
+              epoch != _aiDubPlaybackEpoch ||
+              _activeSpokenCueKey != key) {
+            return;
+          }
+          cueFailed = true;
+          _consecutiveAiDubTtsErrors += 1;
+          if (_consecutiveAiDubTtsErrors >= 3) {
+            aiDubState = AiDubState.error;
+            aiDubError =
+                'Không thể phát âm thanh lồng tiếng từ máy chủ TTS. Vui lòng kiểm tra kết nối và thử lại.';
+          }
+        },
         onCompleted: () {
           if (_disposed ||
               epoch != _aiDubPlaybackEpoch ||
               _activeSpokenCueKey != key) {
             return;
           }
+          if (!cueFailed) {
+            _consecutiveAiDubTtsErrors = 0;
+            if (aiDubState == AiDubState.active && aiDubError != null) {
+              aiDubError = null;
+            }
+          }
           _isAiDubSpeaking = false;
           _activeSpokenCueKey = null;
           aiDubActiveCueText = null;
-          _syncAiDubWithSnapshot(playerSnapshot);
+          if (aiDubState == AiDubState.active) {
+            _syncAiDubWithSnapshot(playerSnapshot);
+          }
           if (!_isAiDubSpeaking) {
             unawaited(_setOriginalAudioDucked(false));
           }
@@ -1398,6 +1760,7 @@ class WatchViewModel extends ChangeNotifier {
               _activeSpokenCueKey != key) {
             return;
           }
+          _consecutiveAiDubTtsErrors = 0;
           _isAiDubSpeaking = false;
           _activeSpokenCueKey = null;
           _spokenCueKeys.remove(key);
@@ -1411,6 +1774,7 @@ class WatchViewModel extends ChangeNotifier {
 
   Future<void> _resetAiDubState({bool disable = false}) async {
     _aiDubPlaybackEpoch += 1;
+    _consecutiveAiDubTtsErrors = 0;
     _isAiDubSpeaking = false;
     _activeSpokenCueKey = null;
     _lastSpokenCueStartSeconds = -1.0;
@@ -1550,8 +1914,13 @@ class WatchViewModel extends ChangeNotifier {
     });
   }
 
-  Future<void> _loadOffline(String id) async {
+  Future<void> _loadOffline(String id, {int? expectedEpoch}) async {
+    _loadedMediaEpisodeId = null;
     final record = await _offlineRepository.getLocalDownloadById(id);
+    if (_disposed ||
+        (expectedEpoch != null && expectedEpoch != _playbackEpoch)) {
+      return;
+    }
     if (record == null) {
       throw StateError('Không tìm thấy bản tải ngoại tuyến.');
     }
@@ -1559,10 +1928,20 @@ class WatchViewModel extends ChangeNotifier {
     subtitleDelaySeconds = 0.0;
 
     final prepared = await _offlineRepository.prepareOfflinePlayback(record);
+    if (_disposed ||
+        (expectedEpoch != null && expectedEpoch != _playbackEpoch)) {
+      await prepared.vaultSession?.close();
+      return;
+    }
     _vaultSession = prepared.vaultSession;
     final localResume =
         await _playbackRepository.getLocalResumeSeconds(record.episodeId);
+    if (_disposed ||
+        (expectedEpoch != null && expectedEpoch != _playbackEpoch)) {
+      return;
+    }
 
+    _pendingResumePosition = Duration(seconds: localResume);
     _appliedDefaultQualityForEpisode = false;
     await _playerEngine.load(
       PlayerMediaSource(
@@ -1575,10 +1954,19 @@ class WatchViewModel extends ChangeNotifier {
         initialPosition: Duration(seconds: localResume),
       ),
     );
+    if (_disposed ||
+        (expectedEpoch != null && expectedEpoch != _playbackEpoch)) {
+      return;
+    }
+    _loadedMediaEpisodeId = record.episodeId;
   }
 
-  Future<void> _loadOnline() async {
+  Future<void> _loadOnline({int? expectedEpoch}) async {
     final titleDetail = await _catalogRepository.fetchTitleDetail(slug);
+    if (_disposed ||
+        (expectedEpoch != null && expectedEpoch != _playbackEpoch)) {
+      return;
+    }
     detail = titleDetail;
     unawaited(_initOnlineCommunityAndStatus(titleDetail));
     unawaited(_loadCoinContext(titleDetail.slug));
@@ -1605,6 +1993,9 @@ class WatchViewModel extends ChangeNotifier {
       unlockedEpisodeIds
         ..clear()
         ..addAll(unlocks.unlockedEpisodeIds);
+      unlockedEpisodeNumbers
+        ..clear()
+        ..addAll(unlocks.unlockedEpisodeNumbers);
       notifyListeners();
     } catch (_) {}
     try {
@@ -1613,6 +2004,16 @@ class WatchViewModel extends ChangeNotifier {
       coinBalance = wallet.balance;
       notifyListeners();
     } catch (_) {}
+  }
+
+  Future<void> refreshEntitlementAndUnlocks() async {
+    if (_disposed) return;
+    await _loadCoinContext(detail?.slug ?? slug);
+    if (_disposed) return;
+    if (lockedEpisodeDetails != null ||
+        (activeSession != null && !hasUnlimitedEpisodesAccess)) {
+      await retryCurrentPlayback();
+    }
   }
 
   PlaybackSource? _findPreferredSource(List<PlaybackSource> sources) {
@@ -1643,9 +2044,21 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   Future<void> switchEpisode(EpisodeItem episode) async {
+    final epoch = ++_playbackEpoch;
     cancelAutoNext();
-    await _saveLocalProgress();
+    final previousEpisode = (_loadedMediaEpisodeId != null &&
+            currentEpisode != null &&
+            _loadedMediaEpisodeId == currentEpisode!.id)
+        ? currentEpisode
+        : null;
+    if (previousEpisode != null) {
+      await _saveLocalProgress(episodeOverride: previousEpisode);
+      if (_disposed || epoch != _playbackEpoch) return;
+    }
+    _loadedMediaEpisodeId = null;
+    _pendingResumePosition = null;
     await _releaseActiveResources();
+    if (_disposed || epoch != _playbackEpoch) return;
     currentEpisode = episode;
     selectedSourceId = null;
     _cancelAiSubtitleGeneration(clearStatus: true);
@@ -1653,6 +2066,7 @@ class WatchViewModel extends ChangeNotifier {
     externalSubtitles = [];
     subtitleDelaySeconds = 0.0;
     await _resetAiDubState(disable: false);
+    if (_disposed || epoch != _playbackEpoch) return;
     errorMessage = null;
     lockedEpisodeDetails = null;
     unlockErrorMessage = null;
@@ -1670,20 +2084,49 @@ class WatchViewModel extends ChangeNotifier {
     unawaited(_onEpisodeChangedForCommunity(episode));
 
     try {
-      var session = await _playbackRepository.createSession(episode.id);
+      var session = await _playbackRepository.createSession(
+        episode.id,
+        titleSlug: slug,
+      );
+      if (_disposed || epoch != _playbackEpoch) {
+        unawaited(
+          _playbackRepository
+              .releaseSession(session.sessionId)
+              .catchError((_) {}),
+        );
+        return;
+      }
       final preferredSource = _findPreferredSource(session.sources);
       if (preferredSource != null &&
           preferredSource.id != session.activeSourceId) {
         try {
           await _playbackRepository.releaseSession(session.sessionId);
         } catch (_) {}
+        if (_disposed || epoch != _playbackEpoch) return;
         session = await _playbackRepository.createSession(
           episode.id,
           sourceId: preferredSource.id,
+          titleSlug: slug,
         );
+        if (_disposed || epoch != _playbackEpoch) {
+          unawaited(
+            _playbackRepository
+                .releaseSession(session.sessionId)
+                .catchError((_) {}),
+          );
+          return;
+        }
       }
 
       await _checkAndPlayPreRollAd(episode);
+      if (_disposed || epoch != _playbackEpoch) {
+        unawaited(
+          _playbackRepository
+              .releaseSession(session.sessionId)
+              .catchError((_) {}),
+        );
+        return;
+      }
 
       activeSession = session;
       selectedSourceId = session.activeSourceId ??
@@ -1697,38 +2140,34 @@ class WatchViewModel extends ChangeNotifier {
 
       final localResume =
           await _playbackRepository.getLocalResumeSeconds(episode.id);
+      if (_disposed || epoch != _playbackEpoch) return;
       final resumeSeconds = session.resumePositionSeconds > 0
           ? session.resumePositionSeconds
           : localResume;
 
+      _pendingResumePosition = Duration(seconds: resumeSeconds);
       await _loadSessionMedia(
         session,
         initialPosition: Duration(seconds: resumeSeconds),
       );
-      if (isAiDubbingEnabled) {
-        if (selectedSubtitle == null && allSubtitles.isEmpty) {
-          try {
-            await refreshAutoVietsub();
-          } catch (_) {}
-        }
-        if (selectedSubtitle == null) {
-          if (activeEmbedUrl == null && offlineRecord == null) {
-            await generateAutoVietsubFromAudio(autoEnableDub: true);
-          } else {
-            await _loadCuesForSelectedSubtitle();
-          }
-        } else {
-          await _loadCuesForSelectedSubtitle();
-        }
+      if (_disposed || epoch != _playbackEpoch) return;
+      _loadedMediaEpisodeId = episode.id;
+      await _syncSubtitlesAndDubAfterMediaLoad(episodeId: episode.id);
+      if (_disposed || epoch != _playbackEpoch) return;
+      if (capabilities.supportsWatchParty) {
+        _broadcastWatchPartySyncIfHost(overrideEpisodeId: episode.id);
       }
-      _broadcastWatchPartySyncIfHost(overrideEpisodeId: episode.id);
       if (activeAdSlot != null) {
         await _playerEngine.pause();
+        if (_disposed || epoch != _playbackEpoch) return;
       }
-      if (activeEmbedUrl == null) {
+      if (capabilities.supportsProgressTracking) {
         _startHeartbeat();
+      } else {
+        _stopHeartbeat();
       }
     } on DomainApiException catch (e) {
+      if (_disposed || epoch != _playbackEpoch) return;
       if (e.statusCode == 402 && e.code == 'EPISODE_LOCKED') {
         lockedEpisodeDetails = LockedEpisodeDetails.fromDetails(
           e.details ?? const <String, dynamic>{},
@@ -1741,9 +2180,10 @@ class WatchViewModel extends ChangeNotifier {
         errorMessage = e.toString();
       }
     } catch (e) {
+      if (_disposed || epoch != _playbackEpoch) return;
       errorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _playbackEpoch) {
         isLoading = false;
         notifyListeners();
       }
@@ -1767,6 +2207,9 @@ class WatchViewModel extends ChangeNotifier {
       );
       if (_disposed) return true;
       unlockedEpisodeIds.add(ep.id);
+      if (ep.episodeNumber > 0) {
+        unlockedEpisodeNumbers.add(ep.episodeNumber);
+      }
       if (res.wallet != null) {
         coinBalance = res.wallet!.balance;
       }
@@ -1888,6 +2331,9 @@ class WatchViewModel extends ChangeNotifier {
       activeUnlockAdSession = null;
       adCountdownSeconds = 0;
       unlockedEpisodeIds.add(res.unlockedEpisodeId ?? ep.id);
+      if (ep.episodeNumber > 0) {
+        unlockedEpisodeNumbers.add(ep.episodeNumber);
+      }
       if (res.wallet != null) {
         coinBalance = res.wallet!.balance;
       }
@@ -1911,15 +2357,68 @@ class WatchViewModel extends ChangeNotifier {
     }
   }
 
+  Future<void> _syncSubtitlesAndDubAfterMediaLoad({
+    required String episodeId,
+  }) async {
+    if (!capabilities.supportsSubtitles) {
+      _discoveredSubtitles = [];
+      externalSubtitles = [];
+      selectedSubtitle = null;
+      _cancelAiSubtitleGeneration(clearStatus: true);
+      await _resetAiDubState(disable: true);
+      return;
+    }
+
+    if (!capabilities.supportsAiDubbing && isAiDubbingEnabled) {
+      await _resetAiDubState(disable: true);
+    }
+
+    if (capabilities.supportsAiDubbing && isAiDubbingEnabled) {
+      if (selectedSubtitle == null && allSubtitles.isEmpty) {
+        try {
+          await refreshAutoVietsub();
+        } catch (_) {}
+      }
+      if (selectedSubtitle == null) {
+        if (offlineRecord == null) {
+          await generateAutoVietsubFromAudio(autoEnableDub: true);
+        } else {
+          await _loadCuesForSelectedSubtitle();
+        }
+      } else {
+        await _loadCuesForSelectedSubtitle();
+      }
+      return;
+    }
+
+    if (selectedSubtitle == null &&
+        allSubtitles.isEmpty &&
+        offlineRecord == null) {
+      unawaited(_discoverSubtitlesInBackground(episodeId));
+    }
+  }
+
   Future<void> switchServer(String sourceId) async {
     final episode = currentEpisode;
     if (episode == null || sourceId == selectedSourceId) return;
 
+    final epoch = ++_playbackEpoch;
     cancelAutoNext();
-    final preservedPosition = playerSnapshot.position;
+    final preservedPosition = playerSnapshot.position > Duration.zero
+        ? playerSnapshot.position
+        : (_pendingResumePosition ?? Duration.zero);
+    _pendingResumePosition = preservedPosition;
+    _loadedMediaEpisodeId = null;
+    final preservedExternalSubtitle = (selectedSubtitle != null &&
+            externalSubtitles.any((s) => s.url == selectedSubtitle!.url))
+        ? selectedSubtitle
+        : null;
+    final preservedDelay = subtitleDelaySeconds;
     _cancelAiSubtitleGeneration(clearStatus: true);
     await _resetAiDubState(disable: false);
+    if (_disposed || epoch != _playbackEpoch) return;
     await _releaseActiveResources();
+    if (_disposed || epoch != _playbackEpoch) return;
     errorMessage = null;
     isLoading = true;
     showControls = true;
@@ -1930,7 +2429,16 @@ class WatchViewModel extends ChangeNotifier {
       final session = await _playbackRepository.createSession(
         episode.id,
         sourceId: sourceId,
+        titleSlug: slug,
       );
+      if (_disposed || epoch != _playbackEpoch) {
+        unawaited(
+          _playbackRepository
+              .releaseSession(session.sessionId)
+              .catchError((_) {}),
+        );
+        return;
+      }
       activeSession = session;
       selectedSourceId = session.activeSourceId ?? sourceId;
 
@@ -1941,16 +2449,30 @@ class WatchViewModel extends ChangeNotifier {
       }
 
       await _loadSessionMedia(session, initialPosition: preservedPosition);
-      if (isAiDubbingEnabled) {
-        await _loadCuesForSelectedSubtitle();
+      if (_disposed || epoch != _playbackEpoch) return;
+      _loadedMediaEpisodeId = episode.id;
+      if (capabilities.supportsSubtitles && preservedExternalSubtitle != null) {
+        selectedSubtitle = preservedExternalSubtitle;
+        subtitleDelaySeconds = preservedDelay;
+        await _playerEngine.addExternalSubtitle(preservedExternalSubtitle);
+        if (_disposed || epoch != _playbackEpoch) return;
+        if (preservedDelay.abs() >= 0.01) {
+          await _playerEngine.setSubtitleDelay(preservedDelay);
+          if (_disposed || epoch != _playbackEpoch) return;
+        }
       }
-      if (activeEmbedUrl == null) {
+      await _syncSubtitlesAndDubAfterMediaLoad(episodeId: episode.id);
+      if (_disposed || epoch != _playbackEpoch) return;
+      if (capabilities.supportsProgressTracking) {
         _startHeartbeat();
+      } else {
+        _stopHeartbeat();
       }
     } catch (e) {
+      if (_disposed || epoch != _playbackEpoch) return;
       errorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _playbackEpoch) {
         isLoading = false;
         notifyListeners();
       }
@@ -1980,9 +2502,11 @@ class WatchViewModel extends ChangeNotifier {
       selectedSubtitle = null;
       if (PlatformInfo.isWeb) {
         final embedUri = activeEmbedUrl ??
-            (session.directManifestUrl.isNotEmpty
-                ? session.directManifestUrl
-                : session.manifestUrl);
+            _resolvePlayableUrl(
+              session.manifestUrl.isNotEmpty
+                  ? session.manifestUrl
+                  : session.directManifestUrl,
+            );
         await _playerEngine.load(
           PlayerMediaSource(
             uri: embedUri,
@@ -2226,7 +2750,8 @@ class WatchViewModel extends ChangeNotifier {
     }
     await _playerEngine.seekTo(position);
     if ((isAiDubbingEnabled || _activeAiSubtitleJobId != null) &&
-        activeEmbedUrl == null &&
+        capabilities.supportsSubtitles &&
+        capabilities.supportsAiDubbing &&
         offlineRecord == null &&
         _coveredAiSubtitleRanges.isNotEmpty) {
       final targetSec = position.inMilliseconds / 1000.0;
@@ -2330,11 +2855,13 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   Future<void> selectSubtitle(SubtitleTrack? track) async {
+    if (!capabilities.supportsSubtitles) return;
     selectedSubtitle = track;
     subtitleDelaySeconds = 0.0;
     onUserInteraction();
     await _playerEngine.selectSubtitle(track);
-    if (isAiDubbingEnabled) {
+    await _playerEngine.setSubtitleDelay(0.0);
+    if (capabilities.supportsAiDubbing && isAiDubbingEnabled) {
       await _loadCuesForSelectedSubtitle();
     }
     if (!_disposed) {
@@ -2343,6 +2870,10 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   void _startHeartbeat() {
+    if (!capabilities.supportsProgressTracking) {
+      _stopHeartbeat();
+      return;
+    }
     _heartbeatTimer?.cancel();
     _heartbeatTimer = Timer.periodic(
       const Duration(seconds: 15),
@@ -2350,7 +2881,16 @@ class WatchViewModel extends ChangeNotifier {
     );
   }
 
+  void _stopHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+  }
+
   Future<void> _sendHeartbeatTick() async {
+    if (!capabilities.supportsProgressTracking) {
+      _stopHeartbeat();
+      return;
+    }
     await _saveLocalProgress(syncRemote: true);
 
     final session = activeSession;
@@ -2369,16 +2909,48 @@ class WatchViewModel extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> flushProgressBeforeExit() {
+    final active = _inFlightExitFlush;
+    if (active != null) {
+      return active;
+    }
+    final future = _performFlushProgressBeforeExit().whenComplete(() {
+      _inFlightExitFlush = null;
+    });
+    _inFlightExitFlush = future;
+    return future;
+  }
+
+  Future<void> _performFlushProgressBeforeExit() async {
+    if (_disposed) return;
+    try {
+      await _saveLocalProgress(syncRemote: true).timeout(
+        const Duration(milliseconds: 1500),
+        onTimeout: () {},
+      );
+    } catch (_) {}
+    activityBus?.notifyWatchProgressChanged();
+  }
+
   Future<void> _saveLocalProgress({
     bool forceCompleted = false,
     bool syncRemote = true,
+    EpisodeItem? episodeOverride,
   }) async {
+    if (offlineRecord == null &&
+        !capabilities.supportsProgressTracking &&
+        !forceCompleted) {
+      return;
+    }
     final posSec = playerSnapshot.position.inSeconds;
     if (posSec < 1 && !forceCompleted) return;
 
     final titleDetail = detail;
-    final episode = currentEpisode;
+    final episode = episodeOverride ?? currentEpisode;
     if (titleDetail != null && episode != null) {
+      if (episodeOverride == null && _loadedMediaEpisodeId != episode.id) {
+        return;
+      }
       final durSec = playerSnapshot.duration.inSeconds > 0
           ? playerSnapshot.duration.inSeconds
           : episode.durationSeconds;
@@ -2395,6 +2967,7 @@ class WatchViewModel extends ChangeNotifier {
             title: titleDetail.title,
             episodeTitle: episode.title,
             posterUrl: titleDetail.posterUrl,
+            backdropUrl: titleDetail.backdropUrl,
             positionSeconds: posSec,
             durationSeconds: durSec,
             completed: completed,
@@ -2413,6 +2986,7 @@ class WatchViewModel extends ChangeNotifier {
             title: titleDetail.title,
             episodeTitle: episode.title,
             posterUrl: titleDetail.posterUrl,
+            backdropUrl: titleDetail.backdropUrl,
             positionSeconds: posSec,
             durationSeconds: durSec,
             completed: completed,
@@ -2424,6 +2998,9 @@ class WatchViewModel extends ChangeNotifier {
 
     final offline = offlineRecord;
     if (offline != null) {
+      if (episodeOverride == null && _loadedMediaEpisodeId != offline.episodeId) {
+        return;
+      }
       final durSec = playerSnapshot.duration.inSeconds;
       final completed = forceCompleted ||
           (durSec > 0 && posSec >= (durSec * 0.95).round());
@@ -2530,6 +3107,7 @@ class WatchViewModel extends ChangeNotifier {
     final titleDetail = detail;
     final episode = currentEpisode;
     if (titleDetail == null || episode == null) return null;
+    if (!capabilities.supportsDownload) return null;
     if (isDownloadingCurrentEpisode || isCurrentEpisodeDownloaded) return null;
 
     isDownloadingCurrentEpisode = true;
@@ -2568,7 +3146,9 @@ class WatchViewModel extends ChangeNotifier {
     final repo = reviewRepository;
     if (repo == null) return;
 
+    final epoch = ++_reviewsEpoch;
     isLoadingReviews = true;
+    isLoadingMoreReviews = false;
     reviewsErrorMessage = null;
     _reviewsPage = 1;
     if (!_disposed) {
@@ -2581,13 +3161,13 @@ class WatchViewModel extends ChangeNotifier {
         page: 1,
         limit: _communityPageSize,
       );
-      if (_disposed) return;
+      if (_disposed || epoch != _reviewsEpoch) return;
       reviewsResponse = fetched;
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _reviewsEpoch) return;
       reviewsErrorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _reviewsEpoch) {
         isLoadingReviews = false;
         notifyListeners();
       }
@@ -2600,10 +3180,12 @@ class WatchViewModel extends ChangeNotifier {
     if (repo == null ||
         current == null ||
         isLoadingMoreReviews ||
+        isSubmittingReview ||
         !current.hasMore) {
       return;
     }
 
+    final epoch = _reviewsEpoch;
     isLoadingMoreReviews = true;
     notifyListeners();
 
@@ -2614,7 +3196,7 @@ class WatchViewModel extends ChangeNotifier {
         page: nextPage,
         limit: _communityPageSize,
       );
-      if (_disposed) return;
+      if (_disposed || epoch != _reviewsEpoch || isSubmittingReview) return;
       final seenIds = current.reviews.map((item) => item.id).toSet();
       final merged = <UserReviewItem>[
         ...current.reviews,
@@ -2624,10 +3206,10 @@ class WatchViewModel extends ChangeNotifier {
       _reviewsPage = nextPage;
       reviewsResponse = fetched.copyWith(reviews: merged);
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _reviewsEpoch) return;
       reviewActionErrorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _reviewsEpoch) {
         isLoadingMoreReviews = false;
         notifyListeners();
       }
@@ -2642,6 +3224,8 @@ class WatchViewModel extends ChangeNotifier {
     final repo = reviewRepository;
     if (repo == null) return false;
 
+    final epoch = ++_reviewsEpoch;
+    isLoadingMoreReviews = false;
     isSubmittingReview = true;
     reviewActionErrorMessage = null;
     notifyListeners();
@@ -2656,7 +3240,7 @@ class WatchViewModel extends ChangeNotifier {
         comment: comment.trim(),
         authorName: resolvedName,
       );
-      if (_disposed) return true;
+      if (_disposed || epoch != _reviewsEpoch) return true;
 
       final current = reviewsResponse;
       final existingReviews = current?.reviews ?? const <UserReviewItem>[];
@@ -2682,11 +3266,11 @@ class WatchViewModel extends ChangeNotifier {
       );
       return true;
     } catch (e) {
-      if (_disposed) return false;
+      if (_disposed || epoch != _reviewsEpoch) return false;
       reviewActionErrorMessage = e.toString();
       return false;
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _reviewsEpoch) {
         isSubmittingReview = false;
         notifyListeners();
       }
@@ -2699,6 +3283,8 @@ class WatchViewModel extends ChangeNotifier {
     final myReview = current?.myReview;
     if (repo == null || current == null || myReview == null) return false;
 
+    final epoch = ++_reviewsEpoch;
+    isLoadingMoreReviews = false;
     isSubmittingReview = true;
     reviewActionErrorMessage = null;
     notifyListeners();
@@ -2708,7 +3294,7 @@ class WatchViewModel extends ChangeNotifier {
         slug: slug,
         reviewId: myReview.id,
       );
-      if (_disposed) return true;
+      if (_disposed || epoch != _reviewsEpoch) return true;
 
       final remainingReviews = current.reviews
           .where((item) => item.id != myReview.id && !item.isMine)
@@ -2723,11 +3309,11 @@ class WatchViewModel extends ChangeNotifier {
       unawaited(loadReviews());
       return true;
     } catch (e) {
-      if (_disposed) return false;
+      if (_disposed || epoch != _reviewsEpoch) return false;
       reviewActionErrorMessage = e.toString();
       return false;
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _reviewsEpoch) {
         isSubmittingReview = false;
         notifyListeners();
       }
@@ -2750,10 +3336,12 @@ class WatchViewModel extends ChangeNotifier {
       return;
     }
 
+    final epoch = ++_episodeCommentsEpoch;
     if (resetPage) {
       _episodeCommentsPage = 1;
     }
     isLoadingEpisodeComments = true;
+    isLoadingMoreEpisodeComments = false;
     episodeCommentsErrorMessage = null;
     if (!_disposed) {
       notifyListeners();
@@ -2766,13 +3354,13 @@ class WatchViewModel extends ChangeNotifier {
         page: 1,
         limit: _communityPageSize,
       );
-      if (_disposed) return;
+      if (_disposed || epoch != _episodeCommentsEpoch) return;
       episodeCommentsResponse = fetched;
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _episodeCommentsEpoch) return;
       episodeCommentsErrorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _episodeCommentsEpoch) {
         isLoadingEpisodeComments = false;
         notifyListeners();
       }
@@ -2789,6 +3377,7 @@ class WatchViewModel extends ChangeNotifier {
       return;
     }
 
+    final epoch = _episodeCommentsEpoch;
     isLoadingMoreEpisodeComments = true;
     notifyListeners();
 
@@ -2800,7 +3389,7 @@ class WatchViewModel extends ChangeNotifier {
         page: nextPage,
         limit: _communityPageSize,
       );
-      if (_disposed) return;
+      if (_disposed || epoch != _episodeCommentsEpoch) return;
       final seenIds = current.comments.map((item) => item.id).toSet();
       final merged = <EpisodeCommentItem>[
         ...current.comments,
@@ -2810,10 +3399,10 @@ class WatchViewModel extends ChangeNotifier {
       _episodeCommentsPage = nextPage;
       episodeCommentsResponse = fetched.copyWith(comments: merged);
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _episodeCommentsEpoch) return;
       episodeCommentActionErrorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _episodeCommentsEpoch) {
         isLoadingMoreEpisodeComments = false;
         notifyListeners();
       }
@@ -3287,7 +3876,10 @@ class WatchViewModel extends ChangeNotifier {
     double? overrideSpeed,
     String? overrideEpisodeId,
   }) {
-    if (!watchPartyIsHost || !watchPartySyncEnabled || watchPartyRoom == null) {
+    if (!capabilities.supportsWatchParty ||
+        !watchPartyIsHost ||
+        !watchPartySyncEnabled ||
+        watchPartyRoom == null) {
       return;
     }
     watchPartyRepository?.sendStateSync(
@@ -3362,8 +3954,7 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   Future<void> _releaseActiveResources() async {
-    _heartbeatTimer?.cancel();
-    _heartbeatTimer = null;
+    _stopHeartbeat();
 
     final session = activeSession;
     activeSession = null;
@@ -3383,8 +3974,15 @@ class WatchViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _playbackEpoch += 1;
+    _subtitleSearchEpoch += 1;
+    _subtitleImportEpoch += 1;
+    _aiDubCueLoadEpoch += 1;
+    _episodeCommentsEpoch += 1;
+    _reviewsEpoch += 1;
     settingsRepository?.removeListener(_onSettingsChanged);
     coinRepository?.removeListener(_onCoinRepositoryChanged);
+    activityBus?.removeListener(_onActivityBusChanged);
     _controlsTimer?.cancel();
     _seekFeedbackTimer?.cancel();
     _gestureFeedbackTimer?.cancel();
@@ -3398,7 +3996,9 @@ class WatchViewModel extends ChangeNotifier {
     _syncingWatchPartyEpisodeId = null;
     watchPartyRepository?.disconnect();
 
-    _saveLocalProgress();
+    if (_inFlightExitFlush == null) {
+      unawaited(_saveLocalProgress());
+    }
 
     if (isFullscreen) {
       if (PlatformInfo.isAndroid) {

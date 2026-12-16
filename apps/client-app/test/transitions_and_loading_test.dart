@@ -768,7 +768,7 @@ void main() {
         expect(full.rails.length, 15);
         await Future<void>.delayed(const Duration(milliseconds: 30));
 
-        final rawCached = await localDb.getSetting('cached_home_catalog_v3');
+        final rawCached = await localDb.getSetting('cached_home_catalog_v4');
         expect(rawCached, isNotNull);
         final decoded = jsonDecode(rawCached!) as Map<String, dynamic>;
         final cachedRails = decoded['rails'] as List<dynamic>;

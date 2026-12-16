@@ -5,6 +5,7 @@ import { env } from '../../config/env.js';
 import { optionalAuth } from '../auth/supabase-auth.middleware.js';
 import { loadAiDubCues, synthesizeVietnameseSpeech } from './ai-dub.service.js';
 import {
+  cancelAutoSubtitleJob,
   getAutoSubtitleJobStatus,
   startAutoSubtitleJob,
 } from './asr-subtitle.service.js';
@@ -15,6 +16,7 @@ import {
   proxyWidevineLicenseRequest,
   releasePlaybackSession,
   renewPlaybackSession,
+  serveSignedEmbedFrame,
 } from './playback.service.js';
 import {
   createCustomVietsubTrack,
@@ -23,6 +25,78 @@ import {
 } from './subtitle.service.js';
 
 export const playbackRouter = Router();
+
+export function resolveRequestPublicUrl(req) {
+  if (env.hasExplicitApiPublicUrl) {
+    return env.apiPublicUrl;
+  }
+  if (!req) {
+    return env.apiPublicUrl;
+  }
+  const rawProto =
+    typeof req.get === 'function'
+      ? req.get('x-forwarded-proto')
+      : req.headers?.['x-forwarded-proto'];
+  const protoCandidate = String(rawProto || req.protocol || 'http')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto = protoCandidate === 'https' || protoCandidate === 'http' ? protoCandidate : 'http';
+
+  const rawHost = typeof req.get === 'function' ? req.get('host') : req.headers?.host;
+  const cleanHost = typeof rawHost === 'string' ? rawHost.trim() : '';
+  if (!cleanHost || /[\s/\\@?#]/.test(cleanHost)) {
+    return env.apiPublicUrl;
+  }
+
+  try {
+    const parsed = new URL(`${proto}://${cleanHost}`);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== '/' ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return env.apiPublicUrl;
+    }
+    return parsed.origin;
+  } catch {
+    return env.apiPublicUrl;
+  }
+}
+
+function parseSubtitleContextFromQuery(query = {}) {
+  if (!query || typeof query !== 'object') return null;
+  let base = {};
+  if (typeof query.context === 'string' && query.context.trim()) {
+    try {
+      const parsed = JSON.parse(query.context);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        base = { ...parsed };
+      }
+    } catch {
+      // Ignore malformed JSON query parameter
+    }
+  }
+  for (const field of ['title', 'originalTitle', 'sourceLanguage', 'countryName', 'imdbId']) {
+    if (typeof query[field] === 'string' && query[field].trim()) {
+      base[field] = query[field].trim();
+    }
+  }
+  if (typeof query.releaseYear === 'string' && /^\d{4}$/.test(query.releaseYear.trim())) {
+    base.releaseYear = Number.parseInt(query.releaseYear.trim(), 10);
+  }
+  if (typeof query.genres === 'string' && query.genres.trim()) {
+    base.genres = query.genres
+      .split(',')
+      .map((g) => g.trim())
+      .filter(Boolean);
+  }
+  return Object.keys(base).length > 0 ? base : null;
+}
 
 playbackRouter.post('/session', optionalAuth, async (req, res) => {
   const body = req.body || {};
@@ -35,6 +109,9 @@ playbackRouter.post('/session', optionalAuth, async (req, res) => {
     sourceId: body.sourceId,
     profileId: body.profileId ?? 'default',
     accessToken: req.accessToken ?? null,
+    titleSlug: body.titleSlug ?? null,
+    context: body.context ?? null,
+    apiPublicUrl: resolveRequestPublicUrl(req),
   });
   res.json(payload);
 });
@@ -78,6 +155,7 @@ playbackRouter.get('/hls-proxy', async (req, res) => {
     rangeHeader: req.get('range') || null,
     stream: true,
     signal: abortController.signal,
+    apiPublicUrl: resolveRequestPublicUrl(req),
   });
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -131,6 +209,27 @@ export async function drmLicenseHandler(req, res) {
 
 playbackRouter.post('/drm/license', drmLicenseHandler);
 
+playbackRouter.get('/embed-frame', (req, res) => {
+  const token = typeof req.query.token === 'string' ? req.query.token : '';
+  if (!token) {
+    throw new HttpError(400, 'Missing token query parameter');
+  }
+
+  const html = serveSignedEmbedFrame(token);
+  const frameAncestors = env.corsOrigins.includes('*')
+    ? '*'
+    : ["'self'", ...env.corsOrigins].join(' ');
+  res.removeHeader('X-Frame-Options');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader(
+    'Content-Security-Policy',
+    `default-src 'none'; style-src 'unsafe-inline'; frame-src https: http:; frame-ancestors ${frameAncestors};`
+  );
+  return res.status(200).send(html);
+});
+
 playbackRouter.get('/subtitles/vtt', async (req, res) => {
   const token = typeof req.query.token === 'string' ? req.query.token : '';
   if (!token) {
@@ -158,7 +257,16 @@ playbackRouter.get('/subtitles/cached/:cacheId.vtt', (req, res) => {
 });
 
 playbackRouter.get('/subtitles/episode/:episodeId', async (req, res) => {
-  const subtitles = await getLiveEpisodeSubtitles(req.params.episodeId);
+  const titleSlug =
+    typeof req.query.titleSlug === 'string' && req.query.titleSlug.trim()
+      ? req.query.titleSlug.trim()
+      : null;
+  const context = parseSubtitleContextFromQuery(req.query);
+  const subtitles = await getLiveEpisodeSubtitles(req.params.episodeId, {
+    apiPublicUrl: resolveRequestPublicUrl(req),
+    titleSlug,
+    context,
+  });
   return res.json({ subtitles });
 });
 
@@ -169,7 +277,9 @@ playbackRouter.post('/subtitles/vietsub', optionalAuth, async (req, res) => {
     content: body.content,
     label: body.label,
     translateToVi: body.translateToVi !== false,
-    apiPublicUrl: env.apiPublicUrl,
+    apiPublicUrl: resolveRequestPublicUrl(req),
+    titleSlug: body.titleSlug ?? null,
+    context: body.context ?? null,
   });
   return res.json(result);
 });
@@ -180,13 +290,22 @@ playbackRouter.post('/subtitles/auto-generate', optionalAuth, async (req, res) =
     episodeId: body.episodeId,
     sourceId: body.sourceId ?? null,
     startSeconds: body.startSeconds ?? 0,
-    apiPublicUrl: env.apiPublicUrl,
+    apiPublicUrl: resolveRequestPublicUrl(req),
+    titleSlug: body.titleSlug ?? null,
+    context: body.context ?? null,
   });
   return res.json(result);
 });
 
 playbackRouter.get('/subtitles/auto-generate/:jobId', async (req, res) => {
-  const result = await getAutoSubtitleJobStatus(req.params.jobId);
+  const sinceRevision =
+    req.query.sinceRevision !== undefined ? req.query.sinceRevision : undefined;
+  const result = await getAutoSubtitleJobStatus(req.params.jobId, { sinceRevision });
+  return res.json(result);
+});
+
+playbackRouter.delete('/subtitles/auto-generate/:jobId', optionalAuth, async (req, res) => {
+  const result = cancelAutoSubtitleJob(req.params.jobId);
   return res.json(result);
 });
 
@@ -219,6 +338,7 @@ playbackRouter.post('/ai-dub/cues', optionalAuth, async (req, res) => {
     vttUrl: body.vttUrl,
     vttText: body.vttText,
     translateToVi: Boolean(body.translateToVi),
+    context: body.context ?? null,
   });
   return res.json(result);
 });

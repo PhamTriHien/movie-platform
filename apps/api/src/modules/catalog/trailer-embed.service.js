@@ -146,15 +146,16 @@ function escapeHtmlAttr(value) {
     .replaceAll('>', '&gt;');
 }
 
-export function renderTrailerEmbedHtml(embedUrl) {
+export function renderEmbedFrameHtml(embedUrl, { title = 'Phát video' } = {}) {
   const safeSrc = escapeHtmlAttr(embedUrl);
+  const safeTitle = escapeHtmlAttr(title || 'Phát video');
   return `<!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
   <meta name="referrer" content="strict-origin-when-cross-origin">
-  <title>Trailer</title>
+  <title>${safeTitle}</title>
   <style>
     html, body {
       margin: 0;
@@ -181,4 +182,8 @@ export function renderTrailerEmbedHtml(embedUrl) {
   ></iframe>
 </body>
 </html>`;
+}
+
+export function renderTrailerEmbedHtml(embedUrl) {
+  return renderEmbedFrameHtml(embedUrl, { title: 'Trailer' });
 }

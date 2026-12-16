@@ -3,7 +3,7 @@ import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
 import { query, withTransaction } from '../../database/db.js';
 import { buildProxiedHlsUrl } from '../../integrations/video-provider/external-hls.provider.js';
-import { resolveAnyLiveEpisodeById } from '../../integrations/video-provider/multi-source.aggregator.js';
+import { resolveAnyLiveEpisodeByIdAsync } from '../../integrations/video-provider/multi-source.aggregator.js';
 import { getUserSubscriptionStatus } from '../billing/billing.service.js';
 import {
   AD_REWARD_COINS,
@@ -13,6 +13,7 @@ import {
   getWalletBalance,
   hasUnlockedEpisode,
 } from '../coins/coins.service.js';
+import { normalizeLivePlaybackSources } from '../playback/playback.service.js';
 import { signDrmToken, signHlsProxyToken } from '../playback/playback-token.service.js';
 
 const OFFLINE_PLATFORMS = new Set(['android', 'windows', 'macos', 'linux']);
@@ -111,7 +112,9 @@ function mapOfflineRow(row, userId) {
 
 export async function authorizeOfflineDownload({
   userId,
+  accessToken = null,
   episodeId,
+  titleSlug = null,
   deviceFingerprint,
   platform,
   deviceName,
@@ -140,14 +143,14 @@ export async function authorizeOfflineDownload({
   }
 
   if (!env.hasDatabaseUrl) {
-    const liveEpisode = resolveAnyLiveEpisodeById(normalizedEpisodeId);
+    const liveEpisode = await resolveAnyLiveEpisodeByIdAsync(normalizedEpisodeId, { titleSlug });
     if (!liveEpisode) {
       throw new HttpError(404, 'Episode not found');
     }
 
     let hasPaidOffline = false;
     if (userId) {
-      const sub = await getUserSubscriptionStatus(userId).catch(() => null);
+      const sub = await getUserSubscriptionStatus(userId, { accessToken }).catch(() => null);
       if (!sub?.active || !sub?.plan?.allowOfflineDownload || (sub?.plan?.maxOfflineDownloads ?? 0) <= 0) {
         throw new HttpError(403, 'Active subscription with offline download support is required', 'Forbidden');
       }
@@ -155,6 +158,8 @@ export async function authorizeOfflineDownload({
     }
 
     const epNum = liveEpisode.episodeNumber ?? 1;
+    const effectiveTitleSlug =
+      liveEpisode.titleSlug || (typeof titleSlug === 'string' && titleSlug.trim() ? titleSlug.trim() : null);
     const isFreePreview =
       liveEpisode.isFreePreview !== undefined
         ? Boolean(liveEpisode.isFreePreview)
@@ -165,11 +170,15 @@ export async function authorizeOfflineDownload({
         userId: userId ?? null,
         deviceFingerprint: normalizedFingerprint,
         episodeId: normalizedEpisodeId,
+        titleSlug: effectiveTitleSlug,
+        episodeNumber: epNum,
+        accessToken,
       });
       if (!unlockedByCoins) {
         const currentBalance = await getWalletBalance({
           userId: userId ?? null,
           deviceFingerprint: normalizedFingerprint,
+          accessToken,
         }).catch(() => 0);
         throw new HttpError(
           402,
@@ -189,15 +198,21 @@ export async function authorizeOfflineDownload({
       }
     }
 
-    const candidateSources =
-      Array.isArray(liveEpisode.sources) && liveEpisode.sources.length > 0
-        ? liveEpisode.sources
-        : [
-            {
-              streamType: liveEpisode.streamType || 'hls',
-              manifestUrl: liveEpisode.manifestUrl,
-            },
-          ];
+    let resolvedEpisode = liveEpisode;
+    let streamPatch = null;
+    if (typeof liveEpisode.resolveLiveStream === 'function') {
+      streamPatch = await liveEpisode.resolveLiveStream();
+      resolvedEpisode = {
+        ...liveEpisode,
+        ...(streamPatch && typeof streamPatch === 'object' ? streamPatch : {}),
+      };
+    }
+
+    const candidateSources = normalizeLivePlaybackSources(
+      resolvedEpisode,
+      normalizedEpisodeId,
+      streamPatch
+    );
 
     const downloadableSource =
       candidateSources.find((src) => src.streamType === 'hls' || src.streamType === 'mp4') || null;
@@ -226,7 +241,7 @@ export async function authorizeOfflineDownload({
     } else {
       const token = signHlsProxyToken({
         url: downloadableSource.manifestUrl,
-        headers: liveEpisode.headers || {},
+        headers: resolvedEpisode.headers || {},
         sessionId: downloadId,
         episodeId: normalizedEpisodeId,
       });

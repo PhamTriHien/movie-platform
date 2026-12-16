@@ -162,15 +162,26 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
   bool disposed = false;
   VoidCallback? _onCompleted;
   VoidCallback? _onAutoplayBlocked;
+  VoidCallback? _onError;
 
   void triggerCompleted() {
     final cb = _onCompleted;
     _onCompleted = null;
+    _onError = null;
     cb?.call();
   }
 
   void triggerAutoplayBlocked() {
     _onAutoplayBlocked?.call();
+  }
+
+  void triggerError() {
+    final errCb = _onError;
+    final cb = _onCompleted;
+    _onError = null;
+    _onCompleted = null;
+    errCb?.call();
+    cb?.call();
   }
 
   @override
@@ -186,6 +197,7 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
     required double volume,
     VoidCallback? onCompleted,
     VoidCallback? onAutoplayBlocked,
+    VoidCallback? onError,
   }) async {
     playedUrls.add(url);
     rates.add(rate);
@@ -193,6 +205,7 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
     volumes.add(volume);
     _onCompleted = onCompleted;
     _onAutoplayBlocked = onAutoplayBlocked;
+    _onError = onError;
   }
 
   @override

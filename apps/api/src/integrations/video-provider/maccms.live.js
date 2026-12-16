@@ -709,6 +709,16 @@ export function hasMacCmsServerSearch(providerKey) {
   return PROVIDERS[clean]?.supportsServerSearch !== false;
 }
 
+export function hasMacCmsCategory(providerKey, category) {
+  const cleanProvider = typeof providerKey === 'string' ? providerKey.trim().toLowerCase() : '';
+  const cleanCategory = typeof category === 'string' ? category.trim().toLowerCase() : '';
+  const cfg = PROVIDERS[cleanProvider];
+  if (!cfg || !cleanCategory) {
+    return false;
+  }
+  return Array.isArray(cfg.categories?.[cleanCategory]) && cfg.categories[cleanCategory].length > 0;
+}
+
 const responseCache = createTtlCache(1000, { bypassOnRefresh: true });
 const macCmsEpisodeIndex = createBoundedMap(10000);
 const summaryThumbCache = createBoundedMap(2000);

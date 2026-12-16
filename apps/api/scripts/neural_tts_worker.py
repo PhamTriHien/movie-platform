@@ -9,16 +9,38 @@ import socket
 import ssl
 import sys
 import threading
+import time
 import urllib.request
 
-import aiohttp
-import av
-import certifi
-import edge_tts
-import numpy as np
-from piper_tts import PiperVoice, SynthesisConfig
+try:
+    import certifi
+    _CA_FILE = certifi.where()
+    os.environ.setdefault('SSL_CERT_FILE', _CA_FILE)
+except Exception:
+    _CA_FILE = None
 
-os.environ.setdefault('SSL_CERT_FILE', certifi.where())
+HAS_PIPER = False
+av = None
+np = None
+PiperVoice = None
+SynthesisConfig = None
+try:
+    import av
+    import numpy as np
+    from piper_tts import PiperVoice, SynthesisConfig
+    HAS_PIPER = True
+except Exception:
+    pass
+
+HAS_EDGE_TTS = False
+aiohttp = None
+edge_tts = None
+try:
+    import aiohttp
+    import edge_tts
+    HAS_EDGE_TTS = True
+except Exception:
+    pass
 
 try:
     sys.stdin.reconfigure(encoding='utf-8')
@@ -54,6 +76,9 @@ _WRITE_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
 _MODEL_CACHE = {}
 _MODEL_LOAD_LOCKS = {}
+_DOWNLOADING_MODELS = set()
+_DOWNLOAD_FAILED_AT = {}
+_DOWNLOAD_COOLDOWN_SEC = 300.0
 
 
 def emit(payload):
@@ -66,23 +91,82 @@ def emit(payload):
             pass
 
 
+def _build_ssl_context():
+    return (
+        ssl.create_default_context(cafile=_CA_FILE)
+        if _CA_FILE
+        else ssl.create_default_context()
+    )
+
+
 def _download_file(url, dest_path):
     tmp_path = dest_path + '.tmp'
     req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, 'wb') as out:
-        while True:
-            chunk = resp.read(262144)
-            if not chunk:
-                break
-            out.write(chunk)
-    os.replace(tmp_path, dest_path)
+    ssl_ctx = _build_ssl_context()
+    try:
+        with urllib.request.urlopen(req, timeout=120, context=ssl_ctx) as resp, open(tmp_path, 'wb') as out:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                out.write(chunk)
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _start_background_model_download(key, onnx_path, json_path, onnx_url, json_url):
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if key in _DOWNLOADING_MODELS:
+            return
+        last_fail = _DOWNLOAD_FAILED_AT.get(key)
+        if last_fail is not None and (now - last_fail) < _DOWNLOAD_COOLDOWN_SEC:
+            return
+        _DOWNLOADING_MODELS.add(key)
+
+    def _download_worker():
+        try:
+            if not (os.path.exists(onnx_path) and os.path.getsize(onnx_path) > 0):
+                _download_file(onnx_url, onnx_path)
+            if not (os.path.exists(json_path) and os.path.getsize(json_path) > 0):
+                _download_file(json_url, json_path)
+        except Exception:
+            with _CACHE_LOCK:
+                _DOWNLOAD_FAILED_AT[key] = time.monotonic()
+        finally:
+            with _CACHE_LOCK:
+                _DOWNLOADING_MODELS.discard(key)
+
+    thread = threading.Thread(target=_download_worker, daemon=True)
+    thread.start()
 
 
 def _get_piper_voice(model_key):
+    if not HAS_PIPER:
+        raise RuntimeError('Piper TTS dependencies are not installed')
+
     key = model_key if model_key in MODEL_SOURCES else 'cake_v3'
     cached = _MODEL_CACHE.get(key)
     if cached is not None:
         return cached
+
+    model_dir = os.environ.get('TTS_MODEL_DIR') or DEFAULT_MODEL_DIR
+    os.makedirs(model_dir, exist_ok=True)
+    onnx_path = os.path.join(model_dir, f'{key}.onnx')
+    json_path = os.path.join(model_dir, f'{key}.onnx.json')
+    onnx_url, json_url = MODEL_SOURCES[key]
+
+    has_onnx = os.path.exists(onnx_path) and os.path.getsize(onnx_path) > 0
+    has_json = os.path.exists(json_path) and os.path.getsize(json_path) > 0
+    if not (has_onnx and has_json):
+        _start_background_model_download(key, onnx_path, json_path, onnx_url, json_url)
+        raise FileNotFoundError(f'Piper model {key} downloading in background')
 
     with _CACHE_LOCK:
         cached = _MODEL_CACHE.get(key)
@@ -94,17 +178,6 @@ def _get_piper_voice(model_key):
         cached = _MODEL_CACHE.get(key)
         if cached is not None:
             return cached
-
-        model_dir = os.environ.get('TTS_MODEL_DIR') or DEFAULT_MODEL_DIR
-        os.makedirs(model_dir, exist_ok=True)
-        onnx_path = os.path.join(model_dir, f'{key}.onnx')
-        json_path = os.path.join(model_dir, f'{key}.onnx.json')
-        onnx_url, json_url = MODEL_SOURCES[key]
-
-        if not (os.path.exists(onnx_path) and os.path.getsize(onnx_path) > 0):
-            _download_file(onnx_url, onnx_path)
-        if not (os.path.exists(json_path) and os.path.getsize(json_path) > 0):
-            _download_file(json_url, json_path)
 
         voice = PiperVoice.load(onnx_path, config_path=json_path)
         _MODEL_CACHE[key] = voice
@@ -145,6 +218,19 @@ def _trim_and_join_chunks(chunk_arrays, sample_rate):
     return np.clip(pcm, -1.0, 1.0)
 
 
+def _build_atempo_factors(atempo):
+    factors = []
+    rem = float(atempo)
+    while rem > 2.0:
+        factors.append(2.0)
+        rem /= 2.0
+    while rem < 0.5:
+        factors.append(0.5)
+        rem /= 0.5
+    factors.append(rem)
+    return factors
+
+
 def _encode_pcm_to_mp3(pcm_float, sample_rate, atempo):
     buf = io.BytesIO()
     with av.open(buf, mode='w', format='mp3') as container:
@@ -171,10 +257,13 @@ def _encode_pcm_to_mp3(pcm_float, sample_rate, atempo):
                 channels=1,
                 time_base=Fraction(1, sample_rate),
             )
-            tempo_filter = graph.add('atempo', str(round(atempo, 4)))
+            prev_node = abuffer
+            for factor in _build_atempo_factors(atempo):
+                tempo_filter = graph.add('atempo', str(round(factor, 4)))
+                prev_node.link_to(tempo_filter)
+                prev_node = tempo_filter
             abuffersink = graph.add('abuffersink')
-            abuffer.link_to(tempo_filter)
-            tempo_filter.link_to(abuffersink)
+            prev_node.link_to(abuffersink)
             graph.configure()
             graph.push(frame)
             graph.push(None)
@@ -202,6 +291,8 @@ def _encode_pcm_to_mp3(pcm_float, sample_rate, atempo):
 
 
 def _synthesize_piper(req, safe_rate, max_duration=None):
+    if not HAS_PIPER:
+        raise RuntimeError('Piper TTS dependencies are not installed')
     model_key = str(req.get('modelKey') or 'cake_v3').strip()
     raw_spk = req.get('speakerId')
     speaker_id = int(raw_spk) if raw_spk is not None else None
@@ -237,7 +328,7 @@ def _synthesize_piper(req, safe_rate, max_duration=None):
 
 
 async def _edge_fallback_async(text, voice_name, ssml_rate):
-    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    ssl_ctx = _build_ssl_context()
     connector = aiohttp.TCPConnector(family=socket.AF_INET, ssl=ssl_ctx, force_close=True)
     try:
         comm = edge_tts.Communicate(
@@ -246,8 +337,8 @@ async def _edge_fallback_async(text, voice_name, ssml_rate):
             rate=ssml_rate,
             pitch='+0Hz',
             connector=connector,
-            connect_timeout=3,
-            receive_timeout=4,
+            connect_timeout=5,
+            receive_timeout=8,
             max_retries=1,
             retry_delay=0.15,
         )
@@ -261,6 +352,8 @@ async def _edge_fallback_async(text, voice_name, ssml_rate):
 
 
 def _synthesize_edge_fallback(req, safe_rate):
+    if not HAS_EDGE_TTS:
+        raise RuntimeError('Edge TTS dependencies are not installed')
     text = str(req.get('text') or '').strip()
     edge_voice = str(req.get('edgeVoice') or 'vi-VN-HoaiMyNeural').strip()
     pct = round((safe_rate - 1.0) * 100)
@@ -326,7 +419,7 @@ def process_request(req):
 
 
 def main():
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    with ThreadPoolExecutor(max_workers=4) as executor:
         for raw_line in sys.stdin:
             trimmed = raw_line.strip()
             if not trimmed:

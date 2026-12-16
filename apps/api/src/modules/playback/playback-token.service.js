@@ -93,3 +93,12 @@ export function signSubtitleProxyToken(claims, options = {}) {
 export function verifySubtitleProxyToken(token, options = {}) {
   return verifyToken('subtitle-vtt', token, options);
 }
+
+export function signEmbedFrameToken(claims, options = {}) {
+  const ttlSeconds = options.ttlSeconds ?? 1800;
+  return signToken('embed-frame', claims, { secret: options.secret, ttlSeconds });
+}
+
+export function verifyEmbedFrameToken(token, options = {}) {
+  return verifyToken('embed-frame', token, options);
+}

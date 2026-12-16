@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 abstract final class PlatformInfo {
@@ -36,7 +37,33 @@ abstract final class PlatformInfo {
 
   static bool isNetworkSocketError(Object error) => error is SocketException;
 
+  static const int _maxLocalTextBytes = 3 * 1024 * 1024;
+
   static bool localFileExistsSync(String path) => File(path).existsSync();
+
+  static Future<String?> readLocalFileText(String path) async {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return null;
+    try {
+      final file = trimmed.startsWith('file://')
+          ? File.fromUri(Uri.parse(trimmed))
+          : File(trimmed);
+      if (!await file.exists()) return null;
+      final size = await file.length();
+      if (size > _maxLocalTextBytes) return null;
+      final bytes = await file.readAsBytes();
+      if (bytes.length > _maxLocalTextBytes) return null;
+      String decoded;
+      try {
+        decoded = utf8.decode(bytes, allowMalformed: false);
+      } on FormatException {
+        decoded = latin1.decode(bytes);
+      }
+      return decoded.startsWith('\uFEFF') ? decoded.substring(1) : decoded;
+    } catch (_) {
+      return null;
+    }
+  }
 
   static String? get webOrigin => null;
 
@@ -55,6 +82,13 @@ abstract final class PlatformInfo {
 
   static void closeWebWindowIfPopup() {}
 
-  static void Function() listenWebStorageChanges(void Function() onChanged) =>
+  static void Function() listenWebStorageChanges(
+    void Function(String? key) onChanged,
+  ) =>
       () {};
+
+  static Future<T> runWithAuthRefreshLock<T>(
+    Future<T> Function() action,
+  ) =>
+      action();
 }

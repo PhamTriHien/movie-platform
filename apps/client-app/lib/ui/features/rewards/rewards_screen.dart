@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../domain/models/coin_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
@@ -15,10 +16,12 @@ class RewardsScreen extends StatefulWidget {
     super.key,
     required this.coinRepository,
     required this.authSession,
+    this.activityBus,
   });
 
   final CoinRepository coinRepository;
   final AuthSessionPort authSession;
+  final UserActivityBus? activityBus;
 
   @override
   State<RewardsScreen> createState() => _RewardsScreenState();
@@ -33,6 +36,7 @@ class _RewardsScreenState extends State<RewardsScreen> {
     _viewModel = RewardsViewModel(
       coinRepository: widget.coinRepository,
       authSession: widget.authSession,
+      activityBus: widget.activityBus,
     )..load();
   }
 
@@ -187,6 +191,13 @@ class _RewardsScreenState extends State<RewardsScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        leading: !Navigator.of(context).canPop()
+            ? IconButton(
+                tooltip: 'Trang chủ',
+                onPressed: () => context.go('/'),
+                icon: const Icon(Icons.arrow_back),
+              )
+            : null,
         title: const Text('Nhiệm vụ & Đổi Xu'),
         actions: [
           TextButton.icon(

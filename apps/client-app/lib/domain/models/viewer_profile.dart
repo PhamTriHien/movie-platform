@@ -2,13 +2,14 @@ import '../../ui/core/vi_text_matcher.dart';
 import 'title_models.dart';
 
 class ViewerProfile {
-  const ViewerProfile({
+  ViewerProfile({
     required this.id,
     required this.name,
     required this.avatarColorHex,
     required this.isKids,
     required this.createdAt,
-  });
+    DateTime? updatedAt,
+  }) : updatedAt = (updatedAt ?? createdAt).toUtc();
 
   static const String defaultProfileId = 'default';
 
@@ -17,11 +18,13 @@ class ViewerProfile {
   final int avatarColorHex;
   final bool isKids;
   final DateTime createdAt;
+  final DateTime updatedAt;
 
   ViewerProfile copyWith({
     String? name,
     int? avatarColorHex,
     bool? isKids,
+    DateTime? updatedAt,
   }) {
     return ViewerProfile(
       id: id,
@@ -29,6 +32,7 @@ class ViewerProfile {
       avatarColorHex: avatarColorHex ?? this.avatarColorHex,
       isKids: isKids ?? this.isKids,
       createdAt: createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
     );
   }
 
@@ -38,6 +42,7 @@ class ViewerProfile {
         'avatar_color_hex': avatarColorHex,
         'is_kids': isKids ? 1 : 0,
         'created_at': createdAt.toUtc().toIso8601String(),
+        'updated_at': updatedAt.toUtc().toIso8601String(),
       };
 
   Map<String, dynamic> toJson() => {
@@ -46,26 +51,46 @@ class ViewerProfile {
         'avatarColorHex': avatarColorHex,
         'isKids': isKids,
         'createdAt': createdAt.toUtc().toIso8601String(),
+        'updatedAt': updatedAt.toUtc().toIso8601String(),
       };
 
   factory ViewerProfile.fromJson(Map<String, dynamic> json) {
+    final created = DateTime.tryParse(
+          (json['createdAt'] ?? json['created_at'])?.toString() ?? '',
+        ) ??
+        DateTime.now().toUtc();
+    final updated = DateTime.tryParse(
+          (json['updatedAt'] ?? json['updated_at'])?.toString() ?? '',
+        ) ??
+        created;
     return ViewerProfile(
-      id: json['id']?.toString() ?? ViewerProfile.defaultProfileId,
+      id: (json['profileId'] ?? json['id'])?.toString() ??
+          ViewerProfile.defaultProfileId,
       name: json['name']?.toString() ?? 'Chính',
-      avatarColorHex: (json['avatarColorHex'] as num?)?.toInt() ?? 0xFFEAB308,
-      isKids: (json['isKids'] as bool?) ?? false,
-      createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ??
-          DateTime.now().toUtc(),
+      avatarColorHex:
+          ((json['avatarColorHex'] ?? json['avatar_color_hex']) as num?)
+                  ?.toInt() ??
+              0xFFEAB308,
+      isKids:
+          (json['isKids'] as bool?) ?? (json['is_kids'] as bool?) ?? false,
+      createdAt: created,
+      updatedAt: updated,
     );
   }
 
   factory ViewerProfile.fromDbMap(Map<String, Object?> map) {
+    final created = DateTime.parse(map['created_at'] as String);
+    final updatedRaw = map['updated_at']?.toString();
+    final updated = (updatedRaw != null && updatedRaw.isNotEmpty)
+        ? (DateTime.tryParse(updatedRaw) ?? created)
+        : created;
     return ViewerProfile(
       id: map['id'] as String,
       name: map['name'] as String,
       avatarColorHex: (map['avatar_color_hex'] as num?)?.toInt() ?? 0xFFEAB308,
       isKids: ((map['is_kids'] as num?)?.toInt() ?? 0) != 0,
-      createdAt: DateTime.parse(map['created_at'] as String),
+      createdAt: created,
+      updatedAt: updated,
     );
   }
 }

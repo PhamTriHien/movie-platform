@@ -3,10 +3,14 @@ import { env } from '../../config/env.js';
 const HISTORICAL_CN_RE =
   /公主|皇上|皇帝|王爷|穿越|种田|修仙|仙界|武侠|江湖|大唐|大明|大宋|大清|三国|将军|侯爷|郡主|太后|太子|陛下|殿下|娘子|夫君|相公|公子|姑娘|客官|掌柜|小二|衙门|官府|银子|文钱|镖局|古装|朝堂|微臣|本王|本宫|奴才|属下|草民|师父|师兄|师妹|师姐|师弟|在下|阁下|cổ trang|kiếm hiệp|tiên hiệp|xuyên không|cung đấu|võ hiệp/iu;
 
-const HISTORICAL_KR_JP_RE = /전하|폐하|나리|대감|마님|殿|拙者|将軍|姫|samurai|joseon/iu;
+const HISTORICAL_KR_JP_RE = /전하|폐하|나리|대감|마님|殿|拙者|将軍|姫|samurai|joseon|sageuk|jidaigeki/iu;
+const KR_JP_HISTORICAL_GENRE_RE = /cổ trang|lịch sử|kiếm hiệp|võ hiệp|historical|period/iu;
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
 const HANGUL_CHAR_RE = /[\uac00-\ud7af]/;
 const KANA_CHAR_RE = /[\u3040-\u30ff]/;
+const LLM_CIRCUIT_COOLDOWN_MS = 60 * 1000;
+const LLM_TIMEOUT_MS = 22000;
+let llmCircuitOpenUntilMs = 0;
 const CURRENCY_WEN_RE =
   /([一二两三四五六七八九十几半\d]+)\s*文(?!章|字|化|学|件|明|人|武|官|房|雅|案|书|本|钱)/gu;
 
@@ -189,7 +193,7 @@ function resolveHistoricalPronouns(rawLine, prevRawLine) {
   };
 
   const hadDirectCue = applyFrom(rawLine);
-  if (!hadDirectCue && prevRawLine && !/[。！？?!]\s*$/.test(prevRawLine)) {
+  if (!hadDirectCue && prevRawLine && !/(?:(?<!\.\.)\.|[。！？?!])\s*$/.test(prevRawLine)) {
     applyFrom(prevRawLine);
   }
   return { self, other };
@@ -241,6 +245,132 @@ function localizeSingleHistoricalCnLine(line, rawLine, prevRawLine) {
   return restoreCompounds(next, saved).replace(/\s{2,}/g, ' ').trim();
 }
 
+function resolveHistoricalKrJpPronouns(rawLine, prevRawLine) {
+  let self = 'ta';
+  let other = 'ngươi';
+
+  const applyFrom = (src) => {
+    if (!src) return false;
+    let matched = false;
+    if (/폐하|陛下|天皇/.test(src)) {
+      self = 'thần';
+      other = 'Bệ hạ';
+      matched = true;
+    } else if (/전하|주상|殿下/.test(src)) {
+      self = 'thần';
+      other = 'Điện hạ';
+      matched = true;
+    } else if (/마마|중전|대비/.test(src)) {
+      self = 'thần';
+      other = 'Nương nương';
+      matched = true;
+    } else if (/お館様|御館様|殿/.test(src)) {
+      self = 'thuộc hạ';
+      other = 'chủ công';
+      matched = true;
+    } else if (/将軍/.test(src)) {
+      self = 'thuộc hạ';
+      other = 'Tướng quân';
+      matched = true;
+    } else if (/姫/.test(src)) {
+      self = 'thuộc hạ';
+      other = 'Công chúa';
+      matched = true;
+    } else if (/나리|대감|영감/.test(src)) {
+      self = 'tiểu nhân';
+      other = 'đại nhân';
+      matched = true;
+    } else if (/마님/.test(src)) {
+      other = 'phu nhân';
+      matched = true;
+    } else if (/아씨|낭자/.test(src)) {
+      other = 'tiểu thư';
+      matched = true;
+    } else if (/스승님|사부|師匠/.test(src)) {
+      self = 'đệ tử';
+      other = 'sư phụ';
+      matched = true;
+    } else if (/先生/.test(src)) {
+      self = 'tại hạ';
+      other = 'tiên sinh';
+      matched = true;
+    } else if (/어머니|어마마마|아버지|아바마마|父上|母上/.test(src)) {
+      self = 'con';
+      matched = true;
+    } else if (/오라버니|형님/.test(src)) {
+      self = 'đệ';
+      other = 'huynh';
+      matched = true;
+    } else if (/언니|누님/.test(src)) {
+      self = 'muội';
+      other = 'tỷ';
+      matched = true;
+    }
+
+    if (/소신/.test(src)) {
+      self = 'thần';
+      matched = true;
+    } else if (/소녀/.test(src)) {
+      self = 'tiểu nữ';
+      matched = true;
+    } else if (/소인/.test(src)) {
+      self = 'tiểu nhân';
+      matched = true;
+    } else if (/拙者|それがし|某/.test(src)) {
+      self = 'tại hạ';
+      matched = true;
+    }
+
+    if (/貴殿/.test(src)) {
+      other = 'các hạ';
+      matched = true;
+    } else if (/お主|そなた|お前/.test(src)) {
+      other = 'ngươi';
+      matched = true;
+    }
+    return matched;
+  };
+
+  const hadDirectCue = applyFrom(rawLine);
+  if (!hadDirectCue && prevRawLine && !/(?:(?<!\.\.)\.|[。！？?!])\s*$/.test(prevRawLine)) {
+    applyFrom(prevRawLine);
+  }
+  return { self, other };
+}
+
+function localizeSingleHistoricalKrJpLine(line, rawLine, prevRawLine) {
+  let out = String(line || '').trim();
+  if (!out) return '';
+
+  const { self, other } = resolveHistoricalKrJpPronouns(rawLine, prevRawLine);
+  const { masked, saved } = protectCompounds(out);
+  let next = masked;
+
+  next = replaceWithCase(next, /(?<![\p{L}\p{N}_])cảm ơn bạn(?![\p{L}\p{N}_])/giu, 'đa tạ');
+  next = replaceWithCase(next, /(?<![\p{L}\p{N}_])xin lỗi bạn(?![\p{L}\p{N}_])/giu, 'thất lễ');
+  next = replaceWithCase(next, /(?<![\p{L}\p{N}_])chúng tôi(?![\p{L}\p{N}_])/giu, 'chúng ta');
+  next = replaceWithCase(next, /(?<![\p{L}\p{N}_])các bạn(?![\p{L}\p{N}_])/giu, 'các vị');
+
+  next = replaceWithCase(next, /(?<![\p{L}\p{N}_])cô\s+(?:ấy|ta)(?![\p{L}\p{N}_])/giu, 'nàng');
+  next = replaceWithCase(next, /(?<![\p{L}\p{N}_])anh\s+(?:ấy|ta)(?![\p{L}\p{N}_])/giu, 'hắn');
+  next = replaceWithCase(next, /(?<![\p{L}\p{N}_])tôi(?![\p{L}\p{N}_])/giu, self);
+  next = replaceWithCase(next, /(?<![\p{L}\p{N}_])bạn(?![\p{L}\p{N}_])/giu, other);
+
+  return restoreCompounds(next, saved).replace(/\s{2,}/g, ' ').trim();
+}
+
+function sampleLinesEvenly(lines, maxSamples = 60) {
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  const nonEmpty = lines.filter((line) => typeof line === 'string' && line.trim());
+  if (nonEmpty.length <= maxSamples) return nonEmpty;
+  const sampled = [];
+  const step = nonEmpty.length / maxSamples;
+  for (let i = 0; i < maxSamples; i += 1) {
+    sampled.push(nonEmpty[Math.floor(i * step)]);
+  }
+  return sampled;
+}
+
 function localizeSingleModernLine(line, rawLine) {
   let out = String(line || '').trim();
   if (!out) return '';
@@ -261,25 +391,40 @@ function localizeSingleModernLine(line, rawLine) {
 }
 
 export function detectFilmRegister(context = {}, sourceLines = []) {
+  const sampledLines = sampleLinesEvenly(sourceLines, 60);
   const sampleText = [
     context.title,
     context.originalTitle,
     context.synopsis,
     Array.isArray(context.genres) ? context.genres.join(' ') : '',
-    ...(Array.isArray(sourceLines) ? sourceLines.slice(0, 12) : []),
+    ...sampledLines,
   ]
     .filter(Boolean)
     .join(' ');
 
-  if (HISTORICAL_CN_RE.test(sampleText)) {
-    return 'historical_cn';
-  }
+  const lang = String(context.sourceLanguage || '').trim().toLowerCase();
+  const country = String(context.countryName || '').trim().toLowerCase();
+  const isKrJpContext =
+    lang.startsWith('ko') ||
+    lang.startsWith('ja') ||
+    HANGUL_CHAR_RE.test(sampleText) ||
+    KANA_CHAR_RE.test(sampleText) ||
+    country.includes('hàn') ||
+    country.includes('nhật') ||
+    /\b(?:korea|korean|japan|japanese)\b/i.test(country);
+
   if (HISTORICAL_KR_JP_RE.test(sampleText)) {
     return 'historical_kr_jp';
   }
-
-  const lang = String(context.sourceLanguage || '').trim().toLowerCase();
-  const country = String(context.countryName || '').trim().toLowerCase();
+  if (isKrJpContext && KR_JP_HISTORICAL_GENRE_RE.test(sampleText)) {
+    return 'historical_kr_jp';
+  }
+  if (!isKrJpContext && HISTORICAL_CN_RE.test(sampleText)) {
+    return 'historical_cn';
+  }
+  if (isKrJpContext) {
+    return 'modern_general';
+  }
   if (lang.startsWith('zh') || CJK_CHAR_RE.test(sampleText) || country.includes('trung')) {
     return 'modern_cn';
   }
@@ -296,7 +441,7 @@ export function resolveGoogleSourceLang(sourceLanguage, sourceLines = []) {
   if (clean.startsWith('fr')) return 'fr';
   if (clean.startsWith('es')) return 'es';
 
-  const joined = Array.isArray(sourceLines) ? sourceLines.slice(0, 12).join(' ') : '';
+  const joined = sampleLinesEvenly(sourceLines, 60).join(' ');
   const hangulCount = (joined.match(new RegExp(HANGUL_CHAR_RE.source, 'g')) || []).length;
   const kanaCount = (joined.match(new RegExp(KANA_CHAR_RE.source, 'g')) || []).length;
   const cjkCount = (joined.match(new RegExp(CJK_CHAR_RE.source, 'g')) || []).length;
@@ -340,7 +485,7 @@ export function localizeVietnameseFilmLines(
       return localizeSingleHistoricalCnLine(line, rawLine, prevRawLine);
     }
     if (register === 'historical_kr_jp') {
-      return localizeSingleHistoricalCnLine(line, rawLine, prevRawLine);
+      return localizeSingleHistoricalKrJpLine(line, rawLine, prevRawLine);
     }
     return localizeSingleModernLine(line, rawLine);
   });
@@ -393,9 +538,16 @@ function parseLlmLinesResponse(rawText, expectedLength) {
   }
 }
 
+export function resetLlmCircuitBreaker() {
+  llmCircuitOpenUntilMs = 0;
+}
+
 export async function translateBatchWithLlm(lines, context = {}) {
   const apiKey = String(env.translationLlmApiKey || '').trim();
   if (!apiKey || !Array.isArray(lines) || lines.length === 0) {
+    return null;
+  }
+  if (Date.now() < llmCircuitOpenUntilMs) {
     return null;
   }
 
@@ -407,19 +559,26 @@ export async function translateBatchWithLlm(lines, context = {}) {
     if (provider === 'gemini') {
       const base = env.translationLlmBaseUrl || 'https://generativelanguage.googleapis.com/v1beta';
       const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const generationConfig = {
+        temperature: 0.2,
+        responseMimeType: 'application/json',
+        ...(/^gemini-2\.5-/i.test(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+      };
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.2,
-            responseMimeType: 'application/json',
-          },
+          generationConfig,
         }),
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
       });
-      if (!response.ok) return null;
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403 || response.status === 429) {
+          llmCircuitOpenUntilMs = Date.now() + LLM_CIRCUIT_COOLDOWN_MS;
+        }
+        return null;
+      }
       const payload = await response.json();
       const text = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
       return parseLlmLinesResponse(text, lines.length);
@@ -438,9 +597,14 @@ export async function translateBatchWithLlm(lines, context = {}) {
         response_format: { type: 'json_object' },
         messages: [{ role: 'user', content: prompt }],
       }),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403 || response.status === 429) {
+        llmCircuitOpenUntilMs = Date.now() + LLM_CIRCUIT_COOLDOWN_MS;
+      }
+      return null;
+    }
     const payload = await response.json();
     const text = payload?.choices?.[0]?.message?.content;
     return parseLlmLinesResponse(text, lines.length);

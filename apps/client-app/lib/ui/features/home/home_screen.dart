@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
@@ -33,6 +34,7 @@ class HomeScreen extends StatefulWidget {
     this.commercialRepository,
     this.coinRepository,
     this.userSyncRepository,
+    this.activityBus,
     this.homeRetapSignal,
   });
 
@@ -42,6 +44,7 @@ class HomeScreen extends StatefulWidget {
   final CommercialRepository? commercialRepository;
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
   final ValueListenable<int>? homeRetapSignal;
 
   @override
@@ -65,6 +68,7 @@ class _HomeScreenState extends State<HomeScreen> {
       commercialRepository: widget.commercialRepository,
       coinRepository: widget.coinRepository,
       userSyncRepository: widget.userSyncRepository,
+      activityBus: widget.activityBus,
     )..load();
   }
 
@@ -131,51 +135,22 @@ class _HomeScreenState extends State<HomeScreen> {
         return '/search?category=animation';
       case 'tv-shows':
         return '/search?category=tv-shows';
-      case 'phimapi':
-        return '/search?source=phimapi';
-      case 'nguonc':
-        return '/search?source=nguonc';
-      case 'vsmov':
-        return '/search?source=vsmov';
-      case 'ffzy':
-        return '/search?source=ffzy';
-      case 'ikun':
-        return '/search?source=ikun';
-      case 'suoni':
-        return '/search?source=suoni';
-      case 'zuid':
-        return '/search?source=zuid';
-      case 'sdzy':
-        return '/search?source=sdzy';
-      case 'rycj':
-        return '/search?source=rycj';
-      case 'niuniu':
-        return '/search?source=niuniu';
-      case 'wujin':
-        return '/search?source=wujin';
-      case 'bfzy':
-        return '/search?source=bfzy';
-      case 'lzi':
-        return '/search?source=lzi';
-      case 'dytt':
-        return '/search?source=dytt';
-      case 'modu':
-        return '/search?source=modu';
-      case 'yzzy':
-        return '/search?source=yzzy';
-      case 'hongniu':
-        return '/search?source=hongniu';
       case 'archive':
-        return '/search?source=archive';
-      case 'peertube':
-        return '/search?source=peertube';
-      case 'dailymotion':
-        return '/search?source=dailymotion';
-      case 'ai':
-        return '/search?source=ai';
+        return '/search?category=archive';
       default:
+        final hasMatchingSource =
+            _viewModel.availableSources.any((src) => src.key == railKey);
+        if (hasMatchingSource) {
+          return '/search?source=${Uri.encodeQueryComponent(railKey)}';
+        }
         final typeParam = _resolveRailTypeParam(railKey);
-        return typeParam != null ? '/search?type=$typeParam' : '/search';
+        if (typeParam != null) {
+          return '/search?type=$typeParam';
+        }
+        if (railKey.isNotEmpty && railKey != 'latest') {
+          return '/search?source=${Uri.encodeQueryComponent(railKey)}';
+        }
+        return '/search';
     }
   }
 
@@ -303,6 +278,10 @@ class _HomeScreenState extends State<HomeScreen> {
                                   ? 'Dành cho bạn · ${_viewModel.recommendationReasonGenres.take(2).join(', ')}'
                                   : 'Dành cho bạn',
                               items: _viewModel.recommendedTitles,
+                              isLandscape: _viewModel
+                                      .recommendedTitles.isNotEmpty &&
+                                  _viewModel.recommendedTitles
+                                      .every((t) => t.isLandscapePoster),
                               onTapTitle: (title) async {
                                 await context.push(buildTitleRoute(title.slug));
                                 if (mounted) {
@@ -362,7 +341,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               onSelectCategory: _viewModel.selectLatestCategory,
                               onRetry: _viewModel.reloadLatestTitles,
                               onTapTitle: (title) async {
-                                await context.push('/title/${title.slug}');
+                                await context.push(buildTitleRoute(title.slug));
                                 if (mounted) {
                                   _viewModel.refreshContinueWatching();
                                 }
@@ -389,18 +368,32 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                       if (extraRails.isNotEmpty)
-                        SliverFixedExtentList.builder(
-                          itemExtent: 340.0,
+                        SliverVariedExtentList.builder(
+                          itemExtentBuilder: (index, _) {
+                            final rail = extraRails[index];
+                            final isLandscape = rail.isLandscapeRail ||
+                                (rail.cardAspect == null &&
+                                    rail.items.isNotEmpty &&
+                                    rail.items
+                                        .every((t) => t.isLandscapePoster));
+                            return isLandscape ? 260.0 : 340.0;
+                          },
                           addAutomaticKeepAlives: false,
                           addRepaintBoundaries: false,
                           itemCount: extraRails.length,
                           itemBuilder: (context, index) {
                             final rail = extraRails[index];
+                            final isLandscape = rail.isLandscapeRail ||
+                                (rail.cardAspect == null &&
+                                    rail.items.isNotEmpty &&
+                                    rail.items
+                                        .every((t) => t.isLandscapePoster));
                             return RepaintBoundary(
                               key: ValueKey('rail-${rail.key}'),
                               child: _TitleListRailSection(
                                 title: rail.title,
                                 items: rail.items,
+                                isLandscape: isLandscape,
                                 seeAllLabel: rail.key == 'upcoming'
                                     ? 'Xem lịch công chiếu'
                                     : 'Xem tất cả',
@@ -1419,12 +1412,27 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
             itemCount: widget.items.length,
             itemBuilder: (context, index) {
               final item = widget.items[index];
-              final itemPosterUrl = resolveDisplayImageUrl(
-                item.posterUrl,
+              final rawBackdrop = item.backdropUrl?.trim();
+              final hasBackdrop =
+                  rawBackdrop != null && rawBackdrop.isNotEmpty;
+              final useCoverFit =
+                  hasBackdrop || item.posterAspect == 'landscape';
+              final rawArtwork = hasBackdrop ? rawBackdrop : item.posterUrl;
+              final itemImageUrl = resolveDisplayImageUrl(
+                rawArtwork,
                 maxWidth: kIsWeb ? 520 : null,
-                maxHeight: kIsWeb ? 292 : null,
-                fit: kIsWeb ? 'cover' : null,
+                maxHeight: kIsWeb && useCoverFit ? 292 : null,
+                fit: kIsWeb ? (useCoverFit ? 'cover' : 'inside') : null,
               );
+              final int? portraitCacheHeight = kIsWeb
+                  ? null
+                  : (135 * MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0))
+                      .round()
+                      .clamp(180, 480);
+              final epLabel = item.displayEpisodeTitle;
+              final subtitleText = item.positionSeconds > 0
+                  ? '$epLabel · ${formatDurationShort(item.positionSeconds)}'
+                  : epLabel;
               return Padding(
                 padding: const EdgeInsets.only(right: 12),
                 child: SizedBox(
@@ -1449,11 +1457,23 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
                                 child: Stack(
                                   fit: StackFit.expand,
                                   children: [
-                                    if (itemPosterUrl != null)
+                                    if (itemImageUrl != null && useCoverFit)
                                       FadeInNetworkImage(
-                                        url: itemPosterUrl,
+                                        url: itemImageUrl,
                                         fit: BoxFit.cover,
                                         cacheWidth: cacheWidth,
+                                        filterQuality: kIsWeb
+                                            ? FilterQuality.low
+                                            : FilterQuality.medium,
+                                        errorBuilder: (_, _, _) =>
+                                            const ColoredBox(
+                                          color: AppTheme.surfaceElevated,
+                                        ),
+                                      )
+                                    else if (itemImageUrl != null)
+                                      FramedBackdropImage(
+                                        url: itemImageUrl,
+                                        cacheHeight: portraitCacheHeight,
                                         filterQuality: kIsWeb
                                             ? FilterQuality.low
                                             : FilterQuality.medium,
@@ -1520,7 +1540,7 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      item.title,
+                                      item.displayTitle,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
@@ -1530,7 +1550,7 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
-                                      '${item.episodeTitle} · ${formatDurationShort(item.positionSeconds)}',
+                                      subtitleText,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
@@ -1568,7 +1588,7 @@ String _formatCatalogSourceLabel(CatalogSourceOption source) {
   return source.label.isNotEmpty ? source.label : source.key;
 }
 
-class _SourceCategorySection extends StatelessWidget {
+class _SourceCategorySection extends StatefulWidget {
   const _SourceCategorySection({
     required this.sources,
     required this.selectedSource,
@@ -1582,32 +1602,273 @@ class _SourceCategorySection extends StatelessWidget {
   final VoidCallback onSeeAll;
 
   @override
+  State<_SourceCategorySection> createState() => _SourceCategorySectionState();
+}
+
+class _SourceCategorySectionState extends State<_SourceCategorySection> {
+  static const int _collapsedSubSourceLimit = 18;
+
+  String? _selectedFamily;
+  bool _expanded = false;
+  final TextEditingController _filterController = TextEditingController();
+  String _filterQuery = '';
+
+  @override
+  void dispose() {
+    _filterController.dispose();
+    super.dispose();
+  }
+
+  List<CatalogSourceOption> _rootOrFeaturedSources() {
+    final featured = <CatalogSourceOption>[];
+    final roots = <CatalogSourceOption>[];
+    for (final src in widget.sources) {
+      if (src.isFeatured) {
+        featured.add(src);
+      } else if (src.parentSource == null) {
+        roots.add(src);
+      }
+    }
+    final combined = <CatalogSourceOption>[...featured, ...roots];
+    final base = combined.isNotEmpty ? combined : widget.sources;
+    final activeKey = widget.selectedSource;
+    if (activeKey != null && !base.any((s) => s.key == activeKey)) {
+      final selectedMatch = widget.sources
+          .cast<CatalogSourceOption?>()
+          .firstWhere((s) => s?.key == activeKey, orElse: () => null);
+      if (selectedMatch != null) {
+        return [selectedMatch, ...base];
+      }
+    }
+    return base;
+  }
+
+  List<CatalogSourceOption> _collapsedItems(List<CatalogSourceOption> pool) {
+    final selectedIndex =
+        pool.indexWhere((s) => s.key == widget.selectedSource);
+    if (selectedIndex >= _collapsedSubSourceLimit) {
+      return [
+        pool[selectedIndex],
+        ...pool.take(_collapsedSubSourceLimit - 1),
+      ];
+    }
+    return pool.take(_collapsedSubSourceLimit).toList(growable: false);
+  }
+
+  List<CatalogSourceOption> _filteredItems(List<CatalogSourceOption> pool) {
+    if (normalizeViText(_filterQuery).isEmpty) {
+      return pool;
+    }
+    return pool
+        .where(
+          (src) => matchesViQuery(
+            _filterQuery,
+            [_formatCatalogSourceLabel(src), src.key],
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    if (sources.isEmpty) {
+    if (widget.sources.isEmpty) {
       return const SizedBox.shrink();
     }
 
-    return _CollapsibleChipSection<CatalogSourceOption>(
-      title: 'Nguồn phim',
-      items: sources,
-      collapsedLimit: 18,
-      expandUnitLabel: 'nguồn',
-      searchHint: 'Lọc ${sources.length} nguồn phim...',
-      emptyLabel: 'Không tìm thấy nguồn phù hợp',
-      maxExpandedHeight: 260,
-      onSeeAll: onSeeAll,
-      isSelected: (src) => src.key == selectedSource,
-      searchFieldsOf: (src) => [_formatCatalogSourceLabel(src), src.key],
-      leadingChip: ChoiceChip(
-        label: const Text('Tất cả'),
-        selected: selectedSource == null,
-        onSelected: (_) => onSelectSource(null),
-      ),
-      chipBuilder: (context, src) => ChoiceChip(
-        label: Text(_formatCatalogSourceLabel(src)),
-        selected: selectedSource == src.key,
-        onSelected: (_) => onSelectSource(src.key),
-      ),
+    final hasFamilyMetadata = widget.sources.any(
+      (s) => s.family != null && s.family!.trim().isNotEmpty,
+    );
+    if (!hasFamilyMetadata) {
+      return _CollapsibleChipSection<CatalogSourceOption>(
+        title: 'Nguồn phim',
+        items: widget.sources,
+        collapsedLimit: 18,
+        expandUnitLabel: 'nguồn',
+        searchHint: 'Lọc ${widget.sources.length} nguồn phim...',
+        emptyLabel: 'Không tìm thấy nguồn phù hợp',
+        maxExpandedHeight: 260,
+        onSeeAll: widget.onSeeAll,
+        isSelected: (src) => src.key == widget.selectedSource,
+        searchFieldsOf: (src) => [_formatCatalogSourceLabel(src), src.key],
+        leadingChip: ChoiceChip(
+          label: const Text('Tất cả'),
+          selected: widget.selectedSource == null,
+          onSelected: (_) => widget.onSelectSource(null),
+        ),
+        chipBuilder: (context, src) => ChoiceChip(
+          label: Text(_formatCatalogSourceLabel(src)),
+          selected: widget.selectedSource == src.key,
+          onSelected: (_) => widget.onSelectSource(src.key),
+        ),
+      );
+    }
+
+    final groups = groupCatalogSourcesByFamily(widget.sources);
+    final activeFamilyKey =
+        groups.any((g) => g.family == _selectedFamily) ? _selectedFamily : null;
+    final activeGroup = activeFamilyKey == null
+        ? null
+        : groups.firstWhere((g) => g.family == activeFamilyKey);
+
+    final subPool = activeGroup != null
+        ? activeGroup.sources
+        : _rootOrFeaturedSources();
+    final canCollapse = subPool.length > _collapsedSubSourceLimit;
+    final visibleSubs = !canCollapse
+        ? subPool
+        : (_expanded ? _filteredItems(subPool) : _collapsedItems(subPool));
+
+    final subChipsWrap = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        for (final src in visibleSubs)
+          ChoiceChip(
+            label: Text(_formatCatalogSourceLabel(src)),
+            selected: widget.selectedSource == src.key,
+            onSelected: (_) => widget.onSelectSource(src.key),
+          ),
+        if (canCollapse && !_expanded)
+          ActionChip(
+            avatar: const Icon(Icons.expand_more, size: 16),
+            label: Text('+${subPool.length - visibleSubs.length} nguồn'),
+            onPressed: () => setState(() => _expanded = true),
+          ),
+        if (canCollapse && _expanded)
+          ActionChip(
+            avatar: const Icon(Icons.expand_less, size: 16),
+            label: const Text('Thu gọn'),
+            onPressed: () {
+              _filterController.clear();
+              setState(() {
+                _filterQuery = '';
+                _expanded = false;
+              });
+            },
+          ),
+      ],
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _RailHeader(
+          title: 'Nguồn phim',
+          showChevrons: false,
+          onPrevious: () {},
+          onNext: () {},
+          onSeeAll: widget.onSeeAll,
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ChoiceChip(
+                label: const Text('Tất cả'),
+                selected:
+                    activeFamilyKey == null && widget.selectedSource == null,
+                onSelected: (_) {
+                  _filterController.clear();
+                  setState(() {
+                    _selectedFamily = null;
+                    _filterQuery = '';
+                    _expanded = false;
+                  });
+                  widget.onSelectSource(null);
+                },
+              ),
+              for (final group in groups)
+                ChoiceChip(
+                  label: Text(
+                    group.sources.length > 1
+                        ? '${group.label} (${group.sources.length})'
+                        : group.label,
+                  ),
+                  selected: activeFamilyKey == group.family,
+                  onSelected: (_) {
+                    _filterController.clear();
+                    setState(() {
+                      _selectedFamily =
+                          activeFamilyKey == group.family ? null : group.family;
+                      _filterQuery = '';
+                      _expanded = false;
+                    });
+                  },
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: AppTheme.surface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: AppTheme.borderSubtle),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (canCollapse && _expanded) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 360),
+                      child: TextField(
+                        controller: _filterController,
+                        onChanged: (v) => setState(() => _filterQuery = v),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          prefixIcon: const Icon(Icons.search, size: 18),
+                          hintText: 'Lọc ${subPool.length} nguồn phim...',
+                          suffixIcon: _filterQuery.isNotEmpty
+                              ? IconButton(
+                                  icon: const Icon(Icons.close, size: 16),
+                                  onPressed: () {
+                                    _filterController.clear();
+                                    setState(() => _filterQuery = '');
+                                  },
+                                )
+                              : null,
+                        ),
+                      ),
+                    ),
+                  ),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          subChipsWrap,
+                          if (visibleSubs.isEmpty)
+                            const Padding(
+                              padding: EdgeInsets.only(top: 10),
+                              child: Text(
+                                'Không tìm thấy nguồn phù hợp',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: AppTheme.textSecondary,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ] else
+                  subChipsWrap,
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -1867,26 +2128,47 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
     return 'Phim mới nhất · $label';
   }
 
+  bool _isLandscapeSelection() {
+    final activeKey = widget.selectedSource;
+    if (activeKey != null && activeKey.isNotEmpty) {
+      final match = widget.sources.cast<CatalogSourceOption?>().firstWhere(
+            (src) => src?.key == activeKey,
+            orElse: () => null,
+          );
+      if (match?.posterAspect == 'landscape') {
+        return true;
+      }
+    }
+    return widget.selectedSource == null && widget.selectedCategory == 'archive';
+  }
+
   @override
   Widget build(BuildContext context) {
     final isWide = MediaQuery.sizeOf(context).width >= 720;
+    final isLandscapeLoading = _isLandscapeSelection();
+    final isLandscapeLoaded = isLandscapeLoading ||
+        (widget.items.isNotEmpty &&
+            widget.items.every((t) => t.isLandscapePoster));
     final Widget latestContent;
     if (widget.isLoading) {
       latestContent = SizedBox(
         key: const ValueKey('latest-loading'),
-        height: 284,
+        height: isLandscapeLoading ? 204 : 284,
         child: SkeletonPulseScope(
           child: ListView.builder(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             scrollDirection: Axis.horizontal,
             physics: const NeverScrollableScrollPhysics(),
-            itemExtent: 160,
+            itemExtent: isLandscapeLoading ? 252 : 160,
             addAutomaticKeepAlives: false,
             addRepaintBoundaries: false,
             itemCount: 8,
-            itemBuilder: (_, _) => const Padding(
-              padding: EdgeInsets.only(right: 12),
-              child: TitleCardSkeleton(),
+            itemBuilder: (_, _) => Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: TitleCardSkeleton(
+                width: isLandscapeLoading ? 240 : 148,
+                aspectRatio: isLandscapeLoading ? 16 / 9 : 2 / 3,
+              ),
             ),
           ),
         ),
@@ -1937,12 +2219,12 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
         key: ValueKey(
           'latest-items-${widget.selectedSource ?? widget.selectedCategory}',
         ),
-        height: 284,
+        height: isLandscapeLoaded ? 204 : 284,
         child: ListView.builder(
           controller: _scrollController,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           scrollDirection: Axis.horizontal,
-          itemExtent: 160,
+          itemExtent: isLandscapeLoaded ? 252 : 160,
           scrollCacheExtent: const ScrollCacheExtent.pixels(180),
           addAutomaticKeepAlives: false,
           addRepaintBoundaries: false,
@@ -1953,6 +2235,8 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
               padding: const EdgeInsets.only(right: 12),
               child: TitleCard(
                 title: title,
+                width: isLandscapeLoaded ? 240 : 148,
+                aspectRatio: isLandscapeLoaded ? 16 / 9 : 2 / 3,
                 onTap: () => widget.onTapTitle(title),
               ),
             );
@@ -2007,6 +2291,7 @@ class _TitleListRailSection extends StatefulWidget {
     required this.title,
     required this.items,
     required this.onTapTitle,
+    this.isLandscape = false,
     this.onSeeAll,
     this.seeAllLabel = 'Xem tất cả',
   });
@@ -2014,6 +2299,7 @@ class _TitleListRailSection extends StatefulWidget {
   final String title;
   final List<TitleSummary> items;
   final ValueChanged<TitleSummary> onTapTitle;
+  final bool isLandscape;
   final VoidCallback? onSeeAll;
   final String seeAllLabel;
 
@@ -2046,6 +2332,10 @@ class _TitleListRailSectionState extends State<_TitleListRailSection> {
   Widget build(BuildContext context) {
     if (widget.items.isEmpty) return const SizedBox.shrink();
     final isWide = MediaQuery.sizeOf(context).width >= 720;
+    final cardWidth = widget.isLandscape ? 240.0 : 148.0;
+    final cardAspect = widget.isLandscape ? 16 / 9 : 2 / 3;
+    final listHeight = widget.isLandscape ? 204.0 : 284.0;
+    final itemExtent = widget.isLandscape ? 252.0 : 160.0;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2059,12 +2349,12 @@ class _TitleListRailSectionState extends State<_TitleListRailSection> {
           onNext: () => _scrollBy(480),
         ),
         SizedBox(
-          height: 284,
+          height: listHeight,
           child: ListView.builder(
             controller: _scrollController,
             padding: const EdgeInsets.symmetric(horizontal: 16),
             scrollDirection: Axis.horizontal,
-            itemExtent: 160,
+            itemExtent: itemExtent,
             scrollCacheExtent: const ScrollCacheExtent.pixels(180),
             addAutomaticKeepAlives: false,
             addRepaintBoundaries: false,
@@ -2075,6 +2365,8 @@ class _TitleListRailSectionState extends State<_TitleListRailSection> {
                 padding: const EdgeInsets.only(right: 12),
                 child: TitleCard(
                   title: title,
+                  width: cardWidth,
+                  aspectRatio: cardAspect,
                   onTap: () => widget.onTapTitle(title),
                 ),
               );

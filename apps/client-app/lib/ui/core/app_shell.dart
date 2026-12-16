@@ -8,13 +8,15 @@ import 'app_theme.dart';
 class AppShell extends StatelessWidget {
   const AppShell({
     super.key,
-    required this.location,
-    required this.child,
+    this.navigationShell,
+    this.location,
+    this.child,
     this.onReselectHome,
   });
 
-  final String location;
-  final Widget child;
+  final StatefulNavigationShell? navigationShell;
+  final String? location;
+  final Widget? child;
   final VoidCallback? onReselectHome;
 
   static const _destinations = <_NavDestination>[
@@ -45,23 +47,38 @@ class AppShell extends StatelessWidget {
   ];
 
   int _selectedIndex() {
-    if (location == '/') return 0;
-    if (location.startsWith('/search')) return 1;
-    if (location.startsWith('/library') || location.startsWith('/downloads')) {
+    if (navigationShell != null) {
+      return navigationShell!.currentIndex;
+    }
+    final loc = location ?? '/';
+    if (loc == '/') return 0;
+    if (loc.startsWith('/search')) return 1;
+    if (loc.startsWith('/library') || loc.startsWith('/downloads')) {
       return 2;
     }
-    if (location.startsWith('/account') ||
-        location.startsWith('/plans') ||
-        location.startsWith('/rewards') ||
-        location.startsWith('/admin') ||
-        location.startsWith('/support')) {
+    if (loc.startsWith('/account') ||
+        loc.startsWith('/plans') ||
+        loc.startsWith('/rewards') ||
+        loc.startsWith('/admin') ||
+        loc.startsWith('/support')) {
       return 3;
     }
     return 0;
   }
 
   void _onSelect(BuildContext context, int index) {
-    if (index == 0 && location == '/') {
+    final shell = navigationShell;
+    if (shell != null) {
+      if (index == 0 && shell.currentIndex == 0) {
+        onReselectHome?.call();
+      }
+      shell.goBranch(
+        index,
+        initialLocation: index == shell.currentIndex,
+      );
+      return;
+    }
+    if (index == 0 && (location ?? '/') == '/') {
       onReselectHome?.call();
       return;
     }
@@ -72,6 +89,7 @@ class AppShell extends StatelessWidget {
   Widget build(BuildContext context) {
     final selectedIndex = _selectedIndex();
     final isDesktop = MediaQuery.sizeOf(context).width >= 720;
+    final bodyContent = navigationShell ?? child ?? const SizedBox.shrink();
 
     final scaffold = isDesktop
         ? Scaffold(
@@ -92,13 +110,7 @@ class AppShell extends StatelessWidget {
                           cursor: SystemMouseCursors.click,
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onTap: () {
-                              if (location == '/') {
-                                onReselectHome?.call();
-                              } else {
-                                context.go('/');
-                              }
-                            },
+                            onTap: () => _onSelect(context, 0),
                             child: const AppBrandLogo(
                               size: 42,
                               borderRadius: 12,
@@ -119,7 +131,7 @@ class AppShell extends StatelessWidget {
                         .toList(growable: false),
                   ),
                   const VerticalDivider(width: 1),
-                  Expanded(child: child),
+                  Expanded(child: bodyContent),
                 ],
               ),
             ),
@@ -128,7 +140,7 @@ class AppShell extends StatelessWidget {
             body: SafeArea(
               top: false,
               bottom: false,
-              child: child,
+              child: bodyContent,
             ),
             bottomNavigationBar: DecoratedBox(
               decoration: const BoxDecoration(
@@ -153,7 +165,11 @@ class AppShell extends StatelessWidget {
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.keyK, control: true): () {
-          context.go('/search');
+          if (navigationShell != null) {
+            navigationShell!.goBranch(1);
+          } else {
+            context.go('/search');
+          }
         },
       },
       child: scaffold,

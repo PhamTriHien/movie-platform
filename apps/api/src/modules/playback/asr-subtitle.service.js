@@ -6,9 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { HttpError } from '../../common/errors.js';
 import { assertSafeExternalUrl } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
+import { query } from '../../database/db.js';
+import { sanitizeUpstreamHeaders } from '../../integrations/video-provider/external-hls.provider.js';
 import {
   getCachedTitleMeta,
-  resolveAnyLiveEpisodeById,
+  resolveAnyLiveEpisodeByIdAsync,
 } from '../../integrations/video-provider/multi-source.aggregator.js';
 import { deterministicUuid } from '../../integrations/video-provider/provider-utils.js';
 import {
@@ -161,65 +163,239 @@ function ensureWorkerSlot() {
   }
 }
 
-function resolveEpisodeStream({ episodeId, sourceId }) {
-  const liveEpisode = resolveAnyLiveEpisodeById(episodeId);
-  if (!liveEpisode) {
-    throw new HttpError(404, 'Episode not found');
-  }
+function normalizeAsrPlayableSources(resolvedEpisode, episodeId, streamPatch = null) {
+  const hasPlayableSources =
+    Array.isArray(resolvedEpisode.sources) &&
+    resolvedEpisode.sources.some(
+      (src) => typeof src?.manifestUrl === 'string' && src.manifestUrl.trim()
+    );
+  const patchProvidedPlaySources = Boolean(
+    streamPatch &&
+      typeof streamPatch === 'object' &&
+      !Array.isArray(streamPatch.sources) &&
+      (Array.isArray(streamPatch.playSources) ||
+        streamPatch.hlsUrl ||
+        streamPatch.mp4Url ||
+        streamPatch.embedUrl)
+  );
 
-  const rawSources =
-    Array.isArray(liveEpisode.sources) && liveEpisode.sources.length > 0
-      ? liveEpisode.sources
-      : [
-          {
-            id: episodeId,
-            streamType: liveEpisode.streamType || 'hls',
-            manifestUrl: liveEpisode.manifestUrl,
-            isDefault: true,
-          },
-        ];
-
-  const cleanSourceId =
-    typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null;
-  let picked = cleanSourceId
-    ? rawSources.find((src) => src.id === cleanSourceId)
-    : null;
-  if (!picked || String(picked.streamType || '').toLowerCase() === 'embed') {
-    picked =
-      rawSources.find((src) => {
-        const t = String(src.streamType || '').toLowerCase();
-        return (t === 'hls' || t === 'mp4') && typeof src.manifestUrl === 'string' && src.manifestUrl.trim();
-      }) || picked || rawSources[0];
-  }
-
-  const streamType = String(picked?.streamType || liveEpisode.streamType || '').toLowerCase();
-  const streamUrl = String(picked?.manifestUrl || liveEpisode.manifestUrl || '').trim();
-
-  if (streamType === 'embed' || !streamUrl) {
-    throw new HttpError(
-      422,
-      'Nguồn phát hiện tại là trình phát nhúng, không thể trích xuất âm thanh trực tiếp.',
-      'Unprocessable Entity'
+  if (hasPlayableSources && !patchProvidedPlaySources) {
+    return resolvedEpisode.sources.filter(
+      (src) => typeof src?.manifestUrl === 'string' && src.manifestUrl.trim()
     );
   }
 
-  const cachedMeta = liveEpisode.titleSlug ? getCachedTitleMeta(liveEpisode.titleSlug) : null;
-  const filmContext = {
-    title: liveEpisode.titleName || cachedMeta?.title || '',
-    originalTitle: cachedMeta?.originalTitle || '',
-    synopsis: liveEpisode.synopsis || cachedMeta?.synopsis || '',
-    countryName: cachedMeta?.countryName || '',
-    genres: Array.isArray(cachedMeta?.genres) ? cachedMeta.genres : [],
-    titleSlug: liveEpisode.titleSlug || '',
-  };
+  if (Array.isArray(resolvedEpisode.playSources) && resolvedEpisode.playSources.length > 0) {
+    const converted = [];
+    for (let idx = 0; idx < resolvedEpisode.playSources.length; idx += 1) {
+      const ps = resolvedEpisode.playSources[idx];
+      if (!ps || typeof ps !== 'object') continue;
+      let streamType = ps.streamType || null;
+      let manifestUrl = typeof ps.manifestUrl === 'string' ? ps.manifestUrl.trim() : '';
+      if (!manifestUrl) {
+        if (typeof ps.hlsUrl === 'string' && ps.hlsUrl.trim()) {
+          streamType = 'hls';
+          manifestUrl = ps.hlsUrl.trim();
+        } else if (typeof ps.mp4Url === 'string' && ps.mp4Url.trim()) {
+          streamType = 'mp4';
+          manifestUrl = ps.mp4Url.trim();
+        } else if (typeof ps.embedUrl === 'string' && ps.embedUrl.trim()) {
+          streamType = 'embed';
+          manifestUrl = ps.embedUrl.trim();
+        }
+      }
+      if (!manifestUrl) continue;
+      converted.push({
+        id: ps.id || `${episodeId}:src:${idx}`,
+        streamType: streamType || 'hls',
+        manifestUrl,
+        headers: ps.headers || null,
+      });
+    }
+    if (converted.length > 0) {
+      return converted;
+    }
+  }
 
+  const directSources = [];
+  if (typeof resolvedEpisode.hlsUrl === 'string' && resolvedEpisode.hlsUrl.trim()) {
+    directSources.push({
+      id: `${episodeId}:hls`,
+      streamType: 'hls',
+      manifestUrl: resolvedEpisode.hlsUrl.trim(),
+    });
+  }
+  if (typeof resolvedEpisode.mp4Url === 'string' && resolvedEpisode.mp4Url.trim()) {
+    directSources.push({
+      id: `${episodeId}:mp4`,
+      streamType: 'mp4',
+      manifestUrl: resolvedEpisode.mp4Url.trim(),
+    });
+  }
+  if (typeof resolvedEpisode.embedUrl === 'string' && resolvedEpisode.embedUrl.trim()) {
+    directSources.push({
+      id: `${episodeId}:embed`,
+      streamType: 'embed',
+      manifestUrl: resolvedEpisode.embedUrl.trim(),
+    });
+  }
+  if (directSources.length > 0) {
+    return directSources;
+  }
+
+  return [
+    {
+      id: episodeId,
+      streamType: resolvedEpisode.streamType || 'hls',
+      manifestUrl: resolvedEpisode.manifestUrl,
+    },
+  ];
+}
+
+function buildFilmContext(baseContext = {}, cachedMeta = null, episode = null, fallbackSlug = '') {
+  const ctx = baseContext && typeof baseContext === 'object' ? baseContext : {};
+  const genres = Array.isArray(ctx.genres)
+    ? ctx.genres
+    : Array.isArray(cachedMeta?.genres)
+      ? cachedMeta.genres
+      : [];
   return {
-    streamUrl,
-    streamType: streamType === 'mp4' ? 'mp4' : 'hls',
-    headers: liveEpisode.headers || {},
-    durationSeconds: Number(liveEpisode.durationSeconds || 0),
-    filmContext,
+    title: ctx.title || episode?.titleName || cachedMeta?.title || '',
+    originalTitle: ctx.originalTitle || cachedMeta?.originalTitle || '',
+    synopsis: ctx.synopsis || episode?.synopsis || cachedMeta?.synopsis || '',
+    countryName: ctx.countryName || cachedMeta?.countryName || '',
+    sourceLanguage: ctx.sourceLanguage || cachedMeta?.sourceLanguage || '',
+    genres,
+    titleSlug: episode?.titleSlug || fallbackSlug || '',
   };
+}
+
+async function resolveEpisodeStream({ episodeId, sourceId, titleSlug = null, context = null }) {
+  const liveEpisode = await resolveAnyLiveEpisodeByIdAsync(episodeId, { titleSlug });
+
+  if (liveEpisode) {
+    let resolvedEpisode = liveEpisode;
+    let streamPatch = null;
+    if (typeof liveEpisode.resolveLiveStream === 'function') {
+      streamPatch = await liveEpisode.resolveLiveStream();
+      resolvedEpisode = {
+        ...liveEpisode,
+        ...(streamPatch && typeof streamPatch === 'object' ? streamPatch : {}),
+      };
+    }
+
+    const rawSources = normalizeAsrPlayableSources(resolvedEpisode, episodeId, streamPatch);
+    const cleanSourceId =
+      typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null;
+    let picked = cleanSourceId
+      ? rawSources.find((src) => src.id === cleanSourceId)
+      : null;
+    if (!picked || String(picked.streamType || '').toLowerCase() === 'embed') {
+      picked =
+        rawSources.find((src) => {
+          const t = String(src.streamType || '').toLowerCase();
+          return (
+            (t === 'hls' || t === 'mp4') &&
+            typeof src.manifestUrl === 'string' &&
+            src.manifestUrl.trim()
+          );
+        }) ||
+        picked ||
+        rawSources[0];
+    }
+
+    const streamType = String(picked?.streamType || resolvedEpisode.streamType || '').toLowerCase();
+    const streamUrl = String(picked?.manifestUrl || resolvedEpisode.manifestUrl || '').trim();
+
+    if (streamType === 'embed' || !streamUrl) {
+      throw new HttpError(
+        422,
+        'Nguồn phát hiện tại là trình phát nhúng, không thể trích xuất âm thanh trực tiếp.',
+        'Unprocessable Entity'
+      );
+    }
+
+    const effectiveSlug =
+      resolvedEpisode.titleSlug || (typeof titleSlug === 'string' ? titleSlug.trim() : '');
+    const cachedMeta = effectiveSlug ? getCachedTitleMeta(effectiveSlug) : null;
+    const headers = sanitizeUpstreamHeaders({
+      ...(resolvedEpisode.headers && typeof resolvedEpisode.headers === 'object'
+        ? resolvedEpisode.headers
+        : {}),
+      ...(picked?.headers && typeof picked.headers === 'object' ? picked.headers : {}),
+    });
+
+    return {
+      streamUrl,
+      streamType: streamType === 'mp4' ? 'mp4' : 'hls',
+      headers,
+      durationSeconds: Number(resolvedEpisode.durationSeconds || 0),
+      filmContext: buildFilmContext(context, cachedMeta, resolvedEpisode, effectiveSlug),
+    };
+  }
+
+  if (env.hasDatabaseUrl) {
+    const epResult = await query(
+      `SELECT e.id, e.duration_seconds, t.slug AS title_slug, t.title, t.original_title, t.synopsis
+       FROM movie.episodes e
+       JOIN movie.titles t ON t.id = e.title_id
+       WHERE e.id = $1 AND e.status = 'published' AND t.status = 'published'`,
+      [episodeId]
+    );
+    const dbEp = epResult.rows[0];
+    if (!dbEp) {
+      throw new HttpError(404, 'Episode not found');
+    }
+
+    const assetResult = await query(
+      `SELECT id, provider_type, manifest_url, drm_protected, headers_json
+       FROM movie.media_assets
+       WHERE episode_id = $1 AND status = 'ready'
+       ORDER BY created_at DESC`,
+      [episodeId]
+    );
+    const cleanSourceId =
+      typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null;
+    const usableAssets = assetResult.rows.filter(
+      (row) =>
+        !row.drm_protected &&
+        row.provider_type !== 'widevine_cenc' &&
+        row.provider_type !== 'embed' &&
+        typeof row.manifest_url === 'string' &&
+        row.manifest_url.trim()
+    );
+    const picked =
+      (cleanSourceId && usableAssets.find((row) => row.id === cleanSourceId)) || usableAssets[0];
+    if (!picked) {
+      throw new HttpError(
+        422,
+        'Nguồn phát hiện tại không hỗ trợ trích xuất âm thanh trực tiếp.',
+        'Unprocessable Entity'
+      );
+    }
+
+    const streamUrl = picked.manifest_url.trim();
+    const isMp4 =
+      picked.provider_type === 'mp4' || streamUrl.split('?')[0].toLowerCase().endsWith('.mp4');
+    return {
+      streamUrl,
+      streamType: isMp4 ? 'mp4' : 'hls',
+      headers: sanitizeUpstreamHeaders(picked.headers_json),
+      durationSeconds: Number(dbEp.duration_seconds || 0),
+      filmContext: buildFilmContext(
+        context,
+        {
+          title: dbEp.title,
+          originalTitle: dbEp.original_title,
+          synopsis: dbEp.synopsis,
+        },
+        { titleSlug: dbEp.title_slug },
+        dbEp.title_slug
+      ),
+    };
+  }
+
+  throw new HttpError(404, 'Episode not found');
 }
 
 function mergeSortedCues(existingCues, incomingCues) {
@@ -258,10 +434,17 @@ function mergeSortedCues(existingCues, incomingCues) {
   return deduped;
 }
 
-function formatJobSnapshot(job) {
+function formatJobSnapshot(job, { sinceRevision = null } = {}) {
   const base = String(job.apiPublicUrl || 'http://localhost:4000').replace(/\/+$/, '');
   const hasCues = job.cues.length > 0;
-  return {
+  const parsedSince =
+    sinceRevision !== null && sinceRevision !== undefined && sinceRevision !== ''
+      ? Number(sinceRevision)
+      : null;
+  const cuesUnchanged =
+    Number.isFinite(parsedSince) && parsedSince >= 0 && parsedSince >= job.revision;
+
+  const snapshot = {
     jobId: job.jobId,
     status: job.status,
     language: job.language || 'und',
@@ -281,8 +464,14 @@ function formatJobSnapshot(job) {
           isDefault: true,
         }
       : null,
-    cues: job.cues,
   };
+
+  if (cuesUnchanged) {
+    snapshot.cuesUnchanged = true;
+  } else {
+    snapshot.cues = job.cues;
+  }
+  return snapshot;
 }
 
 function spawnDefaultWorker() {
@@ -337,7 +526,21 @@ function wireJobWorker(job, configPayload) {
       }
 
       enqueue(async () => {
-        if (workerSeq !== job.workerSeq || job.cancelledByCapacity || job.cancelledByIdle) return;
+        if (
+          workerSeq !== job.workerSeq ||
+          job.cancelledByCapacity ||
+          job.cancelledByIdle ||
+          job.cancelledByClient
+        ) {
+          return;
+        }
+
+        if (event.type === 'status') {
+          if (typeof event.stage === 'string' && event.stage.trim()) {
+            job.stage = event.stage.trim();
+          }
+          return;
+        }
 
         if (event.type === 'batch') {
           if (typeof event.language === 'string' && event.language.trim() && event.language !== 'und') {
@@ -346,8 +549,15 @@ function wireJobWorker(job, configPayload) {
           if (Number(event.duration) > 0) {
             job.durationSeconds = Number(event.duration);
           }
+          if (Number.isFinite(Number(event.windowEnd))) {
+            job.activeCursorSeconds = Number(event.windowEnd);
+          }
           const prevCoveredRanges = job.coveredRanges;
-          if (Number.isFinite(Number(event.windowStart)) && Number.isFinite(Number(event.windowEnd))) {
+          if (
+            !event.failedWindow &&
+            Number.isFinite(Number(event.windowStart)) &&
+            Number.isFinite(Number(event.windowEnd))
+          ) {
             job.coveredRanges = mergeRanges(job.coveredRanges, event.windowStart, event.windowEnd);
             job.processedSeconds = totalCoveredSeconds(job.coveredRanges);
           } else if (Number(event.processedSeconds) >= 0) {
@@ -484,17 +694,59 @@ function wireJobWorker(job, configPayload) {
   }
 }
 
+async function settleBriefly(queuePromise, maxWaitMs = 250) {
+  let timer = null;
+  await Promise.race([
+    queuePromise,
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, maxWaitMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  });
+}
+
+function buildWorkerConfig({ resolved, job, safeStart, skipRanges }) {
+  return {
+    streamUrl: resolved.streamUrl,
+    streamType: resolved.streamType,
+    headers: resolved.headers,
+    startSeconds: safeStart,
+    skipRanges,
+    titleHint: job.filmContext?.originalTitle || job.filmContext?.title || '',
+    sourceLanguageHint: job.filmContext?.sourceLanguage || '',
+    model: env.asrWhisperModel || 'base',
+    device: env.asrDevice || 'auto',
+    computeType: env.asrComputeType || 'int8',
+    beamSize: Math.max(1, Number(env.asrBeamSize || 1) || 1),
+    lockedLanguage: job.language && job.language !== 'und' ? job.language : null,
+    firstWindowSeconds: FIRST_WINDOW_SECONDS,
+    windowSeconds: SUBSEQUENT_WINDOW_SECONDS,
+    maxDurationSeconds: Number(env.asrMaxDurationSeconds || 5400),
+  };
+}
+
 export async function startAutoSubtitleJob({
   episodeId,
   sourceId = null,
   startSeconds = 0,
   apiPublicUrl = env.apiPublicUrl || 'http://localhost:4000',
+  titleSlug = null,
+  context = null,
 } = {}) {
   if (!episodeId || typeof episodeId !== 'string') {
     throw new HttpError(400, 'episodeId is required');
   }
 
-  const resolved = resolveEpisodeStream({ episodeId: episodeId.trim(), sourceId });
+  const resolved = await resolveEpisodeStream({
+    episodeId: episodeId.trim(),
+    sourceId,
+    titleSlug,
+    context,
+  });
   await assertSafeExternalUrl(resolved.streamUrl);
 
   const safeStart = Math.max(0, Number(startSeconds) || 0);
@@ -502,6 +754,7 @@ export async function startAutoSubtitleJob({
   const existing = jobsByKey.get(jobKey);
 
   if (existing && existing.status !== 'error') {
+    existing.filmContext = { ...existing.filmContext, ...resolved.filmContext };
     const canReuseCompleted =
       existing.status === 'completed' &&
       (existing.coveredRanges.length === 0 ||
@@ -516,13 +769,13 @@ export async function startAutoSubtitleJob({
       existing.lastPolledAtMs = Date.now();
       existing.apiPublicUrl = apiPublicUrl || existing.apiPublicUrl;
       resetJobIdleTimer(existing);
-      await existing.queue;
+      await settleBriefly(existing.queue, 250);
       return formatJobSnapshot(existing);
     }
 
     // Retarget existing paused or uncovered job from safeStart while keeping prior cues/ranges
     terminateJobProcess(existing);
-    await existing.queue;
+    await settleBriefly(existing.queue, 250);
     ensureWorkerSlot();
     existing.apiPublicUrl = apiPublicUrl || existing.apiPublicUrl;
     existing.status = existing.cues.length > 0 ? 'ready' : 'processing';
@@ -530,27 +783,22 @@ export async function startAutoSubtitleJob({
     existing.lastPolledAtMs = Date.now();
     existing.cancelledByIdle = false;
     existing.cancelledByCapacity = false;
+    existing.cancelledByClient = false;
     existing.error = null;
 
-    const retargetConfig = {
-      streamUrl: resolved.streamUrl,
-      streamType: resolved.streamType,
-      headers: resolved.headers,
-      startSeconds: safeStart,
+    const retargetConfig = buildWorkerConfig({
+      resolved,
+      job: existing,
+      safeStart,
       skipRanges: existing.coveredRanges,
-      titleHint: existing.filmContext?.title || '',
-      model: env.asrWhisperModel || 'small',
-      firstWindowSeconds: FIRST_WINDOW_SECONDS,
-      windowSeconds: SUBSEQUENT_WINDOW_SECONDS,
-      maxDurationSeconds: Number(env.asrMaxDurationSeconds || 5400),
-    };
+    });
     wireJobWorker(existing, retargetConfig);
 
     await new Promise((resolve) => {
       const t = setTimeout(resolve, 120);
       t.unref?.();
     });
-    await existing.queue;
+    await settleBriefly(existing.queue, 250);
     return formatJobSnapshot(existing);
   }
 
@@ -583,23 +831,18 @@ export async function startAutoSubtitleJob({
     queue: Promise.resolve(),
     cancelledByIdle: false,
     cancelledByCapacity: false,
+    cancelledByClient: false,
   };
 
   jobsById.set(jobId, job);
   jobsByKey.set(jobKey, job);
 
-  const configPayload = {
-    streamUrl: resolved.streamUrl,
-    streamType: resolved.streamType,
-    headers: resolved.headers,
-    startSeconds: safeStart,
+  const configPayload = buildWorkerConfig({
+    resolved,
+    job,
+    safeStart,
     skipRanges: [],
-    titleHint: job.filmContext?.title || '',
-    model: env.asrWhisperModel || 'small',
-    firstWindowSeconds: FIRST_WINDOW_SECONDS,
-    windowSeconds: SUBSEQUENT_WINDOW_SECONDS,
-    maxDurationSeconds: Number(env.asrMaxDurationSeconds || 5400),
-  };
+  });
 
   wireJobWorker(job, configPayload);
 
@@ -607,12 +850,12 @@ export async function startAutoSubtitleJob({
     const t = setTimeout(resolve, 120);
     t.unref?.();
   });
-  await job.queue;
+  await settleBriefly(job.queue, 250);
 
   return formatJobSnapshot(job);
 }
 
-export async function getAutoSubtitleJobStatus(jobId) {
+export async function getAutoSubtitleJobStatus(jobId, { sinceRevision = null } = {}) {
   const cleanId = String(jobId || '').trim();
   const job = jobsById.get(cleanId);
   if (!job) {
@@ -620,8 +863,26 @@ export async function getAutoSubtitleJobStatus(jobId) {
   }
   job.lastPolledAtMs = Date.now();
   resetJobIdleTimer(job);
-  await job.queue;
-  return formatJobSnapshot(job);
+  return formatJobSnapshot(job, { sinceRevision });
+}
+
+export function cancelAutoSubtitleJob(jobId) {
+  const cleanId = String(jobId || '').trim();
+  const job = jobsById.get(cleanId);
+  if (!job) {
+    return { cancelled: false };
+  }
+  if (job.status === 'processing' || job.status === 'ready') {
+    job.cancelledByClient = true;
+    markJobInterruptedStatus(job, 'Đã dừng tạo phụ đề AI theo yêu cầu.');
+  }
+  terminateJobProcess(job);
+  return {
+    cancelled: true,
+    jobId: job.jobId,
+    status: job.status,
+    cueCount: job.cues.length,
+  };
 }
 
 export function clearAsrSubtitleJobs() {

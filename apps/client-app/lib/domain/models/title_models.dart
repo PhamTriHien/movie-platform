@@ -4,12 +4,28 @@ class CatalogSourceOption {
     required this.label,
     this.available = true,
     this.titleCount,
+    this.family,
+    this.familyLabel,
+    this.contentLanguage,
+    this.playbackMode,
+    this.posterAspect,
+    this.isFeatured = false,
+    this.parentSource,
   });
 
   final String key;
   final String label;
   final bool available;
   final int? titleCount;
+  final String? family;
+  final String? familyLabel;
+  final String? contentLanguage;
+  final String? playbackMode;
+  final String? posterAspect;
+  final bool isFeatured;
+  final String? parentSource;
+
+  bool get isLandscapePoster => posterAspect == 'landscape';
 
   factory CatalogSourceOption.fromJson(Map<String, dynamic> json) {
     return CatalogSourceOption(
@@ -17,6 +33,13 @@ class CatalogSourceOption {
       label: json['label']?.toString() ?? '',
       available: (json['available'] as bool?) ?? true,
       titleCount: (json['titleCount'] as num?)?.toInt(),
+      family: json['family']?.toString(),
+      familyLabel: json['familyLabel']?.toString(),
+      contentLanguage: json['contentLanguage']?.toString(),
+      playbackMode: json['playbackMode']?.toString(),
+      posterAspect: json['posterAspect']?.toString(),
+      isFeatured: (json['isFeatured'] as bool?) ?? false,
+      parentSource: json['parentSource']?.toString(),
     );
   }
 
@@ -25,7 +48,58 @@ class CatalogSourceOption {
         'label': label,
         'available': available,
         if (titleCount != null) 'titleCount': titleCount,
+        if (family != null) 'family': family,
+        if (familyLabel != null) 'familyLabel': familyLabel,
+        if (contentLanguage != null) 'contentLanguage': contentLanguage,
+        if (playbackMode != null) 'playbackMode': playbackMode,
+        if (posterAspect != null) 'posterAspect': posterAspect,
+        if (isFeatured) 'isFeatured': isFeatured,
+        if (parentSource != null) 'parentSource': parentSource,
       };
+}
+
+class CatalogSourceFamilyGroup {
+  const CatalogSourceFamilyGroup({
+    required this.family,
+    required this.label,
+    required this.sources,
+  });
+
+  final String family;
+  final String label;
+  final List<CatalogSourceOption> sources;
+}
+
+List<CatalogSourceFamilyGroup> groupCatalogSourcesByFamily(
+  List<CatalogSourceOption> sources,
+) {
+  final order = <String>[];
+  final labels = <String, String>{};
+  final buckets = <String, List<CatalogSourceOption>>{};
+
+  for (final src in sources) {
+    final rawFamily = src.family?.trim();
+    final key =
+        (rawFamily != null && rawFamily.isNotEmpty) ? rawFamily : 'other';
+    if (!buckets.containsKey(key)) {
+      order.add(key);
+      final rawLabel = src.familyLabel?.trim();
+      labels[key] = (rawLabel != null && rawLabel.isNotEmpty)
+          ? rawLabel
+          : (key == 'other' ? 'Nguồn khác' : key);
+      buckets[key] = <CatalogSourceOption>[];
+    }
+    buckets[key]!.add(src);
+  }
+
+  return [
+    for (final key in order)
+      CatalogSourceFamilyGroup(
+        family: key,
+        label: labels[key]!,
+        sources: List<CatalogSourceOption>.unmodifiable(buckets[key]!),
+      ),
+  ];
 }
 
 class Genre {
@@ -130,6 +204,8 @@ class TitleSummary {
     this.tmdbId,
     this.voteCount,
     this.modifiedAt,
+    this.posterAspect,
+    this.playbackMode,
   });
 
   final String id;
@@ -165,6 +241,10 @@ class TitleSummary {
   final String? tmdbId;
   final int? voteCount;
   final String? modifiedAt;
+  final String? posterAspect;
+  final String? playbackMode;
+
+  bool get isLandscapePoster => posterAspect == 'landscape';
 
   String? get formattedReleasePeriod {
     final label = releaseLabel?.trim();
@@ -221,6 +301,8 @@ class TitleSummary {
       tmdbId: json['tmdbId']?.toString(),
       voteCount: (json['voteCount'] as num?)?.toInt(),
       modifiedAt: json['modifiedAt']?.toString(),
+      posterAspect: json['posterAspect']?.toString(),
+      playbackMode: json['playbackMode']?.toString(),
     );
   }
 
@@ -258,6 +340,8 @@ class TitleSummary {
         if (tmdbId != null) 'tmdbId': tmdbId,
         if (voteCount != null) 'voteCount': voteCount,
         if (modifiedAt != null) 'modifiedAt': modifiedAt,
+        if (posterAspect != null) 'posterAspect': posterAspect,
+        if (playbackMode != null) 'playbackMode': playbackMode,
       };
 }
 
@@ -312,6 +396,8 @@ class EpisodeItem {
     this.synopsis,
     this.stillUrl,
     this.availableServers = const [],
+    this.streamType,
+    this.supportsDownload = true,
   });
 
   final String id;
@@ -325,9 +411,17 @@ class EpisodeItem {
   final bool isFreePreview;
   final bool drmProtected;
   final List<String> availableServers;
+  final String? streamType;
+  final bool supportsDownload;
 
   factory EpisodeItem.fromJson(Map<String, dynamic> json) {
     final rawServers = (json['availableServers'] as List<dynamic>?) ?? const [];
+    final rawStreamType = json['streamType']?.toString().trim();
+    final streamType =
+        (rawStreamType != null && rawStreamType.isNotEmpty) ? rawStreamType : null;
+    final rawSupportsDownload = json['supportsDownload'] as bool?;
+    final supportsDownload =
+        (rawSupportsDownload ?? true) && streamType?.toLowerCase() != 'embed';
     return EpisodeItem(
       id: json['id'] as String,
       slug: json['slug'] as String,
@@ -342,6 +436,8 @@ class EpisodeItem {
       availableServers: rawServers
           .map((e) => e.toString())
           .toList(growable: false),
+      streamType: streamType,
+      supportsDownload: supportsDownload,
     );
   }
 
@@ -357,6 +453,8 @@ class EpisodeItem {
         'isFreePreview': isFreePreview,
         'drmProtected': drmProtected,
         if (availableServers.isNotEmpty) 'availableServers': availableServers,
+        if (streamType != null) 'streamType': streamType,
+        'supportsDownload': supportsDownload,
       };
 }
 
@@ -434,6 +532,9 @@ class TitleDetail extends TitleSummary {
     super.tmdbId,
     super.voteCount,
     super.modifiedAt,
+    super.posterAspect,
+    super.playbackMode,
+    this.supportsDownload = true,
     this.seoMeta = const {},
     this.trailerUrl,
     this.actors = const [],
@@ -464,6 +565,7 @@ class TitleDetail extends TitleSummary {
   final List<String> alternativeNames;
   final String? awards;
   final int? viewCount;
+  final bool supportsDownload;
 
   String? get formattedReleaseDateFull {
     final raw = releaseDate?.trim();
@@ -505,6 +607,17 @@ class TitleDetail extends TitleSummary {
     final rawRelated = (json['relatedTitles'] as List<dynamic>?) ?? const [];
     final rawAltNames =
         (json['alternativeNames'] as List<dynamic>?) ?? const [];
+    final parsedSeasons = rawSeasons
+        .map((item) => SeasonItem.fromJson(item as Map<String, dynamic>))
+        .toList(growable: false);
+    final parsedEpisodes = rawEpisodes
+        .map((item) => EpisodeItem.fromJson(item as Map<String, dynamic>))
+        .toList(growable: false);
+    final allParsedEpisodes = parsedEpisodes.isNotEmpty
+        ? parsedEpisodes
+        : parsedSeasons.expand((s) => s.episodes).toList(growable: false);
+    final supportsDownload = json['supportsDownload'] as bool? ??
+        allParsedEpisodes.any((e) => e.supportsDownload);
 
     return TitleDetail(
       id: summary.id,
@@ -540,13 +653,12 @@ class TitleDetail extends TitleSummary {
       tmdbId: summary.tmdbId,
       voteCount: summary.voteCount,
       modifiedAt: summary.modifiedAt,
+      posterAspect: summary.posterAspect,
+      playbackMode: summary.playbackMode,
+      supportsDownload: supportsDownload,
       seoMeta: rawSeoMeta,
-      seasons: rawSeasons
-          .map((item) => SeasonItem.fromJson(item as Map<String, dynamic>))
-          .toList(growable: false),
-      episodes: rawEpisodes
-          .map((item) => EpisodeItem.fromJson(item as Map<String, dynamic>))
-          .toList(growable: false),
+      seasons: parsedSeasons,
+      episodes: parsedEpisodes,
       trailerUrl: json['trailerUrl'] as String?,
       actors: rawActors.map((e) => e.toString()).toList(growable: false),
       directors: rawDirectors.map((e) => e.toString()).toList(growable: false),
@@ -570,6 +682,7 @@ class TitleDetail extends TitleSummary {
   @override
   Map<String, dynamic> toJson() => {
         ...super.toJson(),
+        'supportsDownload': supportsDownload,
         'seoMeta': seoMeta,
         'seasons': seasons.map((s) => s.toJson()).toList(growable: false),
         'episodes': episodes.map((e) => e.toJson()).toList(growable: false),
@@ -596,17 +709,22 @@ class HomeRail {
     required this.key,
     required this.title,
     required this.items,
+    this.cardAspect,
   });
 
   final String key;
   final String title;
   final List<TitleSummary> items;
+  final String? cardAspect;
+
+  bool get isLandscapeRail => cardAspect == 'landscape';
 
   factory HomeRail.fromJson(Map<String, dynamic> json) {
     final rawItems = (json['items'] as List<dynamic>?) ?? const [];
     return HomeRail(
       key: json['key'] as String,
       title: json['title'] as String,
+      cardAspect: json['cardAspect']?.toString(),
       items: rawItems
           .map((item) => TitleSummary.fromJson(item as Map<String, dynamic>))
           .toList(growable: false),
@@ -616,6 +734,7 @@ class HomeRail {
   Map<String, dynamic> toJson() => {
         'key': key,
         'title': title,
+        if (cardAspect != null) 'cardAspect': cardAspect,
         'items': items.map((e) => e.toJson()).toList(growable: false),
       };
 }
@@ -719,6 +838,8 @@ class ContinueWatchingItem {
     required this.completed,
     required this.updatedAt,
     this.posterUrl,
+    this.backdropUrl,
+    this.posterAspect,
   });
 
   final String episodeId;
@@ -728,6 +849,8 @@ class ContinueWatchingItem {
   final String title;
   final String episodeTitle;
   final String? posterUrl;
+  final String? backdropUrl;
+  final String? posterAspect;
   final int positionSeconds;
   final int durationSeconds;
   final bool completed;
@@ -738,19 +861,110 @@ class ContinueWatchingItem {
     return (positionSeconds / durationSeconds).clamp(0.0, 1.0);
   }
 
+  String get displayTitle {
+    final trimmed = title.trim();
+    if (trimmed.isNotEmpty) return trimmed;
+    var raw = titleSlug.trim();
+    raw = raw.replaceFirst(RegExp(r'^[a-z0-9]+:(?:[a-z0-9]+~)*', caseSensitive: false), '');
+    raw = raw.replaceAll(RegExp(r'[-_]+'), ' ').trim();
+    if (raw.isEmpty || RegExp(r'^\d+$').hasMatch(raw)) {
+      return 'Phim đã xem';
+    }
+    return raw
+        .split(RegExp(r'\s+'))
+        .map((w) => w.isEmpty ? '' : '${w[0].toUpperCase()}${w.substring(1)}')
+        .join(' ');
+  }
+
+  String get displayEpisodeTitle {
+    var raw = episodeTitle.trim();
+    if (raw.isEmpty) {
+      final slugMatch = RegExp(r'(?:^|[-_:])(?:ep|tap)[-_]?0*(\d+)$', caseSensitive: false)
+          .firstMatch(episodeSlug.trim());
+      if (slugMatch != null) {
+        return 'Tập ${int.tryParse(slugMatch.group(1)!) ?? 1}';
+      }
+      return 'Full';
+    }
+    final epNumMatch = RegExp(
+      r'(?:更新至\s*)?第\s*0*(\d+)\s*[集话期章回]',
+      caseSensitive: false,
+    ).firstMatch(raw);
+    if (epNumMatch != null) {
+      return 'Tập ${int.tryParse(epNumMatch.group(1)!) ?? 1}';
+    }
+    raw = raw
+        .replaceAll(RegExp(r'(?:全集|已?完结|大结局|正片)'), 'Full')
+        .replaceAll(RegExp(r'HD\s*中字|中文字幕|中字', caseSensitive: false), 'HD')
+        .replaceAll(RegExp(r'HD\s*国语', caseSensitive: false), 'HD · Tiếng Trung')
+        .replaceAll(RegExp(r'国语|汉语普通话|普通话', caseSensitive: false), 'Tiếng Trung')
+        .replaceAll('粤语', 'Tiếng Quảng Đông')
+        .replaceAll(RegExp(r'蓝光|超清'), 'FHD')
+        .replaceAll('高清', 'HD')
+        .replaceAll(RegExp(r'抢先版?|完整版'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    return raw.isEmpty ? 'Full' : raw;
+  }
+
+  ContinueWatchingItem copyWith({
+    String? episodeId,
+    String? titleId,
+    String? titleSlug,
+    String? episodeSlug,
+    String? title,
+    String? episodeTitle,
+    String? posterUrl,
+    String? backdropUrl,
+    String? posterAspect,
+    int? positionSeconds,
+    int? durationSeconds,
+    bool? completed,
+    DateTime? updatedAt,
+  }) {
+    return ContinueWatchingItem(
+      episodeId: episodeId ?? this.episodeId,
+      titleId: titleId ?? this.titleId,
+      titleSlug: titleSlug ?? this.titleSlug,
+      episodeSlug: episodeSlug ?? this.episodeSlug,
+      title: title ?? this.title,
+      episodeTitle: episodeTitle ?? this.episodeTitle,
+      posterUrl: posterUrl ?? this.posterUrl,
+      backdropUrl: backdropUrl ?? this.backdropUrl,
+      posterAspect: posterAspect ?? this.posterAspect,
+      positionSeconds: positionSeconds ?? this.positionSeconds,
+      durationSeconds: durationSeconds ?? this.durationSeconds,
+      completed: completed ?? this.completed,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
   factory ContinueWatchingItem.fromJson(Map<String, dynamic> json) {
     return ContinueWatchingItem(
-      episodeId: json['episodeId'] as String,
-      titleId: json['titleId'] as String,
-      titleSlug: json['titleSlug'] as String,
-      episodeSlug: json['episodeSlug'] as String,
-      title: json['title'] as String,
-      episodeTitle: json['episodeTitle'] as String,
-      posterUrl: json['posterUrl'] as String?,
-      positionSeconds: (json['positionSeconds'] as num).toInt(),
-      durationSeconds: (json['durationSeconds'] as num).toInt(),
+      episodeId: json['episodeId'] as String? ?? json['episode_id'] as String? ?? '',
+      titleId: json['titleId'] as String? ?? json['title_id'] as String? ?? '',
+      titleSlug: json['titleSlug'] as String? ?? json['title_slug'] as String? ?? '',
+      episodeSlug: json['episodeSlug'] as String? ?? json['episode_slug'] as String? ?? '',
+      title: json['title'] as String? ?? json['title_name'] as String? ?? '',
+      episodeTitle: json['episodeTitle'] as String? ?? json['episode_title'] as String? ?? '',
+      posterUrl: json['posterUrl'] as String? ?? json['poster_url'] as String?,
+      backdropUrl:
+          json['backdropUrl'] as String? ?? json['backdrop_url'] as String?,
+      posterAspect:
+          json['posterAspect'] as String? ?? json['poster_aspect'] as String?,
+      positionSeconds:
+          (json['positionSeconds'] as num? ?? json['position_seconds'] as num?)
+                  ?.toInt() ??
+              0,
+      durationSeconds:
+          (json['durationSeconds'] as num? ?? json['duration_seconds'] as num?)
+                  ?.toInt() ??
+              0,
       completed: (json['completed'] as bool?) ?? false,
-      updatedAt: DateTime.parse(json['updatedAt'] as String),
+      updatedAt: DateTime.tryParse(
+            json['updatedAt'] as String? ?? json['updated_at'] as String? ?? '',
+          ) ??
+          DateTime.now().toUtc(),
     );
   }
 
@@ -762,6 +976,10 @@ class ContinueWatchingItem {
         'title': title,
         'episodeTitle': episodeTitle,
         'posterUrl': posterUrl,
+        if (backdropUrl != null && backdropUrl!.isNotEmpty)
+          'backdropUrl': backdropUrl,
+        if (posterAspect != null && posterAspect!.isNotEmpty)
+          'posterAspect': posterAspect,
         'positionSeconds': positionSeconds,
         'durationSeconds': durationSeconds,
         'completed': completed,

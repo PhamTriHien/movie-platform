@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../../../core/platform/platform_info.dart';
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/billing_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
@@ -24,14 +25,18 @@ class AccountViewModel extends ChangeNotifier {
     this._profileRepository,
     this.coinRepository,
     this.userSyncRepository,
+    this.activityBus,
     OAuthRelayClient? oauthRelayClient,
   })  : _relayClient = oauthRelayClient ?? OAuthRelayClient(),
         _ownsRelayClient = oauthRelayClient == null {
+    _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
+    _lastNotificationsVersion = activityBus?.notificationsVersion ?? 0;
     _authSession.addListener(_onAuthChanged);
     _settingsRepository.addListener(_onSettingsChanged);
     _profileRepository?.addListener(_onProfilesChanged);
     coinRepository?.addListener(_onCoinChanged);
     userSyncRepository?.addListener(_onSyncChanged);
+    activityBus?.addListener(_onActivityBusChanged);
   }
 
   final AuthSessionPort _authSession;
@@ -40,8 +45,37 @@ class AccountViewModel extends ChangeNotifier {
   final ProfileRepository? _profileRepository;
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
   final OAuthRelayClient _relayClient;
   final bool _ownsRelayClient;
+  int _lastEntitlementVersion = 0;
+  int _lastNotificationsVersion = 0;
+
+  void _onActivityBusChanged() {
+    if (_disposed) return;
+    final bus = activityBus;
+    if (bus == null) return;
+    final entitlementChanged = bus.entitlementVersion != _lastEntitlementVersion;
+    final notificationsChanged =
+        bus.notificationsVersion != _lastNotificationsVersion;
+    _lastEntitlementVersion = bus.entitlementVersion;
+    _lastNotificationsVersion = bus.notificationsVersion;
+    if (!entitlementChanged && !notificationsChanged) {
+      return;
+    }
+    final wallet = coinRepository?.currentWallet;
+    if (wallet != null && coinBalance != wallet.balance) {
+      coinBalance = wallet.balance;
+      notifyListeners();
+    }
+    if (_authSession.isSignedIn) {
+      if (!isLoading) {
+        load(preserveError: true);
+      }
+    } else if (wallet == null) {
+      refreshCoinBalance(notify: true);
+    }
+  }
 
   bool isLoading = false;
   bool isOAuthPending = false;
@@ -87,6 +121,11 @@ class AccountViewModel extends ChangeNotifier {
 
   void _onSyncChanged() {
     if (_disposed) return;
+    final bus = activityBus;
+    if (bus != null) {
+      _lastEntitlementVersion = bus.entitlementVersion;
+      _lastNotificationsVersion = bus.notificationsVersion;
+    }
     coinBalance = coinRepository?.balance ?? coinBalance;
     notifyListeners();
   }
@@ -754,6 +793,7 @@ class AccountViewModel extends ChangeNotifier {
     _profileRepository?.removeListener(_onProfilesChanged);
     coinRepository?.removeListener(_onCoinChanged);
     userSyncRepository?.removeListener(_onSyncChanged);
+    activityBus?.removeListener(_onActivityBusChanged);
     super.dispose();
   }
 }

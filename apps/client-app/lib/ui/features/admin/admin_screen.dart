@@ -112,6 +112,13 @@ class _AdminScreenState extends State<AdminScreen> {
       length: 4,
       child: Scaffold(
         appBar: AppBar(
+          leading: !Navigator.of(context).canPop()
+              ? IconButton(
+                  tooltip: 'Trang chủ',
+                  onPressed: () => context.go('/'),
+                  icon: const Icon(Icons.arrow_back),
+                )
+              : null,
           title: const Text('Quản trị & Kiểm duyệt'),
           actions: [
             IconButton(

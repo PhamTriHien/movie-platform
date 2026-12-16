@@ -1,15 +1,19 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/platform/platform_info.dart';
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/offline_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/offline_models.dart';
+import '../../../domain/models/title_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
 import '../../core/app_theme.dart';
+import '../../core/fade_in_network_image.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
@@ -23,6 +27,7 @@ class LibraryScreen extends StatefulWidget {
     required this.authSession,
     this.profileRepository,
     this.userSyncRepository,
+    this.activityBus,
     this.initialTab = 0,
   });
 
@@ -31,6 +36,7 @@ class LibraryScreen extends StatefulWidget {
   final AuthSessionPort authSession;
   final ProfileRepository? profileRepository;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
   final int initialTab;
 
   @override
@@ -61,6 +67,7 @@ class _LibraryScreenState extends State<LibraryScreen>
       authSession: widget.authSession,
       profileRepository: widget.profileRepository,
       userSyncRepository: widget.userSyncRepository,
+      activityBus: widget.activityBus,
     )..load();
     _lastActiveCount = widget.offlineRepository.activeDownloads.value.length;
     widget.offlineRepository.activeDownloads.addListener(_onActiveChanged);
@@ -191,6 +198,73 @@ class _LibraryScreenState extends State<LibraryScreen>
     );
   }
 
+  Widget _buildProgressThumbnail(ContinueWatchingItem item) {
+    final rawBackdrop = item.backdropUrl?.trim();
+    final hasBackdrop = rawBackdrop != null && rawBackdrop.isNotEmpty;
+    final useCoverFit = hasBackdrop || item.posterAspect == 'landscape';
+    final rawArtwork = hasBackdrop ? rawBackdrop : item.posterUrl;
+    final imageUrl = resolveDisplayImageUrl(
+      rawArtwork,
+      apiBaseUrl: widget.authSession.apiBaseUrl,
+      maxWidth: kIsWeb ? 320 : null,
+      maxHeight: kIsWeb && useCoverFit ? 180 : null,
+      fit: kIsWeb ? (useCoverFit ? 'cover' : 'inside') : null,
+    );
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: SizedBox(
+        width: 96,
+        height: 54,
+        child: imageUrl == null
+            ? const ColoredBox(
+                color: AppTheme.surfaceElevated,
+                child: Icon(
+                  Icons.movie_outlined,
+                  color: AppTheme.textSecondary,
+                ),
+              )
+            : useCoverFit
+                ? FadeInNetworkImage(
+                    url: imageUrl,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => const ColoredBox(
+                      color: AppTheme.surfaceElevated,
+                    ),
+                  )
+                : FramedBackdropImage(
+                    url: imageUrl,
+                    errorBuilder: (_, _, _) => const ColoredBox(
+                      color: AppTheme.surfaceElevated,
+                    ),
+                  ),
+      ),
+    );
+  }
+
+  String _formatContinueSubtitle(ContinueWatchingItem item) {
+    final parts = <String>[item.displayEpisodeTitle];
+    if (item.positionSeconds > 0 && item.durationSeconds > 0) {
+      parts.add(
+        '${formatDurationShort(item.positionSeconds)} / ${formatDurationShort(item.durationSeconds)}',
+      );
+    } else if (item.positionSeconds > 0) {
+      parts.add(formatDurationShort(item.positionSeconds));
+    } else if (item.durationSeconds > 0) {
+      parts.add(formatDurationShort(item.durationSeconds));
+    }
+    return parts.join(' · ');
+  }
+
+  String _formatHistorySubtitle(ContinueWatchingItem item) {
+    if (item.completed) {
+      return item.durationSeconds > 0
+          ? '${item.displayEpisodeTitle} · ${formatDurationShort(item.durationSeconds)}'
+          : item.displayEpisodeTitle;
+    }
+    return _formatContinueSubtitle(item);
+  }
+
   Widget _buildContinueWatchingTab() {
     final items = _viewModel.continueWatching;
     if (items.isEmpty) {
@@ -231,43 +305,14 @@ class _LibraryScreenState extends State<LibraryScreen>
                         padding: const EdgeInsets.all(12),
                         child: Row(
                           children: [
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(8),
-                              child: SizedBox(
-                                width: 96,
-                                height: 56,
-                                child: () {
-                                  final posterUrl = resolveDisplayImageUrl(
-                                    item.posterUrl,
-                                    apiBaseUrl: widget.authSession.apiBaseUrl,
-                                  );
-                                  if (posterUrl == null) {
-                                    return const ColoredBox(
-                                      color: AppTheme.surfaceElevated,
-                                      child: Icon(
-                                        Icons.movie_outlined,
-                                        color: AppTheme.textSecondary,
-                                      ),
-                                    );
-                                  }
-                                  return Image.network(
-                                    posterUrl,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, _, _) =>
-                                        const ColoredBox(
-                                      color: AppTheme.surfaceElevated,
-                                    ),
-                                  );
-                                }(),
-                              ),
-                            ),
+                            _buildProgressThumbnail(item),
                             const SizedBox(width: 14),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    item.title,
+                                    item.displayTitle,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
@@ -277,7 +322,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
-                                    '${item.episodeTitle} · ${formatDurationShort(item.positionSeconds)} / ${formatDurationShort(item.durationSeconds)}',
+                                    _formatContinueSubtitle(item),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
@@ -334,10 +379,6 @@ class _LibraryScreenState extends State<LibraryScreen>
             separatorBuilder: (_, _) => const SizedBox(height: 12),
             itemBuilder: (context, index) {
               final item = items[index];
-              final posterUrl = resolveDisplayImageUrl(
-                item.posterUrl,
-                apiBaseUrl: widget.authSession.apiBaseUrl,
-              );
               return Card(
                 clipBehavior: Clip.antiAlias,
                 child: InkWell(
@@ -356,29 +397,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                         padding: const EdgeInsets.all(12),
                         child: Row(
                           children: [
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(8),
-                              child: SizedBox(
-                                width: 96,
-                                height: 56,
-                                child: posterUrl != null
-                                    ? Image.network(
-                                        posterUrl,
-                                        fit: BoxFit.cover,
-                                        errorBuilder: (_, _, _) =>
-                                            const ColoredBox(
-                                          color: AppTheme.surfaceElevated,
-                                        ),
-                                      )
-                                    : const ColoredBox(
-                                        color: AppTheme.surfaceElevated,
-                                        child: Icon(
-                                          Icons.movie_outlined,
-                                          color: AppTheme.textSecondary,
-                                        ),
-                                      ),
-                              ),
-                            ),
+                            _buildProgressThumbnail(item),
                             const SizedBox(width: 14),
                             Expanded(
                               child: Column(
@@ -388,7 +407,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                                     children: [
                                       Expanded(
                                         child: Text(
-                                          item.title,
+                                          item.displayTitle,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: const TextStyle(
@@ -424,9 +443,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
-                                    item.completed
-                                        ? '${item.episodeTitle} · ${formatDurationShort(item.durationSeconds)}'
-                                        : '${item.episodeTitle} · ${formatDurationShort(item.positionSeconds)} / ${formatDurationShort(item.durationSeconds)}',
+                                    _formatHistorySubtitle(item),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(

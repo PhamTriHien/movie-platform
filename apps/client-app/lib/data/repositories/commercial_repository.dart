@@ -1,3 +1,4 @@
+import '../../core/user_activity_bus.dart';
 import '../../domain/models/commercial_models.dart';
 import '../../domain/ports/auth_session_port.dart';
 import '../services/api_client.dart';
@@ -6,10 +7,12 @@ class CommercialRepository {
   CommercialRepository({
     required this._apiClient,
     required this._authSession,
+    this.activityBus,
   });
 
   final ApiClient _apiClient;
   final AuthSessionPort _authSession;
+  final UserActivityBus? activityBus;
 
   Future<ContentReportItem> createReport({
     required String reportType,
@@ -131,6 +134,7 @@ class CommercialRepository {
       },
       body: {'deviceFingerprint': fingerprint},
     );
+    activityBus?.notifyNotificationsChanged();
   }
 
   Future<void> markAllNotificationsRead() async {
@@ -142,6 +146,7 @@ class CommercialRepository {
       },
       body: {'deviceFingerprint': fingerprint},
     );
+    activityBus?.notifyNotificationsChanged();
   }
 
   Future<List<TitleReminderItem>> fetchReminders() async {
@@ -192,6 +197,7 @@ class CommercialRepository {
         'reminderType': reminderType,
       },
     );
+    activityBus?.notifyNotificationsChanged();
     return TitleReminderItem.fromJson(json as Map<String, dynamic>);
   }
 
@@ -206,6 +212,7 @@ class CommercialRepository {
         'x-device-fingerprint': fingerprint,
       },
     );
+    activityBus?.notifyNotificationsChanged();
   }
 
   Future<int> syncReminderAlerts() async {
@@ -218,7 +225,11 @@ class CommercialRepository {
       body: {'deviceFingerprint': fingerprint},
     );
     if (json is Map<String, dynamic>) {
-      return (json['triggeredCount'] as num?)?.toInt() ?? 0;
+      final triggered = (json['triggeredCount'] as num?)?.toInt() ?? 0;
+      if (triggered > 0) {
+        activityBus?.notifyNotificationsChanged();
+      }
+      return triggered;
     }
     return 0;
   }

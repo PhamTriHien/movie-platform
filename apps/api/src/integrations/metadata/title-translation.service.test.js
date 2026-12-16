@@ -18,6 +18,7 @@ import {
   localizeTitleDetail,
   needsVietnameseTitleTranslation,
   recoverAccentedVietnamesePhrase,
+  translateProseToVi,
   translateSearchQuery,
 } from './title-translation.service.js';
 
@@ -420,4 +421,88 @@ test('normalizeSearchText and matchesSearchKeyword support single strings and un
   );
   assert.equal(matchesSearchKeyword(['Phim hay nhất'], 'phim a b'), false);
   assert.equal(matchesSearchKeyword(['Người Nhện'], ['   ']), true);
+});
+
+test('Stage 3A: translateProseToVi preserves natural sentence casing, strips HTML, persists separately, and localizeTitleDetail translates synopsis & episodes', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stage3a-i18n-'));
+  const originalDataDir = env.dataDir;
+  const originalFetch = globalThis.fetch;
+  env.dataDir = tmpDir;
+  clearTitleTranslationCache();
+
+  const requests = [];
+  globalThis.fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.includes('translate.googleapis.com')) {
+      const parsed = new URL(url);
+      const q = parsed.searchParams.get('q') || '';
+      requests.push(q);
+      if (q.includes('Hero begins')) {
+        return jsonResponse([[['Người hùng bắt đầu hành trình mới qua những vùng đất xa xôi.'], null, 'en']]);
+      }
+      if (q.includes('Opening Arc')) {
+        return jsonResponse([[['Mở đầu hành trình'], null, 'en']]);
+      }
+      return jsonResponse([[['Bản dịch mẫu'], null, 'auto']]);
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const prose = await translateProseToVi(
+      '<p>Hero begins a quiet journey across distant lands.</p> https://spam.example.com',
+      'en'
+    );
+    assert.equal(prose, 'Người hùng bắt đầu hành trình mới qua những vùng đất xa xôi.');
+    assert.notEqual(prose, 'Người Hùng Bắt Đầu Hành Trình Mới Qua Những Vùng Đất Xa Xôi.');
+
+    await flushTitleTranslationCache();
+    const synopsisDiskFile = path.join(tmpDir, 'detail-synopsis-translations.v1.json');
+    const saved = JSON.parse(await fs.readFile(synopsisDiskFile, 'utf8'));
+    assert.ok(Object.keys(saved).length >= 1);
+
+    const requestCountBeforeCache = requests.length;
+    const cachedProse = await translateProseToVi(
+      '<p>Hero begins a quiet journey across distant lands.</p> https://spam.example.com',
+      'en'
+    );
+    assert.equal(cachedProse, prose);
+    assert.equal(requests.length, requestCountBeforeCache);
+
+    const alreadyVi = await translateProseToVi(
+      'Bộ phim kể về hành trình vượt qua thử thách của gia đình nhỏ.',
+      'auto'
+    );
+    assert.equal(alreadyVi, 'Bộ phim kể về hành trình vượt qua thử thách của gia đình nhỏ.');
+    assert.equal(requests.length, requestCountBeforeCache);
+
+    const localizedDetail = await localizeTitleDetail({
+      slug: 'pt:demo-1',
+      source: 'peertube',
+      title: 'Phim Độc Lập',
+      synopsis: 'Hero begins a quiet journey across distant lands.',
+      episodes: [
+        { id: 'ep1', title: '第01集 HD中字', episodeNumber: 1 },
+        { id: 'ep2', title: 'Opening Arc', episodeNumber: 2 },
+      ],
+      seasons: [
+        {
+          seasonNumber: 1,
+          episodes: [
+            { id: 'ep1', title: '第01集 HD中字', episodeNumber: 1 },
+            { id: 'ep2', title: 'Opening Arc', episodeNumber: 2 },
+          ],
+        },
+      ],
+    });
+    assert.equal(localizedDetail.synopsis, 'Người hùng bắt đầu hành trình mới qua những vùng đất xa xôi.');
+    assert.equal(localizedDetail.episodes[0].title, 'Tập 1');
+    assert.equal(localizedDetail.episodes[1].title, 'Mở đầu hành trình');
+    assert.equal(localizedDetail.seasons[0].episodes[1].title, 'Mở đầu hành trình');
+  } finally {
+    clearTitleTranslationCache();
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

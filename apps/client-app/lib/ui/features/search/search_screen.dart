@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
@@ -21,6 +22,8 @@ class SearchScreen extends StatefulWidget {
     this.profileRepository,
     this.authSession,
     this.userSyncRepository,
+    this.activityBus,
+    this.routeTriggerEpoch = 0,
     this.initialQuery,
     this.initialSort,
     this.initialGenre,
@@ -35,6 +38,8 @@ class SearchScreen extends StatefulWidget {
   final ProfileRepository? profileRepository;
   final AuthSessionPort? authSession;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
+  final int routeTriggerEpoch;
   final String? initialQuery;
   final String? initialSort;
   final String? initialGenre;
@@ -70,6 +75,7 @@ class _SearchScreenState extends State<SearchScreen> {
       profileRepository: widget.profileRepository,
       authSession: widget.authSession,
       userSyncRepository: widget.userSyncRepository,
+      activityBus: widget.activityBus,
     )..initialize(
         initialQuery: widget.initialQuery,
         initialSort: widget.initialSort,
@@ -86,7 +92,8 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void didUpdateWidget(covariant SearchScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.initialQuery != oldWidget.initialQuery ||
+    if (widget.routeTriggerEpoch != oldWidget.routeTriggerEpoch ||
+        widget.initialQuery != oldWidget.initialQuery ||
         widget.initialSort != oldWidget.initialSort ||
         widget.initialGenre != oldWidget.initialGenre ||
         widget.initialType != oldWidget.initialType ||
@@ -235,6 +242,46 @@ class _SearchScreenState extends State<SearchScreen> {
     return chips;
   }
 
+  bool _isLandscapeGrid({required bool includeResults}) {
+    final selectedKey = _viewModel.selectedSource;
+    if (selectedKey != null) {
+      final match = _viewModel.sources.cast<CatalogSourceOption?>().firstWhere(
+            (s) => s?.key == selectedKey,
+            orElse: () => null,
+          );
+      if (match?.posterAspect == 'landscape') {
+        return true;
+      }
+    }
+    if (_viewModel.selectedCategory == 'archive') {
+      return true;
+    }
+    if (!includeResults) return false;
+    final items = _viewModel.results;
+    return items.isNotEmpty && items.every((t) => t.isLandscapePoster);
+  }
+
+  SliverGridDelegateWithMaxCrossAxisExtent _buildGridDelegate(
+    BuildContext context, {
+    required bool isLandscape,
+  }) {
+    if (isLandscape) {
+      final width = MediaQuery.sizeOf(context).width;
+      return SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 280,
+        mainAxisSpacing: 16,
+        crossAxisSpacing: 16,
+        childAspectRatio: width < 520 ? 1.0 : 1.15,
+      );
+    }
+    return const SliverGridDelegateWithMaxCrossAxisExtent(
+      maxCrossAxisExtent: 180,
+      mainAxisSpacing: 16,
+      crossAxisSpacing: 16,
+      childAspectRatio: 0.56,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -379,21 +426,22 @@ class _SearchScreenState extends State<SearchScreen> {
               builder: (context, _) {
                 final Widget stateChild;
                 if (_viewModel.isLoading) {
+                  final isLandscapeLoading =
+                      _isLandscapeGrid(includeResults: false);
                   stateChild = SkeletonPulseScope(
                     key: const ValueKey('search-loading'),
                     child: GridView.builder(
                       padding: const EdgeInsets.all(16),
                       physics: const NeverScrollableScrollPhysics(),
-                      gridDelegate:
-                          const SliverGridDelegateWithMaxCrossAxisExtent(
-                        maxCrossAxisExtent: 180,
-                        mainAxisSpacing: 16,
-                        crossAxisSpacing: 16,
-                        childAspectRatio: 0.56,
+                      gridDelegate: _buildGridDelegate(
+                        context,
+                        isLandscape: isLandscapeLoading,
                       ),
                       itemCount: 12,
-                      itemBuilder: (_, _) =>
-                          const TitleCardSkeleton(width: double.infinity),
+                      itemBuilder: (_, _) => TitleCardSkeleton(
+                        width: double.infinity,
+                        aspectRatio: isLandscapeLoading ? 16 / 9 : 2 / 3,
+                      ),
                     ),
                   );
                 } else if (_viewModel.errorMessage != null &&
@@ -463,27 +511,29 @@ class _SearchScreenState extends State<SearchScreen> {
                       ),
                       SliverPadding(
                         padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-                        sliver: SliverGrid(
-                          gridDelegate:
-                              const SliverGridDelegateWithMaxCrossAxisExtent(
-                            maxCrossAxisExtent: 180,
-                            mainAxisSpacing: 16,
-                            crossAxisSpacing: 16,
-                            childAspectRatio: 0.56,
-                          ),
-                          delegate: SliverChildBuilderDelegate(
-                            (context, index) {
-                              final item = _viewModel.results[index];
-                              return TitleCard(
-                                title: item,
-                                width: double.infinity,
-                                onTap: () =>
-                                    context.push(buildTitleRoute(item.slug)),
-                              );
-                            },
-                            childCount: _viewModel.results.length,
-                          ),
-                        ),
+                        sliver: () {
+                          final isLandscape =
+                              _isLandscapeGrid(includeResults: true);
+                          return SliverGrid(
+                            gridDelegate: _buildGridDelegate(
+                              context,
+                              isLandscape: isLandscape,
+                            ),
+                            delegate: SliverChildBuilderDelegate(
+                              (context, index) {
+                                final item = _viewModel.results[index];
+                                return TitleCard(
+                                  title: item,
+                                  width: double.infinity,
+                                  aspectRatio: isLandscape ? 16 / 9 : 2 / 3,
+                                  onTap: () =>
+                                      context.push(buildTitleRoute(item.slug)),
+                                );
+                              },
+                              childCount: _viewModel.results.length,
+                            ),
+                          );
+                        }(),
                       ),
                       if (_viewModel.hasMore)
                         SliverPadding(
@@ -558,11 +608,29 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
 
   final TextEditingController _searchController = TextEditingController();
   String _unifiedQuery = '';
+  String _pendingSourceFilter = '';
+  int _sourcePickerOpenToken = 0;
 
   @override
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  List<T> _takeWithSelected<T>(
+    List<T> items,
+    int limit,
+    bool Function(T item) isSelected,
+  ) {
+    if (items.length <= limit) return items;
+    final selectedIndex = items.indexWhere(isSelected);
+    if (selectedIndex >= limit) {
+      return [
+        items[selectedIndex],
+        ...items.take(limit - 1),
+      ];
+    }
+    return items.take(limit).toList(growable: false);
   }
 
   List<Widget> _buildUnifiedSection(String title, List<Widget> chips) {
@@ -582,22 +650,34 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
   List<Widget> _buildUnifiedMatches(
     SearchViewModel viewModel,
     List<Genre> safeGenres,
+    List<({String key, String label})> safeCategories,
   ) {
     final matchingSources = viewModel.sources
         .where(
           (src) => matchesViQuery(
             _unifiedQuery,
-            [_safeSourceLabel(src), src.key],
+            [
+              _safeSourceLabel(src),
+              src.key,
+              if (src.familyLabel != null) src.familyLabel!,
+            ],
           ),
         )
         .toList(growable: false);
+    final visibleSources = _takeWithSelected(
+      matchingSources,
+      12,
+      (src) => src.key == viewModel.selectedSource,
+    );
+    final remainingSourceCount =
+        matchingSources.length - visibleSources.length;
     final matchingGenres = safeGenres
         .where((g) => matchesViQuery(_unifiedQuery, [g.name, g.slug]))
         .toList(growable: false);
     final matchingCountries = viewModel.countries
         .where((c) => matchesViQuery(_unifiedQuery, [c.name, c.slug]))
         .toList(growable: false);
-    final matchingCategories = SearchViewModel.categoryOptions
+    final matchingCategories = safeCategories
         .where((c) => matchesViQuery(_unifiedQuery, [c.label, c.key]))
         .toList(growable: false);
     final matchingTypes = _typeOptions
@@ -610,7 +690,7 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
 
     final sections = <Widget>[
       ..._buildUnifiedSection('Nguồn phim', [
-        for (final src in matchingSources)
+        for (final src in visibleSources)
           ChoiceChip(
             label: Text(_safeSourceLabel(src)),
             selected: viewModel.selectedSource == src.key,
@@ -619,6 +699,20 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
                       viewModel.selectedSource == src.key ? null : src.key,
                     )
                 : null,
+          ),
+        if (remainingSourceCount > 0)
+          ActionChip(
+            avatar: const Icon(Icons.expand_more, size: 16),
+            label: Text('+$remainingSourceCount nguồn khác'),
+            onPressed: () {
+              final pending = _unifiedQuery;
+              _searchController.clear();
+              setState(() {
+                _unifiedQuery = '';
+                _pendingSourceFilter = pending;
+                _sourcePickerOpenToken++;
+              });
+            },
           ),
       ]),
       ..._buildUnifiedSection('Thể loại', [
@@ -698,6 +792,11 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
         final safeGenres = viewModel.isKidsMode
             ? viewModel.genres.where(isKidsSafeGenre).toList(growable: false)
             : viewModel.genres;
+        final safeCategories = viewModel.isKidsMode
+            ? SearchViewModel.categoryOptions
+                .where((c) => c.key != 'archive')
+                .toList(growable: false)
+            : SearchViewModel.categoryOptions;
         final selectedYear = viewModel.selectedYear;
         final dropdownYears = selectedYear != null &&
                 !widget.yearOptions.contains(selectedYear)
@@ -759,7 +858,7 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
               ),
             ),
             if (hasUnifiedQuery)
-              ..._buildUnifiedMatches(viewModel, safeGenres)
+              ..._buildUnifiedMatches(viewModel, safeGenres, safeCategories)
             else ...[
               if (viewModel.searchHistory.isNotEmpty) ...[
                 const SizedBox(height: 16),
@@ -801,19 +900,11 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
                 const SizedBox(height: 18),
                 const _FilterSectionTitle('Nguồn phim'),
                 const SizedBox(height: 8),
-                _FilterableChoiceChips<CatalogSourceOption>(
-                  items: viewModel.sources,
-                  collapsedLimit: 18,
-                  allLabel: 'Tất cả nguồn',
-                  expandUnitLabel: 'nguồn',
-                  searchHint: 'Lọc nguồn phim...',
-                  emptyLabel: 'Không tìm thấy nguồn phù hợp',
-                  maxExpandedHeight: 240,
-                  hasSelection: viewModel.selectedSource != null,
-                  isSelected: (src) => src.key == viewModel.selectedSource,
-                  isEnabled: (src) => src.available,
-                  labelOf: _safeSourceLabel,
-                  searchFieldsOf: (src) => [_safeSourceLabel(src), src.key],
+                _SourceFamilyPicker(
+                  sources: viewModel.sources,
+                  selectedSource: viewModel.selectedSource,
+                  pendingFilter: _pendingSourceFilter,
+                  openToken: _sourcePickerOpenToken,
                   onSelect: (src) => viewModel.setSourceFilter(src?.key),
                 ),
               ],
@@ -829,7 +920,7 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
                     selected: viewModel.selectedCategory == null,
                     onSelected: (_) => viewModel.setCategoryFilter(null),
                   ),
-                  for (final cat in SearchViewModel.categoryOptions)
+                  for (final cat in safeCategories)
                     ChoiceChip(
                       label: Text(cat.label),
                       selected: viewModel.selectedCategory == cat.key,
@@ -933,6 +1024,248 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
           ],
         );
       },
+    );
+  }
+}
+
+class _SourceFamilyPicker extends StatefulWidget {
+  const _SourceFamilyPicker({
+    required this.sources,
+    required this.selectedSource,
+    required this.onSelect,
+    this.pendingFilter = '',
+    this.openToken = 0,
+  });
+
+  final List<CatalogSourceOption> sources;
+  final String? selectedSource;
+  final ValueChanged<CatalogSourceOption?> onSelect;
+  final String pendingFilter;
+  final int openToken;
+
+  @override
+  State<_SourceFamilyPicker> createState() => _SourceFamilyPickerState();
+}
+
+class _SourceFamilyPickerState extends State<_SourceFamilyPicker> {
+  static const int _subsetLimit = 14;
+
+  String? _selectedFamily;
+  bool _showAll = false;
+  final TextEditingController _filterController = TextEditingController();
+  String _filterQuery = '';
+
+  @override
+  void didUpdateWidget(covariant _SourceFamilyPicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.openToken != oldWidget.openToken && widget.openToken > 0) {
+      _selectedFamily = null;
+      _showAll = true;
+      _filterQuery = widget.pendingFilter;
+      _filterController.text = widget.pendingFilter;
+    }
+  }
+
+  @override
+  void dispose() {
+    _filterController.dispose();
+    super.dispose();
+  }
+
+  List<CatalogSourceOption> _featuredOrRootSources() {
+    final featured = <CatalogSourceOption>[];
+    final roots = <CatalogSourceOption>[];
+    for (final src in widget.sources) {
+      if (src.isFeatured) {
+        featured.add(src);
+      } else if (src.parentSource == null) {
+        roots.add(src);
+      }
+    }
+    final combined = <CatalogSourceOption>[...featured, ...roots];
+    return combined.isNotEmpty ? combined : widget.sources;
+  }
+
+  List<CatalogSourceOption> _subsetWithSelected(List<CatalogSourceOption> pool) {
+    if (pool.length <= _subsetLimit) return pool;
+    final selectedIndex =
+        pool.indexWhere((s) => s.key == widget.selectedSource);
+    if (selectedIndex >= _subsetLimit) {
+      return [
+        pool[selectedIndex],
+        ...pool.take(_subsetLimit - 1),
+      ];
+    }
+    return pool.take(_subsetLimit).toList(growable: false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasFamilyMetadata = widget.sources.any(
+      (s) => s.family != null && s.family!.trim().isNotEmpty,
+    );
+    final groups = hasFamilyMetadata
+        ? groupCatalogSourcesByFamily(widget.sources)
+        : const <CatalogSourceFamilyGroup>[];
+    final activeFamilyKey =
+        groups.any((g) => g.family == _selectedFamily) ? _selectedFamily : null;
+    final activeGroup = activeFamilyKey == null
+        ? null
+        : groups.firstWhere((g) => g.family == activeFamilyKey);
+
+    final hasQuery = normalizeViText(_filterQuery).isNotEmpty;
+    final List<CatalogSourceOption> pool;
+    if (hasQuery) {
+      final base = activeGroup != null ? activeGroup.sources : widget.sources;
+      pool = base
+          .where(
+            (src) => matchesViQuery(
+              _filterQuery,
+              [
+                _safeSourceLabel(src),
+                src.key,
+                if (src.familyLabel != null) src.familyLabel!,
+              ],
+            ),
+          )
+          .toList(growable: false);
+    } else if (activeGroup != null) {
+      pool = activeGroup.sources;
+    } else {
+      final base =
+          hasFamilyMetadata ? _featuredOrRootSources() : widget.sources;
+      final selectedKey = widget.selectedSource;
+      if (selectedKey != null && !base.any((s) => s.key == selectedKey)) {
+        final selectedMatch = widget.sources
+            .cast<CatalogSourceOption?>()
+            .firstWhere((s) => s?.key == selectedKey, orElse: () => null);
+        pool = selectedMatch != null ? [selectedMatch, ...base] : base;
+      } else {
+        pool = base;
+      }
+    }
+
+    final canCollapse = pool.length > _subsetLimit;
+    final visible = !canCollapse || _showAll ? pool : _subsetWithSelected(pool);
+
+    final chipsWrap = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        ChoiceChip(
+          label: const Text('Tất cả nguồn'),
+          selected: widget.selectedSource == null,
+          onSelected: (_) => widget.onSelect(null),
+        ),
+        for (final src in visible)
+          ChoiceChip(
+            label: Text(_safeSourceLabel(src)),
+            selected: widget.selectedSource == src.key,
+            onSelected: src.available ? (_) => widget.onSelect(src) : null,
+          ),
+        if (canCollapse && !_showAll)
+          ActionChip(
+            avatar: const Icon(Icons.expand_more, size: 16),
+            label: Text('Hiện thêm (${pool.length - visible.length})'),
+            onPressed: () => setState(() => _showAll = true),
+          ),
+        if (canCollapse && _showAll)
+          ActionChip(
+            avatar: const Icon(Icons.expand_less, size: 16),
+            label: const Text('Thu gọn'),
+            onPressed: () => setState(() => _showAll = false),
+          ),
+      ],
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (hasFamilyMetadata && groups.isNotEmpty) ...[
+          SizedBox(
+            height: 38,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: groups.length + 1,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (context, index) {
+                if (index == 0) {
+                  return ChoiceChip(
+                    label: const Text('Tất cả'),
+                    selected: activeFamilyKey == null,
+                    onSelected: (_) => setState(() {
+                      _selectedFamily = null;
+                      _showAll = false;
+                    }),
+                  );
+                }
+                final group = groups[index - 1];
+                return ChoiceChip(
+                  label: Text(
+                    group.sources.length > 1
+                        ? '${group.label} (${group.sources.length})'
+                        : group.label,
+                  ),
+                  selected: activeFamilyKey == group.family,
+                  onSelected: (_) => setState(() {
+                    _selectedFamily =
+                        activeFamilyKey == group.family ? null : group.family;
+                    _showAll = false;
+                  }),
+                );
+              },
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+        TextField(
+          controller: _filterController,
+          onChanged: (v) => setState(() {
+            _filterQuery = v;
+            _showAll = false;
+          }),
+          decoration: InputDecoration(
+            isDense: true,
+            prefixIcon: const Icon(Icons.search, size: 18),
+            hintText: activeGroup != null
+                ? 'Tìm trong ${activeGroup.label}...'
+                : 'Lọc ${widget.sources.length} nguồn phim...',
+            suffixIcon: _filterQuery.isNotEmpty
+                ? IconButton(
+                    icon: const Icon(Icons.close, size: 16),
+                    onPressed: () {
+                      _filterController.clear();
+                      setState(() {
+                        _filterQuery = '';
+                        _showAll = false;
+                      });
+                    },
+                  )
+                : null,
+          ),
+        ),
+        const SizedBox(height: 10),
+        if (_showAll && pool.length > 24)
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 220),
+            child: SingleChildScrollView(
+              child: chipsWrap,
+            ),
+          )
+        else
+          chipsWrap,
+        if (visible.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(top: 10),
+            child: Text(
+              'Không tìm thấy nguồn phù hợp',
+              style: TextStyle(
+                fontSize: 13,
+                color: AppTheme.textSecondary,
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

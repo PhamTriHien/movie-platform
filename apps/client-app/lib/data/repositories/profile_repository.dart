@@ -11,6 +11,7 @@ import '../../domain/ports/auth_session_port.dart';
 import '../services/api_client.dart';
 import '../services/local_offline_db.dart';
 import '../services/secure_key_value_store.dart';
+import 'settings_repository.dart';
 
 class ProfileRepository extends ChangeNotifier {
   ProfileRepository({
@@ -61,12 +62,14 @@ class ProfileRepository extends ChangeNotifier {
   Future<void> load() async {
     var list = await _localDb.listViewerProfiles();
     if (list.isEmpty) {
+      final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
       final fallback = ViewerProfile(
         id: ViewerProfile.defaultProfileId,
         name: 'Chính',
         avatarColorHex: 0xFFEAB308,
         isKids: false,
-        createdAt: DateTime.now().toUtc(),
+        createdAt: epochZero,
+        updatedAt: epochZero,
       );
       await _localDb.upsertViewerProfile(fallback);
       list = [fallback];
@@ -149,6 +152,7 @@ class ProfileRepository extends ChangeNotifier {
       name: trimmed,
       isKids: isKids,
       avatarColorHex: avatarColorHex,
+      updatedAt: DateTime.now().toUtc(),
     );
     await _localDb.upsertViewerProfile(updated);
     _profiles = await _localDb.listViewerProfiles();
@@ -175,6 +179,7 @@ class ProfileRepository extends ChangeNotifier {
     if (activeChanged) {
       _activeProfileId = ViewerProfile.defaultProfileId;
       await _localDb.setSetting(keyActiveProfileId, _activeProfileId);
+      await _bumpSettingsUpdatedAt();
     }
     notifyListeners();
     if (_canSyncRemote) {
@@ -209,6 +214,7 @@ class ProfileRepository extends ChangeNotifier {
 
     _activeProfileId = target.id;
     await _localDb.setSetting(keyActiveProfileId, _activeProfileId);
+    await _bumpSettingsUpdatedAt();
     notifyListeners();
     if (_canSyncRemote) {
       unawaited(_pushRemoteActiveProfileId(_activeProfileId));
@@ -226,6 +232,7 @@ class ProfileRepository extends ChangeNotifier {
     final hash = await _hashPin(salt, trimmed);
     final encodedPin = '$salt:$hash';
     await _secureStore.write(key: keyKidsPinHash, value: encodedPin);
+    await _bumpSettingsUpdatedAt();
     _hasKidsPin = true;
     notifyListeners();
     if (_canSyncRemote) {
@@ -240,11 +247,19 @@ class ProfileRepository extends ChangeNotifier {
       throw StateError('Mã PIN hiện tại không chính xác.');
     }
     await _secureStore.delete(key: keyKidsPinHash);
+    await _bumpSettingsUpdatedAt();
     _hasKidsPin = false;
     notifyListeners();
     if (_canSyncRemote) {
       unawaited(_pushRemoteKidsPinHash(null));
     }
+  }
+
+  Future<void> _bumpSettingsUpdatedAt() {
+    return _localDb.setSetting(
+      SettingsRepository.settingsUpdatedAtKey,
+      DateTime.now().toUtc().toIso8601String(),
+    );
   }
 
   Future<bool> verifyKidsPin(String pin) async {
@@ -273,6 +288,7 @@ class ProfileRepository extends ChangeNotifier {
           'avatarColorHex': profile.avatarColorHex,
           'isKids': profile.isKids,
           'createdAt': profile.createdAt.toUtc().toIso8601String(),
+          'updatedAt': profile.updatedAt.toUtc().toIso8601String(),
         },
       );
     } catch (_) {}

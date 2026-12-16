@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../../core/user_activity_bus.dart';
 import '../../domain/models/coin_models.dart';
 import '../../domain/ports/auth_session_port.dart';
 import '../services/api_client.dart';
@@ -8,28 +9,38 @@ class CoinRepository extends ChangeNotifier {
   CoinRepository({
     required this._apiClient,
     required this._authSession,
+    this.activityBus,
   });
 
   final ApiClient _apiClient;
   final AuthSessionPort _authSession;
+  final UserActivityBus? activityBus;
 
   CoinWalletSummary? _currentWallet;
   CoinWalletSummary? get currentWallet => _currentWallet;
   int? get balance => _currentWallet?.balance;
+  Future<CoinWalletSummary>? _inFlightWalletFetch;
 
-  void _updateWallet(CoinWalletSummary? wallet) {
+  void _updateWallet(
+    CoinWalletSummary? wallet, {
+    bool notifyBus = true,
+  }) {
     if (wallet == null) return;
     _currentWallet = wallet;
     notifyListeners();
+    if (notifyBus) {
+      activityBus?.notifyEntitlementChanged();
+    }
   }
 
   void applySyncedWallet(CoinWalletSummary wallet) {
-    _updateWallet(wallet);
+    _updateWallet(wallet, notifyBus: false);
   }
 
   void clearWalletCache() {
     _currentWallet = null;
     notifyListeners();
+    activityBus?.notifyEntitlementChanged();
   }
 
   Future<void> mergeGuestWallet() async {
@@ -65,15 +76,26 @@ class CoinRepository extends ChangeNotifier {
     return CoinPolicy.fromJson(json as Map<String, dynamic>);
   }
 
-  Future<CoinWalletSummary> fetchWallet() async {
-    final headers = await _fingerprintHeaders();
-    final json = await _apiClient.getJson(
-      '/v1/coins/wallet',
-      headers: headers,
-    );
-    final wallet = CoinWalletSummary.fromJson(json as Map<String, dynamic>);
-    _updateWallet(wallet);
-    return wallet;
+  Future<CoinWalletSummary> fetchWallet() {
+    final existing = _inFlightWalletFetch;
+    if (existing != null) return existing;
+    final future = () async {
+      final headers = await _fingerprintHeaders();
+      final json = await _apiClient.getJson(
+        '/v1/coins/wallet',
+        headers: headers,
+      );
+      final wallet = CoinWalletSummary.fromJson(json as Map<String, dynamic>);
+      _updateWallet(wallet, notifyBus: false);
+      return wallet;
+    }();
+    _inFlightWalletFetch = future;
+    future.whenComplete(() {
+      if (identical(_inFlightWalletFetch, future)) {
+        _inFlightWalletFetch = null;
+      }
+    });
+    return future;
   }
 
   Future<CheckInResult> checkIn() async {

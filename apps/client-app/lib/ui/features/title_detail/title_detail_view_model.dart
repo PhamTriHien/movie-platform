@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 
 import '../../../core/platform/platform_info.dart';
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/billing_repository.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
@@ -28,12 +29,17 @@ class TitleDetailViewModel extends ChangeNotifier {
     this.commercialRepository,
     this.coinRepository,
     this.userSyncRepository,
+    this.activityBus,
   }) {
     _wasSignedIn = _authSession.isSignedIn;
     _lastSyncVersion = userSyncRepository?.syncVersion ?? 0;
+    _lastProgressVersion = activityBus?.watchProgressVersion ?? 0;
+    _lastWatchlistVersion = activityBus?.watchlistVersion ?? 0;
+    _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
     _authSession.addListener(_onAuthChanged);
     coinRepository?.addListener(_onCoinChanged);
     userSyncRepository?.addListener(_onSyncChanged);
+    activityBus?.addListener(_onActivityBusChanged);
   }
 
   final String slug;
@@ -45,13 +51,39 @@ class TitleDetailViewModel extends ChangeNotifier {
   final CommercialRepository? commercialRepository;
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
   bool _wasSignedIn = false;
   int _lastSyncVersion = 0;
+  int _lastProgressVersion = 0;
+  int _lastWatchlistVersion = 0;
+  int _lastEntitlementVersion = 0;
+
+  void _onActivityBusChanged() {
+    if (_disposed) return;
+    final bus = activityBus;
+    if (bus == null) return;
+    final progressChanged = bus.watchProgressVersion != _lastProgressVersion;
+    final watchlistChanged = bus.watchlistVersion != _lastWatchlistVersion;
+    final entitlementChanged = bus.entitlementVersion != _lastEntitlementVersion;
+
+    _lastProgressVersion = bus.watchProgressVersion;
+    _lastWatchlistVersion = bus.watchlistVersion;
+    _lastEntitlementVersion = bus.entitlementVersion;
+
+    if (progressChanged || watchlistChanged || entitlementChanged) {
+      _refreshSyncedTitleState();
+    }
+  }
 
   void _onCoinChanged() {
     if (_disposed) return;
     final wallet = coinRepository?.currentWallet;
-    if (wallet == null) return;
+    if (wallet == null) {
+      unlockedEpisodeIds.clear();
+      unlockedEpisodeNumbers.clear();
+      notifyListeners();
+      return;
+    }
     if (wallet.unlockedEpisodeIds.isNotEmpty) {
       unlockedEpisodeIds.addAll(wallet.unlockedEpisodeIds);
       notifyListeners();
@@ -72,22 +104,34 @@ class TitleDetailViewModel extends ChangeNotifier {
     final repo = userSyncRepository;
     if (repo == null || repo.syncVersion == _lastSyncVersion) return;
     _lastSyncVersion = repo.syncVersion;
+    final bus = activityBus;
+    if (bus != null) {
+      _lastProgressVersion = bus.watchProgressVersion;
+      _lastWatchlistVersion = bus.watchlistVersion;
+      _lastEntitlementVersion = bus.entitlementVersion;
+    }
     _refreshSyncedTitleState();
   }
 
   Future<void> _refreshSyncedTitleState() async {
+    final epoch = ++_syncStateEpoch;
     final fetched = detail;
     if (fetched != null) {
       try {
-        latestProgress = await _catalogRepository.getLatestTitleProgress(slug);
+        final nextProgress =
+            await _catalogRepository.getLatestTitleProgress(slug);
+        if (_disposed || epoch != _syncStateEpoch) return;
+        latestProgress = nextProgress;
       } catch (_) {}
       try {
         final localSaved =
             await _catalogRepository.isTitleInLocalWatchlist(fetched.id);
+        if (_disposed || epoch != _syncStateEpoch) return;
         isInWatchlist = localSaved;
         if (_authSession.isSignedIn) {
           final watchlist =
               await _catalogRepository.fetchWatchlist(includeRemote: true);
+          if (_disposed || epoch != _syncStateEpoch) return;
           isInWatchlist = watchlist.any((item) => item.id == fetched.id);
         }
       } catch (_) {}
@@ -97,7 +141,7 @@ class TitleDetailViewModel extends ChangeNotifier {
       refreshUnlocksAndPlan(notify: false),
       refreshReminderStatus(notify: false),
     ]);
-    if (!_disposed) {
+    if (!_disposed && epoch == _syncStateEpoch) {
       notifyListeners();
     }
   }
@@ -130,11 +174,14 @@ class TitleDetailViewModel extends ChangeNotifier {
   bool isRentingTitle = false;
   PayOsCheckoutResponse? latestRentalCheckout;
   final Set<String> unlockedEpisodeIds = {};
+  final Set<int> unlockedEpisodeNumbers = {};
   int freeEpisodeLimit = 3;
   int episodeUnlockCostCoins = 20;
   bool hasPaidSubscription = false;
   bool hasReminder = false;
   bool isUpdatingReminder = false;
+  int _reviewsEpoch = 0;
+  int _syncStateEpoch = 0;
 
   bool get supportsReminder {
     final d = detail;
@@ -146,18 +193,22 @@ class TitleDetailViewModel extends ChangeNotifier {
   bool get hasUnlimitedEpisodesAccess =>
       hasPaidSubscription || (rentalStatus?.rented ?? false);
 
+  bool _hasCoinUnlock(EpisodeItem ep) =>
+      unlockedEpisodeIds.contains(ep.id) ||
+      unlockedEpisodeNumbers.contains(ep.episodeNumber);
+
   bool isEpisodeLocked(EpisodeItem ep) {
     if (detail?.type != TitleType.series) return false;
     if (hasUnlimitedEpisodesAccess) return false;
     if (ep.isFreePreview || ep.episodeNumber <= freeEpisodeLimit) return false;
-    return !unlockedEpisodeIds.contains(ep.id);
+    return !_hasCoinUnlock(ep);
   }
 
   bool isEpisodeUnlockedByCoins(EpisodeItem ep) {
     if (detail?.type != TitleType.series) return false;
     if (hasUnlimitedEpisodesAccess) return false;
     if (ep.isFreePreview || ep.episodeNumber <= freeEpisodeLimit) return false;
-    return unlockedEpisodeIds.contains(ep.id);
+    return _hasCoinUnlock(ep);
   }
 
   ValueListenable<Map<String, ActiveDownloadTask>> get activeDownloads =>
@@ -246,7 +297,9 @@ class TitleDetailViewModel extends ChangeNotifier {
     final repo = reviewRepository;
     if (repo == null) return;
 
+    final epoch = ++_reviewsEpoch;
     isLoadingReviews = true;
+    isLoadingMoreReviews = false;
     reviewsErrorMessage = null;
     if (notifyLoading && !_disposed) {
       notifyListeners();
@@ -259,13 +312,13 @@ class TitleDetailViewModel extends ChangeNotifier {
         page: 1,
         limit: _reviewsPageSize,
       );
-      if (_disposed) return;
+      if (_disposed || epoch != _reviewsEpoch) return;
       reviewsResponse = fetchedReviews;
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _reviewsEpoch) return;
       reviewsErrorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _reviewsEpoch) {
         isLoadingReviews = false;
         notifyListeners();
       }
@@ -278,10 +331,12 @@ class TitleDetailViewModel extends ChangeNotifier {
     if (repo == null ||
         current == null ||
         isLoadingMoreReviews ||
+        isSubmittingReview ||
         !current.hasMore) {
       return;
     }
 
+    final epoch = _reviewsEpoch;
     isLoadingMoreReviews = true;
     notifyListeners();
 
@@ -292,7 +347,7 @@ class TitleDetailViewModel extends ChangeNotifier {
         page: nextPage,
         limit: _reviewsPageSize,
       );
-      if (_disposed) return;
+      if (_disposed || epoch != _reviewsEpoch || isSubmittingReview) return;
       final existingIds = current.reviews.map((item) => item.id).toSet();
       final merged = <UserReviewItem>[
         ...current.reviews,
@@ -302,10 +357,10 @@ class TitleDetailViewModel extends ChangeNotifier {
       _reviewsPage = nextPage;
       reviewsResponse = fetched.copyWith(reviews: merged);
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _reviewsEpoch) return;
       reviewActionErrorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _reviewsEpoch) {
         isLoadingMoreReviews = false;
         notifyListeners();
       }
@@ -320,6 +375,8 @@ class TitleDetailViewModel extends ChangeNotifier {
     final repo = reviewRepository;
     if (repo == null) return false;
 
+    final epoch = ++_reviewsEpoch;
+    isLoadingMoreReviews = false;
     isSubmittingReview = true;
     reviewActionErrorMessage = null;
     errorMessage = null;
@@ -335,7 +392,7 @@ class TitleDetailViewModel extends ChangeNotifier {
         comment: comment.trim(),
         authorName: resolvedName,
       );
-      if (_disposed) return true;
+      if (_disposed || epoch != _reviewsEpoch) return true;
 
       final current = reviewsResponse;
       final existingReviews = current?.reviews ?? const <UserReviewItem>[];
@@ -363,13 +420,13 @@ class TitleDetailViewModel extends ChangeNotifier {
       );
       return true;
     } catch (e) {
-      if (_disposed) return false;
+      if (_disposed || epoch != _reviewsEpoch) return false;
       final msg = e.toString();
       reviewActionErrorMessage = msg;
       errorMessage = msg;
       return false;
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _reviewsEpoch) {
         isSubmittingReview = false;
         notifyListeners();
       }
@@ -382,6 +439,8 @@ class TitleDetailViewModel extends ChangeNotifier {
     final myReview = current?.myReview;
     if (repo == null || current == null || myReview == null) return false;
 
+    final epoch = ++_reviewsEpoch;
+    isLoadingMoreReviews = false;
     isSubmittingReview = true;
     reviewActionErrorMessage = null;
     errorMessage = null;
@@ -392,7 +451,7 @@ class TitleDetailViewModel extends ChangeNotifier {
         slug: slug,
         reviewId: myReview.id,
       );
-      if (_disposed) return true;
+      if (_disposed || epoch != _reviewsEpoch) return true;
 
       final remainingReviews = current.reviews
           .where((item) => item.id != myReview.id && !item.isMine)
@@ -409,13 +468,13 @@ class TitleDetailViewModel extends ChangeNotifier {
       );
       return true;
     } catch (e) {
-      if (_disposed) return false;
+      if (_disposed || epoch != _reviewsEpoch) return false;
       final msg = e.toString();
       reviewActionErrorMessage = msg;
       errorMessage = msg;
       return false;
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _reviewsEpoch) {
         isSubmittingReview = false;
         notifyListeners();
       }
@@ -468,6 +527,9 @@ class TitleDetailViewModel extends ChangeNotifier {
           unlockedEpisodeIds
             ..clear()
             ..addAll(status.unlockedEpisodeIds);
+          unlockedEpisodeNumbers
+            ..clear()
+            ..addAll(status.unlockedEpisodeNumbers);
         } catch (_) {}
       }());
     }
@@ -521,6 +583,9 @@ class TitleDetailViewModel extends ChangeNotifier {
   Future<String?> downloadEpisode(EpisodeItem episode) async {
     final current = detail;
     if (current == null) return null;
+    if (!episode.supportsDownload) {
+      return 'Nguồn phát hiện tại không hỗ trợ tải ngoại tuyến.';
+    }
 
     downloadProgressByEpisode[episode.id] = 0.0;
     notifyListeners();
@@ -552,7 +617,9 @@ class TitleDetailViewModel extends ChangeNotifier {
 
   Future<void> enqueueBatchDownload(List<EpisodeItem> episodes) async {
     final current = detail;
-    if (current == null || episodes.isEmpty) return;
+    final downloadable =
+        episodes.where((e) => e.supportsDownload).toList(growable: false);
+    if (current == null || downloadable.isEmpty) return;
 
     isBatchDownloading = true;
     notifyListeners();
@@ -560,7 +627,7 @@ class TitleDetailViewModel extends ChangeNotifier {
     try {
       await _offlineRepository.enqueueBatchDownload(
         title: current,
-        episodes: episodes,
+        episodes: downloadable,
       );
       final localDownloads = await _offlineRepository.syncAndListDownloads();
       if (_disposed) return;
@@ -711,6 +778,7 @@ class TitleDetailViewModel extends ChangeNotifier {
     _authSession.removeListener(_onAuthChanged);
     coinRepository?.removeListener(_onCoinChanged);
     userSyncRepository?.removeListener(_onSyncChanged);
+    activityBus?.removeListener(_onActivityBusChanged);
     super.dispose();
   }
 }

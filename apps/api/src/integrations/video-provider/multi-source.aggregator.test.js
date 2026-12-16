@@ -14,6 +14,7 @@ import {
   getHomeCatalog,
   getReleaseSchedule,
   listLatestTitles,
+  resolveEpisodeBySlug,
 } from '../../modules/catalog/catalog.service.js';
 import { authorizeOfflineDownload } from '../../modules/offline/offline.service.js';
 import { signHlsProxyToken, verifyHlsProxyToken } from '../../modules/playback/playback-token.service.js';
@@ -40,6 +41,7 @@ import {
   checkWatchlistEpisodeUpdates,
   clearAggregatorCache,
   enrichItemsWithDatasetRatings,
+  flushEpisodeSlugIndex,
   getAggregatedHomeCatalog,
   getAggregatedLatestTitles,
   getAggregatedTitleBySlug,
@@ -48,9 +50,24 @@ import {
   getCachedTitleMeta,
   getCatalogSourcesStatus,
   getPersonalizedRecommendations,
+  matchesCategoryFilter,
+  matchesSourceFilter,
   resolveAnyLiveEpisodeById,
+  resolveAnyLiveEpisodeByIdAsync,
   searchAggregatedTitles,
 } from './multi-source.aggregator.js';
+import {
+  cleanEpisodeTitle,
+  derivePlaybackMode,
+  derivePosterAspect,
+  formatConciseDurationText,
+  normalizeCountry,
+  normalizeEpisodeProgress,
+  normalizeLangLabel,
+  normalizeQualityLabel,
+  normalizeTitleDetail,
+  normalizeTitleSummary,
+} from './source-normalizer.js';
 import { clearNguonCCache } from './nguonc.live.js';
 import { clearPeerTubeCache } from './peertube.live.js';
 import { clearPhimApiCache } from './phimapi.live.js';
@@ -362,7 +379,11 @@ test('multi-source.aggregator deduplicates, sorts latest, cross-checks nc: with 
       platform: 'web',
     });
     assert.equal(embedSession.streamType, 'embed');
-    assert.equal(embedSession.manifestUrl, 'https://embed.nguonc.test/only');
+    assert.ok(embedSession.manifestUrl.includes('/v1/playback/embed-frame?token='));
+    assert.equal(embedSession.directManifestUrl, 'https://embed.nguonc.test/only');
+    assert.equal(embedSession.sources[0].isEmbed, true);
+    assert.equal(embedSession.capabilities.supportsNativeControls, false);
+    assert.equal(embedSession.capabilities.supportsDownload, false);
 
     await assert.rejects(
       () =>
@@ -1817,7 +1838,8 @@ test('multi-source.aggregator integrates VSMov (Phim4K), PeerTube, and Dailymoti
       platform: 'web',
     });
     assert.equal(dmSession.streamType, 'embed');
-    assert.equal(dmSession.manifestUrl, 'https://geo.dailymotion.com/player.html?video=x9demo1');
+    assert.ok(dmSession.manifestUrl.includes('/v1/playback/embed-frame?token='));
+    assert.equal(dmSession.directManifestUrl, 'https://geo.dailymotion.com/player.html?video=x9demo1');
 
     const aiDetail = await getAggregatedTitleBySlug(`ai:pt~pt.example.org~${aiUuid}`);
     assert.equal(aiDetail.source, 'ai');
@@ -3786,8 +3808,9 @@ test('multi-source.aggregator wires 403 sources across K20, YouTube RSS, MacCMS1
       platform: 'web',
     });
     assert.equal(ytSession.streamType, 'embed');
+    assert.ok(ytSession.manifestUrl.includes('/v1/playback/embed-frame?token='));
     assert.equal(
-      ytSession.manifestUrl,
+      ytSession.directManifestUrl,
       'https://www.youtube-nocookie.com/embed/WhC2qGNqYsg?rel=0&modestbranding=1'
     );
 
@@ -4773,5 +4796,495 @@ test('GET /v1/catalog/home supports refresh=1 and refresh=true to bypass home ca
     env.cinemetaBaseUrl = originalCinemeta;
     env.wikidataSparqlUrl = originalWikidata;
     restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('resolveAnyLiveEpisodeByIdAsync rehydrates cleared RAM index from persisted slug index', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'movie-slug-index-'));
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalPhimApi = env.phimApiBaseUrl;
+  const originalNguonC = env.nguoncBaseUrl;
+  const originalVsmov = env.vsmovBaseUrl;
+  const originalOphim = env.ophimBaseUrl;
+  const originalFetch = globalThis.fetch;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = '';
+  env.vsmovBaseUrl = '';
+  env.ophimBaseUrl = '';
+  clearPhimApiCache();
+  clearAggregatorCache();
+
+  let detailFetchCalls = 0;
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test' && parsed.pathname === '/phim/persisted-hero') {
+      detailFetchCalls += 1;
+      return jsonResponse({
+        status: true,
+        movie: {
+          slug: 'persisted-hero',
+          name: 'Persisted Hero',
+          type: 'series',
+          poster_url: 'https://cdn.example.com/persisted-hero.jpg',
+          category: [],
+          country: [],
+        },
+        episodes: [
+          {
+            server_name: 'Vietsub #1',
+            server_data: [
+              {
+                slug: 'tap-2',
+                name: 'Tập 2',
+                link_m3u8: 'https://cdn.example.com/persisted-hero/2.m3u8',
+              },
+            ],
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const detail = await getAggregatedTitleBySlug('persisted-hero');
+    const epId = detail.episodes[0].id;
+    assert.equal(detailFetchCalls, 1);
+
+    await flushEpisodeSlugIndex();
+    const rawDisk = JSON.parse(
+      await fs.readFile(path.join(tmpDir, 'episode-slug-index.json'), 'utf8')
+    );
+    assert.equal(rawDisk[epId], 'persisted-hero');
+
+    clearPhimApiCache();
+    clearAggregatorCache();
+    assert.equal(resolveAnyLiveEpisodeById(epId), null);
+
+    const [rehydratedA, rehydratedB] = await Promise.all([
+      resolveAnyLiveEpisodeByIdAsync(epId),
+      resolveAnyLiveEpisodeByIdAsync(epId),
+    ]);
+    assert.ok(rehydratedA);
+    assert.equal(rehydratedA.episodeId, epId);
+    assert.equal(rehydratedB.episodeId, epId);
+    assert.equal(rehydratedA.titleName, 'Persisted Hero');
+    assert.equal(rehydratedA.episodeTitle, 'Tập 2');
+    assert.equal(rehydratedA.posterUrl, 'https://cdn.example.com/persisted-hero.jpg');
+    assert.equal(detailFetchCalls, 2);
+  } finally {
+    clearPhimApiCache();
+    clearAggregatorCache();
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.phimApiBaseUrl = originalPhimApi;
+    env.nguoncBaseUrl = originalNguonC;
+    env.vsmovBaseUrl = originalVsmov;
+    env.ophimBaseUrl = originalOphim;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('catalog resolveEpisodeBySlug resolves via suffix inference and real home featured/rails', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'movie-catalog-ep-slug-'));
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalPhimApi = env.phimApiBaseUrl;
+  const originalNguonC = env.nguoncBaseUrl;
+  const originalVsmov = env.vsmovBaseUrl;
+  const originalOphim = env.ophimBaseUrl;
+  const originalFetch = globalThis.fetch;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = '';
+  env.vsmovBaseUrl = '';
+  env.ophimBaseUrl = '';
+  clearPhimApiCache();
+  clearAggregatorCache();
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        return jsonResponse({
+          items: [
+            {
+              slug: 'featured-mystery',
+              name: 'Featured Mystery',
+              type: 'series',
+              year: 2026,
+              poster_url: 'https://cdn.example.com/fm.jpg',
+              modified: { time: '2026-12-16T12:00:00.000Z' },
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/phim/suffix-series') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'suffix-series',
+            name: 'Suffix Series',
+            type: 'series',
+            category: [],
+            country: [],
+          },
+          episodes: [
+            {
+              server_name: 'Vietsub #1',
+              server_data: [
+                {
+                  slug: 'suffix-series-ep-2',
+                  name: 'Tập 2',
+                  link_m3u8: 'https://cdn.example.com/suffix/2.m3u8',
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/phim/featured-mystery') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'featured-mystery',
+            name: 'Featured Mystery',
+            type: 'series',
+            category: [],
+            country: [],
+          },
+          episodes: [
+            {
+              server_name: 'Vietsub #1',
+              server_data: [
+                {
+                  slug: 'pilot-special',
+                  name: 'Pilot',
+                  link_m3u8: 'https://cdn.example.com/fm/pilot.m3u8',
+                },
+              ],
+            },
+          ],
+        });
+      }
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const suffixMatch = await resolveEpisodeBySlug({ episodeSlug: 'suffix-series-ep-2' });
+    assert.equal(suffixMatch.titleDetail.slug, 'suffix-series');
+    assert.equal(suffixMatch.episode.slug, 'suffix-series-ep-2');
+
+    clearPhimApiCache();
+    clearAggregatorCache();
+    const featuredMatch = await resolveEpisodeBySlug({
+      episodeSlug: 'featured-mystery-pilot-special',
+    });
+    assert.equal(featuredMatch.titleDetail.slug, 'featured-mystery');
+    assert.equal(featuredMatch.episode.slug, 'featured-mystery-pilot-special');
+  } finally {
+    clearPhimApiCache();
+    clearAggregatorCache();
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.phimApiBaseUrl = originalPhimApi;
+    env.nguoncBaseUrl = originalNguonC;
+    env.vsmovBaseUrl = originalVsmov;
+    env.ophimBaseUrl = originalOphim;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 3A: source-normalizer canonicalizes lang, episode progress, country, quality, duration, aspect, and episode titles', () => {
+  assert.equal(normalizeLangLabel('国语', 'suoni'), 'Tiếng Trung');
+  assert.equal(normalizeLangLabel('粤语', 'suoni'), 'Tiếng Quảng Đông');
+  assert.equal(normalizeLangLabel('中字', 'ffzy'), 'Phụ đề Trung');
+  assert.equal(normalizeLangLabel('EN', 'archive'), 'Tiếng Anh');
+  assert.equal(normalizeLangLabel('ja', 'bilibili'), 'Tiếng Nhật');
+  assert.equal(normalizeLangLabel('Unknown', 'peertube'), null);
+  assert.equal(normalizeLangLabel('und', 'vimeo'), null);
+  assert.equal(normalizeLangLabel('Vietsub', 'phimapi'), 'Vietsub');
+
+  assert.deepEqual(
+    normalizeEpisodeProgress({
+      type: 'series',
+      episodeCurrent: '更新至第12集',
+      episodeTotal: '24',
+      episodeCount: 12,
+    }),
+    { episodeCurrent: 'Tập 12', episodeTotal: '24' }
+  );
+  assert.deepEqual(
+    normalizeEpisodeProgress({
+      type: 'series',
+      episodeCurrent: '全24集',
+      episodeTotal: null,
+      episodeCount: 24,
+    }),
+    { episodeCurrent: 'Hoàn tất (24/24)', episodeTotal: '24' }
+  );
+  assert.deepEqual(
+    normalizeEpisodeProgress({
+      type: 'movie',
+      episodeCurrent: 'HD中字',
+      episodeTotal: '1',
+      episodeCount: 1,
+    }),
+    { episodeCurrent: 'Full', episodeTotal: null }
+  );
+
+  assert.deepEqual(normalizeCountry({ countryCode: 'us', countryName: 'US', sourceKey: 'archive' }), {
+    countryCode: 'au-my',
+    countryName: 'Âu Mỹ',
+  });
+  assert.deepEqual(normalizeCountry({ countryCode: '', countryName: '中国大陆', sourceKey: 'suoni' }), {
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+  });
+  assert.deepEqual(normalizeCountry({ countryCode: '', countryName: '未知地区', sourceKey: 'suoni' }), {
+    countryCode: 'quoc-te',
+    countryName: 'Quốc tế',
+  });
+
+  assert.equal(normalizeQualityLabel('2160p', 2160), '4K');
+  assert.equal(normalizeQualityLabel('1080p', 1080), 'FHD');
+  assert.equal(normalizeQualityLabel('720p', 720), 'HD');
+  assert.equal(normalizeQualityLabel('360p', 360), 'SD');
+
+  assert.equal(formatConciseDurationText(0), null);
+  assert.equal(formatConciseDurationText(2700), '45m');
+  assert.equal(formatConciseDurationText(5400), '1h30m');
+
+  assert.equal(derivePosterAspect({ source: 'phimapi' }), 'portrait');
+  assert.equal(derivePosterAspect({ source: 'suoni', slug: 'sn:1' }), 'portrait');
+  assert.equal(derivePosterAspect({ source: 'bilibili', slug: 'bl:ss~200' }), 'portrait');
+  assert.equal(derivePosterAspect({ source: 'bili_shortdrama', slug: 'bl:bv~BV1abc' }), 'landscape');
+  assert.equal(derivePosterAspect({ source: 'yt_muse_vn', slug: 'yt:abc' }), 'landscape');
+
+  assert.equal(derivePlaybackMode({ source: 'phimapi' }), 'native');
+  assert.equal(derivePlaybackMode({ source: 'suoni', slug: 'sn:1' }), 'hybrid');
+  assert.equal(derivePlaybackMode({ source: 'yt_muse_vn', slug: 'yt:abc' }), 'embed');
+
+  assert.equal(cleanEpisodeTitle('第01集 HD中字', 1, { title: 'Test' }), 'Tập 1');
+  assert.equal(cleanEpisodeTitle('Tập 1', 1, { title: 'Test' }), 'Tập 1');
+
+  const summary = normalizeTitleSummary({
+    slug: 'sn:99',
+    source: 'suoni',
+    type: 'movie',
+    title: 'Sample',
+    lang: '国语',
+    quality: '2160p',
+    episodeCurrent: 'HD中字',
+    episodeTotal: '1',
+    episodeCount: 1,
+    countryName: '中国大陆',
+    durationSeconds: 0,
+    durationText: '00:00',
+  });
+  assert.equal(summary.lang, 'Tiếng Trung');
+  assert.equal(summary.quality, '4K');
+  assert.equal(summary.episodeCurrent, 'Full');
+  assert.equal(summary.episodeTotal, null);
+  assert.equal(summary.countryCode, 'trung-quoc');
+  assert.equal(summary.countryName, 'Trung Quốc');
+  assert.equal(summary.durationText, null);
+  assert.equal(summary.posterAspect, 'portrait');
+  assert.equal(summary.playbackMode, 'hybrid');
+
+  const detail = normalizeTitleDetail({
+    slug: 'yt:demo123',
+    source: 'yt_muse_vn',
+    type: 'movie',
+    title: 'Muse Demo',
+    lang: 'EN',
+    durationSeconds: 1800,
+    episodes: [
+      {
+        id: 'ep-yt-1',
+        title: 'Episode 01',
+        episodeNumber: 1,
+        streamType: 'embed',
+        availableServers: ['YouTube'],
+      },
+    ],
+  });
+  assert.equal(detail.posterAspect, 'landscape');
+  assert.equal(detail.playbackMode, 'embed');
+  assert.equal(detail.durationText, '30m');
+  assert.equal(detail.supportsDownload, false);
+  assert.equal(detail.episodes[0].supportsDownload, false);
+  assert.equal(detail.episodes[0].title, 'Tập 1');
+});
+
+test('Stage 3A: enriched source schema, home cardAspect, relatedTitles fallback, and category/source filter parity', async () => {
+  const sources = getCatalogSourcesStatus();
+  assert.ok(sources.length >= 400);
+  const ytMuse = sources.find((s) => s.key === 'yt_muse_vn');
+  assert.ok(ytMuse);
+  assert.equal(ytMuse.family, 'youtube');
+  assert.equal(ytMuse.parentSource, 'youtube');
+  assert.equal(ytMuse.playbackMode, 'embed');
+  assert.equal(ytMuse.posterAspect, 'landscape');
+  assert.equal(ytMuse.contentLanguage, 'vi');
+  assert.equal(ytMuse.isFeatured, true);
+
+  assert.equal(matchesSourceFilter('bili_anime_jp', 'bilibili'), true);
+  assert.equal(matchesSourceFilter('yt_muse_vn', 'youtube'), true);
+  assert.equal(matchesSourceFilter('suoni', 'bilibili'), false);
+
+  assert.equal(matchesCategoryFilter({ type: 'movie', genres: [] }, 'movies'), true);
+  assert.equal(matchesCategoryFilter({ type: 'series', genres: [] }, 'movies'), false);
+  assert.equal(
+    matchesCategoryFilter({ type: 'movie', genres: [{ slug: 'hoat-hinh' }] }, 'animation'),
+    true
+  );
+
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stage3a-agg-'));
+
+  clearPhimApiCache();
+  clearDailymotionCache();
+  clearAggregatorCache();
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.dailymotionApiBaseUrl = 'https://api.dailymotion.test';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const dmFeed = [
+    {
+      id: 'x9dm01',
+      title: 'Action Film 1',
+      thumbnail_720_url: 'https://dm.test/1.jpg',
+      duration: 5400,
+      created_time: 1730000000,
+      views_total: 12000,
+      language: 'en',
+      country: 'US',
+      channel: 'film',
+      embed_url: 'https://geo.dailymotion.com/player.html?video=x9dm01',
+    },
+    {
+      id: 'x9dm02',
+      title: 'Action Film 2',
+      thumbnail_720_url: 'https://dm.test/2.jpg',
+      duration: 4800,
+      created_time: 1730000100,
+      views_total: 8000,
+      language: 'en',
+      country: 'US',
+      channel: 'film',
+      embed_url: 'https://geo.dailymotion.com/player.html?video=x9dm02',
+    },
+  ];
+
+  globalThis.fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.includes('phimapi.test')) {
+      return jsonResponse({
+        status: true,
+        items: [
+          {
+            slug: 'phim-demo-1',
+            name: 'Phim Demo 1',
+            origin_name: 'Phim Demo 1',
+            poster_url: 'https://img.phimapi.test/1.jpg',
+            thumb_url: 'https://img.phimapi.test/1b.jpg',
+            type: 'single',
+            year: 2025,
+            lang: 'Vietsub',
+            quality: 'FHD',
+            episode_current: 'Full',
+          },
+        ],
+        data: {
+          items: [
+            {
+              slug: 'phim-demo-1',
+              name: 'Phim Demo 1',
+              origin_name: 'Phim Demo 1',
+              poster_url: 'https://img.phimapi.test/1.jpg',
+              thumb_url: 'https://img.phimapi.test/1b.jpg',
+              type: 'single',
+              year: 2025,
+              lang: 'Vietsub',
+              quality: 'FHD',
+              episode_current: 'Full',
+            },
+          ],
+          params: { pagination: { totalItems: 1 } },
+        },
+      });
+    }
+    if (url.includes('api.dailymotion.test/video/x9dm01')) {
+      return jsonResponse({ ...dmFeed[0], description: 'First action film on Dailymotion.' });
+    }
+    if (url.includes('api.dailymotion.test/videos')) {
+      return jsonResponse({ list: dmFeed, total: 2 });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const home = await getAggregatedHomeCatalog({ forceRefresh: true });
+    const dmRail = home.rails.find((r) => r.key === 'dailymotion');
+    assert.ok(dmRail);
+    assert.equal(dmRail.cardAspect, 'landscape');
+    const latestRail = home.rails.find((r) => r.key === 'latest');
+    assert.ok(latestRail);
+    assert.equal(latestRail.cardAspect, 'portrait');
+
+    const dmSeriesOnly = await getAggregatedLatestTitles({
+      source: 'dailymotion',
+      category: 'series',
+    });
+    assert.equal(dmSeriesOnly.items.length, 0);
+
+    const dmTopRatedSearch = await searchAggregatedTitles({
+      source: 'dailymotion',
+      category: 'top-rated',
+      page: 1,
+      limit: 10,
+    });
+    assert.equal(dmTopRatedSearch.items.length, 2);
+    assert.equal(dmTopRatedSearch.items[0].source, 'dailymotion');
+    assert.equal(dmTopRatedSearch.items[0].countryCode, 'au-my');
+    assert.equal(dmTopRatedSearch.items[0].countryName, 'Âu Mỹ');
+    assert.equal(dmTopRatedSearch.items[0].lang, 'Tiếng Anh');
+
+    const dmDetail = await getAggregatedTitleBySlug('dm:x9dm01');
+    assert.equal(dmDetail.posterAspect, 'landscape');
+    assert.equal(dmDetail.playbackMode, 'embed');
+    assert.equal(dmDetail.supportsDownload, false);
+    assert.ok(Array.isArray(dmDetail.relatedTitles));
+    assert.ok(dmDetail.relatedTitles.some((r) => r.slug === 'dm:x9dm02'));
+    assert.equal(
+      dmDetail.relatedTitles.some((r) => r.slug === 'dm:x9dm01'),
+      false
+    );
+  } finally {
+    clearPhimApiCache();
+    clearDailymotionCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    restoreProviderEnv(savedProviderEnv);
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

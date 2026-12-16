@@ -5,6 +5,7 @@ import { createJsonStore } from '../../common/json-store.js';
 import { env } from '../../config/env.js';
 import { query, withTransaction } from '../../database/db.js';
 import { isSupabaseRestEnabled, supabaseRestRequest, supabaseRpc } from '../../database/supabase-rest.js';
+import { canonicalTitleSlug } from '../../integrations/video-provider/multi-source.aggregator.js';
 import { createNotification } from '../notifications/notifications.service.js';
 import { writeAdminAuditLog } from '../reports/reports.service.js';
 import * as googlePlayProvider from './google-play.provider.js';
@@ -840,28 +841,33 @@ export async function createPayosCheckout({
 
 export async function hasActiveTitleRental(userId, titleSlug, { accessToken = null } = {}) {
   if (!userId || !titleSlug) return false;
+  const canonSlug = canonicalTitleSlug(titleSlug);
+  if (!canonSlug) return false;
+
   if (isSupabaseRestEnabled() && accessToken) {
     const rows = await supabaseRestRequest('title_rentals', {
       method: 'GET',
       query: {
         user_id: `eq.${userId}`,
-        title_slug: `eq.${titleSlug}`,
         status: 'eq.active',
         expires_at: `gt.${new Date().toISOString()}`,
-        select: 'id',
-        limit: '1',
+        select: 'id,title_slug',
+        limit: '100',
       },
       accessToken,
     });
-    return Array.isArray(rows) && rows.length > 0;
+    return Array.isArray(rows) && rows.some((r) => canonicalTitleSlug(r.title_slug) === canonSlug);
   }
   if (env.hasDatabaseUrl) {
     const res = await query(
       `SELECT id
        FROM movie.title_rentals
-       WHERE user_id = $1 AND title_slug = $2 AND status = 'active' AND expires_at > now()
+       WHERE user_id = $1
+         AND regexp_replace(lower(title_slug), '^(nc|vs|op):', '') = $2
+         AND status = 'active'
+         AND expires_at > now()
        LIMIT 1`,
-      [userId, titleSlug]
+      [userId, canonSlug]
     );
     return res.rowCount > 0;
   }
@@ -872,7 +878,7 @@ export async function hasActiveTitleRental(userId, titleSlug, { accessToken = nu
   return rentals.some(
     (r) =>
       r.userId === userId &&
-      r.titleSlug === titleSlug &&
+      canonicalTitleSlug(r.titleSlug) === canonSlug &&
       r.status === 'active' &&
       Date.parse(r.expiresAt || 0) > nowMs
   );
@@ -883,6 +889,7 @@ export async function getTitleRentalStatus({ userId = null, slug, accessToken = 
   if (!cleanSlug) {
     throw new HttpError(400, 'slug is required');
   }
+  const canonSlug = canonicalTitleSlug(cleanSlug);
 
   if (!userId) {
     return {
@@ -900,15 +907,16 @@ export async function getTitleRentalStatus({ userId = null, slug, accessToken = 
       method: 'GET',
       query: {
         user_id: `eq.${userId}`,
-        title_slug: `eq.${cleanSlug}`,
         status: 'eq.active',
         expires_at: `gt.${new Date().toISOString()}`,
         order: 'expires_at.desc',
-        limit: '1',
+        limit: '100',
       },
       accessToken,
     });
-    const row = Array.isArray(rows) ? rows[0] : null;
+    const row = Array.isArray(rows)
+      ? rows.find((r) => canonicalTitleSlug(r.title_slug) === canonSlug) || null
+      : null;
     return {
       titleSlug: cleanSlug,
       rented: Boolean(row),
@@ -923,10 +931,13 @@ export async function getTitleRentalStatus({ userId = null, slug, accessToken = 
     const res = await query(
       `SELECT status, expires_at
        FROM movie.title_rentals
-       WHERE user_id = $1 AND title_slug = $2 AND status = 'active' AND expires_at > now()
+       WHERE user_id = $1
+         AND regexp_replace(lower(title_slug), '^(nc|vs|op):', '') = $2
+         AND status = 'active'
+         AND expires_at > now()
        ORDER BY expires_at DESC
        LIMIT 1`,
-      [userId, cleanSlug]
+      [userId, canonSlug]
     );
     const row = res.rows[0];
     return {
@@ -944,7 +955,7 @@ export async function getTitleRentalStatus({ userId = null, slug, accessToken = 
   const active = (Array.isArray(state.rentals) ? state.rentals : []).find(
     (r) =>
       r.userId === userId &&
-      r.titleSlug === cleanSlug &&
+      canonicalTitleSlug(r.titleSlug) === canonSlug &&
       r.status === 'active' &&
       Date.parse(r.expiresAt || 0) > nowMs
   );

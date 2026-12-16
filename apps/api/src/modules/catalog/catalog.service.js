@@ -14,6 +14,8 @@ import {
   getCatalogSourcesStatus,
   getPersonalizedRecommendations,
   hasEpisodeProgressed,
+  resolveAnyLiveEpisodeById,
+  resolveAnyLiveEpisodeByIdAsync,
   searchAggregatedTitles,
 } from '../../integrations/video-provider/multi-source.aggregator.js';
 import {
@@ -481,13 +483,13 @@ export async function getHomeCatalog({ forceRefresh = false } = {}) {
 
   const rails = [];
   if (recentItems.length > 0) {
-    rails.push({ key: 'latest', title: 'Mới phát hành', items: recentItems });
+    rails.push({ key: 'latest', title: 'Mới phát hành', cardAspect: 'portrait', items: recentItems });
   }
   if (movieItems.length > 0) {
-    rails.push({ key: 'movies', title: 'Phim lẻ chọn lọc', items: movieItems });
+    rails.push({ key: 'movies', title: 'Phim lẻ chọn lọc', cardAspect: 'portrait', items: movieItems });
   }
   if (seriesItems.length > 0) {
-    rails.push({ key: 'series', title: 'Phim bộ đặc sắc', items: seriesItems });
+    rails.push({ key: 'series', title: 'Phim bộ đặc sắc', cardAspect: 'portrait', items: seriesItems });
   }
 
   const payload = {
@@ -495,6 +497,7 @@ export async function getHomeCatalog({ forceRefresh = false } = {}) {
     rails,
     genres,
     countries,
+    sources: getCatalogSourcesStatus(),
   };
 
   try {
@@ -782,6 +785,17 @@ export async function getSitemapEntries() {
   }));
 }
 
+const EP_SUFFIX_RE = /-(?:ep-\d+|tap-\d+|tap-full|full)$/i;
+
+function collectDetailEpisodes(detail) {
+  return [
+    ...(Array.isArray(detail?.episodes) ? detail.episodes : []),
+    ...(Array.isArray(detail?.seasons)
+      ? detail.seasons.flatMap((s) => (Array.isArray(s?.episodes) ? s.episodes : []))
+      : []),
+  ];
+}
+
 export async function resolveEpisodeBySlug({ episodeSlug, titleSlug = null } = {}) {
   const cleanEp = typeof episodeSlug === 'string' ? episodeSlug.trim() : '';
   if (!cleanEp) {
@@ -793,13 +807,9 @@ export async function resolveEpisodeBySlug({ episodeSlug, titleSlug = null } = {
 
   if (normalizedTitle) {
     const titleDetail = await getTitleBySlug(normalizedTitle);
-    const allEps = [
-      ...(Array.isArray(titleDetail.episodes) ? titleDetail.episodes : []),
-      ...(Array.isArray(titleDetail.seasons)
-        ? titleDetail.seasons.flatMap((s) => (Array.isArray(s.episodes) ? s.episodes : []))
-        : []),
-    ];
-    const episode = allEps.find((ep) => ep.slug === cleanEp || ep.id === cleanEp);
+    const episode = collectDetailEpisodes(titleDetail).find(
+      (ep) => ep.slug === cleanEp || ep.id === cleanEp
+    );
     if (!episode) {
       throw new HttpError(404, 'Episode not found');
     }
@@ -822,17 +832,55 @@ export async function resolveEpisodeBySlug({ episodeSlug, titleSlug = null } = {
       throw new HttpError(404, 'Episode not found');
     }
     const titleDetail = await getTitleBySlug(match.title_slug);
-    const episode = titleDetail.episodes.find((ep) => ep.id === match.episode_id) || titleDetail.episodes[0];
+    const allEps = collectDetailEpisodes(titleDetail);
+    const episode = allEps.find((ep) => ep.id === match.episode_id) || allEps[0];
     if (!episode) {
       throw new HttpError(404, 'Episode not found');
     }
     return { titleDetail, episode };
   }
 
+  const liveMatch =
+    resolveAnyLiveEpisodeById(cleanEp) || (await resolveAnyLiveEpisodeByIdAsync(cleanEp));
+  if (liveMatch?.titleSlug) {
+    try {
+      const detail = await getTitleBySlug(liveMatch.titleSlug);
+      const match = collectDetailEpisodes(detail).find(
+        (ep) =>
+          ep.id === (liveMatch.episodeId || liveMatch.id) ||
+          ep.slug === cleanEp ||
+          ep.id === cleanEp
+      );
+      if (match) {
+        return { titleDetail: detail, episode: match };
+      }
+    } catch {
+      // Fall through to suffix inference and home catalog scan.
+    }
+  }
+
+  const inferredSlug = cleanEp.replace(EP_SUFFIX_RE, '');
+  if (inferredSlug && inferredSlug !== cleanEp) {
+    try {
+      const detail = await getTitleBySlug(inferredSlug);
+      const match = collectDetailEpisodes(detail).find(
+        (ep) => ep.slug === cleanEp || ep.id === cleanEp
+      );
+      if (match) {
+        return { titleDetail: detail, episode: match };
+      }
+    } catch {
+      // Fall through to home catalog scan.
+    }
+  }
+
   const home = await getHomeCatalog();
   const candidates = [];
   const seen = new Set();
-  for (const item of [...(home.trending || []), ...((home.sections || []).flatMap((s) => s.items || []))]) {
+  for (const item of [
+    ...(home.featured ? [home.featured] : []),
+    ...((home.rails || []).flatMap((r) => r.items || [])),
+  ]) {
     if (item?.slug && !seen.has(item.slug)) {
       seen.add(item.slug);
       candidates.push(item.slug);
@@ -842,7 +890,9 @@ export async function resolveEpisodeBySlug({ episodeSlug, titleSlug = null } = {
   for (const slugCandidate of candidates.slice(0, 12)) {
     try {
       const detail = await getTitleBySlug(slugCandidate);
-      const match = (detail.episodes || []).find((ep) => ep.slug === cleanEp || ep.id === cleanEp);
+      const match = collectDetailEpisodes(detail).find(
+        (ep) => ep.slug === cleanEp || ep.id === cleanEp
+      );
       if (match) {
         return { titleDetail: detail, episode: match };
       }

@@ -60,7 +60,7 @@ Future<void> main() async {
       PlatformInfo.replaceWebPath('/account');
     }
   }
-  deps.startAutoSync(deferInitialSync: true);
+  deps.startAutoSync();
 
   runApp(
     MoviePlatformApp(
@@ -93,18 +93,54 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
   final _scaffoldMessengerKey = GlobalKey<ScaffoldMessengerState>();
   StreamSubscription<Uri>? _deepLinkSub;
   void Function()? _stopWebStorageListener;
+  Timer? _webAuthStorageDebounce;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _stopWebStorageListener = PlatformInfo.listenWebStorageChanges(
-      () => unawaited(widget.dependencies.handleExternalStorageChange()),
+      _handleWebStorageChange,
     );
     _deepLinkSub =
         widget.dependencies.deepLinkService.uriStream.listen(_handleDeepLink);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _handleInitialDeepLink();
+    });
+  }
+
+  void _handleWebStorageChange(String? key) {
+    if (!mounted) return;
+    if (key == null || key.isEmpty) {
+      _scheduleExternalAuthReload();
+      return;
+    }
+    if (key.startsWith('movie_platform_db_v1_setting_cached_')) {
+      return;
+    }
+    final normalizedKey = key.startsWith('movie_platform_kv_')
+        ? key.substring('movie_platform_kv_'.length)
+        : key;
+    if (normalizedKey == 'auth_refresh_lock_v1') {
+      return;
+    }
+    if (normalizedKey == 'auth_session_v1' ||
+        (normalizedKey.startsWith('auth_') &&
+            normalizedKey != 'auth_device_fingerprint' &&
+            normalizedKey != 'auth_pkce_verifier')) {
+      _scheduleExternalAuthReload();
+      return;
+    }
+    if (key.startsWith('movie_platform_db_v1_')) {
+      unawaited(widget.dependencies.handleExternalDbStorageChange());
+    }
+  }
+
+  void _scheduleExternalAuthReload() {
+    _webAuthStorageDebounce?.cancel();
+    _webAuthStorageDebounce = Timer(const Duration(milliseconds: 150), () {
+      if (!mounted) return;
+      unawaited(widget.dependencies.handleExternalAuthStorageChange());
     });
   }
 
@@ -161,6 +197,7 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
 
   @override
   void dispose() {
+    _webAuthStorageDebounce?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _stopWebStorageListener?.call();
     _deepLinkSub?.cancel();

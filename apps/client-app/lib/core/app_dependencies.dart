@@ -24,6 +24,7 @@ import '../domain/ports/window_control_port.dart';
 import '../offline/desktop_offline_vault.dart';
 import '../player/android_media3_offline_bridge.dart';
 import '../player/app_player_engine.dart';
+import 'user_activity_bus.dart';
 
 class AppDependencies {
   AppDependencies._({
@@ -42,9 +43,11 @@ class AppDependencies {
     required this.deepLinkService,
     required this.windowControl,
     required this.playerEngineFactory,
+    required this.activityBus,
   });
 
   factory AppDependencies.create() {
+    final activityBus = UserActivityBus();
     final secureStore = createPlatformSecureStore();
     final authService = AuthService(secureStorage: secureStore);
     final authRepository = AuthRepository(
@@ -72,10 +75,12 @@ class AppDependencies {
       activeProfileIdProvider: () => profileRepository.activeProfileId,
       apiClient: apiClient,
       authSession: authRepository,
+      activityBus: activityBus,
     );
     final coinRepository = CoinRepository(
       apiClient: apiClient,
       authSession: authRepository,
+      activityBus: activityBus,
     );
     final userSyncRepository = UserSyncRepository(
       apiClient: apiClient,
@@ -85,6 +90,7 @@ class AppDependencies {
       profileRepository: profileRepository,
       settingsRepository: settingsRepository,
       coinRepository: coinRepository,
+      activityBus: activityBus,
     );
 
     return AppDependencies._(
@@ -94,17 +100,21 @@ class AppDependencies {
         localDb: localOfflineDb,
         activeProfileIdProvider: () => profileRepository.activeProfileId,
         authSession: authRepository,
+        userSyncRepository: userSyncRepository,
+        activityBus: activityBus,
       ),
       playbackRepository: PlaybackRepository(
         apiClient: apiClient,
         authSession: authRepository,
         localDb: localOfflineDb,
         activeProfileIdProvider: () => profileRepository.activeProfileId,
+        activityBus: activityBus,
       ),
       billingRepository: BillingRepository(
         apiClient: apiClient,
         authSession: authRepository,
         googlePlayService: googlePlayService,
+        activityBus: activityBus,
       ),
       coinRepository: coinRepository,
       offlineRepository: OfflineRepository(
@@ -124,11 +134,13 @@ class AppDependencies {
       commercialRepository: CommercialRepository(
         apiClient: apiClient,
         authSession: authRepository,
+        activityBus: activityBus,
       ),
       watchPartyRepository: WatchPartyRepository(apiClient: apiClient),
       deepLinkService: deepLinkService,
       windowControl: windowControl,
       playerEngineFactory: createAppPlayerEngine,
+      activityBus: activityBus,
     );
   }
 
@@ -147,12 +159,18 @@ class AppDependencies {
   final DeepLinkService deepLinkService;
   final WindowControlPort windowControl;
   final AppPlayerEngine Function() playerEngineFactory;
+  final UserActivityBus activityBus;
 
   bool _autoSyncBound = false;
   bool _wasSignedIn = false;
+  String? _lastUserId;
   DateTime? _lastSyncTriggerAt;
-  Timer? _deferredSyncTimer;
   String? pendingAuthError;
+
+  String? _normalizedUserId(String? userId) {
+    final trimmed = userId?.trim();
+    return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+  }
 
   String? consumePendingAuthError() {
     final err = pendingAuthError;
@@ -160,10 +178,11 @@ class AppDependencies {
     return err;
   }
 
-  void startAutoSync({bool deferInitialSync = false}) {
+  void startAutoSync() {
     if (!_autoSyncBound) {
       _autoSyncBound = true;
       _wasSignedIn = authRepository.isSignedIn;
+      _lastUserId = _normalizedUserId(authRepository.currentUserId);
       authRepository.addListener(_handleAuthChanged);
       billingRepository.startGooglePlayPurchaseListener(
         onSubscriptionUpdated: (_) {
@@ -172,18 +191,8 @@ class AppDependencies {
       );
     }
     if (authRepository.isSignedIn) {
-      if (deferInitialSync) {
-        _deferredSyncTimer?.cancel();
-        _deferredSyncTimer = Timer(const Duration(milliseconds: 600), () {
-          _deferredSyncTimer = null;
-          if (!authRepository.isSignedIn) return;
-          _lastSyncTriggerAt = DateTime.now();
-          unawaited(userSyncRepository.syncNow());
-        });
-      } else {
-        _lastSyncTriggerAt = DateTime.now();
-        unawaited(userSyncRepository.syncNow());
-      }
+      _lastSyncTriggerAt = DateTime.now();
+      unawaited(userSyncRepository.syncNow());
     }
   }
 
@@ -200,36 +209,74 @@ class AppDependencies {
     await userSyncRepository.syncNow();
   }
 
-  Future<void> handleExternalStorageChange() async {
+  Future<void> handleExternalAuthStorageChange() async {
     await authRepository.reloadFromStorage();
-    if (authRepository.isSignedIn) {
-      await syncIfSignedIn(minInterval: const Duration(seconds: 5));
-    } else if (userSyncRepository.lastSyncedAt != null) {
+  }
+
+  Future<void> handleExternalDbStorageChange() async {
+    await profileRepository.load();
+    await settingsRepository.load();
+    activityBus.notifyAllSynced();
+  }
+
+  Future<void> handleExternalStorageChange() async {
+    await handleExternalAuthStorageChange();
+  }
+
+  Future<void> _switchAccountAndSync(
+    String expectedUserId, {
+    required bool clearPreviousUser,
+  }) async {
+    if (clearPreviousUser) {
       await userSyncRepository.clearLocalUserDataOnSignOut();
     }
+    if (!authRepository.isSignedIn ||
+        _normalizedUserId(authRepository.currentUserId) != expectedUserId) {
+      return;
+    }
+    _lastSyncTriggerAt = DateTime.now();
+    await userSyncRepository.syncNow();
   }
 
   void _handleAuthChanged() {
     final nowSignedIn = authRepository.isSignedIn;
+    final currentUserId = _normalizedUserId(authRepository.currentUserId);
     if (nowSignedIn && !_wasSignedIn) {
       _wasSignedIn = true;
+      _lastUserId = currentUserId;
       pendingAuthError = null;
       _lastSyncTriggerAt = DateTime.now();
       unawaited(userSyncRepository.syncNow());
       return;
     }
+    if (nowSignedIn &&
+        _wasSignedIn &&
+        currentUserId != null &&
+        currentUserId != _lastUserId) {
+      final previousUserId = _lastUserId;
+      _lastUserId = currentUserId;
+      pendingAuthError = null;
+      _lastSyncTriggerAt = DateTime.now();
+      unawaited(
+        _switchAccountAndSync(
+          currentUserId,
+          clearPreviousUser: previousUserId != null,
+        ),
+      );
+      return;
+    }
     if (!nowSignedIn && _wasSignedIn) {
       _wasSignedIn = false;
+      _lastUserId = null;
       _lastSyncTriggerAt = null;
       unawaited(userSyncRepository.clearLocalUserDataOnSignOut());
       return;
     }
     _wasSignedIn = nowSignedIn;
+    _lastUserId = nowSignedIn ? currentUserId : null;
   }
 
   Future<void> dispose() async {
-    _deferredSyncTimer?.cancel();
-    _deferredSyncTimer = null;
     if (_autoSyncBound) {
       authRepository.removeListener(_handleAuthChanged);
       _autoSyncBound = false;
@@ -237,5 +284,6 @@ class AppDependencies {
     await watchPartyRepository.disconnect();
     await billingRepository.dispose();
     await deepLinkService.dispose();
+    activityBus.dispose();
   }
 }

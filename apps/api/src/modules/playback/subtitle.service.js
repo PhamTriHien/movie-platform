@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { HttpError } from '../../common/errors.js';
 import { assertSafeExternalUrl } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
+import {
+  isSquashedPinyin,
+  VI_DIACRITIC_RE,
+} from '../../integrations/metadata/title-translation.service.js';
+import { fetchWithSafeRedirects } from '../../integrations/video-provider/external-hls.provider.js';
 import {
   createTtlCache,
   deterministicUuid,
@@ -14,20 +20,21 @@ import {
   detectFilmRegister,
   localizeVietnameseFilmLines,
   preprocessSourceLinesForTranslation,
+  resetLlmCircuitBreaker,
   resolveGoogleSourceLang,
   translateBatchWithLlm,
 } from './subtitle-context-translator.js';
 
 const DISCOVERY_CACHE_TTL_MS = 30 * 60 * 1000;
 const VTT_CACHE_TTL_MS = 60 * 60 * 1000;
-const CUSTOM_VTT_TTL_MS = 2 * 60 * 60 * 1000;
+const CUSTOM_VTT_TTL_MS = 6 * 60 * 60 * 1000;
 const TRANSLATE_CACHE_TTL_MS = 60 * 60 * 1000;
 const UPSTREAM_TIMEOUT_MS = 7000;
-const DISCOVERY_TIMEOUT_MS = 2500;
+const DISCOVERY_TIMEOUT_MS = 6000;
 const MAX_SUBTITLE_BYTES = 2 * 1024 * 1024;
-const MAX_TRANSLATE_CUES = 1800;
+const MAX_TRANSLATE_CUES = 6000;
 const TRANSLATE_BATCH_CHARS = 1100;
-const TRANSLATE_CONCURRENCY = 4;
+const TRANSLATE_CONCURRENCY = 3;
 
 const HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -35,7 +42,7 @@ const IMDB_ID_RE = /^tt\d{4,12}$/i;
 
 const discoveryCache = createTtlCache(250);
 const vttCache = createTtlCache(200);
-const customVttCache = createTtlCache(100);
+const customVttCache = createTtlCache(250);
 const translateCache = createTtlCache(400);
 const inFlightVtt = new Map();
 
@@ -102,7 +109,26 @@ function cleanCueLine(line) {
     .trim();
 }
 
-export function srtToWebVtt(rawText) {
+function splitAssFields(rawPayload, maxParts) {
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < maxParts - 1; i += 1) {
+    const commaIdx = rawPayload.indexOf(',', start);
+    if (commaIdx === -1) {
+      parts.push(rawPayload.slice(start));
+      start = rawPayload.length;
+      break;
+    }
+    parts.push(rawPayload.slice(start, commaIdx));
+    start = commaIdx + 1;
+  }
+  if (parts.length < maxParts) {
+    parts.push(rawPayload.slice(start));
+  }
+  return parts;
+}
+
+export function assToWebVtt(rawText) {
   if (typeof rawText !== 'string') {
     return 'WEBVTT\n\n';
   }
@@ -112,8 +138,85 @@ export function srtToWebVtt(rawText) {
   }
 
   const lines = normalized.split('\n');
+  let inEvents = false;
+  let fields = ['layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text'];
+  let startIdx = 1;
+  let endIdx = 2;
+  let textIdx = 9;
+  const blocks = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (/^\[[^\]]+\]$/.test(trimmed)) {
+      inEvents = /^\[Events\]$/i.test(trimmed);
+      continue;
+    }
+    if (!inEvents) continue;
+
+    if (/^Format:/i.test(trimmed)) {
+      fields = trimmed
+        .slice(7)
+        .split(',')
+        .map((field) => field.trim().toLowerCase());
+      const sIdx = fields.indexOf('start');
+      const eIdx = fields.indexOf('end');
+      const tIdx = fields.indexOf('text');
+      if (sIdx >= 0) startIdx = sIdx;
+      if (eIdx >= 0) endIdx = eIdx;
+      if (tIdx >= 0) textIdx = tIdx;
+      continue;
+    }
+
+    if (!/^Dialogue:/i.test(trimmed)) continue;
+    const payload = trimmed.slice(9).trimStart();
+    const parts = splitAssFields(payload, Math.max(fields.length, textIdx + 1));
+    const startTs = normalizeCueTimestamp(parts[startIdx]);
+    const endTs = normalizeCueTimestamp(parts[endIdx]);
+    if (!startTs || !endTs) continue;
+
+    const startSec = parseVttTimestampToSeconds(startTs);
+    const endSec = parseVttTimestampToSeconds(endTs);
+    if (startSec === null || endSec === null || endSec <= startSec) continue;
+
+    const rawDialogue = parts[textIdx] || '';
+    if (/\{\\[^}]*p[1-9][^}]*\}/i.test(rawDialogue) && !/\{\\[^}]*p0[^}]*\}/i.test(rawDialogue)) {
+      continue;
+    }
+
+    const cleanedText = rawDialogue
+      .replace(/\{[^}]*\}/g, '')
+      .replace(/\\[Nn]/g, '\n')
+      .replace(/\\h/g, ' ')
+      .split('\n')
+      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n');
+
+    if (!cleanedText) continue;
+    blocks.push(`${startTs} --> ${endTs}\n${cleanedText}`);
+  }
+
+  return blocks.length > 0 ? `WEBVTT\n\n${blocks.join('\n\n')}\n` : 'WEBVTT\n\n';
+}
+
+export function srtToWebVtt(rawText) {
+  if (typeof rawText !== 'string') {
+    return 'WEBVTT\n\n';
+  }
+  const normalized = rawText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  if (!normalized) {
+    return 'WEBVTT\n\n';
+  }
+  if (/\[Events\]/i.test(normalized) && /^Dialogue:/im.test(normalized)) {
+    return assToWebVtt(normalized);
+  }
+
+  const lines = normalized.split('\n');
   const out = [];
   let inMetadataBlock = false;
+  let inCue = false;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     const rawLine = lines[idx];
@@ -124,10 +227,11 @@ export function srtToWebVtt(rawText) {
     }
     if (!trimmed) {
       inMetadataBlock = false;
+      inCue = false;
       out.push('');
       continue;
     }
-    if (/^(?:NOTE|STYLE|REGION)(?:\s|$)/i.test(trimmed)) {
+    if (!inCue && /^(?:NOTE|STYLE|REGION)(?:\s|$)/i.test(trimmed)) {
       inMetadataBlock = true;
       continue;
     }
@@ -150,6 +254,8 @@ export function srtToWebVtt(rawText) {
       const restTokens = restPart.split(/\s+/);
       const endPart = normalizeCueTimestamp(restTokens[0]);
       if (startPart && endPart) {
+        inCue = true;
+        inMetadataBlock = false;
         const settings = restTokens.slice(1).join(' ');
         out.push(settings ? `${startPart} --> ${endPart} ${settings}` : `${startPart} --> ${endPart}`);
         continue;
@@ -231,6 +337,21 @@ export function serializeWebVttCues(cues) {
   return blocks.length > 0 ? `WEBVTT\n\n${blocks.join('\n\n')}\n` : 'WEBVTT\n\n';
 }
 
+function parseRetryAfterMs(headerVal, attempt) {
+  const backoff = Math.min(5000, 300 * 2 ** attempt);
+  if (!headerVal) return backoff;
+  const trimmed = String(headerVal).trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(5000, Math.max(50, Math.round(seconds * 1000)));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(5000, Math.max(50, dateMs - Date.now()));
+  }
+  return backoff;
+}
+
 async function fetchGoogleTranslateBatch(joinedText, sourceLang = 'auto') {
   const safeSl = String(sourceLang || 'auto').trim() || 'auto';
   const cacheKey = crypto.createHash('sha1').update(`${safeSl}:${joinedText}`).digest('hex');
@@ -239,26 +360,84 @@ async function fetchGoogleTranslateBatch(joinedText, sourceLang = 'auto') {
     return cached;
   }
 
-  const url =
-    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(safeSl)}&tl=vi&dt=t&q=` +
-    encodeURIComponent(joinedText);
+  const baseUrl =
+    String(env.titleTranslateBaseUrl || 'https://translate.googleapis.com/translate_a/single')
+      .trim()
+      .replace(/\/+$/, '') || 'https://translate.googleapis.com/translate_a/single';
+  const endpointUrl = new URL(baseUrl);
+  endpointUrl.searchParams.set('client', 'gtx');
+  endpointUrl.searchParams.set('sl', safeSl);
+  endpointUrl.searchParams.set('tl', 'vi');
+  endpointUrl.searchParams.set('dt', 't');
+  const body = new URLSearchParams({ q: joinedText }).toString();
 
-  const response = await fetch(url, {
-    headers: { 'user-agent': SUBTITLE_HEADERS['user-agent'] },
-    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    throw new HttpError(502, `Translation service returned HTTP ${response.status}`, 'Bad Gateway');
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const response = await fetch(endpointUrl.toString(), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'user-agent': SUBTITLE_HEADERS['user-agent'],
+        },
+        body,
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+
+      if (response.status === 429 || response.status >= 500) {
+        lastError = new HttpError(
+          502,
+          `Translation service returned HTTP ${response.status}`,
+          'Bad Gateway'
+        );
+        if (attempt < 2) {
+          const waitMs = parseRetryAfterMs(response.headers.get('retry-after'), attempt);
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, waitMs);
+            t.unref?.();
+          });
+          continue;
+        }
+        throw lastError;
+      }
+
+      if (!response.ok) {
+        throw new HttpError(
+          502,
+          `Translation service returned HTTP ${response.status}`,
+          'Bad Gateway'
+        );
+      }
+
+      const payload = await response.json();
+      const segments = Array.isArray(payload?.[0]) ? payload[0] : [];
+      const translated = segments
+        .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+        .join('');
+
+      translateCache.set(cacheKey, translated, TRANSLATE_CACHE_TTL_MS);
+      return translated;
+    } catch (err) {
+      if (err instanceof HttpError && err.statusCode !== 502) {
+        throw err;
+      }
+      lastError =
+        err instanceof HttpError
+          ? err
+          : new HttpError(502, err?.message || 'Translation request failed', 'Bad Gateway');
+      if (attempt < 2 && !(err instanceof HttpError && err.message.includes('HTTP 4'))) {
+        const waitMs = Math.min(5000, 300 * 2 ** attempt);
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, waitMs);
+          t.unref?.();
+        });
+        continue;
+      }
+      throw lastError;
+    }
   }
 
-  const payload = await response.json();
-  const segments = Array.isArray(payload?.[0]) ? payload[0] : [];
-  const translated = segments
-    .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
-    .join('');
-
-  translateCache.set(cacheKey, translated, TRANSLATE_CACHE_TTL_MS);
-  return translated;
+  throw lastError || new HttpError(502, 'Translation service unavailable', 'Bad Gateway');
 }
 
 async function translateLineGroup(lines, sourceLang = 'auto') {
@@ -282,10 +461,8 @@ async function translateLineGroup(lines, sourceLang = 'auto') {
   }
 
   const mid = Math.ceil(singleLineTexts.length / 2);
-  const [left, right] = await Promise.all([
-    translateLineGroup(singleLineTexts.slice(0, mid), sourceLang),
-    translateLineGroup(singleLineTexts.slice(mid), sourceLang),
-  ]);
+  const left = await translateLineGroup(singleLineTexts.slice(0, mid), sourceLang);
+  const right = await translateLineGroup(singleLineTexts.slice(mid), sourceLang);
   return [...left, ...right];
 }
 
@@ -325,7 +502,7 @@ export async function translateTextsToVietnamese(texts, context = {}) {
 
   const output = [...cleanList];
   let cursor = 0;
-  let rollingPrev = Array.isArray(context.previousLines) ? [...context.previousLines] : [];
+  const initialPrev = Array.isArray(context.previousLines) ? context.previousLines.slice(-4) : [];
   await Promise.all(
     Array.from({ length: Math.min(TRANSLATE_CONCURRENCY, batches.length) }, async () => {
       while (cursor < batches.length) {
@@ -333,10 +510,14 @@ export async function translateTextsToVietnamese(texts, context = {}) {
         cursor += 1;
         const batch = batches[batchIdx];
         const rawBatchTexts = batch.map((entry) => entry.rawText);
+        const previousLines =
+          batchIdx === 0
+            ? initialPrev
+            : batches[batchIdx - 1].map((entry) => entry.rawText).slice(-4);
         const llmLines = await translateBatchWithLlm(rawBatchTexts, {
           ...context,
           register,
-          previousLines: rollingPrev,
+          previousLines,
         });
         let finalBatchLines;
         if (llmLines) {
@@ -353,7 +534,6 @@ export async function translateTextsToVietnamese(texts, context = {}) {
         for (let i = 0; i < batch.length; i += 1) {
           output[batch[i].idx] = finalBatchLines[i] || batch[i].rawText;
         }
-        rollingPrev = finalBatchLines.slice(-4);
       }
     })
   );
@@ -361,12 +541,71 @@ export async function translateTextsToVietnamese(texts, context = {}) {
   return output;
 }
 
-async function fetchExternalSubtitleText(rawUrl) {
-  const validated = await assertSafeExternalUrl(rawUrl);
-  const response = await fetch(validated.toString(), {
-    headers: SUBTITLE_HEADERS,
-    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-  });
+function decodeSubtitleBuffer(buf, contentType = '') {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) {
+    return '';
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return new TextDecoder('utf-8').decode(buf.subarray(3));
+  }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(buf.subarray(2));
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(buf.subarray(2));
+  }
+
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    // Non-UTF-8 payload; try declared charset or legacy encodings
+  }
+
+  const charsetMatch = String(contentType || '').match(/charset\s*=\s*["']?([^;"'\s]+)/i);
+  const declaredCharset = charsetMatch ? charsetMatch[1].trim().toLowerCase() : '';
+  if (declaredCharset && declaredCharset !== 'utf-8' && declaredCharset !== 'utf8') {
+    try {
+      return new TextDecoder(declaredCharset, { fatal: true }).decode(buf);
+    } catch {
+      try {
+        return new TextDecoder(declaredCharset).decode(buf);
+      } catch {
+        // Unsupported charset label
+      }
+    }
+  }
+
+  let highBytes = 0;
+  let consecutiveHighPairs = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] >= 0x80) {
+      highBytes += 1;
+      if (i + 1 < buf.length && buf[i + 1] >= 0x80) {
+        consecutiveHighPairs += 1;
+        i += 1;
+        highBytes += 1;
+      }
+    }
+  }
+
+  if (highBytes > 0 && (consecutiveHighPairs >= 4 || consecutiveHighPairs * 2 >= highBytes * 0.5)) {
+    try {
+      return new TextDecoder('gb18030', { fatal: true }).decode(buf);
+    } catch {
+      // Fall back to windows-1252 below
+    }
+  }
+
+  return new TextDecoder('windows-1252').decode(buf);
+}
+
+async function fetchSingleSubtitlePayload(rawUrl, extraHeaders = {}) {
+  const { response, finalUrl } = await fetchWithSafeRedirects(
+    rawUrl,
+    { ...SUBTITLE_HEADERS, ...extraHeaders },
+    3,
+    { timeoutMs: UPSTREAM_TIMEOUT_MS }
+  );
   if (response.status === 404) {
     throw new HttpError(404, 'Subtitle file not found');
   }
@@ -374,26 +613,116 @@ async function fetchExternalSubtitleText(rawUrl) {
     throw new HttpError(502, `Subtitle upstream returned HTTP ${response.status}`, 'Bad Gateway');
   }
 
-  const text = await response.text();
+  const rawBuf = Buffer.from(await response.arrayBuffer());
+  if (rawBuf.byteLength > MAX_SUBTITLE_BYTES) {
+    throw new HttpError(413, 'Subtitle file exceeds size limit');
+  }
+
+  let decodedBuf = rawBuf;
+  if (rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b) {
+    try {
+      decodedBuf = gunzipSync(rawBuf, { maxOutputLength: MAX_SUBTITLE_BYTES + 1 });
+    } catch (err) {
+      if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
+        throw new HttpError(413, 'Subtitle file exceeds size limit');
+      }
+      throw new HttpError(502, 'Invalid gzipped subtitle payload', 'Bad Gateway');
+    }
+    if (decodedBuf.byteLength > MAX_SUBTITLE_BYTES) {
+      throw new HttpError(413, 'Subtitle file exceeds size limit');
+    }
+  }
+
+  const text = decodeSubtitleBuffer(decodedBuf, response.headers.get('content-type') || '');
   if (Buffer.byteLength(text, 'utf8') > MAX_SUBTITLE_BYTES) {
     throw new HttpError(413, 'Subtitle file exceeds size limit');
   }
   if (/^\s*(?:<!doctype|<html\b)/i.test(text)) {
     throw new HttpError(502, 'Subtitle upstream returned HTML instead of subtitle data', 'Bad Gateway');
   }
+  return { text, finalUrl };
+}
+
+async function fetchExternalSubtitleText(rawUrl, extraHeaders = {}) {
+  const { text, finalUrl } = await fetchSingleSubtitlePayload(rawUrl, extraHeaders);
+  if (/^#EXTM3U\b/m.test(text) && /#EXTINF:/m.test(text) && !/#EXT-X-STREAM-INF/m.test(text)) {
+    const segUrls = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      segUrls.push(new URL(trimmed, finalUrl).toString());
+    }
+    if (segUrls.length > 0) {
+      const cues = [];
+      let totalBytes = 0;
+      for (const segUrl of segUrls.slice(0, 400)) {
+        const segPayload = await fetchSingleSubtitlePayload(segUrl, extraHeaders).catch(() => null);
+        if (!segPayload?.text) continue;
+        totalBytes += Buffer.byteLength(segPayload.text, 'utf8');
+        if (totalBytes > MAX_SUBTITLE_BYTES) break;
+        cues.push(...parseWebVttCues(segPayload.text));
+      }
+      if (cues.length > 0) {
+        cues.sort((a, b) => a.startSeconds - b.startSeconds);
+        return serializeWebVttCues(cues.map((cue, idx) => ({ ...cue, index: idx })));
+      }
+    }
+  }
   return text;
 }
 
-function buildSignedSubtitleUrl({ apiPublicUrl, upstreamUrl, translateTo = null }) {
+function compactSubtitleContext(rawContext = {}) {
+  if (!rawContext || typeof rawContext !== 'object') return null;
+  const compact = {};
+  if (typeof rawContext.title === 'string' && rawContext.title.trim()) {
+    compact.title = rawContext.title.trim().slice(0, 120);
+  }
+  if (typeof rawContext.originalTitle === 'string' && rawContext.originalTitle.trim()) {
+    compact.originalTitle = rawContext.originalTitle.trim().slice(0, 120);
+  }
+  if (Array.isArray(rawContext.genres) && rawContext.genres.length > 0) {
+    const genres = rawContext.genres
+      .map((g) => (typeof g === 'string' ? g.trim() : g?.name || g?.slug || ''))
+      .filter(Boolean)
+      .slice(0, 8);
+    if (genres.length > 0) {
+      compact.genres = genres;
+    }
+  }
+  if (typeof rawContext.sourceLanguage === 'string' && rawContext.sourceLanguage.trim()) {
+    compact.sourceLanguage = rawContext.sourceLanguage.trim().slice(0, 16);
+  }
+  if (typeof rawContext.countryName === 'string' && rawContext.countryName.trim()) {
+    compact.countryName = rawContext.countryName.trim().slice(0, 60);
+  }
+  return Object.keys(compact).length > 0 ? compact : null;
+}
+
+function buildSignedSubtitleUrl({
+  apiPublicUrl,
+  upstreamUrl,
+  urls = null,
+  translateTo = null,
+  context = null,
+}) {
   const base = String(apiPublicUrl || 'http://localhost:4000').replace(/\/+$/, '');
+  const cleanUrls = Array.isArray(urls)
+    ? Array.from(new Set(urls.map((u) => String(u || '').trim()).filter(Boolean))).slice(0, 3)
+    : [];
+  const compactCtx = compactSubtitleContext(context);
   const token = signSubtitleProxyToken({
     url: upstreamUrl,
+    ...(cleanUrls.length > 1 ? { urls: cleanUrls } : {}),
     ...(translateTo ? { translateTo } : {}),
+    ...(compactCtx ? { context: compactCtx } : {}),
   });
   return `${base}/v1/playback/subtitles/vtt?token=${encodeURIComponent(token)}`;
 }
 
-async function convertAndMaybeTranslateToVtt(rawText, { translateToVi = false } = {}) {
+async function convertAndMaybeTranslateToVtt(
+  rawText,
+  { translateToVi = false, context = {} } = {}
+) {
   const baseVtt = srtToWebVtt(rawText);
   const cues = parseWebVttCues(baseVtt);
   if (cues.length === 0) {
@@ -407,16 +736,23 @@ async function convertAndMaybeTranslateToVtt(rawText, { translateToVi = false } 
     };
   }
 
-  const boundedCues = cues.slice(0, MAX_TRANSLATE_CUES);
-  const translatedTexts = await translateTextsToVietnamese(boundedCues.map((c) => c.text));
-  const translatedCues = boundedCues.map((cue, idx) => ({
-    ...cue,
-    text: translatedTexts[idx] || cue.text,
-  }));
+  const headCues = cues.slice(0, MAX_TRANSLATE_CUES);
+  const tailCues = cues.slice(MAX_TRANSLATE_CUES);
+  const translatedTexts = await translateTextsToVietnamese(
+    headCues.map((c) => c.text),
+    context || {}
+  );
+  const mergedCues = [
+    ...headCues.map((cue, idx) => ({
+      ...cue,
+      text: translatedTexts[idx] || cue.text,
+    })),
+    ...tailCues,
+  ];
 
   return {
-    vtt: serializeWebVttCues(translatedCues),
-    cueCount: translatedCues.length,
+    vtt: serializeWebVttCues(mergedCues),
+    cueCount: mergedCues.length,
     translated: true,
   };
 }
@@ -424,12 +760,26 @@ async function convertAndMaybeTranslateToVtt(rawText, { translateToVi = false } 
 export async function serveSignedSubtitleVtt(token) {
   const payload = verifySubtitleProxyToken(token);
   const upstreamUrl = typeof payload.url === 'string' ? payload.url.trim() : '';
+  const candidateUrls = Array.from(
+    new Set(
+      [
+        ...(Array.isArray(payload.urls) ? payload.urls : []),
+        upstreamUrl,
+      ]
+        .map((u) => (typeof u === 'string' ? u.trim() : ''))
+        .filter(Boolean)
+    )
+  ).slice(0, 3);
   const translateToVi = payload.translateTo === 'vi';
-  if (!upstreamUrl) {
+  const context = compactSubtitleContext(payload.context) || {};
+  if (candidateUrls.length === 0) {
     throw new HttpError(400, 'Subtitle token is missing upstream URL');
   }
 
-  const cacheKey = `${translateToVi ? 'vi' : 'orig'}:${upstreamUrl}`;
+  const ctxKey = Object.keys(context).length > 0
+    ? crypto.createHash('sha1').update(JSON.stringify(context)).digest('hex').slice(0, 8)
+    : '';
+  const cacheKey = `${translateToVi ? 'vi' : 'orig'}:${ctxKey}:${candidateUrls.join('|')}`;
   const cached = vttCache.get(cacheKey);
   if (cached) {
     return cached;
@@ -440,10 +790,24 @@ export async function serveSignedSubtitleVtt(token) {
   }
 
   const task = (async () => {
-    const rawText = await fetchExternalSubtitleText(upstreamUrl);
-    const { vtt } = await convertAndMaybeTranslateToVtt(rawText, { translateToVi });
-    vttCache.set(cacheKey, vtt, VTT_CACHE_TTL_MS);
-    return vtt;
+    let lastError = null;
+    for (const candidateUrl of candidateUrls) {
+      try {
+        const rawText = await fetchExternalSubtitleText(candidateUrl);
+        const { vtt } = await convertAndMaybeTranslateToVtt(rawText, {
+          translateToVi,
+          context,
+        });
+        vttCache.set(cacheKey, vtt, VTT_CACHE_TTL_MS);
+        return vtt;
+      } catch (err) {
+        if (err instanceof HttpError && err.statusCode === 403) {
+          throw err;
+        }
+        lastError = err;
+      }
+    }
+    throw lastError || new HttpError(502, 'Unable to fetch subtitle payload', 'Bad Gateway');
   })().finally(() => {
     inFlightVtt.delete(cacheKey);
   });
@@ -458,6 +822,8 @@ export async function createCustomVietsubTrack({
   label,
   translateToVi = true,
   apiPublicUrl = 'http://localhost:4000',
+  titleSlug = null,
+  context = null,
 }) {
   const cleanUrl = typeof url === 'string' ? url.trim() : '';
   const rawContent = typeof content === 'string' ? content : '';
@@ -474,8 +840,14 @@ export async function createCustomVietsubTrack({
     throw new HttpError(400, 'Subtitle url or content is required');
   }
 
+  const compactCtx =
+    compactSubtitleContext({
+      ...(titleSlug ? { titleSlug } : {}),
+      ...(context && typeof context === 'object' ? context : {}),
+    }) || {};
   const { vtt, cueCount, translated } = await convertAndMaybeTranslateToVtt(sourceText, {
     translateToVi: Boolean(translateToVi),
+    context: compactCtx,
   });
 
   const cacheId = crypto.randomUUID();
@@ -544,72 +916,225 @@ async function fetchJsonWithTimeout(url, timeoutMs = DISCOVERY_TIMEOUT_MS) {
 }
 
 function isUsableSubtitleCandidate(url) {
-  if (typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) {
-    return false;
-  }
-  return !/\/format-ass\b/i.test(url);
+  return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
 }
 
-async function discoverOpenSubtitles({ imdbId, titleType, episodeNumber, apiPublicUrl }) {
+function scoreSubtitleCandidate(item) {
+  const urlLower = String(item?.url || '').toLowerCase();
+  const fmtLower = String(item?.format || '').toLowerCase();
+  const encLower = String(item?.encoding || '').toLowerCase();
+
+  let score = 0;
+  if (fmtLower === 'vtt' || /\.vtt(?:$|\?)/i.test(urlLower) || /\/format-vtt\b/i.test(urlLower)) {
+    score += 30;
+  } else if (
+    fmtLower === 'srt' ||
+    /\.srt(?:$|\?)/i.test(urlLower) ||
+    /\/format-srt\b/i.test(urlLower)
+  ) {
+    score += 25;
+  } else if (
+    fmtLower === 'ass' ||
+    fmtLower === 'ssa' ||
+    /\.(?:ass|ssa)(?:$|\?)/i.test(urlLower) ||
+    /\/format-ass\b/i.test(urlLower)
+  ) {
+    score += 5;
+  } else {
+    score += 20;
+  }
+
+  if (encLower.includes('utf-8') || encLower.includes('utf8') || urlLower.includes('utf8')) {
+    score += 15;
+  }
+  if (!item?.hi) {
+    score += 2;
+  }
+  return score;
+}
+
+function buildRankedSubtitleUrls(candidates) {
+  const ranked = candidates
+    .filter((item) => isUsableSubtitleCandidate(item?.url))
+    .sort((a, b) => scoreSubtitleCandidate(b) - scoreSubtitleCandidate(a));
+
+  const seen = new Set();
+  const ordered = [];
+  for (const item of ranked) {
+    const cleanUrl = String(item.url).trim();
+    if (!seen.has(cleanUrl)) {
+      seen.add(cleanUrl);
+      ordered.push(item);
+    }
+  }
+  return ordered;
+}
+
+async function fetchWyzieFallbackCandidates({ cleanImdb, titleType, seasonNumber, episodeNumber }) {
+  const params = new URLSearchParams({ id: cleanImdb });
+  if (titleType === 'series') {
+    params.set('season', String(seasonNumber));
+    params.set('episode', String(episodeNumber));
+  }
+  const wyzieKey = String(process.env.WYZIE_API_KEY || '').trim();
+  if (wyzieKey) {
+    params.set('key', wyzieKey);
+  }
+  const wyzieUrl = `https://sub.wyzie.ru/search?${params.toString()}`;
+  const payload = await fetchJsonWithTimeout(wyzieUrl).catch(() => null);
+  const rawList = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload?.subtitles)
+      ? payload.subtitles
+      : [];
+  return rawList
+    .filter((item) => isUsableSubtitleCandidate(item?.url))
+    .map((item) => ({
+      lang: item.language || item.lang || '',
+      url: item.url,
+      format: item.format || '',
+      encoding: item.encoding || '',
+      hi: Boolean(item.isHearingImpaired),
+    }));
+}
+
+function resolveSeasonNumber({ episode, titleMeta, context }) {
+  if (Number.isInteger(episode?.seasonNumber) && episode.seasonNumber >= 1) {
+    return episode.seasonNumber;
+  }
+  const candidates = [
+    episode?.episodeSlug,
+    titleMeta?.title,
+    titleMeta?.originalTitle,
+    context?.title,
+    context?.originalTitle,
+    episode?.titleName,
+    episode?.titleSlug,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const match = raw.match(
+      /(?:^|[\s\-_.:/])(?:season|phần|phan|mùa|mua|part|s)\s*[-_.:]?\s*0*(\d{1,2})(?=$|[\s\-_.:/e])/iu
+    );
+    if (match) {
+      const parsed = Number.parseInt(match[1], 10);
+      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 99) {
+        return parsed;
+      }
+    }
+  }
+  return 1;
+}
+
+async function discoverOpenSubtitles({
+  imdbId,
+  titleType,
+  seasonNumber = 1,
+  episodeNumber,
+  apiPublicUrl,
+  context = null,
+}) {
   if (!IMDB_ID_RE.test(String(imdbId || '').trim())) {
     return [];
   }
   const cleanImdb = imdbId.trim().toLowerCase();
+  const sNum = Number.isInteger(seasonNumber) && seasonNumber >= 1 ? seasonNumber : 1;
   const epNum = Number.isInteger(episodeNumber) && episodeNumber >= 1 ? episodeNumber : 1;
   const endpoint =
     titleType === 'series'
-      ? `https://opensubtitles-v3.strem.io/subtitles/series/${cleanImdb}:1:${epNum}.json`
+      ? `https://opensubtitles-v3.strem.io/subtitles/series/${cleanImdb}:${sNum}:${epNum}.json`
       : `https://opensubtitles-v3.strem.io/subtitles/movie/${cleanImdb}.json`;
 
   const payload = await fetchJsonWithTimeout(endpoint).catch(() => null);
-  const list = Array.isArray(payload?.subtitles) ? payload.subtitles : [];
-  if (list.length === 0) {
-    return [];
+  const rawOsList = Array.isArray(payload?.subtitles) ? payload.subtitles : [];
+  let candidates = rawOsList
+    .filter((s) => isUsableSubtitleCandidate(s?.url))
+    .map((s) => ({
+      lang: s?.lang || s?.language || '',
+      url: s.url,
+      format: s?.format || '',
+      encoding: s?.encoding || '',
+      hi: Boolean(s?.isHearingImpaired),
+    }));
+  let sourceTag = 'osv3';
+
+  if (candidates.length === 0) {
+    candidates = await fetchWyzieFallbackCandidates({
+      cleanImdb,
+      titleType,
+      seasonNumber: sNum,
+      episodeNumber: epNum,
+    });
+    if (candidates.length === 0) {
+      return [];
+    }
+    sourceTag = 'wyzie';
   }
 
-  const viMatch = list.find(
-    (s) => /^(?:vi|vie)$/i.test(String(s?.lang || '').trim()) && isUsableSubtitleCandidate(s?.url)
+  const viRanked = buildRankedSubtitleUrls(
+    candidates.filter((s) => /^(?:vi|vie)$/i.test(String(s.lang || '').trim()))
   );
-  const enMatch =
-    list.find(
-      (s) => /^(?:en|eng)$/i.test(String(s?.lang || '').trim()) && isUsableSubtitleCandidate(s?.url)
-    ) ||
-    list.find((s) => isUsableSubtitleCandidate(s?.url));
+  const enRanked = buildRankedSubtitleUrls(
+    candidates.filter((s) => /^(?:en|eng)$/i.test(String(s.lang || '').trim()))
+  );
+  const otherRanked = buildRankedSubtitleUrls(
+    candidates.filter((s) => !/^(?:vi|vie)$/i.test(String(s.lang || '').trim()))
+  );
+
+  const viTop = viRanked.slice(0, 3);
+  const foreignCandidates = (enRanked.length > 0 ? enRanked : otherRanked).filter(
+    (s) => viTop.length === 0 || s.url !== viTop[0].url
+  );
+  const foreignTop = foreignCandidates.slice(0, 3);
 
   const tracks = [];
-  if (viMatch) {
+  if (viTop.length > 0) {
+    const viUrls = viTop.map((s) => s.url);
     tracks.push({
-      id: deterministicUuid(`osv3:vi:${cleanImdb}:${epNum}:${viMatch.url}`),
+      id: deterministicUuid(`${sourceTag}:vi:${cleanImdb}:${sNum}:${epNum}:${viUrls[0]}`),
       languageCode: 'vi',
       label: 'Tiếng Việt (Vietsub)',
       format: 'vtt',
-      url: buildSignedSubtitleUrl({ apiPublicUrl, upstreamUrl: viMatch.url }),
+      url: buildSignedSubtitleUrl({
+        apiPublicUrl,
+        upstreamUrl: viUrls[0],
+        urls: viUrls,
+      }),
       isDefault: true,
     });
   }
 
-  if (enMatch && (!viMatch || enMatch.url !== viMatch.url)) {
-    const enLang = String(enMatch.lang || '').toLowerCase();
-    if (!viMatch) {
+  if (foreignTop.length > 0) {
+    const foreignUrls = foreignTop.map((s) => s.url);
+    const primaryLang = String(foreignTop[0].lang || '').toLowerCase();
+    if (viTop.length === 0) {
       tracks.push({
-        id: deterministicUuid(`osv3:aivi:${cleanImdb}:${epNum}:${enMatch.url}`),
+        id: deterministicUuid(`${sourceTag}:aivi:${cleanImdb}:${sNum}:${epNum}:${foreignUrls[0]}`),
         languageCode: 'vi',
         label: 'Tiếng Việt (AI Vietsub)',
         format: 'vtt',
         url: buildSignedSubtitleUrl({
           apiPublicUrl,
-          upstreamUrl: enMatch.url,
+          upstreamUrl: foreignUrls[0],
+          urls: foreignUrls,
           translateTo: 'vi',
+          context,
         }),
         isDefault: true,
       });
     }
     tracks.push({
-      id: deterministicUuid(`osv3:orig:${cleanImdb}:${epNum}:${enMatch.url}`),
-      languageCode: enLang.startsWith('en') ? 'en' : enLang || 'en',
-      label: enLang.startsWith('en') ? 'Tiếng Anh' : `Phụ đề gốc (${enMatch.lang || 'EN'})`,
+      id: deterministicUuid(`${sourceTag}:orig:${cleanImdb}:${sNum}:${epNum}:${foreignUrls[0]}`),
+      languageCode: primaryLang.startsWith('en') ? 'en' : primaryLang || 'en',
+      label: primaryLang.startsWith('en')
+        ? 'Tiếng Anh'
+        : `Phụ đề gốc (${foreignTop[0].lang || 'EN'})`,
       format: 'vtt',
-      url: buildSignedSubtitleUrl({ apiPublicUrl, upstreamUrl: enMatch.url }),
+      url: buildSignedSubtitleUrl({
+        apiPublicUrl,
+        upstreamUrl: foreignUrls[0],
+        urls: foreignUrls,
+      }),
       isDefault: false,
     });
   }
@@ -620,16 +1145,16 @@ async function discoverOpenSubtitles({ imdbId, titleType, episodeNumber, apiPubl
 function rankArchiveSubtitleFile(file) {
   const name = String(file?.name || '');
   const lower = name.toLowerCase();
-  if (!/\.(vtt|srt)$/i.test(lower)) return -1;
+  if (!/\.(vtt|srt|ass|ssa)$/i.test(lower)) return -1;
   if (/\.(word|char)\./i.test(lower)) return -1;
-  let score = lower.endsWith('.vtt') ? 20 : 10;
+  let score = lower.endsWith('.vtt') ? 20 : lower.endsWith('.srt') ? 10 : 2;
   if (/(?:^|[._-])(vi|vie|viet)(?:[._-]|$)/i.test(lower)) score += 100;
   else if (/(?:^|[._-])(en|eng)(?:[._-]|$)/i.test(lower)) score += 30;
   if (!lower.includes('.asr.')) score += 15;
   return score;
 }
 
-async function discoverArchiveSubtitles({ titleSlug, apiPublicUrl }) {
+async function discoverArchiveSubtitles({ titleSlug, apiPublicUrl, context = null }) {
   const match = String(titleSlug || '').match(/^(?:ia:|ai:ia~)(.+)$/i);
   if (!match) {
     return [];
@@ -676,7 +1201,7 @@ async function discoverArchiveSubtitles({ titleSlug, apiPublicUrl }) {
       languageCode: 'vi',
       label: 'Tiếng Việt (AI Vietsub)',
       format: 'vtt',
-      url: buildSignedSubtitleUrl({ apiPublicUrl, upstreamUrl, translateTo: 'vi' }),
+      url: buildSignedSubtitleUrl({ apiPublicUrl, upstreamUrl, translateTo: 'vi', context }),
       isDefault: true,
     },
     {
@@ -690,7 +1215,7 @@ async function discoverArchiveSubtitles({ titleSlug, apiPublicUrl }) {
   ];
 }
 
-async function discoverPeerTubeSubtitles({ titleSlug, apiPublicUrl }) {
+async function discoverPeerTubeSubtitles({ titleSlug, apiPublicUrl, context = null }) {
   const match = String(titleSlug || '').match(/^(?:pt:|ai:pt~)([^~]+)~([0-9a-f-]+)$/i);
   if (!match) {
     return [];
@@ -709,13 +1234,21 @@ async function discoverPeerTubeSubtitles({ titleSlug, apiPublicUrl }) {
     return [];
   }
 
-  const viCap = captions.find(
-    (c) => /^vi\b/i.test(String(c?.language?.id || '')) && typeof c?.captionPath === 'string'
+  const validCaptions = captions.filter(
+    (c) => typeof c?.captionPath === 'string' && c.captionPath.trim()
   );
+  if (validCaptions.length === 0) {
+    return [];
+  }
+
+  const viCap = validCaptions.find((c) => /^vi\b/i.test(String(c?.language?.id || '').trim()));
+  const preferredSourceCap = !viCap
+    ? validCaptions.find((c) => /^en\b/i.test(String(c?.language?.id || '').trim())) ||
+      validCaptions[0]
+    : null;
   const tracks = [];
 
-  for (const cap of captions) {
-    if (typeof cap?.captionPath !== 'string' || !cap.captionPath.trim()) continue;
+  for (const cap of validCaptions) {
     const langId = String(cap.language?.id || 'und').trim().toLowerCase();
     const langLabel = String(cap.language?.label || langId.toUpperCase()).trim();
     const upstreamUrl = new URL(cap.captionPath, `https://${host}`).toString();
@@ -730,13 +1263,13 @@ async function discoverPeerTubeSubtitles({ titleSlug, apiPublicUrl }) {
         isDefault: true,
       });
     } else {
-      if (!viCap && tracks.length === 0) {
+      if (!viCap && cap === preferredSourceCap) {
         tracks.push({
           id: deterministicUuid(`pt:aivi:${host}:${uuid}:${langId}`),
           languageCode: 'vi',
           label: 'Tiếng Việt (AI Vietsub)',
           format: 'vtt',
-          url: buildSignedSubtitleUrl({ apiPublicUrl, upstreamUrl, translateTo: 'vi' }),
+          url: buildSignedSubtitleUrl({ apiPublicUrl, upstreamUrl, translateTo: 'vi', context }),
           isDefault: true,
         });
       }
@@ -754,6 +1287,140 @@ async function discoverPeerTubeSubtitles({ titleSlug, apiPublicUrl }) {
   return tracks;
 }
 
+function parseHlsMediaAttributes(attrBlob) {
+  const attrs = {};
+  const attrRe = /([A-Z0-9-]+)=("([^"]*)"|[^,\s]*)/gi;
+  let match;
+  while ((match = attrRe.exec(attrBlob)) !== null) {
+    const key = match[1].toUpperCase();
+    const val = match[3] !== undefined ? match[3] : match[2];
+    attrs[key] = val;
+  }
+  return attrs;
+}
+
+function extractEpisodeHlsUrl(episode) {
+  if (!episode || typeof episode !== 'object') return null;
+  if (typeof episode.hlsUrl === 'string' && episode.hlsUrl.trim()) {
+    return episode.hlsUrl.trim();
+  }
+  if (
+    String(episode.streamType || '').toLowerCase() === 'hls' &&
+    typeof episode.manifestUrl === 'string' &&
+    episode.manifestUrl.trim()
+  ) {
+    return episode.manifestUrl.trim();
+  }
+  if (Array.isArray(episode.sources)) {
+    const hlsSource = episode.sources.find(
+      (s) =>
+        String(s?.streamType || '').toLowerCase() === 'hls' &&
+        typeof s?.manifestUrl === 'string' &&
+        s.manifestUrl.trim()
+    );
+    if (hlsSource) {
+      return hlsSource.manifestUrl.trim();
+    }
+  }
+  return null;
+}
+
+async function discoverHlsManifestSubtitles({
+  manifestUrl,
+  headers = {},
+  apiPublicUrl,
+  context = null,
+}) {
+  if (!manifestUrl || !/^https?:\/\//i.test(manifestUrl)) {
+    return [];
+  }
+  const cacheKey = `hls-subs:${manifestUrl}`;
+  const cachedEntries = discoveryCache.get(cacheKey);
+  let entries = Array.isArray(cachedEntries) ? cachedEntries : null;
+
+  if (!entries) {
+    const { response, finalUrl } = await fetchWithSafeRedirects(
+      manifestUrl,
+      { ...SUBTITLE_HEADERS, ...headers },
+      3,
+      { timeoutMs: 3500 }
+    );
+    if (!response.ok) {
+      return [];
+    }
+    const manifestText = await response.text();
+    if (!/^#EXTM3U\b/m.test(manifestText)) {
+      return [];
+    }
+    entries = [];
+    for (const rawLine of manifestText.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!/^#EXT-X-MEDIA:/i.test(line)) continue;
+      const attrs = parseHlsMediaAttributes(line.slice(13));
+      if (String(attrs.TYPE || '').toUpperCase() !== 'SUBTITLES' || !attrs.URI) continue;
+      try {
+        const subUrl = new URL(attrs.URI, finalUrl).toString();
+        entries.push({
+          uri: subUrl,
+          language: String(attrs.LANGUAGE || 'und').trim().toLowerCase() || 'und',
+          name: String(attrs.NAME || attrs.LANGUAGE || 'Phụ đề').trim(),
+        });
+      } catch {
+        // Ignore malformed relative URI
+      }
+    }
+    discoveryCache.set(cacheKey, entries, DISCOVERY_CACHE_TTL_MS);
+  }
+
+  if (entries.length === 0) {
+    return [];
+  }
+
+  const viEntry = entries.find((e) => /^vi\b/i.test(e.language));
+  const preferredSource = !viEntry
+    ? entries.find((e) => /^en\b/i.test(e.language)) || entries[0]
+    : null;
+
+  const tracks = [];
+  for (const entry of entries) {
+    if (/^vi\b/i.test(entry.language)) {
+      tracks.push({
+        id: deterministicUuid(`hls:vi:${entry.uri}`),
+        languageCode: 'vi',
+        label: 'Tiếng Việt (Vietsub)',
+        format: 'vtt',
+        url: buildSignedSubtitleUrl({ apiPublicUrl, upstreamUrl: entry.uri }),
+        isDefault: true,
+      });
+    } else {
+      if (!viEntry && entry === preferredSource) {
+        tracks.push({
+          id: deterministicUuid(`hls:aivi:${entry.uri}`),
+          languageCode: 'vi',
+          label: 'Tiếng Việt (AI Vietsub)',
+          format: 'vtt',
+          url: buildSignedSubtitleUrl({
+            apiPublicUrl,
+            upstreamUrl: entry.uri,
+            translateTo: 'vi',
+            context,
+          }),
+          isDefault: true,
+        });
+      }
+      tracks.push({
+        id: deterministicUuid(`hls:orig:${entry.uri}`),
+        languageCode: entry.language,
+        label: entry.name,
+        format: 'vtt',
+        url: buildSignedSubtitleUrl({ apiPublicUrl, upstreamUrl: entry.uri }),
+        isDefault: false,
+      });
+    }
+  }
+  return tracks;
+}
+
 function normalizeSearchTitle(rawTitle) {
   return String(rawTitle || '')
     .normalize('NFD')
@@ -763,9 +1430,43 @@ function normalizeSearchTitle(rawTitle) {
     .trim();
 }
 
-function pickLatinQuery(originalTitle, title) {
+function stripSeasonAndYearSuffixes(raw, targetYear = null) {
+  let cleaned = String(raw || '').trim();
+  let prev;
+  do {
+    prev = cleaned;
+    cleaned = cleaned
+      .replace(
+        /\s*(?:\(\s*(?:19|20)\d{2}(?:\s*[-–—]\s*(?:(?:19|20)?\d{2,4})?)?\s*\)|\[\s*(?:19|20)\d{2}\s*\])\s*$/u,
+        ''
+      )
+      .replace(/\s*(?:[-–—:|]\s*)?(?:season|phần|phan|mùa|mua)\s*0*\d{1,2}\s*$/iu, '')
+      .replace(/\s*(?:[-–—:|]\s*)?\bs0*\d{1,2}\s*$/iu, '')
+      .trim();
+
+    const trailingYear = cleaned.match(/^(.*?)\s+(?:[-–—]\s*)?((?:19|20)\d{2})$/);
+    if (trailingYear) {
+      const yearNum = Number.parseInt(trailingYear[2], 10);
+      const hasDashSep = /\s+[-–—]\s+(?:19|20)\d{2}$/.test(cleaned);
+      if (
+        hasDashSep ||
+        (Number.isInteger(targetYear) && Math.abs(yearNum - targetYear) <= 1)
+      ) {
+        cleaned = trailingYear[1].trim();
+      }
+    }
+  } while (cleaned !== prev);
+  return cleaned;
+}
+
+function pickLatinQuery(originalTitle, title, releaseYear = null) {
+  const parsedYear = Number.parseInt(String(releaseYear || ''), 10);
+  const targetYear = Number.isInteger(parsedYear) && parsedYear > 1900 ? parsedYear : null;
   for (const candidate of [originalTitle, title]) {
-    const clean = String(candidate || '').trim();
+    const clean = stripSeasonAndYearSuffixes(candidate, targetYear);
+    if (!clean) continue;
+    if (VI_DIACRITIC_RE.test(clean)) continue;
+    if (isSquashedPinyin(clean)) continue;
     const asciiLetters = (clean.match(/[a-z]/gi) || []).length;
     if (asciiLetters >= 2) {
       return clean;
@@ -774,28 +1475,38 @@ function pickLatinQuery(originalTitle, title) {
   return '';
 }
 
-export async function discoverImdbIdFromCinemeta({
-  title,
-  originalTitle,
-  releaseYear,
-  titleType = 'movie',
-} = {}) {
-  const baseUrl = String(env.cinemetaBaseUrl || '').trim().replace(/\/+$/, '');
-  const query = pickLatinQuery(originalTitle, title);
-  if (!baseUrl || !query) {
-    return null;
+function cinemetaYearMatches(releaseInfoRaw, targetYear) {
+  if (!Number.isInteger(targetYear) || targetYear <= 1900) {
+    return true;
   }
+  const raw = String(releaseInfoRaw || '').trim();
+  if (!raw) {
+    return true;
+  }
+  const rangeMatch = raw.match(/(\d{4})\s*[-–—]\s*(\d{4})?/);
+  if (rangeMatch) {
+    const startYear = Number.parseInt(rangeMatch[1], 10);
+    if (rangeMatch[2]) {
+      const endYear = Number.parseInt(rangeMatch[2], 10);
+      return targetYear >= startYear - 1 && targetYear <= endYear + 1;
+    }
+    return targetYear >= startYear - 1;
+  }
+  const singleMatch = raw.match(/\d{4}/);
+  if (!singleMatch) {
+    return true;
+  }
+  const metaYear = Number.parseInt(singleMatch[0], 10);
+  return Math.abs(metaYear - targetYear) <= 1;
+}
 
-  const catalogType = titleType === 'series' ? 'series' : 'movie';
+async function queryCinemetaCatalog(baseUrl, catalogType, query, normalizedQuery, targetYear) {
   const endpoint = `${baseUrl}/catalog/${catalogType}/top/search=${encodeURIComponent(query)}.json`;
-  const payload = await fetchJsonWithTimeout(endpoint, 2000).catch(() => null);
+  const payload = await fetchJsonWithTimeout(endpoint, 4000).catch(() => null);
   const metas = Array.isArray(payload?.metas) ? payload.metas : [];
   if (metas.length === 0) {
     return null;
   }
-
-  const normalizedQuery = normalizeSearchTitle(query);
-  const targetYear = Number.parseInt(String(releaseYear || ''), 10);
 
   for (const meta of metas) {
     const imdbId = String(meta?.id || '').trim();
@@ -807,70 +1518,127 @@ export async function discoverImdbIdFromCinemeta({
       metaTitle.startsWith(`${normalizedQuery} `) ||
       normalizedQuery.startsWith(`${metaTitle} `);
     if (!titleMatch) continue;
-
-    if (Number.isInteger(targetYear) && targetYear > 1900) {
-      const yearMatch = String(meta?.releaseInfo || meta?.year || '').match(/\d{4}/);
-      if (yearMatch) {
-        const metaYear = Number.parseInt(yearMatch[0], 10);
-        if (Math.abs(metaYear - targetYear) > 1) continue;
-      }
-    }
+    if (!cinemetaYearMatches(meta?.releaseInfo || meta?.year, targetYear)) continue;
     return imdbId.toLowerCase();
   }
-
   return null;
+}
+
+export async function discoverImdbIdFromCinemeta({
+  title,
+  originalTitle,
+  releaseYear,
+  titleType = 'movie',
+} = {}) {
+  const baseUrl = String(env.cinemetaBaseUrl || '').trim().replace(/\/+$/, '');
+  const query = pickLatinQuery(originalTitle, title, releaseYear);
+  if (!baseUrl || !query) {
+    return null;
+  }
+
+  const normalizedQuery = normalizeSearchTitle(query);
+  const targetYear = Number.parseInt(String(releaseYear || ''), 10);
+  const primaryType = titleType === 'series' ? 'series' : 'movie';
+  const secondaryType = primaryType === 'series' ? 'movie' : 'series';
+
+  const primaryMatch = await queryCinemetaCatalog(
+    baseUrl,
+    primaryType,
+    query,
+    normalizedQuery,
+    targetYear
+  );
+  if (primaryMatch) {
+    return primaryMatch;
+  }
+
+  return queryCinemetaCatalog(baseUrl, secondaryType, query, normalizedQuery, targetYear);
 }
 
 export async function resolveSubtitlesForEpisode({
   episode,
   titleMeta = null,
+  context = null,
   apiPublicUrl = 'http://localhost:4000',
 }) {
   if (!episode) {
     return [];
   }
 
-  let imdbId = titleMeta?.imdbId || episode.imdbId || null;
+  const effectiveContext = compactSubtitleContext({
+    ...(context && typeof context === 'object' ? context : {}),
+    ...(titleMeta && typeof titleMeta === 'object' ? titleMeta : {}),
+    ...(episode.titleName ? { title: titleMeta?.title || episode.titleName } : {}),
+  });
+  const lookupMeta = titleMeta || context || null;
+
+  let imdbId = titleMeta?.imdbId || context?.imdbId || episode.imdbId || null;
   const titleSlug = episode.titleSlug || '';
   const titleType = episode.titleType || titleMeta?.type || 'movie';
   const episodeNumber = episode.episodeNumber ?? 1;
+  const seasonNumber = resolveSeasonNumber({ episode, titleMeta, context });
 
   if (
     !imdbId &&
-    titleMeta &&
+    lookupMeta &&
     !/^(?:ai:cn~|ai:ac~)/i.test(titleSlug) &&
-    (titleMeta.originalTitle || titleMeta.title)
+    (lookupMeta.originalTitle || lookupMeta.title)
   ) {
     imdbId = await discoverImdbIdFromCinemeta({
-      title: titleMeta.title,
-      originalTitle: titleMeta.originalTitle,
-      releaseYear: titleMeta.releaseYear,
+      title: lookupMeta.title,
+      originalTitle: lookupMeta.originalTitle,
+      releaseYear: lookupMeta.releaseYear ?? titleMeta?.releaseYear,
       titleType,
     }).catch(() => null);
   }
 
   const tasks = [];
   if (imdbId) {
-    tasks.push(discoverOpenSubtitles({ imdbId, titleType, episodeNumber, apiPublicUrl }));
+    tasks.push(
+      discoverOpenSubtitles({
+        imdbId,
+        titleType,
+        seasonNumber,
+        episodeNumber,
+        apiPublicUrl,
+        context: effectiveContext,
+      })
+    );
   }
   if (/^(?:ia:|ai:ia~)/i.test(titleSlug)) {
-    tasks.push(discoverArchiveSubtitles({ titleSlug, apiPublicUrl }));
+    tasks.push(
+      discoverArchiveSubtitles({ titleSlug, apiPublicUrl, context: effectiveContext })
+    );
   }
   if (/^(?:pt:|ai:pt~)/i.test(titleSlug)) {
-    tasks.push(discoverPeerTubeSubtitles({ titleSlug, apiPublicUrl }));
+    tasks.push(
+      discoverPeerTubeSubtitles({ titleSlug, apiPublicUrl, context: effectiveContext })
+    );
   }
 
-  if (tasks.length === 0) {
-    return [];
-  }
-
-  const settled = await Promise.allSettled(tasks);
+  const settled = tasks.length > 0 ? await Promise.allSettled(tasks) : [];
   const merged = [];
   const seenIds = new Set();
 
   for (const outcome of settled) {
     if (outcome.status !== 'fulfilled' || !Array.isArray(outcome.value)) continue;
     for (const track of outcome.value) {
+      if (!track?.id || seenIds.has(track.id)) continue;
+      seenIds.add(track.id);
+      merged.push(track);
+    }
+  }
+
+  const hasViTrack = merged.some((track) => track.languageCode === 'vi');
+  const hlsManifestUrl = !hasViTrack ? extractEpisodeHlsUrl(episode) : null;
+  if (hlsManifestUrl) {
+    const hlsTracks = await discoverHlsManifestSubtitles({
+      manifestUrl: hlsManifestUrl,
+      headers: episode.headers || {},
+      apiPublicUrl,
+      context: effectiveContext,
+    }).catch(() => []);
+    for (const track of hlsTracks) {
       if (!track?.id || seenIds.has(track.id)) continue;
       seenIds.add(track.id);
       merged.push(track);
@@ -887,4 +1655,5 @@ export function clearSubtitleCaches() {
   customVttCache.clear();
   translateCache.clear();
   inFlightVtt.clear();
+  resetLlmCircuitBreaker();
 }

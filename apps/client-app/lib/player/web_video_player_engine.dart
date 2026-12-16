@@ -37,6 +37,10 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   bool _seekedInitial = false;
   Duration _pendingInitialPosition = Duration.zero;
   BoxFit _fitMode = BoxFit.contain;
+  SubtitleTrack? _activeSubtitleTrack;
+  bool _subtitlesExplicitlyDisabled = false;
+  double _subtitleDelaySeconds = 0.0;
+  final Map<String, List<(double, double)>> _originalCueTimesByTrackUrl = {};
 
   void _emit(PlayerSnapshot next) {
     _snapshot = next;
@@ -110,6 +114,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     _listenerCleanups.clear();
     _qualityLevelIndexById.clear();
     _audioTrackIndexById.clear();
+    _originalCueTimesByTrackUrl.clear();
     _recoveredNetworkOnce = false;
     _recoveredMediaOnce = false;
     _seekedInitial = false;
@@ -294,13 +299,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
           video.currentTime = targetSec;
         }
       }
-      final list = video.textTracks;
-      for (var i = 0; i < list.length; i += 1) {
-        final tt = list[i];
-        if (tt.mode == 'showing') {
-          tt.mode = 'showing';
-        }
-      }
+      _syncActiveSubtitleSelection();
       _emit(
         _snapshot.copyWith(
           duration: dur,
@@ -385,6 +384,12 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
     _clearMediaElements();
     _pendingInitialPosition = source.initialPosition;
+    _subtitleDelaySeconds = 0.0;
+    _subtitlesExplicitlyDisabled = false;
+    _activeSubtitleTrack = source.subtitles.cast<SubtitleTrack?>().firstWhere(
+          (s) => s?.isDefault ?? false,
+          orElse: () => null,
+        );
     _emit(
       _snapshot.copyWith(
         status: PlayerStatus.loading,
@@ -434,13 +439,11 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
     for (final sub in source.subtitles) {
       if (sub.url.trim().isEmpty) continue;
-      final track = web.document.createElement('track') as web.HTMLTrackElement
-        ..kind = 'subtitles'
-        ..label = sub.label
-        ..srclang = sub.languageCode
-        ..src = sub.url
-        ..default_ = sub.isDefault;
-      video.appendChild(track);
+      final trackEl = _createTrackElement(video, sub, isDefault: sub.isDefault);
+      video.appendChild(trackEl);
+      if (sub.isDefault) {
+        trackEl.track.mode = 'showing';
+      }
     }
 
     _videoElement = video;
@@ -479,6 +482,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
         if (_disposed) return;
         _syncHlsLevels(hls);
         _syncHlsAudioTracks(hls);
+        _syncActiveSubtitleSelection();
         unawaited(video.play().toDart.catchError((_) => null));
       }
 
@@ -575,59 +579,180 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     _emit(_snapshot.copyWith(volume: safe));
   }
 
-  @override
-  Future<void> selectSubtitle(SubtitleTrack? track) async {
-    final video = _videoElement;
-    if (video == null) return;
-    final list = video.textTracks;
-    if (track == null) {
-      for (var i = 0; i < list.length; i += 1) {
-        list[i].mode = 'disabled';
-      }
-      return;
+  web.HTMLTrackElement _createTrackElement(
+    web.HTMLVideoElement video,
+    SubtitleTrack sub, {
+    required bool isDefault,
+  }) {
+    final trimmedUrl = sub.url.trim();
+    final el = web.document.createElement('track') as web.HTMLTrackElement
+      ..kind = 'subtitles'
+      ..label = sub.label
+      ..srclang = sub.languageCode
+      ..src = trimmedUrl
+      ..default_ = isDefault;
+    el.setAttribute('data-sub-id', sub.id);
+    el.setAttribute('data-sub-url', trimmedUrl);
+
+    void onTrackLoad(web.Event _) {
+      if (_disposed || _videoElement != video) return;
+      _applyDelayToTrackElement(el);
     }
 
-    var matched = false;
+    final loadJs = onTrackLoad.toJS;
+    el.addEventListener('load', loadJs);
+    _listenerCleanups.add(() => el.removeEventListener('load', loadJs));
+    return el;
+  }
+
+  void _disableAllTextTracks(web.HTMLVideoElement video) {
+    final trackEls = video.querySelectorAll('track');
+    for (var i = 0; i < trackEls.length; i += 1) {
+      final node = trackEls.item(i);
+      if (node == null) continue;
+      (node as web.HTMLTrackElement).track.mode = 'disabled';
+    }
+    final list = video.textTracks;
     for (var i = 0; i < list.length; i += 1) {
-      final tt = list[i];
-      if (tt.label == track.label) {
-        tt.mode = 'showing';
-        matched = true;
-      } else {
-        tt.mode = 'disabled';
+      list[i].mode = 'disabled';
+    }
+  }
+
+  void _syncActiveSubtitleSelection() {
+    final video = _videoElement;
+    if (video == null) return;
+    if (_subtitlesExplicitlyDisabled) {
+      _disableAllTextTracks(video);
+      return;
+    }
+    final active = _activeSubtitleTrack;
+    if (active != null) {
+      unawaited(selectSubtitle(active));
+      return;
+    }
+    final trackEls = video.querySelectorAll('track');
+    for (var i = 0; i < trackEls.length; i += 1) {
+      final node = trackEls.item(i);
+      if (node == null) continue;
+      final trackEl = node as web.HTMLTrackElement;
+      if (trackEl.default_) {
+        trackEl.track.mode = 'showing';
+        _applyDelayToTrackElement(trackEl);
       }
     }
-    if (!matched && track.url.trim().isNotEmpty) {
+  }
+
+  void _applyDelayToTrackElement(web.HTMLTrackElement el) {
+    final url = el.getAttribute('data-sub-url') ?? el.src;
+    if (url.isEmpty) return;
+    final cues = el.track.cues;
+    if (cues == null || cues.length == 0) return;
+
+    var originals = _originalCueTimesByTrackUrl[url];
+    if (originals == null || originals.length != cues.length) {
+      originals = <(double, double)>[
+        for (var i = 0; i < cues.length; i += 1)
+          (cues[i].startTime, cues[i].endTime),
+      ];
+      _originalCueTimesByTrackUrl[url] = originals;
+    }
+
+    final delay = _subtitleDelaySeconds;
+    for (var i = 0; i < cues.length; i += 1) {
+      final (origStart, origEnd) = originals[i];
+      final shiftedStart = (origStart + delay).clamp(0.0, double.infinity);
+      final shiftedEnd = (origEnd + delay).clamp(shiftedStart, double.infinity);
+      final cue = cues[i];
+      if (delay >= 0) {
+        cue.endTime = shiftedEnd;
+        cue.startTime = shiftedStart;
+      } else {
+        cue.startTime = shiftedStart;
+        cue.endTime = shiftedEnd;
+      }
+    }
+  }
+
+  @override
+  Future<void> selectSubtitle(SubtitleTrack? track) async {
+    _activeSubtitleTrack = track;
+    _subtitlesExplicitlyDisabled = track == null;
+    final video = _videoElement;
+    if (video == null) return;
+
+    _disableAllTextTracks(video);
+    if (track == null) return;
+
+    final trimmedUrl = track.url.trim();
+    var matched = false;
+    final trackEls = video.querySelectorAll('track');
+    for (var i = 0; i < trackEls.length; i += 1) {
+      final node = trackEls.item(i);
+      if (node == null) continue;
+      final trackEl = node as web.HTMLTrackElement;
+      final subId = trackEl.getAttribute('data-sub-id') ?? '';
+      final subUrl = trackEl.getAttribute('data-sub-url') ?? trackEl.src;
+      final isMatch = (subId.isNotEmpty && subId == track.id) ||
+          (trimmedUrl.isNotEmpty && subUrl == trimmedUrl) ||
+          (subId.isEmpty && trackEl.label == track.label);
+      if (isMatch) {
+        trackEl.track.mode = 'showing';
+        _applyDelayToTrackElement(trackEl);
+        matched = true;
+        break;
+      }
+    }
+
+    if (!matched) {
+      final list = video.textTracks;
+      for (var i = 0; i < list.length; i += 1) {
+        final tt = list[i];
+        if (tt.label == track.label) {
+          tt.mode = 'showing';
+          matched = true;
+          break;
+        }
+      }
+    }
+
+    if (!matched && trimmedUrl.isNotEmpty) {
       await addExternalSubtitle(track);
     }
   }
 
   @override
   Future<void> addExternalSubtitle(SubtitleTrack track) async {
-    final video = _videoElement;
     final trimmedUrl = track.url.trim();
-    if (video == null || trimmedUrl.isEmpty) return;
+    if (trimmedUrl.isEmpty) return;
+    _activeSubtitleTrack = track;
+    _subtitlesExplicitlyDisabled = false;
+    final video = _videoElement;
+    if (video == null) return;
+
     final existingNodes = video.querySelectorAll('track');
     for (var i = 0; i < existingNodes.length; i += 1) {
       final node = existingNodes.item(i);
       if (node == null) continue;
       final trackEl = node as web.HTMLTrackElement;
-      if (trackEl.label == track.label) {
-        if (trackEl.src == trimmedUrl) {
+      final subId = trackEl.getAttribute('data-sub-id') ?? '';
+      final subUrl = trackEl.getAttribute('data-sub-url') ?? trackEl.src;
+      if ((subId.isNotEmpty && subId == track.id) ||
+          trackEl.label == track.label) {
+        if (subUrl == trimmedUrl) {
           await selectSubtitle(track);
           return;
         }
+        trackEl.track.mode = 'disabled';
+        _originalCueTimesByTrackUrl.remove(subUrl);
         trackEl.remove();
       }
     }
-    final el = web.document.createElement('track') as web.HTMLTrackElement
-      ..kind = 'subtitles'
-      ..label = track.label
-      ..srclang = track.languageCode
-      ..src = trimmedUrl
-      ..default_ = true;
+
+    _disableAllTextTracks(video);
+    final el = _createTrackElement(video, track, isDefault: true);
     video.appendChild(el);
-    await selectSubtitle(track);
+    el.track.mode = 'showing';
+    _applyDelayToTrackElement(el);
   }
 
   @override
@@ -658,7 +783,17 @@ video::cue {
   }
 
   @override
-  Future<void> setSubtitleDelay(double delaySeconds) async {}
+  Future<void> setSubtitleDelay(double delaySeconds) async {
+    _subtitleDelaySeconds = delaySeconds.clamp(-10.0, 10.0).toDouble();
+    final video = _videoElement;
+    if (video == null) return;
+    final trackEls = video.querySelectorAll('track');
+    for (var i = 0; i < trackEls.length; i += 1) {
+      final node = trackEls.item(i);
+      if (node == null) continue;
+      _applyDelayToTrackElement(node as web.HTMLTrackElement);
+    }
+  }
 
   @override
   Future<void> selectVideoQuality(String qualityId) async {

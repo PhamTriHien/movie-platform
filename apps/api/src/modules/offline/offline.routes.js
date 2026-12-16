@@ -12,7 +12,9 @@ offlineRouter.post('/authorize', optionalAuth, async (req, res) => {
   const body = req.body || {};
   const result = await authorizeOfflineDownload({
     userId: req.user?.id ?? null,
+    accessToken: req.accessToken ?? null,
     episodeId: body.episodeId,
+    titleSlug: body.titleSlug ?? null,
     deviceFingerprint: body.deviceFingerprint,
     platform: body.platform,
     deviceName: body.deviceName,

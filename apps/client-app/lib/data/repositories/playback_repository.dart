@@ -1,4 +1,6 @@
+import '../../core/user_activity_bus.dart';
 import '../../domain/models/playback_models.dart';
+import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
 import '../../domain/models/viewer_profile.dart';
 import '../../domain/ports/auth_session_port.dart';
@@ -12,19 +14,77 @@ class PlaybackRepository {
     required this._authSession,
     this._localDb,
     this._activeProfileIdProvider,
+    this.activityBus,
   });
 
   final ApiClient _apiClient;
   final AuthSessionPort _authSession;
   final LocalOfflineDb? _localDb;
   final String Function()? _activeProfileIdProvider;
+  final UserActivityBus? activityBus;
 
   String get _activeProfileId =>
       _activeProfileIdProvider?.call() ?? ViewerProfile.defaultProfileId;
 
+  SubtitleTrack _resolveSubtitleTrack(SubtitleTrack track) {
+    final resolvedUrl = _apiClient.resolveApiUrl(track.url);
+    if (resolvedUrl == track.url) return track;
+    return SubtitleTrack(
+      id: track.id,
+      languageCode: track.languageCode,
+      label: track.label,
+      format: track.format,
+      url: resolvedUrl,
+      isDefault: track.isDefault,
+    );
+  }
+
+  PlaybackSession _resolveSessionSubtitles(PlaybackSession session) {
+    if (session.subtitles.isEmpty) return session;
+    final resolvedSubs =
+        session.subtitles.map(_resolveSubtitleTrack).toList(growable: false);
+    return PlaybackSession(
+      sessionId: session.sessionId,
+      episodeId: session.episodeId,
+      streamType: session.streamType,
+      manifestUrl: session.manifestUrl,
+      directManifestUrl: session.directManifestUrl,
+      maxResolution: session.maxResolution,
+      resumePositionSeconds: session.resumePositionSeconds,
+      drm: session.drm,
+      subtitles: resolvedSubs,
+      expiresAt: session.expiresAt,
+      activeSourceId: session.activeSourceId,
+      sources: session.sources,
+      skipMarkers: session.skipMarkers,
+      entitlement: session.entitlement,
+    );
+  }
+
+  AiSubtitleJobSnapshot _resolveJobSnapshot(AiSubtitleJobSnapshot snapshot) {
+    final track = snapshot.track;
+    if (track == null) return snapshot;
+    final resolvedTrack = _resolveSubtitleTrack(track);
+    if (identical(resolvedTrack, track)) return snapshot;
+    return AiSubtitleJobSnapshot(
+      jobId: snapshot.jobId,
+      status: snapshot.status,
+      language: snapshot.language,
+      revision: snapshot.revision,
+      cueCount: snapshot.cueCount,
+      processedSeconds: snapshot.processedSeconds,
+      durationSeconds: snapshot.durationSeconds,
+      coveredRanges: snapshot.coveredRanges,
+      error: snapshot.error,
+      track: resolvedTrack,
+      cues: snapshot.cues,
+    );
+  }
+
   Future<PlaybackSession> createSession(
     String episodeId, {
     String? sourceId,
+    String? titleSlug,
   }) async {
     final fingerprint = await _authSession.getOrCreateDeviceFingerprint();
     final request = CreatePlaybackSessionRequest(
@@ -34,13 +94,16 @@ class PlaybackRepository {
       deviceName: _authSession.getDeviceName(),
       sourceId: sourceId,
       profileId: _activeProfileId,
+      titleSlug: titleSlug,
     );
 
     final json = await _apiClient.postJson(
       '/v1/playback/session',
       body: request.toJson(),
     );
-    return PlaybackSession.fromJson(json as Map<String, dynamic>);
+    return _resolveSessionSubtitles(
+      PlaybackSession.fromJson(json as Map<String, dynamic>),
+    );
   }
 
   Future<PlaybackHeartbeatResponse> sendHeartbeat({
@@ -76,13 +139,17 @@ class PlaybackRepository {
     String? title,
     String? episodeTitle,
     String? posterUrl,
+    String? backdropUrl,
+    String? posterAspect,
     bool? completed,
   }) async {
     if (!_authSession.isSignedIn) return;
+    final effectiveProfileId = profileId ?? _activeProfileId;
+    final pushedAt = DateTime.now().toUtc();
     await _apiClient.putJson(
       '/v1/activity/progress',
       body: {
-        'profileId': profileId ?? _activeProfileId,
+        'profileId': effectiveProfileId,
         'episodeId': episodeId,
         if (titleId != null && titleId.isNotEmpty) 'titleId': titleId,
         if (titleSlug != null && titleSlug.isNotEmpty) 'titleSlug': titleSlug,
@@ -92,15 +159,27 @@ class PlaybackRepository {
         if (episodeTitle != null && episodeTitle.isNotEmpty)
           'episodeTitle': episodeTitle,
         if (posterUrl != null && posterUrl.isNotEmpty) 'posterUrl': posterUrl,
+        if (backdropUrl != null && backdropUrl.isNotEmpty)
+          'backdropUrl': backdropUrl,
+        if (posterAspect != null && posterAspect.isNotEmpty)
+          'posterAspect': posterAspect,
         'positionSeconds': positionSeconds,
         'durationSeconds': durationSeconds,
         'completed': ?completed,
       },
     );
+    await _localDb?.markSyncEntityClean(
+      SyncTombstone.typeWatchProgress,
+      profileId: effectiveProfileId,
+      entityId: episodeId,
+      upTo: pushedAt,
+    );
+    activityBus?.notifyWatchProgressChanged();
   }
 
   Future<void> saveLocalWatchProgress(ContinueWatchingItem item) async {
     await _localDb?.upsertWatchProgress(item, profileId: _activeProfileId);
+    activityBus?.notifyWatchProgressChanged();
   }
 
   Future<int> getLocalResumeSeconds(String episodeId) async {
@@ -138,14 +217,26 @@ class PlaybackRepository {
     return uri.toString();
   }
 
-  Future<List<SubtitleTrack>> fetchEpisodeSubtitles(String episodeId) async {
+  Future<List<SubtitleTrack>> fetchEpisodeSubtitles(
+    String episodeId, {
+    String? titleSlug,
+  }) async {
+    final normalizedSlug = titleSlug?.trim();
     final json = await _apiClient.getJson(
       '/v1/playback/subtitles/episode/${Uri.encodeComponent(episodeId)}',
+      queryParameters: (normalizedSlug != null && normalizedSlug.isNotEmpty)
+          ? {'titleSlug': normalizedSlug}
+          : null,
+      timeout: const Duration(seconds: 15),
     );
     final map = json as Map<String, dynamic>;
     final raw = (map['subtitles'] as List<dynamic>?) ?? const [];
     return raw
-        .map((item) => SubtitleTrack.fromJson(item as Map<String, dynamic>))
+        .map(
+          (item) => _resolveSubtitleTrack(
+            SubtitleTrack.fromJson(item as Map<String, dynamic>),
+          ),
+        )
         .toList(growable: false);
   }
 
@@ -154,6 +245,7 @@ class PlaybackRepository {
     String? content,
     String? label,
     bool translateToVi = true,
+    Map<String, dynamic>? context,
   }) async {
     final json = await _apiClient.postJson(
       '/v1/playback/subtitles/vietsub',
@@ -162,16 +254,21 @@ class PlaybackRepository {
         if (content != null && content.trim().isNotEmpty) 'content': content,
         if (label != null && label.trim().isNotEmpty) 'label': label.trim(),
         'translateToVi': translateToVi,
+        if (context != null && context.isNotEmpty) 'context': context,
       },
+      timeout: const Duration(seconds: 90),
     );
     final map = json as Map<String, dynamic>;
-    return SubtitleTrack.fromJson(map['track'] as Map<String, dynamic>);
+    return _resolveSubtitleTrack(
+      SubtitleTrack.fromJson(map['track'] as Map<String, dynamic>),
+    );
   }
 
   Future<List<AiDubCue>> fetchAiDubCues({
     String? vttUrl,
     String? vttText,
     bool translateToVi = false,
+    Map<String, dynamic>? context,
   }) async {
     final json = await _apiClient.postJson(
       '/v1/playback/ai-dub/cues',
@@ -179,7 +276,11 @@ class PlaybackRepository {
         if (vttUrl != null && vttUrl.trim().isNotEmpty) 'vttUrl': vttUrl.trim(),
         if (vttText != null && vttText.trim().isNotEmpty) 'vttText': vttText,
         'translateToVi': translateToVi,
+        if (context != null && context.isNotEmpty) 'context': context,
       },
+      timeout: translateToVi
+          ? const Duration(seconds: 90)
+          : const Duration(seconds: 30),
     );
     final map = json as Map<String, dynamic>;
     final raw = (map['cues'] as List<dynamic>?) ?? const [];
@@ -191,18 +292,25 @@ class PlaybackRepository {
   Future<AiSubtitleJobSnapshot> startAutoGenerateVietsub({
     required String episodeId,
     String? sourceId,
+    String? titleSlug,
     int startSeconds = 0,
   }) async {
+    final normalizedSlug = titleSlug?.trim();
     final json = await _apiClient.postJson(
       '/v1/playback/subtitles/auto-generate',
       body: {
         'episodeId': episodeId,
         if (sourceId != null && sourceId.trim().isNotEmpty)
           'sourceId': sourceId.trim(),
+        if (normalizedSlug != null && normalizedSlug.isNotEmpty)
+          'titleSlug': normalizedSlug,
         if (startSeconds > 0) 'startSeconds': startSeconds,
       },
+      timeout: const Duration(seconds: 30),
     );
-    return AiSubtitleJobSnapshot.fromJson(json as Map<String, dynamic>);
+    return _resolveJobSnapshot(
+      AiSubtitleJobSnapshot.fromJson(json as Map<String, dynamic>),
+    );
   }
 
   Future<AiSubtitleJobSnapshot> fetchAutoGenerateVietsubStatus(
@@ -210,7 +318,16 @@ class PlaybackRepository {
   ) async {
     final json = await _apiClient.getJson(
       '/v1/playback/subtitles/auto-generate/${Uri.encodeComponent(jobId)}',
+      timeout: const Duration(seconds: 15),
     );
-    return AiSubtitleJobSnapshot.fromJson(json as Map<String, dynamic>);
+    return _resolveJobSnapshot(
+      AiSubtitleJobSnapshot.fromJson(json as Map<String, dynamic>),
+    );
+  }
+
+  Future<void> cancelAutoGenerateVietsub(String jobId) async {
+    await _apiClient.deleteJson(
+      '/v1/playback/subtitles/auto-generate/${Uri.encodeComponent(jobId)}',
+    );
   }
 }

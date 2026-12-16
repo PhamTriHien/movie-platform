@@ -13,6 +13,7 @@ abstract class AiDubbingEngine {
     required double volume,
     VoidCallback? onCompleted,
     VoidCallback? onAutoplayBlocked,
+    VoidCallback? onError,
   });
 
   void prefetchUrl(String url);

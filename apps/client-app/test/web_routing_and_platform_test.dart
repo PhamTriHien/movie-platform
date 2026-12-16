@@ -81,7 +81,7 @@ void main() {
       PlatformInfo.closeWebWindowIfPopup();
       PlatformInfo.replaceWebPath('/account');
       PlatformInfo.navigateWebSameTab(Uri.parse('http://localhost/account'));
-      final unsubscribe = PlatformInfo.listenWebStorageChanges(() {});
+      final unsubscribe = PlatformInfo.listenWebStorageChanges((_) {});
       unsubscribe();
     });
   });

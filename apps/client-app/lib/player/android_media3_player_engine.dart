@@ -104,7 +104,11 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   @override
   Future<void> selectSubtitle(SubtitleTrack? track) async {
     await _methodChannel.invokeMethod<void>('selectSubtitle', {
+      'id': track?.id,
+      'url': track?.url,
       'languageCode': track?.languageCode,
+      'label': track?.label,
+      'format': track?.format,
     });
   }
 

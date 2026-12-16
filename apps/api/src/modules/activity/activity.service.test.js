@@ -18,6 +18,7 @@ import {
   unlockEpisodeWithCoins,
 } from '../coins/coins.service.js';
 import {
+  WATCH_COMPLETION_RATIO,
   addSearchHistory,
   addToWatchlist,
   clearSearchHistory,
@@ -520,6 +521,476 @@ test('addToWatchlist preserves string and object titles and getWatchProgressByEp
     env.supabaseRestEnabled = originalRest;
     env.supabaseUrl = originalUrl;
     env.supabasePublishableKey = originalKey;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('upsertWatchProgress enforces LWW updated_at, preserves metadata, and uses WATCH_COMPLETION_RATIO 0.95', async () => {
+  assert.equal(WATCH_COMPLETION_RATIO, 0.95);
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'movie-activity-lww-'));
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalRest = env.supabaseRestEnabled;
+  const originalUrl = env.supabaseUrl;
+  const originalKey = env.supabasePublishableKey;
+  const originalFetch = globalThis.fetch;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+
+  try {
+    const userId = 'user-lww-1';
+    const initial = await upsertWatchProgress({
+      userId,
+      profileId: 'default',
+      episodeId: 'ep-lww-1',
+      titleId: 'title-lww',
+      titleSlug: 'lww-film',
+      episodeSlug: 'tap-1',
+      title: 'Conan Movie 28',
+      episodeTitle: 'Tập 1',
+      posterUrl: 'https://cdn.example.com/conan-28.jpg',
+      backdropUrl: 'https://cdn.example.com/conan-28-bg.jpg',
+      posterAspect: 'portrait',
+      positionSeconds: 600,
+      durationSeconds: 1000,
+      updatedAt: '2026-12-10T10:00:00.000Z',
+    });
+    assert.equal(initial.saved, true);
+    assert.equal(initial.item.completed, false);
+
+    const completedBeat = await upsertWatchProgress({
+      userId,
+      profileId: 'default',
+      episodeId: 'ep-lww-1',
+      titleId: 'title-lww',
+      titleSlug: 'lww-film',
+      episodeSlug: '',
+      title: '',
+      episodeTitle: '',
+      posterUrl: null,
+      positionSeconds: 950,
+      durationSeconds: 0,
+      updatedAt: '2026-12-10T10:05:00.000Z',
+    });
+    assert.equal(completedBeat.saved, true);
+    assert.equal(completedBeat.item.completed, true);
+    assert.equal(completedBeat.item.positionSeconds, 950);
+    assert.equal(completedBeat.item.durationSeconds, 1000);
+    assert.equal(completedBeat.item.title, 'Conan Movie 28');
+    assert.equal(completedBeat.item.episodeTitle, 'Tập 1');
+    assert.equal(completedBeat.item.episodeSlug, 'tap-1');
+    assert.equal(completedBeat.item.posterUrl, 'https://cdn.example.com/conan-28.jpg');
+    assert.equal(completedBeat.item.backdropUrl, 'https://cdn.example.com/conan-28-bg.jpg');
+
+    const rewound = await upsertWatchProgress({
+      userId,
+      profileId: 'default',
+      episodeId: 'ep-lww-1',
+      titleId: 'title-lww',
+      titleSlug: 'lww-film',
+      positionSeconds: 949,
+      durationSeconds: 1000,
+      updatedAt: '2026-12-10T10:06:00.000Z',
+    });
+    assert.equal(rewound.saved, true);
+    assert.equal(rewound.item.completed, false);
+    assert.equal(rewound.item.positionSeconds, 949);
+
+    const staleWrite = await upsertWatchProgress({
+      userId,
+      profileId: 'default',
+      episodeId: 'ep-lww-1',
+      titleId: 'title-lww',
+      titleSlug: 'lww-film',
+      positionSeconds: 120,
+      durationSeconds: 1000,
+      updatedAt: '2026-12-10T09:00:00.000Z',
+    });
+    assert.equal(staleWrite.saved, false);
+    assert.equal(staleWrite.stale, true);
+    assert.equal(staleWrite.item.positionSeconds, 949);
+    assert.equal(staleWrite.item.updatedAt, '2026-12-10T10:06:00.000Z');
+
+    env.supabaseRestEnabled = true;
+    env.supabaseUrl = 'https://lww-rest.supabase.test';
+    env.supabasePublishableKey = 'sb_publishable_key';
+
+    const writeCalls = [];
+    let cloudRow = {
+      user_id: userId,
+      profile_id: 'default',
+      episode_id: 'ep-cloud-lww',
+      title_id: 'title-cloud',
+      title_slug: 'cloud-film',
+      episode_slug: 'tap-3',
+      title_name: 'Cloud Movie',
+      episode_title: 'Tập 3',
+      poster_url: 'https://cdn.example.com/cloud.jpg',
+      position_seconds: 500,
+      duration_seconds: 1200,
+      completed: false,
+      updated_at: '2026-12-10T10:05:00.000Z',
+    };
+
+    globalThis.fetch = async (url, init) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/rest/v1/rpc/rpc_upsert_watch_progress') {
+        return jsonResponse({ message: 'function not found' }, 404);
+      }
+      if (parsed.pathname === '/rest/v1/live_watch_progress' && init.method === 'GET') {
+        return jsonResponse([cloudRow]);
+      }
+      if (
+        parsed.pathname === '/rest/v1/live_watch_progress' &&
+        (init.method === 'POST' || init.method === 'PATCH')
+      ) {
+        const body = JSON.parse(init.body);
+        writeCalls.push(body);
+        cloudRow = { ...cloudRow, ...body };
+        return jsonResponse([cloudRow]);
+      }
+      throw new Error(`Unexpected request: ${init.method} ${parsed.pathname}`);
+    };
+
+    const staleCloudRes = await upsertWatchProgress({
+      userId,
+      profileId: 'default',
+      episodeId: 'ep-cloud-lww',
+      titleId: 'title-cloud',
+      titleSlug: 'cloud-film',
+      positionSeconds: 80,
+      durationSeconds: 1200,
+      updatedAt: '2026-12-10T09:00:00.000Z',
+      accessToken: 'rest-jwt',
+    });
+    assert.equal(writeCalls.length, 0);
+    assert.equal(staleCloudRes.saved, false);
+    assert.equal(staleCloudRes.stale, true);
+    assert.equal(staleCloudRes.item.positionSeconds, 500);
+
+    const newerBlankRes = await upsertWatchProgress({
+      userId,
+      profileId: 'default',
+      episodeId: 'ep-cloud-lww',
+      titleId: 'title-cloud',
+      titleSlug: 'cloud-film',
+      title: '',
+      episodeTitle: '',
+      posterUrl: null,
+      positionSeconds: 1140,
+      durationSeconds: 0,
+      updatedAt: '2026-12-10T10:10:00.000Z',
+      accessToken: 'rest-jwt',
+    });
+    assert.equal(writeCalls.length, 1);
+    assert.equal(writeCalls[0].title_name, 'Cloud Movie');
+    assert.equal(writeCalls[0].episode_title, 'Tập 3');
+    assert.equal(writeCalls[0].poster_url, 'https://cdn.example.com/cloud.jpg');
+    assert.equal(writeCalls[0].duration_seconds, 1200);
+    assert.equal(writeCalls[0].completed, true);
+    assert.equal(newerBlankRes.saved, true);
+    assert.equal(newerBlankRes.item.completed, true);
+    assert.equal(newerBlankRes.item.posterUrl, 'https://cdn.example.com/cloud.jpg');
+  } finally {
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalRest;
+    env.supabaseUrl = originalUrl;
+    env.supabasePublishableKey = originalKey;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('syncUserBootstrap honors activeProfileId switch back to default and syncs tombstones', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'movie-activity-tombstones-'));
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalRest = env.supabaseRestEnabled;
+  const originalUrl = env.supabaseUrl;
+  const originalKey = env.supabasePublishableKey;
+  const originalFetch = globalThis.fetch;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+
+  try {
+    const userId = 'user-tomb-1';
+
+    await upsertViewerProfile({ userId, profileId: 'kids-1', name: 'Kids' });
+    await upsertWatchProgress({
+      userId,
+      profileId: 'default',
+      episodeId: 'ep-del-1',
+      titleId: 'title-del-1',
+      titleSlug: 'del-film-1',
+      title: 'Deleted Movie',
+      positionSeconds: 100,
+      durationSeconds: 1000,
+      updatedAt: '2026-12-10T08:00:00.000Z',
+    });
+    await addToWatchlist({
+      userId,
+      profileId: 'default',
+      titleId: 'del-wl-1',
+      titleSlug: 'del-wl-1',
+      title: 'Deleted Watchlist Film',
+    });
+
+    await deleteWatchProgress({ userId, profileId: 'default', episodeId: 'ep-del-1' });
+    await removeFromWatchlist({ userId, profileId: 'default', titleId: 'del-wl-1' });
+    await deleteViewerProfile({ userId, profileId: 'kids-1' });
+    await updateUserAppSettings({
+      userId,
+      activeProfileId: 'default',
+      updatedAt: '2026-12-15T12:00:00.000Z',
+    });
+
+    const localAfterDeletes = await listContinueWatching({ userId, profileId: 'default' });
+    assert.equal(localAfterDeletes.length, 0);
+
+    env.supabaseRestEnabled = true;
+    env.supabaseUrl = 'https://tomb-rest.supabase.test';
+    env.supabasePublishableKey = 'sb_publishable_key';
+
+    const restDeletes = [];
+    const restPosts = [];
+    let cloudProfiles = [
+      {
+        profile_id: 'default',
+        name: 'Mặc định',
+        avatar_color_hex: 0xe50914,
+        is_kids: false,
+        updated_at: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        profile_id: 'kids-1',
+        name: 'Kids',
+        avatar_color_hex: 0xe50914,
+        is_kids: false,
+        updated_at: '2026-12-01T00:00:00.000Z',
+      },
+    ];
+    let cloudWatchlist = [
+      {
+        profile_id: 'default',
+        title_id: 'del-wl-1',
+        title_slug: 'del-wl-1',
+        title_json: { title: 'Deleted Watchlist Film', slug: 'del-wl-1', type: 'movie' },
+        saved_at: '2026-12-01T00:00:00.000Z',
+      },
+    ];
+    let cloudProgress = [
+      {
+        profile_id: 'default',
+        episode_id: 'ep-del-1',
+        title_id: 'title-del-1',
+        title_slug: 'del-film-1',
+        title_name: 'Deleted Movie',
+        position_seconds: 100,
+        duration_seconds: 1000,
+        completed: false,
+        updated_at: '2026-12-01T00:00:00.000Z',
+      },
+    ];
+    let cloudSettings = {
+      settings_json: { theme: 'dark' },
+      active_profile_id: 'kids-1',
+      kids_pin_hash: null,
+      updated_at: '2026-12-01T00:00:00.000Z',
+    };
+    const cloudTombstones = [
+      {
+        entity_type: 'watch_progress',
+        profile_id: 'default',
+        entity_id: 'ep-killed-by-cloud',
+        deleted_at: '2026-12-16T00:00:00.000Z',
+      },
+    ];
+
+    globalThis.fetch = async (url, init) => {
+      const parsed = new URL(url);
+      const pathname = parsed.pathname;
+      const method = init.method || 'GET';
+
+      if (pathname === '/rest/v1/rpc/rpc_sync_bootstrap_merge') {
+        return jsonResponse({ message: 'rpc unavailable' }, 404);
+      }
+
+      if (method === 'GET') {
+        if (pathname === '/rest/v1/viewer_profiles') {
+          return jsonResponse(cloudProfiles);
+        }
+        if (pathname === '/rest/v1/user_app_settings') {
+          return jsonResponse([cloudSettings]);
+        }
+        if (pathname === '/rest/v1/live_watchlist') {
+          return jsonResponse(cloudWatchlist);
+        }
+        if (pathname === '/rest/v1/live_watch_progress') {
+          return jsonResponse(cloudProgress);
+        }
+        if (pathname === '/rest/v1/user_search_history') {
+          return jsonResponse([]);
+        }
+        if (pathname === '/rest/v1/sync_tombstones') {
+          return jsonResponse(cloudTombstones);
+        }
+      }
+
+      if (method === 'DELETE') {
+        const qs = parsed.searchParams.toString();
+        restDeletes.push(`${pathname}?${qs}`);
+        if (pathname === '/rest/v1/live_watch_progress') {
+          const epFilter = parsed.searchParams.get('episode_id') || '';
+          const targetId = epFilter.replace(/^eq\./, '');
+          cloudProgress = cloudProgress.filter((p) => p.episode_id !== targetId);
+        } else if (pathname === '/rest/v1/live_watchlist') {
+          cloudWatchlist = [];
+        } else if (pathname === '/rest/v1/viewer_profiles') {
+          const pidFilter = parsed.searchParams.get('profile_id') || '';
+          const targetId = pidFilter.replace(/^eq\./, '');
+          cloudProfiles = cloudProfiles.filter((p) => p.profile_id !== targetId);
+        }
+        return jsonResponse([]);
+      }
+
+      if (method === 'POST') {
+        const body = JSON.parse(init.body);
+        restPosts.push({ pathname, body });
+        if (pathname === '/rest/v1/user_app_settings') {
+          cloudSettings = {
+            ...cloudSettings,
+            ...body,
+          };
+          return jsonResponse([cloudSettings]);
+        }
+        if (pathname === '/rest/v1/sync_tombstones') {
+          for (const row of Array.isArray(body) ? body : [body]) {
+            cloudTombstones.push(row);
+          }
+          return jsonResponse(Array.isArray(body) ? body : [body]);
+        }
+        return jsonResponse(Array.isArray(body) ? body : [body]);
+      }
+
+      return jsonResponse([]);
+    };
+
+    const bootstrapRes = await syncUserBootstrap({
+      userId,
+      accessToken: 'tomb-jwt',
+      activeProfileId: 'default',
+      settings: { theme: 'dark' },
+      settingsUpdatedAt: '2026-12-15T12:00:00.000Z',
+      watchProgress: [
+        {
+          profileId: 'default',
+          episodeId: 'ep-killed-by-cloud',
+          titleId: 't-cloud-del',
+          titleSlug: 'cloud-del',
+          title: 'Should Be Killed',
+          positionSeconds: 200,
+          durationSeconds: 1000,
+          updatedAt: '2026-12-10T00:00:00.000Z',
+        },
+      ],
+      tombstones: [
+        {
+          entityType: 'watch_progress',
+          profileId: 'default',
+          entityId: 'ep-del-1',
+          deletedAt: '2026-12-15T10:00:00.000Z',
+        },
+        {
+          entityType: 'watchlist',
+          profileId: 'default',
+          entityId: 'del-wl-1',
+          deletedAt: '2026-12-15T10:00:00.000Z',
+        },
+        {
+          entityType: 'viewer_profile',
+          profileId: 'kids-1',
+          entityId: 'kids-1',
+          deletedAt: '2026-12-15T10:00:00.000Z',
+        },
+      ],
+    });
+
+    assert.equal(bootstrapRes.activeProfileId, 'default');
+    assert.ok(
+      !bootstrapRes.watchProgress.some(
+        (p) => p.episodeId === 'ep-del-1' || p.episodeId === 'ep-killed-by-cloud'
+      )
+    );
+    assert.ok(!bootstrapRes.watchlist.some((w) => w.slug === 'del-wl-1' || w.id === 'del-wl-1'));
+    assert.ok(!bootstrapRes.profiles.some((p) => p.profileId === 'kids-1'));
+    assert.ok(restDeletes.some((d) => d.includes('/rest/v1/live_watch_progress') && d.includes('ep-del-1')));
+    assert.ok(restDeletes.some((d) => d.includes('/rest/v1/live_watchlist') && d.includes('del-wl-1')));
+    assert.ok(restDeletes.some((d) => d.includes('/rest/v1/viewer_profiles') && d.includes('kids-1')));
+    assert.ok(Array.isArray(bootstrapRes.tombstones));
+    assert.ok(bootstrapRes.tombstones.some((t) => t.entityId === 'ep-del-1'));
+    assert.ok(bootstrapRes.tombstones.some((t) => t.entityId === 'ep-killed-by-cloud'));
+    assert.ok(restPosts.some((p) => p.pathname === '/rest/v1/sync_tombstones'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalRest;
+    env.supabaseUrl = originalUrl;
+    env.supabasePublishableKey = originalKey;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('listContinueWatching normalizes raw Chinese episodeTitle and recovers blank title from slug', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'activity-norm-cw-'));
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalRest = env.supabaseRestEnabled;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+
+  try {
+    const userId = 'norm-cw-user';
+    await upsertWatchProgress({
+      userId,
+      profileId: 'default',
+      episodeId: 'ep-cn-1',
+      titleSlug: 'ai:cn~wujin~177785',
+      title: 'Tôi nuôi một công chúa bằng cách làm nông',
+      episodeTitle: '全集',
+      positionSeconds: 2856,
+      durationSeconds: 3600,
+    });
+    await upsertWatchProgress({
+      userId,
+      profileId: 'default',
+      episodeId: 'ep-cn-2',
+      titleSlug: 'co-tich-mua-dong',
+      episodeSlug: 'ep-3',
+      title: '',
+      episodeTitle: 'HD国语',
+      positionSeconds: 13,
+      durationSeconds: 1200,
+    });
+
+    const items = await listContinueWatching({ userId, profileId: 'default' });
+    const item1 = items.find((i) => i.episodeId === 'ep-cn-1');
+    const item2 = items.find((i) => i.episodeId === 'ep-cn-2');
+
+    assert.equal(item1.episodeTitle, 'Full');
+    assert.equal(item2.title, 'Co Tich Mua Dong');
+    assert.equal(item2.episodeTitle, 'Tập 3 (Tiếng Trung)');
+  } finally {
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalRest;
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

@@ -20,6 +20,7 @@ class AuthService extends ChangeNotifier {
   })  : _storage = secureStorage ?? createPlatformSecureStore(),
         _httpClient = httpClient ?? http.Client();
 
+  static const _keyAuthSession = 'auth_session_v1';
   static const _keyAccessToken = 'auth_access_token';
   static const _keyRefreshToken = 'auth_refresh_token';
   static const _keyExpiresAt = 'auth_expires_at';
@@ -64,35 +65,14 @@ class AuthService extends ChangeNotifier {
     if (_initialized) return;
     _initialized = true;
 
-    final values = await Future.wait<String?>([
-      _storage.read(key: _keyAccessToken),
-      _storage.read(key: _keyRefreshToken),
-      _storage.read(key: _keyExpiresAt),
-      _storage.read(key: _keyUserId),
-      _storage.read(key: _keyUserEmail),
+    final results = await Future.wait<dynamic>([
+      _readSessionFromStorage(),
       _storage.read(key: _keyDeviceFingerprint),
     ]);
-    final accessToken = values[0];
-    final refreshToken = values[1];
-    final expiresAtRaw = values[2];
-    final userId = values[3];
-    final email = values[4];
-    _deviceFingerprint = values[5];
-
-    if (accessToken != null &&
-        accessToken.isNotEmpty &&
-        expiresAtRaw != null) {
-      final expiresAt = DateTime.tryParse(expiresAtRaw);
-      if (expiresAt != null) {
-        _session = AuthSession(
-          accessToken: accessToken,
-          refreshToken: refreshToken ?? '',
-          expiresAt: expiresAt,
-          userId: userId ?? '',
-          email: email,
-        );
-      }
-    }
+    final stored = results[0]
+        as ({AuthSession? session, bool migratedFromLegacy});
+    _deviceFingerprint = results[1] as String?;
+    _session = stored.session;
 
     if (_session != null && _session!.isExpired) {
       if (_session!.refreshToken.isNotEmpty && AppConfig.isSupabaseConfigured) {
@@ -106,6 +86,8 @@ class AuthService extends ChangeNotifier {
       } else {
         await _clearLocalSession(notify: false);
       }
+    } else if (_session != null && stored.migratedFromLegacy) {
+      await _persistSession(_session!, notify: false);
     }
     notifyListeners();
   }
@@ -114,37 +96,11 @@ class AuthService extends ChangeNotifier {
     final prevSignedIn = isSignedIn;
     final prevUserId = _session?.userId;
     final prevToken = _session?.accessToken;
+    final prevRefreshToken = _session?.refreshToken;
 
-    final values = await Future.wait<String?>([
-      _storage.read(key: _keyAccessToken),
-      _storage.read(key: _keyRefreshToken),
-      _storage.read(key: _keyExpiresAt),
-      _storage.read(key: _keyUserId),
-      _storage.read(key: _keyUserEmail),
-    ]);
-    final accessToken = values[0];
-    final refreshToken = values[1];
-    final expiresAtRaw = values[2];
-    final userId = values[3];
-    final email = values[4];
+    final stored = await _readSessionFromStorage();
+    _session = stored.session;
 
-    AuthSession? loaded;
-    if (accessToken != null &&
-        accessToken.isNotEmpty &&
-        expiresAtRaw != null) {
-      final expiresAt = DateTime.tryParse(expiresAtRaw);
-      if (expiresAt != null) {
-        loaded = AuthSession(
-          accessToken: accessToken,
-          refreshToken: refreshToken ?? '',
-          expiresAt: expiresAt,
-          userId: userId ?? '',
-          email: email,
-        );
-      }
-    }
-
-    _session = loaded;
     if (_session != null && _session!.isExpired) {
       if (_session!.refreshToken.isNotEmpty && AppConfig.isSupabaseConfigured) {
         try {
@@ -157,11 +113,14 @@ class AuthService extends ChangeNotifier {
       } else {
         await _clearLocalSession(notify: false);
       }
+    } else if (_session != null && stored.migratedFromLegacy) {
+      await _persistSession(_session!, notify: false);
     }
 
     final changed = prevSignedIn != isSignedIn ||
         prevUserId != _session?.userId ||
-        prevToken != _session?.accessToken;
+        prevToken != _session?.accessToken ||
+        prevRefreshToken != _session?.refreshToken;
     if (changed) {
       notifyListeners();
     }
@@ -586,16 +545,63 @@ class AuthService extends ChangeNotifier {
     bool notify = true,
   }) async {
     _ensureSupabaseConfigured();
-    final uri = Uri.parse('${AppConfig.supabaseUrl}/auth/v1/token')
-        .replace(queryParameters: const {'grant_type': 'refresh_token'});
+    return PlatformInfo.runWithAuthRefreshLock(() async {
+      final stored = await _readSessionFromStorage();
+      final candidate = stored.session;
+      if (candidate != null &&
+          !candidate.isExpired &&
+          candidate.refreshToken.isNotEmpty &&
+          candidate.refreshToken != refreshToken) {
+        _session = candidate;
+        if (stored.migratedFromLegacy) {
+          await _persistSession(candidate, notify: false);
+        }
+        if (notify) {
+          notifyListeners();
+        }
+        return candidate;
+      }
 
-    final response = await _postAuth(
-      uri: uri,
-      payload: {'refresh_token': refreshToken},
-    );
-    final session = AuthSession.fromSupabaseJson(response);
-    await _persistSession(session, notify: notify);
-    return session;
+      final activeRefreshToken =
+          (candidate != null && candidate.refreshToken.isNotEmpty)
+              ? candidate.refreshToken
+              : refreshToken;
+
+      final uri = Uri.parse('${AppConfig.supabaseUrl}/auth/v1/token')
+          .replace(queryParameters: const {'grant_type': 'refresh_token'});
+
+      try {
+        final response = await _postAuth(
+          uri: uri,
+          payload: {'refresh_token': activeRefreshToken},
+        );
+        final session = AuthSession.fromSupabaseJson(response);
+        await _persistSession(session, notify: notify);
+        return session;
+      } on ApiException catch (e) {
+        if (e.statusCode == 400 && _isRefreshAlreadyUsedError(e)) {
+          final afterRace = (await _readSessionFromStorage()).session;
+          if (afterRace != null &&
+              !afterRace.isExpired &&
+              afterRace.refreshToken.isNotEmpty &&
+              afterRace.refreshToken != activeRefreshToken) {
+            _session = afterRace;
+            if (notify) {
+              notifyListeners();
+            }
+            return afterRace;
+          }
+        }
+        rethrow;
+      }
+    });
+  }
+
+  bool _isRefreshAlreadyUsedError(ApiException error) {
+    final raw = (error.error?.toString() ?? '').toLowerCase();
+    return raw.contains('refresh_token_already_used') ||
+        raw.contains('already used') ||
+        error.code == 'SESSION_EXPIRED';
   }
 
   Future<Map<String, dynamic>> _postAuth({
@@ -786,13 +792,84 @@ class AuthService extends ChangeNotifier {
     );
   }
 
-  Future<void> _clearLocalSession({required bool notify}) async {
-    await Future.wait([
+  Future<({AuthSession? session, bool migratedFromLegacy})>
+      _readSessionFromStorage() async {
+    final atomicRaw = await _storage.read(key: _keyAuthSession);
+    if (atomicRaw != null && atomicRaw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(atomicRaw);
+        if (decoded is Map<String, dynamic>) {
+          final accessToken = decoded['accessToken']?.toString() ?? '';
+          final expiresAtRaw = decoded['expiresAt']?.toString() ?? '';
+          final expiresAt = DateTime.tryParse(expiresAtRaw);
+          if (accessToken.isNotEmpty && expiresAt != null) {
+            final rawEmail = decoded['email']?.toString().trim();
+            return (
+              session: AuthSession(
+                accessToken: accessToken,
+                refreshToken: decoded['refreshToken']?.toString() ?? '',
+                expiresAt: expiresAt,
+                userId: decoded['userId']?.toString() ?? '',
+                email: (rawEmail != null && rawEmail.isNotEmpty)
+                    ? rawEmail
+                    : null,
+              ),
+              migratedFromLegacy: false,
+            );
+          }
+        }
+      } catch (_) {}
+    }
+
+    final values = await Future.wait<String?>([
+      _storage.read(key: _keyAccessToken),
+      _storage.read(key: _keyRefreshToken),
+      _storage.read(key: _keyExpiresAt),
+      _storage.read(key: _keyUserId),
+      _storage.read(key: _keyUserEmail),
+    ]);
+    final accessToken = values[0];
+    final refreshToken = values[1];
+    final expiresAtRaw = values[2];
+    final userId = values[3];
+    final email = values[4];
+    if (accessToken != null &&
+        accessToken.isNotEmpty &&
+        expiresAtRaw != null) {
+      final expiresAt = DateTime.tryParse(expiresAtRaw);
+      if (expiresAt != null) {
+        final cleanEmail = email?.trim();
+        return (
+          session: AuthSession(
+            accessToken: accessToken,
+            refreshToken: refreshToken ?? '',
+            expiresAt: expiresAt,
+            userId: userId ?? '',
+            email: (cleanEmail != null && cleanEmail.isNotEmpty)
+                ? cleanEmail
+                : null,
+          ),
+          migratedFromLegacy: true,
+        );
+      }
+    }
+    return (session: null, migratedFromLegacy: false);
+  }
+
+  Future<void> _deleteLegacyAuthKeys() {
+    return Future.wait([
       _storage.delete(key: _keyAccessToken),
       _storage.delete(key: _keyRefreshToken),
       _storage.delete(key: _keyExpiresAt),
       _storage.delete(key: _keyUserId),
       _storage.delete(key: _keyUserEmail),
+    ]);
+  }
+
+  Future<void> _clearLocalSession({required bool notify}) async {
+    await Future.wait([
+      _storage.delete(key: _keyAuthSession),
+      _deleteLegacyAuthKeys(),
     ]);
     _session = null;
     if (notify) {
@@ -805,16 +882,18 @@ class AuthService extends ChangeNotifier {
     bool notify = true,
   }) async {
     _session = session;
+    final cleanEmail = session.email?.trim();
+    final encoded = jsonEncode({
+      'accessToken': session.accessToken,
+      'refreshToken': session.refreshToken,
+      'expiresAt': session.expiresAt.toUtc().toIso8601String(),
+      'userId': session.userId,
+      'email': (cleanEmail != null && cleanEmail.isNotEmpty) ? cleanEmail : null,
+      'updatedAtMs': DateTime.now().toUtc().millisecondsSinceEpoch,
+    });
     await Future.wait([
-      _storage.write(key: _keyAccessToken, value: session.accessToken),
-      _storage.write(key: _keyRefreshToken, value: session.refreshToken),
-      _storage.write(
-        key: _keyExpiresAt,
-        value: session.expiresAt.toIso8601String(),
-      ),
-      _storage.write(key: _keyUserId, value: session.userId),
-      if (session.email != null)
-        _storage.write(key: _keyUserEmail, value: session.email),
+      _storage.write(key: _keyAuthSession, value: encoded),
+      _deleteLegacyAuthKeys(),
     ]);
     if (notify) {
       notifyListeners();

@@ -53,6 +53,8 @@ activityRouter.put('/progress', requireAuth, async (req, res) => {
     title: body.title ?? '',
     episodeTitle: body.episodeTitle ?? '',
     posterUrl: body.posterUrl ?? null,
+    backdropUrl: body.backdropUrl ?? null,
+    posterAspect: body.posterAspect ?? null,
     positionSeconds: body.positionSeconds,
     durationSeconds: body.durationSeconds,
     completed: body.completed ?? null,
@@ -222,6 +224,7 @@ activityRouter.post('/sync/bootstrap', requireAuth, async (req, res) => {
     watchProgress: body.watchProgress ?? [],
     watchlist: body.watchlist ?? [],
     searchHistory: body.searchHistory ?? [],
+    tombstones: body.tombstones ?? [],
     accessToken: req.accessToken ?? null,
   });
   res.json(result);

@@ -117,6 +117,13 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        leading: !Navigator.of(context).canPop()
+            ? IconButton(
+                tooltip: 'Trang chủ',
+                onPressed: () => context.go('/'),
+                icon: const Icon(Icons.arrow_back),
+              )
+            : null,
         title: const Text('Lịch chiếu & Sắp ra mắt'),
         actions: [
           IconButton(

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import '../../core/user_activity_bus.dart';
 import '../../domain/models/auth_models.dart';
 import '../../domain/models/billing_models.dart';
 import '../../domain/ports/auth_session_port.dart';
@@ -11,11 +12,13 @@ class BillingRepository {
     required this._apiClient,
     required this._authSession,
     this._googlePlayService,
+    this.activityBus,
   });
 
   final ApiClient _apiClient;
   final AuthSessionPort _authSession;
   final GooglePlayBillingService? _googlePlayService;
+  final UserActivityBus? activityBus;
 
   final StreamController<SubscriptionStatus> _subscriptionUpdateController =
       StreamController<SubscriptionStatus>.broadcast();
@@ -92,7 +95,9 @@ class BillingRepository {
 
   Future<SubscriptionStatus> cancelSubscription() async {
     final json = await _apiClient.postJson('/v1/billing/subscriptions/cancel');
-    return SubscriptionStatus.fromJson(json as Map<String, dynamic>);
+    final status = SubscriptionStatus.fromJson(json as Map<String, dynamic>);
+    activityBus?.notifyEntitlementChanged();
+    return status;
   }
 
   Future<List<TitleRentalItem>> fetchMyRentals() async {
@@ -144,7 +149,9 @@ class BillingRepository {
       '/v1/billing/referral/redeem',
       body: {'code': code.trim()},
     );
-    return ReferralRedeemResult.fromJson(json as Map<String, dynamic>);
+    final result = ReferralRedeemResult.fromJson(json as Map<String, dynamic>);
+    activityBus?.notifyEntitlementChanged();
+    return result;
   }
 
   Future<List<VoucherItem>> fetchAdminVouchers() async {
@@ -211,7 +218,9 @@ class BillingRepository {
         'productId': productId,
       },
     );
-    return SubscriptionStatus.fromJson(json as Map<String, dynamic>);
+    final status = SubscriptionStatus.fromJson(json as Map<String, dynamic>);
+    activityBus?.notifyEntitlementChanged();
+    return status;
   }
 
   Future<SubscriptionStatus> purchaseWithGooglePlay(PlanItem plan) async {
@@ -353,7 +362,11 @@ class BillingRepository {
 
   Future<PayOsOrderStatus> fetchPayOsOrderStatus(int orderCode) async {
     final json = await _apiClient.getJson('/v1/billing/checkout/payos/$orderCode');
-    return PayOsOrderStatus.fromJson(json as Map<String, dynamic>);
+    final result = PayOsOrderStatus.fromJson(json as Map<String, dynamic>);
+    if (result.isPaid) {
+      activityBus?.notifyEntitlementChanged();
+    }
+    return result;
   }
 
   Future<UserDevice> registerCurrentDevice() async {

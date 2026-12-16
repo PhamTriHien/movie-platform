@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/platform/platform_info.dart';
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/billing_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
@@ -27,6 +28,7 @@ class AccountScreen extends StatefulWidget {
     this.profileRepository,
     this.coinRepository,
     this.userSyncRepository,
+    this.activityBus,
     this.consumePendingAuthError,
   });
 
@@ -36,6 +38,7 @@ class AccountScreen extends StatefulWidget {
   final ProfileRepository? profileRepository;
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
   final String? Function()? consumePendingAuthError;
 
   @override
@@ -64,6 +67,7 @@ class _AccountScreenState extends State<AccountScreen> {
       profileRepository: widget.profileRepository,
       coinRepository: widget.coinRepository,
       userSyncRepository: widget.userSyncRepository,
+      activityBus: widget.activityBus,
     );
     final pendingError = widget.consumePendingAuthError?.call();
     if (pendingError != null && pendingError.trim().isNotEmpty) {

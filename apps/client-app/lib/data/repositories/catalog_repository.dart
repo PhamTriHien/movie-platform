@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 
+import '../../core/user_activity_bus.dart';
 import '../../domain/models/commercial_models.dart';
+import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
 import '../../domain/models/viewer_profile.dart';
 import '../../domain/ports/auth_session_port.dart';
 import '../services/api_client.dart';
 import '../services/local_offline_db.dart';
+import 'user_sync_repository.dart';
 
 class CatalogRepository {
   CatalogRepository({
@@ -14,14 +17,18 @@ class CatalogRepository {
     this._localDb,
     this._activeProfileIdProvider,
     this._authSession,
+    this.userSyncRepository,
+    this.activityBus,
   });
 
-  static const _homeCacheSettingKey = 'cached_home_catalog_v3';
+  static const _homeCacheSettingKey = 'cached_home_catalog_v4';
 
   final ApiClient _apiClient;
   final LocalOfflineDb? _localDb;
   final String Function()? _activeProfileIdProvider;
   final AuthSessionPort? _authSession;
+  final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
   HomeCatalogResponse? _memoryHomeCache;
 
   bool get _isSignedIn => _authSession?.isSignedIn ?? false;
@@ -277,17 +284,39 @@ class CatalogRepository {
     return UpcomingCatalogResponse.fromJson(json as Map<String, dynamic>);
   }
 
+  Future<void> _awaitInFlightSyncIfNeeded() async {
+    final sync = userSyncRepository?.inFlightSync;
+    if (sync != null) {
+      try {
+        await sync;
+      } catch (_) {}
+    }
+  }
+
+  ContinueWatchingItem _normalizeContinueWatchingItem(ContinueWatchingItem item) {
+    final reachedEnd = item.durationSeconds > 0 &&
+        item.positionSeconds >= item.durationSeconds * 0.95;
+    if (reachedEnd && !item.completed) {
+      return item.copyWith(completed: true);
+    }
+    return item;
+  }
+
   Future<List<ContinueWatchingItem>> fetchContinueWatching({
     bool includeRemote = false,
   }) async {
     final profileId = _activeProfileId;
+    if (!includeRemote || !_isSignedIn) {
+      return await _localDb?.listContinueWatching(profileId: profileId) ??
+          const <ContinueWatchingItem>[];
+    }
+
+    await _awaitInFlightSyncIfNeeded();
     final localItems = await _localDb?.listContinueWatching(
           profileId: profileId,
         ) ??
         const <ContinueWatchingItem>[];
-    if (!includeRemote || !_isSignedIn) {
-      return localItems;
-    }
+    final requestStartedAt = DateTime.now().toUtc();
 
     try {
       final json = await _apiClient.getJson(
@@ -300,11 +329,20 @@ class CatalogRepository {
       final list = json as List<dynamic>;
       final allRemoteItems = list
           .map(
-            (item) =>
-                ContinueWatchingItem.fromJson(item as Map<String, dynamic>),
+            (item) => _normalizeContinueWatchingItem(
+              ContinueWatchingItem.fromJson(item as Map<String, dynamic>),
+            ),
           )
           .toList(growable: false);
-      await _localDb?.replaceProfileContinueWatching(profileId, allRemoteItems);
+      if (_localDb != null) {
+        await _localDb.mergeProfileContinueWatching(
+          profileId,
+          allRemoteItems,
+          syncStartedAt: requestStartedAt,
+          pruneMissingBeforeSync: true,
+        );
+        return await _localDb.listContinueWatching(profileId: profileId);
+      }
       return allRemoteItems
           .where((item) => !item.completed)
           .toList(growable: false);
@@ -318,14 +356,21 @@ class CatalogRepository {
     int limit = 60,
   }) async {
     final profileId = _activeProfileId;
+    if (!includeRemote || !_isSignedIn) {
+      return await _localDb?.listWatchHistory(
+            limit: limit,
+            profileId: profileId,
+          ) ??
+          const <ContinueWatchingItem>[];
+    }
+
+    await _awaitInFlightSyncIfNeeded();
     final localItems = await _localDb?.listWatchHistory(
           limit: limit,
           profileId: profileId,
         ) ??
         const <ContinueWatchingItem>[];
-    if (!includeRemote || !_isSignedIn) {
-      return localItems;
-    }
+    final requestStartedAt = DateTime.now().toUtc();
 
     try {
       final json = await _apiClient.getJson(
@@ -338,11 +383,20 @@ class CatalogRepository {
       final list = json as List<dynamic>;
       final remoteItems = list
           .map(
-            (item) =>
-                ContinueWatchingItem.fromJson(item as Map<String, dynamic>),
+            (item) => _normalizeContinueWatchingItem(
+              ContinueWatchingItem.fromJson(item as Map<String, dynamic>),
+            ),
           )
           .toList(growable: false);
-      await _localDb?.replaceProfileContinueWatching(profileId, remoteItems);
+      if (_localDb != null) {
+        await _localDb.mergeProfileContinueWatching(
+          profileId,
+          remoteItems,
+          syncStartedAt: requestStartedAt,
+          pruneMissingBeforeSync: true,
+        );
+        return await _localDb.listWatchHistory(limit: limit, profileId: profileId);
+      }
       return remoteItems.take(limit).toList(growable: false);
     } catch (_) {
       return localItems;
@@ -352,6 +406,8 @@ class CatalogRepository {
   Future<ContinueWatchingItem?> getLatestTitleProgress(String titleSlug) async {
     final profileId = _activeProfileId;
     if (_isSignedIn) {
+      await _awaitInFlightSyncIfNeeded();
+      final requestStartedAt = DateTime.now().toUtc();
       try {
         final json = await _apiClient.getJson(
           '/v1/activity/continue-watching',
@@ -361,15 +417,31 @@ class CatalogRepository {
           },
         );
         if (json is List) {
-          final matching = json
+          final remoteItems = json
               .whereType<Map>()
               .map(
-                (raw) => ContinueWatchingItem.fromJson(
-                  raw is Map<String, dynamic>
-                      ? raw
-                      : Map<String, dynamic>.from(raw),
+                (raw) => _normalizeContinueWatchingItem(
+                  ContinueWatchingItem.fromJson(
+                    raw is Map<String, dynamic>
+                        ? raw
+                        : Map<String, dynamic>.from(raw),
+                  ),
                 ),
               )
+              .toList(growable: false);
+          if (_localDb != null) {
+            await _localDb.mergeProfileContinueWatching(
+              profileId,
+              remoteItems,
+              syncStartedAt: requestStartedAt,
+              pruneMissingBeforeSync: true,
+            );
+            return await _localDb.getLatestWatchProgressByTitle(
+              titleSlug,
+              profileId: profileId,
+            );
+          }
+          final matching = remoteItems
               .where((item) => item.titleSlug == titleSlug)
               .toList(growable: false)
             ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
@@ -389,6 +461,7 @@ class CatalogRepository {
       episodeId,
       profileId: profileId,
     );
+    activityBus?.notifyWatchProgressChanged();
     if (_isSignedIn) {
       unawaited(_deleteRemoteWatchProgress(episodeId, profileId));
     }
@@ -398,12 +471,16 @@ class CatalogRepository {
     bool includeRemote = false,
   }) async {
     final profileId = _activeProfileId;
+    if (!includeRemote || !_isSignedIn) {
+      return await _localDb?.listWatchlist(profileId: profileId) ??
+          const <TitleSummary>[];
+    }
+
+    await _awaitInFlightSyncIfNeeded();
     final localItems =
         await _localDb?.listWatchlist(profileId: profileId) ??
             const <TitleSummary>[];
-    if (!includeRemote || !_isSignedIn) {
-      return localItems;
-    }
+    final requestStartedAt = DateTime.now().toUtc();
 
     try {
       final json = await _apiClient.getJson(
@@ -411,11 +488,41 @@ class CatalogRepository {
         queryParameters: {'profileId': profileId},
       );
       final list = json as List<dynamic>;
-      final remoteItems = list
-          .map((item) => TitleSummary.fromJson(item as Map<String, dynamic>))
-          .toList(growable: false);
-      await _localDb?.replaceProfileWatchlist(profileId, remoteItems);
-      return remoteItems;
+      final timestamped = <TimestampedWatchlistItem>[];
+      final fallbackTitles = <TitleSummary>[];
+      var untimestampedIndex = 0;
+      for (final raw in list) {
+        if (raw is! Map) continue;
+        final map = raw is Map<String, dynamic>
+            ? raw
+            : Map<String, dynamic>.from(raw);
+        final title = TitleSummary.fromJson(map);
+        fallbackTitles.add(title);
+        final parsedSavedAt = DateTime.tryParse(
+          (map['savedAt'] ?? map['saved_at'])?.toString() ?? '',
+        )?.toUtc();
+        final savedAt = parsedSavedAt ??
+            requestStartedAt.subtract(
+              Duration(milliseconds: (++untimestampedIndex)),
+            );
+        timestamped.add(
+          TimestampedWatchlistItem(
+            title: title,
+            savedAt: savedAt,
+            hasExplicitTimestamp: parsedSavedAt != null,
+          ),
+        );
+      }
+      if (_localDb != null) {
+        await _localDb.mergeProfileWatchlist(
+          profileId,
+          timestamped,
+          syncStartedAt: requestStartedAt,
+          pruneMissingBeforeSync: true,
+        );
+        return await _localDb.listWatchlist(profileId: profileId);
+      }
+      return fallbackTitles;
     } catch (_) {
       return localItems;
     }
@@ -427,15 +534,24 @@ class CatalogRepository {
   }) async {
     final profileId = _activeProfileId;
     await _localDb?.upsertWatchlist(title, profileId: profileId);
+    final pushedAt = DateTime.now().toUtc();
+    activityBus?.notifyWatchlistChanged();
     if (!syncRemote && !_isSignedIn) return true;
     try {
-      return await addToWatchlist(
+      final saved = await addToWatchlist(
         title.id,
         titleSlug: title.slug,
         title: title.title,
         titleJson: title.toJson(),
         profileId: profileId,
       );
+      await _localDb?.markSyncEntityClean(
+        SyncTombstone.typeWatchlist,
+        profileId: profileId,
+        entityId: title.id,
+        upTo: pushedAt,
+      );
+      return saved;
     } catch (_) {
       return true;
     }
@@ -467,6 +583,7 @@ class CatalogRepository {
   }) async {
     final profileId = _activeProfileId;
     await _localDb?.removeWatchlist(titleId, profileId: profileId);
+    activityBus?.notifyWatchlistChanged();
     if (!syncRemote && !_isSignedIn) return true;
     try {
       final json = await _apiClient.deleteJson(
@@ -487,6 +604,8 @@ class CatalogRepository {
   Future<List<String>> getSearchHistory() async {
     final profileId = _activeProfileId;
     if (_isSignedIn) {
+      await _awaitInFlightSyncIfNeeded();
+      final requestStartedAt = DateTime.now().toUtc();
       try {
         final json = await _apiClient.getJson(
           '/v1/activity/search-history',
@@ -496,16 +615,52 @@ class CatalogRepository {
           },
         );
         if (json is List) {
+          final timestamped = <TimestampedSearchHistoryItem>[];
           final queries = <String>[];
+          var untimestampedIndex = 0;
           for (final item in json) {
-            final q = item is Map
-                ? (item['query'] ?? '').toString().trim()
-                : (item?.toString().trim() ?? '');
-            if (q.isNotEmpty) {
+            if (item is Map) {
+              final q = (item['query'] ?? '').toString().trim();
+              if (q.isEmpty) continue;
+              final parsedSearchedAt = DateTime.tryParse(
+                (item['searchedAt'] ?? item['searched_at'])?.toString() ?? '',
+              )?.toUtc();
+              final searchedAt = parsedSearchedAt ??
+                  requestStartedAt.subtract(
+                    Duration(milliseconds: (++untimestampedIndex)),
+                  );
               queries.add(q);
+              timestamped.add(
+                TimestampedSearchHistoryItem(
+                  query: q,
+                  searchedAt: searchedAt,
+                  hasExplicitTimestamp: parsedSearchedAt != null,
+                ),
+              );
+            } else {
+              final q = item?.toString().trim() ?? '';
+              if (q.isEmpty) continue;
+              queries.add(q);
+              timestamped.add(
+                TimestampedSearchHistoryItem(
+                  query: q,
+                  searchedAt: requestStartedAt.subtract(
+                    Duration(milliseconds: (++untimestampedIndex)),
+                  ),
+                  hasExplicitTimestamp: false,
+                ),
+              );
             }
           }
-          await _localDb?.replaceProfileSearchHistory(profileId, queries);
+          if (_localDb != null) {
+            await _localDb.mergeProfileSearchHistory(
+              profileId,
+              timestamped,
+              syncStartedAt: requestStartedAt,
+              pruneMissingBeforeSync: true,
+            );
+            return await _localDb.listSearchHistory(profileId: profileId);
+          }
           return queries;
         }
       } catch (_) {}
@@ -519,8 +674,10 @@ class CatalogRepository {
     if (normalized.isEmpty) return;
     final profileId = _activeProfileId;
     await _localDb?.addSearchQuery(normalized, profileId: profileId);
+    final pushedAt = DateTime.now().toUtc();
+    activityBus?.notifySearchHistoryChanged();
     if (_isSignedIn) {
-      unawaited(_pushRemoteSearchQuery(normalized, profileId));
+      unawaited(_pushRemoteSearchQuery(normalized, profileId, pushedAt));
     }
   }
 
@@ -529,6 +686,7 @@ class CatalogRepository {
     if (normalized.isEmpty) return;
     final profileId = _activeProfileId;
     await _localDb?.deleteSearchQuery(normalized, profileId: profileId);
+    activityBus?.notifySearchHistoryChanged();
     if (_isSignedIn) {
       unawaited(_deleteRemoteSearchQuery(normalized, profileId));
     }
@@ -537,6 +695,7 @@ class CatalogRepository {
   Future<void> clearSearchHistory() async {
     final profileId = _activeProfileId;
     await _localDb?.clearSearchHistory(profileId: profileId);
+    activityBus?.notifySearchHistoryChanged();
     if (_isSignedIn) {
       unawaited(_clearRemoteSearchHistory(profileId));
     }
@@ -554,7 +713,11 @@ class CatalogRepository {
     } catch (_) {}
   }
 
-  Future<void> _pushRemoteSearchQuery(String query, String profileId) async {
+  Future<void> _pushRemoteSearchQuery(
+    String query,
+    String profileId,
+    DateTime pushedAt,
+  ) async {
     try {
       await _apiClient.postJson(
         '/v1/activity/search-history',
@@ -562,6 +725,12 @@ class CatalogRepository {
           'profileId': profileId,
           'query': query,
         },
+      );
+      await _localDb?.markSyncEntityClean(
+        SyncTombstone.typeSearchHistory,
+        profileId: profileId,
+        entityId: query,
+        upTo: pushedAt,
       );
     } catch (_) {}
   }

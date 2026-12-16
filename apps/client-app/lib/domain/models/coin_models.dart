@@ -264,21 +264,30 @@ class EpisodeUnlockStatus {
     this.freeEpisodeLimit = 3,
     this.unlockCostCoins = 20,
     this.unlockedEpisodeIds = const [],
+    this.unlockedEpisodeNumbers = const [],
   });
 
   final String titleSlug;
   final int freeEpisodeLimit;
   final int unlockCostCoins;
   final List<String> unlockedEpisodeIds;
+  final List<int> unlockedEpisodeNumbers;
 
   factory EpisodeUnlockStatus.fromJson(Map<String, dynamic> json) {
     final rawIds = (json['unlockedEpisodeIds'] as List<dynamic>?) ?? const [];
+    final rawNumbers =
+        (json['unlockedEpisodeNumbers'] as List<dynamic>?) ?? const [];
     return EpisodeUnlockStatus(
       titleSlug: json['titleSlug']?.toString() ?? '',
       freeEpisodeLimit: (json['freeEpisodeLimit'] as num?)?.toInt() ?? 3,
       unlockCostCoins: (json['unlockCostCoins'] as num?)?.toInt() ?? 20,
       unlockedEpisodeIds:
           rawIds.map((e) => e.toString()).toList(growable: false),
+      unlockedEpisodeNumbers: rawNumbers
+          .map((e) => e is num ? e.toInt() : int.tryParse(e.toString()))
+          .whereType<int>()
+          .where((n) => n > 0)
+          .toList(growable: false),
     );
   }
 }

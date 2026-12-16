@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../domain/models/api_error.dart';
 import '../../../domain/models/coin_models.dart';
@@ -11,15 +12,30 @@ class RewardsViewModel extends ChangeNotifier {
   RewardsViewModel({
     required this._coinRepository,
     required this._authSession,
+    this.activityBus,
   }) {
     _wasSignedIn = _authSession.isSignedIn;
+    _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
     _coinRepository.addListener(_onCoinChanged);
     _authSession.addListener(_onAuthChanged);
+    activityBus?.addListener(_onActivityBusChanged);
   }
 
   final CoinRepository _coinRepository;
   final AuthSessionPort _authSession;
+  final UserActivityBus? activityBus;
   bool _wasSignedIn = false;
+  int _lastEntitlementVersion = 0;
+
+  void _onActivityBusChanged() {
+    if (_disposed) return;
+    final bus = activityBus;
+    if (bus == null || bus.entitlementVersion == _lastEntitlementVersion) {
+      return;
+    }
+    _lastEntitlementVersion = bus.entitlementVersion;
+    load();
+  }
 
   void _onCoinChanged() {
     if (_disposed) return;
@@ -288,6 +304,7 @@ class RewardsViewModel extends ChangeNotifier {
     _disposed = true;
     _coinRepository.removeListener(_onCoinChanged);
     _authSession.removeListener(_onAuthChanged);
+    activityBus?.removeListener(_onActivityBusChanged);
     _adTimer?.cancel();
     super.dispose();
   }

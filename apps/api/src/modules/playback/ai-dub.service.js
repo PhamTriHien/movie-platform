@@ -20,8 +20,9 @@ const EDGE_TTS_WORKER_PATH = path.resolve(__dirname, '../../../scripts/neural_tt
 
 const TTS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const TTS_TIMEOUT_MS = 7000;
-const NEURAL_TTS_TIMEOUT_MS = 12000;
 const MAX_TTS_TEXT_LENGTH = 500;
+const MAX_TTS_INPUT_LENGTH = 1000;
+const MAX_DUB_CUES = 6000;
 const TTS_CHUNK_MAX_CHARS = 180;
 
 const TTS_USER_AGENT =
@@ -219,6 +220,11 @@ function ensureNeuralTtsWorker() {
     });
   }
 
+  if (proc.stderr) {
+    proc.stderr.resume();
+    proc.stderr.on('data', () => {});
+  }
+
   proc.on('error', (err) => {
     if (neuralWorkerProc === proc) {
       neuralWorkerProc = null;
@@ -264,11 +270,12 @@ async function synthesizeViaWorker({
   }
   const proc = ensureNeuralTtsWorker();
   const reqId = crypto.randomUUID();
+  const timeoutMs = Math.max(2000, Number(env.ttsNeuralTimeoutMs || 18000) || 18000);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingNeuralRequests.delete(reqId);
       reject(new Error('Neural TTS worker timeout'));
-    }, NEURAL_TTS_TIMEOUT_MS);
+    }, timeoutMs);
     timer.unref?.();
 
     pendingNeuralRequests.set(reqId, { resolve, reject, timer });
@@ -346,6 +353,20 @@ export function splitTtsChunks(text, maxLen = TTS_CHUNK_MAX_CHARS) {
   return chunks;
 }
 
+function truncateSpeechCue(text, maxLen = MAX_TTS_TEXT_LENGTH) {
+  if (text.length <= maxLen) {
+    return text;
+  }
+  const window = text.slice(0, maxLen + 1);
+  for (const sep of ['. ', '! ', '? ', '; ', ', ', ' ']) {
+    const idx = window.lastIndexOf(sep);
+    if (idx >= Math.floor(maxLen * 0.4)) {
+      return text.slice(0, idx + (sep === ' ' ? 0 : 1)).trim();
+    }
+  }
+  return text.slice(0, maxLen).trim();
+}
+
 async function fetchTtsChunkAudio(chunk, lang = 'vi') {
   const encoded = encodeURIComponent(chunk);
   const endpoints = [
@@ -354,30 +375,48 @@ async function fetchTtsChunkAudio(chunk, lang = 'vi') {
   ];
 
   let lastStatus = 502;
-  for (const url of endpoints) {
-    try {
-      const response = await fetch(url, {
-        headers: {
-          'user-agent': TTS_USER_AGENT,
-          accept: 'audio/mpeg, audio/*;q=0.9, */*;q=0.1',
-        },
-        signal: AbortSignal.timeout(TTS_TIMEOUT_MS),
-      });
-      if (!response.ok) {
-        lastStatus = response.status;
-        continue;
+  for (let round = 0; round < 2; round += 1) {
+    let sawRetryable = false;
+    let maxRetryDelayMs = 300;
+    for (const url of endpoints) {
+      try {
+        const response = await fetch(url, {
+          headers: {
+            'user-agent': TTS_USER_AGENT,
+            accept: 'audio/mpeg, audio/*;q=0.9, */*;q=0.1',
+          },
+          signal: AbortSignal.timeout(TTS_TIMEOUT_MS),
+        });
+        if (!response.ok) {
+          lastStatus = response.status;
+          if (response.status === 429 || response.status === 503) {
+            sawRetryable = true;
+            const ra = Number(response.headers.get('retry-after'));
+            if (Number.isFinite(ra) && ra >= 0) {
+              maxRetryDelayMs = Math.min(1500, Math.max(100, Math.round(ra * 1000)));
+            }
+          }
+          continue;
+        }
+        const ct = (response.headers.get('content-type') || '').toLowerCase();
+        if (!ct.includes('audio/') && !ct.includes('mpeg') && !ct.includes('octet-stream')) {
+          continue;
+        }
+        const arrayBuf = await response.arrayBuffer();
+        if (arrayBuf.byteLength > 0) {
+          return Buffer.from(arrayBuf);
+        }
+      } catch {
+        sawRetryable = true;
       }
-      const ct = (response.headers.get('content-type') || '').toLowerCase();
-      if (!ct.includes('audio/') && !ct.includes('mpeg') && !ct.includes('octet-stream')) {
-        continue;
-      }
-      const arrayBuf = await response.arrayBuffer();
-      if (arrayBuf.byteLength > 0) {
-        return Buffer.from(arrayBuf);
-      }
-    } catch {
-      // Fail over to secondary TTS endpoint
     }
+    if (!sawRetryable || round === 1) {
+      break;
+    }
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, maxRetryDelayMs);
+      t.unref?.();
+    });
   }
 
   throw new HttpError(502, `Vietnamese AI speech service unavailable (${lastStatus})`, 'Bad Gateway');
@@ -387,13 +426,14 @@ export async function synthesizeVietnameseSpeech(
   rawText,
   { lang = 'vi', voice = 'female', rate = 1.0, maxDuration = null } = {}
 ) {
-  const clean = cleanSpeechText(rawText);
-  if (!clean) {
+  const rawClean = cleanSpeechText(rawText);
+  if (!rawClean) {
     throw new HttpError(400, 'text query parameter is required');
   }
-  if (clean.length > MAX_TTS_TEXT_LENGTH) {
-    throw new HttpError(400, `text exceeds ${MAX_TTS_TEXT_LENGTH} characters`);
+  if (rawClean.length > MAX_TTS_INPUT_LENGTH) {
+    throw new HttpError(400, `text exceeds ${MAX_TTS_INPUT_LENGTH} characters`);
   }
+  const clean = truncateSpeechCue(rawClean, MAX_TTS_TEXT_LENGTH);
 
   const safeLang = /^[a-z]{2}(?:-[A-Z]{2})?$/i.test(String(lang || '')) ? String(lang) : 'vi';
   const voiceProfile = resolveAiDubVoice(voice);
@@ -490,25 +530,15 @@ async function resolveCueSourceVtt({ vttUrl, vttText }) {
     throw new HttpError(400, 'vttUrl or vttText is required');
   }
 
+  const trimmedUrl = vttUrl.trim();
   let parsed;
   try {
-    parsed = new URL(vttUrl.trim());
+    parsed = trimmedUrl.startsWith('/') ? new URL(trimmedUrl, 'http://localhost') : new URL(trimmedUrl);
   } catch {
     throw new HttpError(400, 'Invalid subtitle URL');
   }
 
-  let apiOrigin = null;
-  try {
-    apiOrigin = new URL(env.apiPublicUrl).origin;
-  } catch {
-    apiOrigin = null;
-  }
-  const isOwnHost =
-    (apiOrigin && parsed.origin === apiOrigin) ||
-    parsed.hostname === 'localhost' ||
-    parsed.hostname === '127.0.0.1';
-
-  if (isOwnHost && parsed.pathname.endsWith('/v1/playback/subtitles/vtt')) {
+  if (parsed.pathname.endsWith('/v1/playback/subtitles/vtt')) {
     const token = parsed.searchParams.get('token');
     if (!token) {
       throw new HttpError(400, 'Missing subtitle token');
@@ -516,14 +546,12 @@ async function resolveCueSourceVtt({ vttUrl, vttText }) {
     return serveSignedSubtitleVtt(token);
   }
 
-  const cachedMatch = isOwnHost
-    ? parsed.pathname.match(/\/v1\/playback\/subtitles\/cached\/([0-9a-f-]+)\.vtt$/i)
-    : null;
+  const cachedMatch = parsed.pathname.match(/\/v1\/playback\/subtitles\/cached\/([0-9a-f-]+)\.vtt$/i);
   if (cachedMatch) {
     return getCachedCustomVtt(cachedMatch[1]);
   }
 
-  const validated = await assertSafeExternalUrl(vttUrl.trim());
+  const validated = await assertSafeExternalUrl(trimmedUrl);
   const response = await fetch(validated.toString(), {
     headers: { 'user-agent': TTS_USER_AGENT },
     signal: AbortSignal.timeout(TTS_TIMEOUT_MS),
@@ -534,7 +562,12 @@ async function resolveCueSourceVtt({ vttUrl, vttText }) {
   return srtToWebVtt(await response.text());
 }
 
-export async function loadAiDubCues({ vttUrl, vttText, translateToVi = false } = {}) {
+export async function loadAiDubCues({
+  vttUrl,
+  vttText,
+  translateToVi = false,
+  context = null,
+} = {}) {
   const rawVtt = await resolveCueSourceVtt({ vttUrl, vttText });
   const cues = parseWebVttCues(rawVtt);
   if (cues.length === 0) {
@@ -545,8 +578,11 @@ export async function loadAiDubCues({ vttUrl, vttText, translateToVi = false } =
     return { cues, totalCues: cues.length };
   }
 
-  const capped = cues.slice(0, 1800);
-  const translated = await translateTextsToVietnamese(capped.map((cue) => cue.text));
+  const capped = cues.slice(0, MAX_DUB_CUES);
+  const translated = await translateTextsToVietnamese(
+    capped.map((cue) => cue.text),
+    context && typeof context === 'object' ? context : {}
+  );
   const out = capped.map((cue, idx) => ({
     ...cue,
     text: translated[idx] || cue.text,

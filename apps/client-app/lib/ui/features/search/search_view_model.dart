@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
@@ -15,24 +16,39 @@ class SearchViewModel extends ChangeNotifier {
     this.profileRepository,
     this.authSession,
     this.userSyncRepository,
+    this.activityBus,
   }) {
     _lastProfileId = profileRepository?.activeProfileId;
     _lastIsKids = profileRepository?.isKidsMode ?? false;
     _wasSignedIn = authSession?.isSignedIn ?? false;
     _lastSyncVersion = userSyncRepository?.syncVersion ?? 0;
+    _lastSearchHistoryVersion = activityBus?.searchHistoryVersion ?? 0;
     profileRepository?.addListener(_onProfileChanged);
     authSession?.addListener(_onAuthChanged);
     userSyncRepository?.addListener(_onSyncChanged);
+    activityBus?.addListener(_onActivityBusChanged);
   }
 
   final CatalogRepository _catalogRepository;
   final ProfileRepository? profileRepository;
   final AuthSessionPort? authSession;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
   String? _lastProfileId;
   bool _lastIsKids = false;
   bool _wasSignedIn = false;
   int _lastSyncVersion = 0;
+  int _lastSearchHistoryVersion = 0;
+
+  void _onActivityBusChanged() {
+    if (_disposed) return;
+    final bus = activityBus;
+    if (bus == null || bus.searchHistoryVersion == _lastSearchHistoryVersion) {
+      return;
+    }
+    _lastSearchHistoryVersion = bus.searchHistoryVersion;
+    _refreshSearchHistory();
+  }
 
   bool get isKidsMode => profileRepository?.isKidsMode ?? false;
 
@@ -67,6 +83,7 @@ class SearchViewModel extends ChangeNotifier {
     final nextProfileId = profileRepository?.activeProfileId;
     final nextIsKids = profileRepository?.isKidsMode ?? false;
     if (nextProfileId != _lastProfileId || nextIsKids != _lastIsKids) {
+      _debounce?.cancel();
       _lastProfileId = nextProfileId;
       _lastIsKids = nextIsKids;
       if (nextIsKids && selectedGenre == null && selectedCategory == null) {
@@ -90,6 +107,7 @@ class SearchViewModel extends ChangeNotifier {
     (key: 'series', label: 'Phim bộ'),
     (key: 'animation', label: 'Hoạt hình'),
     (key: 'tv-shows', label: 'TV Shows'),
+    (key: 'archive', label: 'Kinh điển quốc tế'),
   ];
 
   static const List<({String key, String label})> sortOptions = [
@@ -119,8 +137,12 @@ class SearchViewModel extends ChangeNotifier {
   static const int pageSize = 20;
   Timer? _debounce;
   bool _disposed = false;
+  int _searchEpoch = 0;
+  int _filtersEpoch = 0;
+  int _serverLoadedCount = 0;
+  bool _hasMoreServerPages = false;
 
-  bool get hasMore => results.length < total;
+  bool get hasMore => _hasMoreServerPages;
 
   int get activeFilterCount {
     var count = 0;
@@ -169,6 +191,7 @@ class SearchViewModel extends ChangeNotifier {
     String? initialCategory,
     int? initialYear,
   }) {
+    _debounce?.cancel();
     query = initialQuery?.trim() ?? '';
     final normalizedSort = _normalizeParam(initialSort);
     if (normalizedSort != null &&
@@ -192,25 +215,39 @@ class SearchViewModel extends ChangeNotifier {
     search();
   }
 
+  List<CatalogSourceOption> _filterAvailableSources(
+    List<CatalogSourceOption> raw,
+  ) {
+    final activeKey = selectedSource;
+    return raw
+        .where(
+          (src) =>
+              src.available || (activeKey != null && src.key == activeKey),
+        )
+        .toList(growable: false);
+  }
+
   Future<void> loadInitialFilters() async {
+    final epoch = ++_filtersEpoch;
     try {
       final homeFuture = _catalogRepository.fetchHome();
       final historyFuture = _catalogRepository.getSearchHistory();
       final home = await homeFuture;
       final history = await historyFuture;
-      if (_disposed) return;
+      if (_disposed || epoch != _filtersEpoch) return;
       genres = isKidsMode
           ? home.genres.where(isKidsSafeGenre).toList(growable: false)
           : home.genres;
       countries = home.countries;
-      sources = home.sources;
+      sources = _filterAvailableSources(home.sources);
       searchHistory = history;
 
-      if (sources.isEmpty) {
+      if (home.sources.isEmpty) {
         try {
           final fetchedSources = await _catalogRepository.fetchCatalogSources();
-          if (!_disposed && fetchedSources.isNotEmpty) {
-            sources = fetchedSources;
+          if (_disposed || epoch != _filtersEpoch) return;
+          if (fetchedSources.isNotEmpty) {
+            sources = _filterAvailableSources(fetchedSources);
           }
         } catch (_) {}
       }
@@ -224,11 +261,11 @@ class SearchViewModel extends ChangeNotifier {
                 (_) => const <CatalogSourceOption>[],
               ),
         ]);
-        if (_disposed) return;
+        if (_disposed || epoch != _filtersEpoch) return;
         searchHistory = fallback[0] as List<String>;
         final fetchedSources = fallback[1] as List<CatalogSourceOption>;
         if (fetchedSources.isNotEmpty) {
-          sources = fetchedSources;
+          sources = _filterAvailableSources(fetchedSources);
         }
         notifyListeners();
       } catch (_) {}
@@ -243,6 +280,7 @@ class SearchViewModel extends ChangeNotifier {
 
   void setSort(String sortKey) {
     if (selectedSort == sortKey) return;
+    _debounce?.cancel();
     selectedSort = sortKey;
     search();
   }
@@ -250,6 +288,7 @@ class SearchViewModel extends ChangeNotifier {
   void setSourceFilter(String? sourceKey) {
     final normalized = _normalizeParam(sourceKey);
     if (selectedSource == normalized) return;
+    _debounce?.cancel();
     selectedSource = normalized;
     search();
   }
@@ -257,6 +296,7 @@ class SearchViewModel extends ChangeNotifier {
   void setCategoryFilter(String? categoryKey) {
     final normalized = _normalizeParam(categoryKey);
     if (selectedCategory == normalized) return;
+    _debounce?.cancel();
     selectedCategory = normalized;
     search();
   }
@@ -264,18 +304,21 @@ class SearchViewModel extends ChangeNotifier {
   void setTypeFilter(String? type) {
     final normalized = _normalizeParam(type);
     if (selectedType == normalized) return;
+    _debounce?.cancel();
     selectedType = normalized;
     search();
   }
 
   void setGenreFilter(String? genreSlug) {
     final normalized = _normalizeParam(genreSlug);
+    _debounce?.cancel();
     selectedGenre = selectedGenre == normalized ? null : normalized;
     search();
   }
 
   void clearGenre() {
     if (selectedGenre == null) return;
+    _debounce?.cancel();
     selectedGenre = null;
     search();
   }
@@ -283,17 +326,20 @@ class SearchViewModel extends ChangeNotifier {
   void setCountryFilter(String? countrySlug) {
     final normalized = _normalizeParam(countrySlug);
     if (selectedCountry == normalized) return;
+    _debounce?.cancel();
     selectedCountry = normalized;
     search();
   }
 
   void setYearFilter(int? year) {
     if (selectedYear == year) return;
+    _debounce?.cancel();
     selectedYear = year;
     search();
   }
 
   void clearAllFilters() {
+    _debounce?.cancel();
     selectedSource = null;
     selectedCategory = null;
     selectedType = null;
@@ -359,36 +405,47 @@ class SearchViewModel extends ChangeNotifier {
     );
   }
 
+  Future<void> _recordSearchHistoryNonBlocking(String trimmedQuery) async {
+    try {
+      await _catalogRepository.recordSearchQuery(trimmedQuery);
+      final history = await _catalogRepository.getSearchHistory();
+      if (!_disposed) {
+        searchHistory = history;
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
   Future<void> search() async {
+    _debounce?.cancel();
+    final epoch = ++_searchEpoch;
     currentPage = 1;
     isLoading = true;
+    isLoadingMore = false;
     errorMessage = null;
     notifyListeners();
 
     final trimmedQuery = query.trim();
     if (trimmedQuery.isNotEmpty) {
-      try {
-        await _catalogRepository.recordSearchQuery(trimmedQuery);
-        final history = await _catalogRepository.getSearchHistory();
-        if (!_disposed) {
-          searchHistory = history;
-        }
-      } catch (_) {}
+      unawaited(_recordSearchHistoryNonBlocking(trimmedQuery));
     }
 
     try {
       final response = await _fetchPage(1);
-      if (_disposed) return;
+      if (_disposed || epoch != _searchEpoch) return;
       results = isKidsMode
           ? response.items.where(isKidsSafeTitle).toList(growable: false)
           : response.items;
       total = response.total;
       currentPage = response.page;
+      _serverLoadedCount = response.items.length;
+      _hasMoreServerPages =
+          response.items.isNotEmpty && _serverLoadedCount < response.total;
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _searchEpoch) return;
       errorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _searchEpoch) {
         isLoading = false;
         notifyListeners();
       }
@@ -397,24 +454,28 @@ class SearchViewModel extends ChangeNotifier {
 
   Future<void> loadMore() async {
     if (isLoading || isLoadingMore || !hasMore) return;
+    final epoch = _searchEpoch;
     isLoadingMore = true;
     notifyListeners();
 
     final nextPage = currentPage + 1;
     try {
       final response = await _fetchPage(nextPage);
-      if (_disposed) return;
+      if (_disposed || epoch != _searchEpoch) return;
       final incoming = isKidsMode
           ? response.items.where(isKidsSafeTitle).toList(growable: false)
           : response.items;
       results = [...results, ...incoming];
       total = response.total;
       currentPage = response.page;
+      _serverLoadedCount += response.items.length;
+      _hasMoreServerPages =
+          response.items.isNotEmpty && _serverLoadedCount < response.total;
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _searchEpoch) return;
       errorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _searchEpoch) {
         isLoadingMore = false;
         notifyListeners();
       }
@@ -427,6 +488,7 @@ class SearchViewModel extends ChangeNotifier {
     profileRepository?.removeListener(_onProfileChanged);
     authSession?.removeListener(_onAuthChanged);
     userSyncRepository?.removeListener(_onSyncChanged);
+    activityBus?.removeListener(_onActivityBusChanged);
     _debounce?.cancel();
     super.dispose();
   }

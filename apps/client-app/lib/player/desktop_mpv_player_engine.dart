@@ -23,6 +23,9 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   double _subtitleDelaySeconds = 0.0;
   bool _disposed = false;
   Duration? _pendingInitialSeek;
+  SubtitleTrack? _pendingSubtitleTrack;
+  int _subtitleOpSeq = 0;
+  String? _activeExternalSubUrl;
 
   @override
   PlayerSnapshot get currentSnapshot => _snapshot;
@@ -47,6 +50,7 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       player.stream.playing.listen((playing) {
         if (playing) {
           _emit(_snapshot.copyWith(status: PlayerStatus.playing, clearError: true));
+          _activatePendingSubtitle();
         } else if (_snapshot.status == PlayerStatus.playing) {
           _emit(_snapshot.copyWith(status: PlayerStatus.paused));
         }
@@ -71,6 +75,9 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       }),
       player.stream.duration.listen((duration) {
         _emit(_snapshot.copyWith(duration: duration));
+        if (duration > Duration.zero) {
+          _activatePendingSubtitle();
+        }
         final initialSeek = _pendingInitialSeek;
         if (initialSeek != null &&
             initialSeek > Duration.zero &&
@@ -242,8 +249,14 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       clearError: true,
     ));
 
+    _subtitleOpSeq += 1;
+    _activeExternalSubUrl = null;
     _pendingInitialSeek =
         source.initialPosition > Duration.zero ? source.initialPosition : null;
+    _pendingSubtitleTrack = source.subtitles.cast<SubtitleTrack?>().firstWhere(
+          (s) => s?.isDefault ?? false,
+          orElse: () => null,
+        );
     _subtitleDelaySeconds = 0.0;
     if (player.platform is mk.NativePlayer) {
       await (player.platform as mk.NativePlayer).setProperty('sub-delay', '0');
@@ -256,14 +269,6 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       ),
       play: true,
     );
-
-    final defaultSub = source.subtitles.cast<SubtitleTrack?>().firstWhere(
-          (s) => s?.isDefault ?? false,
-          orElse: () => null,
-        );
-    if (defaultSub != null) {
-      await selectSubtitle(defaultSub);
-    }
   }
 
   @override
@@ -304,19 +309,43 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     return Uri.file(trimmed).toString();
   }
 
+  void _activatePendingSubtitle() {
+    final pendingSub = _pendingSubtitleTrack;
+    if (pendingSub == null || _disposed) return;
+    _pendingSubtitleTrack = null;
+    unawaited(selectSubtitle(pendingSub));
+  }
+
+  bool _hasRevisionQuery(String url) {
+    final uri = Uri.tryParse(url);
+    return uri != null && uri.queryParameters.containsKey('rev');
+  }
+
   @override
   Future<void> selectSubtitle(SubtitleTrack? track) async {
     final player = _player;
     if (player == null) return;
+    _pendingSubtitleTrack = null;
+    final seq = ++_subtitleOpSeq;
 
     if (track == null) {
+      _activeExternalSubUrl = null;
       await player.setSubtitleTrack(mk.SubtitleTrack.no());
       return;
     }
 
+    final normalizedUrl = _normalizeSubtitleUri(track.url);
+    if (_activeExternalSubUrl != null &&
+        (_hasRevisionQuery(normalizedUrl) ||
+            _activeExternalSubUrl != normalizedUrl)) {
+      await player.setSubtitleTrack(mk.SubtitleTrack.no());
+      if (_disposed || seq != _subtitleOpSeq) return;
+    }
+
+    _activeExternalSubUrl = normalizedUrl;
     await player.setSubtitleTrack(
       mk.SubtitleTrack.uri(
-        _normalizeSubtitleUri(track.url),
+        normalizedUrl,
         title: track.label,
         language: track.languageCode,
       ),
@@ -417,6 +446,8 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _subtitleOpSeq += 1;
+    _pendingSubtitleTrack = null;
     for (final sub in _subscriptions) {
       await sub.cancel();
     }

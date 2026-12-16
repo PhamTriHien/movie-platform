@@ -8,16 +8,44 @@ import re
 import socket
 import ssl
 import sys
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
-import av
-import certifi
-import numpy as np
-from cryptography.hazmat.primitives import padding as crypto_padding
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from faster_whisper import WhisperModel
+_MISSING_DEPS = []
+try:
+    import av
+except ImportError:
+    av = None
+    _MISSING_DEPS.append('av')
+
+try:
+    import certifi
+except ImportError:
+    certifi = None
+    _MISSING_DEPS.append('certifi')
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+    _MISSING_DEPS.append('numpy')
+
+try:
+    from cryptography.hazmat.primitives import padding as crypto_padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+except ImportError:
+    crypto_padding = None
+    Cipher = algorithms = modes = None
+    _MISSING_DEPS.append('cryptography')
+
+try:
+    from faster_whisper import WhisperModel
+except ImportError:
+    WhisperModel = None
+    _MISSING_DEPS.append('faster-whisper')
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -37,8 +65,35 @@ FORBIDDEN_HEADERS = {
     'cookie',
     'authorization',
 }
+BLOCKED_HOSTNAMES = {
+    'localhost',
+    'localhost.localdomain',
+    'ip6-localhost',
+    'ip6-loopback',
+    'metadata.google.internal',
+    'metadata.goog',
+}
 ATTR_RE = re.compile(r'([A-Z0-9-]+)=("([^"]*)"|[^,\s]*)')
 PUNCT_ONLY_RE = re.compile(r'^[\s\W_]+$', re.UNICODE)
+SILENCE_BOILERPLATE_RE = re.compile(
+    r'^(?:'
+    r'thank(?:s|\s+you)\s+(?:very\s+much\s+)?for\s+watching[.!?\s]*|'
+    r'(?:please\s+)?(?:like\s+and\s+)?subscribe(?:\s+to\s+(?:my|our|the)\s+channel)?[.!?\s]*|'
+    r'(?:subtitles|captions|captioning)\s+by\s+.*|'
+    r'amara\.org.*|'
+    r'cảm\s+ơn\s+(?:các\s+)?bạn\s+đã\s+(?:xem|theo\s+dõi).*|'
+    r'(?:hãy\s+)?đăng\s+ký\s+kênh.*|'
+    r'请不吝点赞.*|谢谢观看.*|感谢观看.*|感谢收看.*|字幕志愿者.*|明镜与点点.*|'
+    r'시청해\s*주셔서\s*감사합니다.*|구독과\s*좋아요.*|'
+    r'ご視聴ありがとうございました.*|チャンネル登録.*|'
+    r'[\[(（【]\s*(?:music|âm nhạc|nhạc|applause|vỗ tay|laughter|♪+|♫+)\s*[\])）】]|'
+    r'[♪♫\s]+'
+    r')$',
+    re.IGNORECASE | re.UNICODE,
+)
+SAFE_HOST_CACHE_TTL_SEC = 60.0
+_SAFE_HOST_CACHE = {}
+_SAFE_HOST_CACHE_LOCK = threading.Lock()
 
 
 def emit(payload):
@@ -71,20 +126,53 @@ def assert_safe_url(raw_url):
     if parsed.username or parsed.password:
         raise ValueError('URL credentials are not allowed')
 
+    hostname = parsed.hostname.lower()
+    if (
+        hostname in BLOCKED_HOSTNAMES
+        or hostname.endswith('.localhost')
+        or hostname.endswith('.local')
+        or hostname.endswith('.internal')
+    ):
+        raise ValueError(f'Blocked hostname: {hostname}')
+
     port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    cache_key = (hostname, port)
+    now = time.monotonic()
+    with _SAFE_HOST_CACHE_LOCK:
+        expires_at = _SAFE_HOST_CACHE.get(cache_key)
+        if expires_at is not None and expires_at > now:
+            return parsed.geturl()
+
     try:
-        addr_infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+        ip_literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if not ip_literal.is_global:
+            raise ValueError(f'Blocked non-public address {hostname}')
+        with _SAFE_HOST_CACHE_LOCK:
+            _SAFE_HOST_CACHE[cache_key] = now + SAFE_HOST_CACHE_TTL_SEC
+        return parsed.geturl()
+
+    try:
+        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise ValueError(f'DNS resolution failed for {parsed.hostname}: {exc}') from exc
+        raise ValueError(f'DNS resolution failed for {hostname}: {exc}') from exc
 
     if not addr_infos:
-        raise ValueError(f'No addresses resolved for {parsed.hostname}')
+        raise ValueError(f'No addresses resolved for {hostname}')
 
     for _, _, _, _, sockaddr in addr_infos:
         ip_str = sockaddr[0].split('%', 1)[0]
         ip_obj = ipaddress.ip_address(ip_str)
         if not ip_obj.is_global:
-            raise ValueError(f'Blocked non-public address {ip_str} for {parsed.hostname}')
+            raise ValueError(f'Blocked non-public address {ip_str} for {hostname}')
+
+    with _SAFE_HOST_CACHE_LOCK:
+        if len(_SAFE_HOST_CACHE) > 500:
+            _SAFE_HOST_CACHE.clear()
+        _SAFE_HOST_CACHE[cache_key] = now + SAFE_HOST_CACHE_TTL_SEC
 
     return parsed.geturl()
 
@@ -99,18 +187,25 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, abs_url)
 
 
-_SSL_CTX = ssl.create_default_context(cafile=certifi.where())
-os.environ.setdefault('SSL_CERT_FILE', certifi.where())
+if certifi is not None:
+    _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+    os.environ.setdefault('SSL_CERT_FILE', certifi.where())
+else:
+    _SSL_CTX = ssl.create_default_context()
+
 _OPENER = urllib.request.build_opener(
     _SafeRedirectHandler(),
     urllib.request.HTTPSHandler(context=_SSL_CTX),
 )
 
 
-def safe_fetch_bytes(raw_url, headers, timeout_sec=15.0, retries=3):
+def safe_fetch_bytes(raw_url, headers, timeout_sec=15.0, retries=3, byterange=None):
     validated = assert_safe_url(raw_url)
     req_headers = dict(headers)
     req_headers.setdefault('Connection', 'close')
+    if byterange is not None:
+        start_b, end_b = byterange
+        req_headers['Range'] = f'bytes={start_b}-{end_b}'
     last_exc = None
     for attempt in range(retries):
         req = urllib.request.Request(validated, headers=req_headers)
@@ -144,6 +239,23 @@ def parse_attributes(attr_text):
     return attrs
 
 
+def parse_byterange(raw_range, prev_end=0):
+    if not raw_range:
+        return None, prev_end
+    cleaned = str(raw_range).strip().strip('"')
+    if '@' in cleaned:
+        len_s, off_s = cleaned.split('@', 1)
+        length = max(0, int(len_s))
+        offset = max(0, int(off_s))
+    else:
+        length = max(0, int(cleaned))
+        offset = max(0, int(prev_end))
+    if length <= 0:
+        return None, offset
+    next_end = offset + length
+    return (offset, next_end - 1), next_end
+
+
 def parse_iv(raw_iv, media_seq):
     if raw_iv:
         hex_str = raw_iv.strip()
@@ -168,33 +280,77 @@ def decrypt_aes128(raw_bytes, key_bytes, iv_bytes):
         return padded
 
 
+def _select_audio_rendition_uri(audio_groups, group_id):
+    entries = audio_groups.get(group_id) or []
+    if not entries:
+        return None
+    for entry in entries:
+        if entry['default'] and entry['uri']:
+            return entry['uri']
+    for entry in entries:
+        if entry['autoselect'] and entry['uri']:
+            return entry['uri']
+    for entry in entries:
+        if entry['uri']:
+            return entry['uri']
+    return None
+
+
 def parse_hls_segments(stream_url, headers):
     text, final_url = safe_fetch_text(stream_url, headers)
     lines = [line.strip() for line in text.splitlines() if line.strip()]
 
     if any(line.startswith('#EXT-X-STREAM-INF') for line in lines):
+        audio_groups = {}
         variants = []
         pending_bw = None
+        pending_audio_group = None
+
         for line in lines:
-            if line.startswith('#EXT-X-STREAM-INF'):
+            if line.startswith('#EXT-X-MEDIA:'):
+                attrs = parse_attributes(line.split(':', 1)[1])
+                if attrs.get('TYPE', '').upper() == 'AUDIO' and attrs.get('GROUP-ID') and attrs.get('URI'):
+                    group_id = attrs['GROUP-ID']
+                    audio_groups.setdefault(group_id, []).append({
+                        'uri': urllib.parse.urljoin(final_url, attrs['URI']),
+                        'default': attrs.get('DEFAULT', '').upper() == 'YES',
+                        'autoselect': attrs.get('AUTOSELECT', '').upper() == 'YES',
+                    })
+            elif line.startswith('#EXT-X-STREAM-INF'):
                 attrs = parse_attributes(line.split(':', 1)[1] if ':' in line else '')
                 try:
                     pending_bw = int(attrs.get('BANDWIDTH', '0'))
                 except ValueError:
                     pending_bw = 99999999
+                pending_audio_group = attrs.get('AUDIO')
             elif not line.startswith('#'):
-                variants.append((pending_bw if pending_bw is not None else 99999999, line))
+                variants.append((
+                    pending_bw if pending_bw is not None else 99999999,
+                    line,
+                    pending_audio_group,
+                ))
                 pending_bw = None
+                pending_audio_group = None
+
         if variants:
             variants.sort(key=lambda item: item[0])
-            variant_url = urllib.parse.urljoin(final_url, variants[0][1])
-            text, final_url = safe_fetch_text(variant_url, headers)
+            _, chosen_uri, chosen_audio_group = variants[0]
+            audio_uri = (
+                _select_audio_rendition_uri(audio_groups, chosen_audio_group)
+                if chosen_audio_group
+                else None
+            )
+            target_url = audio_uri or urllib.parse.urljoin(final_url, chosen_uri)
+            text, final_url = safe_fetch_text(target_url, headers)
             lines = [line.strip() for line in text.splitlines() if line.strip()]
 
     media_seq = 0
     cur_dur = 0.0
     cur_time = 0.0
     active_key = None
+    active_init = None
+    pending_byterange = None
+    prev_byterange_end = 0
     segments = []
     idx = 0
 
@@ -218,6 +374,28 @@ def parse_hls_segments(stream_url, headers):
                 }
             else:
                 raise ValueError(f'Unsupported HLS encryption method: {method}')
+        elif line.startswith('#EXT-X-MAP:'):
+            attrs = parse_attributes(line.split(':', 1)[1])
+            if attrs.get('URI'):
+                init_url = urllib.parse.urljoin(final_url, attrs['URI'])
+                init_range = None
+                if attrs.get('BYTERANGE'):
+                    try:
+                        init_range, _ = parse_byterange(attrs['BYTERANGE'], 0)
+                    except ValueError:
+                        init_range = None
+                active_init = {
+                    'url': init_url,
+                    'byterange': init_range,
+                    'key': dict(active_key) if active_key else None,
+                }
+        elif line.startswith('#EXT-X-BYTERANGE:'):
+            try:
+                pending_byterange, prev_byterange_end = parse_byterange(
+                    line.split(':', 1)[1], prev_byterange_end
+                )
+            except ValueError:
+                pending_byterange = None
         elif line.startswith('#EXTINF:'):
             try:
                 cur_dur = max(0.0, float(line.split(':', 1)[1].split(',', 1)[0]))
@@ -233,7 +411,10 @@ def parse_hls_segments(stream_url, headers):
                 'end': seg_end,
                 'dur': cur_dur,
                 'key': dict(active_key) if active_key else None,
+                'init': dict(active_init) if active_init else None,
+                'byterange': pending_byterange,
             })
+            pending_byterange = None
             cur_time = seg_end
             cur_dur = 0.0
             idx += 1
@@ -332,20 +513,41 @@ def decode_segment_bytes(raw_bytes):
 CJK_CHAR_RE = re.compile(r'[\u4e00-\u9fff]')
 
 
-def transcribe_audio_chunk(model, audio, window_start, locked_lang, title_hint=''):
+def transcribe_audio_chunk(
+    model,
+    audio,
+    window_start,
+    locked_lang,
+    title_hint='',
+    beam_size=1,
+    consecutive_mid_lang=None,
+    source_lang_hint='',
+):
     if audio.size < 1600:
-        return [], locked_lang
+        return [], locked_lang, locked_lang or 'und'
+
+    if consecutive_mid_lang is None:
+        consecutive_mid_lang = {'lang': None, 'count': 0}
 
     prompt = None
     clean_hint = str(title_hint or '').strip()
-    if clean_hint and CJK_CHAR_RE.search(clean_hint) and locked_lang in (None, 'zh'):
+    clean_lang_hint = str(source_lang_hint or '').strip().lower()
+    if (
+        clean_hint
+        and (CJK_CHAR_RE.search(clean_hint) or clean_lang_hint.startswith('zh'))
+        and locked_lang in (None, 'zh')
+    ):
         prompt = f'以下是简体中文影视字幕：{clean_hint[:80]}。'
 
     transcribe_kwargs = {
         'language': locked_lang,
         'vad_filter': True,
-        'vad_parameters': {'min_silence_duration_ms': 350},
-        'beam_size': 1,
+        'vad_parameters': {
+            'min_silence_duration_ms': 350,
+            'speech_pad_ms': 200,
+            'threshold': 0.45,
+        },
+        'beam_size': max(1, int(beam_size or 1)),
         'condition_on_previous_text': False,
     }
     if prompt:
@@ -355,9 +557,22 @@ def transcribe_audio_chunk(model, audio, window_start, locked_lang, title_hint='
 
     out_segments = []
     for seg in segments_iter:
+        no_speech_prob = float(getattr(seg, 'no_speech_prob', 0.0) or 0.0)
+        compression_ratio = float(getattr(seg, 'compression_ratio', 1.0) or 1.0)
+        avg_logprob = float(getattr(seg, 'avg_logprob', 0.0) or 0.0)
+        if no_speech_prob > 0.75:
+            continue
+        if compression_ratio > 2.4:
+            continue
+        if avg_logprob < -1.35 and no_speech_prob > 0.5:
+            continue
+
         text = re.sub(r'\s+', ' ', (seg.text or '')).strip()
         if not text or PUNCT_ONLY_RE.match(text):
             continue
+        if SILENCE_BOILERPLATE_RE.match(text):
+            continue
+
         start_ts = round(window_start + float(seg.start), 3)
         end_ts = round(window_start + max(float(seg.end), float(seg.start) + 0.4), 3)
         out_segments.append({
@@ -367,16 +582,42 @@ def transcribe_audio_chunk(model, audio, window_start, locked_lang, title_hint='
         })
 
     next_lang = locked_lang
-    if next_lang is None and out_segments and getattr(info, 'language', None):
-        if float(getattr(info, 'language_probability', 0.0)) >= 0.35:
-            next_lang = info.language
+    detected_lang = getattr(info, 'language', None)
+    detected_prob = float(getattr(info, 'language_probability', 0.0) or 0.0)
+    total_chars = sum(len(s['text']) for s in out_segments)
 
-    return out_segments, next_lang
+    if next_lang is None and out_segments and detected_lang:
+        if detected_prob >= 0.72 and total_chars >= 20:
+            next_lang = detected_lang
+            consecutive_mid_lang['lang'] = None
+            consecutive_mid_lang['count'] = 0
+        elif detected_prob >= 0.55 and total_chars >= 10:
+            if consecutive_mid_lang.get('lang') == detected_lang:
+                consecutive_mid_lang['count'] = int(consecutive_mid_lang.get('count', 0)) + 1
+            else:
+                consecutive_mid_lang['lang'] = detected_lang
+                consecutive_mid_lang['count'] = 1
+            if consecutive_mid_lang['count'] >= 2:
+                next_lang = detected_lang
+        else:
+            consecutive_mid_lang['lang'] = None
+            consecutive_mid_lang['count'] = 0
+
+    if next_lang:
+        batch_lang = next_lang
+    elif detected_lang and detected_prob >= 0.65 and total_chars >= 12:
+        batch_lang = detected_lang
+    else:
+        batch_lang = 'und'
+
+    return out_segments, next_lang, batch_lang
 
 
 def run_hls_pipeline(cfg, model):
     headers = sanitize_headers(cfg.get('headers'))
     title_hint = str(cfg.get('titleHint') or '').strip()
+    source_lang_hint = str(cfg.get('sourceLanguageHint') or '').strip()
+    beam_size = max(1, int(cfg.get('beamSize') or 1))
     segments, total_duration = parse_hls_segments(cfg['streamUrl'], headers)
     if not segments:
         raise ValueError('No playable segments found in HLS playlist')
@@ -391,48 +632,121 @@ def run_hls_pipeline(cfg, model):
         skip_ranges=cfg.get('skipRanges'),
     )
 
+    cache_lock = threading.Lock()
     key_cache = {}
-    locked_lang = None
+    init_cache = {}
+    locked_lang = str(cfg.get('lockedLanguage') or '').strip() or None
+    consecutive_mid_lang = {'lang': None, 'count': 0}
     processed_sec = 0.0
+    consecutive_failed_windows = 0
+
+    def get_key_bytes(key_info):
+        key_uri = key_info['uri']
+        with cache_lock:
+            cached = key_cache.get(key_uri)
+        if cached is not None:
+            return cached
+        fetched = safe_fetch_bytes(key_uri, headers, timeout_sec=10.0, retries=3)[0]
+        with cache_lock:
+            key_cache[key_uri] = fetched
+        return fetched
+
+    def get_init_bytes(init_info):
+        init_key = (init_info['url'], init_info.get('byterange'))
+        with cache_lock:
+            cached = init_cache.get(init_key)
+        if cached is not None:
+            return cached
+        fetched, _ = safe_fetch_bytes(
+            init_info['url'],
+            headers,
+            timeout_sec=12.0,
+            retries=3,
+            byterange=init_info.get('byterange'),
+        )
+        if init_info.get('key') and init_info['key'].get('method') == 'AES-128':
+            k_bytes = get_key_bytes(init_info['key'])
+            iv_bytes = parse_iv(init_info['key'].get('iv'), 0)
+            fetched = decrypt_aes128(fetched, k_bytes, iv_bytes)
+        with cache_lock:
+            init_cache[init_key] = fetched
+        return fetched
 
     def fetch_and_decode(seg):
         try:
-            raw_bytes, _ = safe_fetch_bytes(seg['url'], headers, timeout_sec=15.0, retries=3)
+            raw_bytes, _ = safe_fetch_bytes(
+                seg['url'],
+                headers,
+                timeout_sec=15.0,
+                retries=3,
+                byterange=seg.get('byterange'),
+            )
             key_info = seg.get('key')
             if key_info and key_info.get('method') == 'AES-128':
-                key_uri = key_info['uri']
-                if key_uri not in key_cache:
-                    key_cache[key_uri] = safe_fetch_bytes(key_uri, headers, timeout_sec=10.0, retries=3)[0]
+                key_bytes = get_key_bytes(key_info)
                 iv_bytes = parse_iv(key_info.get('iv'), seg['seq'])
-                raw_bytes = decrypt_aes128(raw_bytes, key_cache[key_uri], iv_bytes)
-            return decode_segment_bytes(raw_bytes)
+                raw_bytes = decrypt_aes128(raw_bytes, key_bytes, iv_bytes)
+            if seg.get('init'):
+                init_bytes = get_init_bytes(seg['init'])
+                raw_bytes = init_bytes + raw_bytes
+            return decode_segment_bytes(raw_bytes), True
         except Exception:
             pad_samples = int(max(0.0, float(seg.get('dur', 0.0))) * 16000)
-            return np.zeros(pad_samples, dtype=np.float32)
+            return np.zeros(pad_samples, dtype=np.float32), False
 
     if windows:
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as seg_pool, \
                 concurrent.futures.ThreadPoolExecutor(max_workers=1) as prefetch_pool:
             def load_window(group):
-                decoded_list = list(seg_pool.map(fetch_and_decode, group))
-                non_empty = [arr for arr in decoded_list if arr.size > 0]
-                return np.concatenate(non_empty) if non_empty else np.zeros(0, dtype=np.float32)
+                decoded_results = list(seg_pool.map(fetch_and_decode, group))
+                ok_count = sum(1 for _, ok in decoded_results if ok)
+                all_failed = len(decoded_results) > 0 and ok_count == 0
+                non_empty = [arr for arr, _ in decoded_results if arr.size > 0]
+                audio = np.concatenate(non_empty) if non_empty else np.zeros(0, dtype=np.float32)
+                return audio, all_failed
 
             next_future = prefetch_pool.submit(load_window, windows[0])
             for idx, group in enumerate(windows):
-                audio = next_future.result()
+                audio, all_failed = next_future.result()
                 if idx + 1 < len(windows):
                     next_future = prefetch_pool.submit(load_window, windows[idx + 1])
 
                 win_start = float(group[0]['start'])
                 win_end = float(group[-1]['end'])
                 win_dur = max(0.0, win_end - win_start)
-                cues, locked_lang = transcribe_audio_chunk(model, audio, win_start, locked_lang, title_hint)
+
+                if all_failed:
+                    consecutive_failed_windows += 1
+                    emit({
+                        'type': 'batch',
+                        'language': locked_lang or 'und',
+                        'windowStart': round(win_start, 3),
+                        'windowEnd': round(win_end, 3),
+                        'duration': round(total_duration, 3),
+                        'processedSeconds': round(processed_sec, 3),
+                        'failedWindow': True,
+                        'segments': [],
+                    })
+                    if consecutive_failed_windows >= 3:
+                        raise ValueError('Failed to fetch/decode HLS segments for 3 consecutive windows')
+                    continue
+
+                consecutive_failed_windows = 0
+                cues, locked_lang, batch_lang = transcribe_audio_chunk(
+                    model,
+                    audio,
+                    win_start,
+                    locked_lang,
+                    title_hint,
+                    beam_size=beam_size,
+                    consecutive_mid_lang=consecutive_mid_lang,
+                    source_lang_hint=source_lang_hint,
+                )
                 processed_sec = min(effective_total, processed_sec + win_dur)
 
                 emit({
                     'type': 'batch',
-                    'language': locked_lang or 'und',
+                    'language': batch_lang,
                     'windowStart': round(win_start, 3),
                     'windowEnd': round(win_end, 3),
                     'duration': round(total_duration, 3),
@@ -451,6 +765,8 @@ def run_hls_pipeline(cfg, model):
 def run_direct_media_pipeline(cfg, model):
     headers = sanitize_headers(cfg.get('headers'))
     title_hint = str(cfg.get('titleHint') or '').strip()
+    source_lang_hint = str(cfg.get('sourceLanguageHint') or '').strip()
+    beam_size = max(1, int(cfg.get('beamSize') or 1))
     validated_url = assert_safe_url(cfg['streamUrl'])
     header_blob = ''.join(f'{k}: {v}\r\n' for k, v in headers.items())
     first_win = float(cfg.get('firstWindowSeconds', 16))
@@ -459,7 +775,8 @@ def run_direct_media_pipeline(cfg, model):
     start_sec = max(0.0, float(cfg.get('startSeconds', 0) or 0.0))
 
     resampler = av.AudioResampler(format='fltp', layout='mono', rate=16000)
-    locked_lang = None
+    locked_lang = str(cfg.get('lockedLanguage') or '').strip() or None
+    consecutive_mid_lang = {'lang': None, 'count': 0}
     processed_sec = 0.0
 
     with av.open(
@@ -498,11 +815,20 @@ def run_direct_media_pipeline(cfg, model):
                 audio = np.concatenate(buffer_parts)
                 chunk_sec = buffered_samples / 16000.0
                 win_end = window_start + chunk_sec
-                cues, locked_lang = transcribe_audio_chunk(model, audio, window_start, locked_lang, title_hint)
+                cues, locked_lang, batch_lang = transcribe_audio_chunk(
+                    model,
+                    audio,
+                    window_start,
+                    locked_lang,
+                    title_hint,
+                    beam_size=beam_size,
+                    consecutive_mid_lang=consecutive_mid_lang,
+                    source_lang_hint=source_lang_hint,
+                )
                 processed_sec += chunk_sec
                 emit({
                     'type': 'batch',
-                    'language': locked_lang or 'und',
+                    'language': batch_lang,
                     'windowStart': round(window_start, 3),
                     'windowEnd': round(win_end, 3),
                     'duration': round(max(total_duration, processed_sec), 3),
@@ -520,11 +846,20 @@ def run_direct_media_pipeline(cfg, model):
             audio = np.concatenate(buffer_parts)
             chunk_sec = buffered_samples / 16000.0
             win_end = window_start + chunk_sec
-            cues, locked_lang = transcribe_audio_chunk(model, audio, window_start, locked_lang, title_hint)
+            cues, locked_lang, batch_lang = transcribe_audio_chunk(
+                model,
+                audio,
+                window_start,
+                locked_lang,
+                title_hint,
+                beam_size=beam_size,
+                consecutive_mid_lang=consecutive_mid_lang,
+                source_lang_hint=source_lang_hint,
+            )
             processed_sec += chunk_sec
             emit({
                 'type': 'batch',
-                'language': locked_lang or 'und',
+                'language': batch_lang,
                 'windowStart': round(window_start, 3),
                 'windowEnd': round(win_end, 3),
                 'duration': round(max(total_duration, processed_sec), 3),
@@ -542,30 +877,70 @@ def run_direct_media_pipeline(cfg, model):
     })
 
 
+def resolve_device_and_compute(raw_device, raw_compute):
+    dev = str(raw_device or 'auto').strip().lower() or 'auto'
+    comp = str(raw_compute or 'int8').strip().lower() or 'int8'
+    if dev == 'auto':
+        has_cuda = False
+        try:
+            import ctranslate2
+            has_cuda = ctranslate2.get_cuda_device_count() > 0
+        except Exception:
+            has_cuda = False
+        dev = 'cuda' if has_cuda else 'cpu'
+    if dev == 'cpu' and comp in ('float16', 'bfloat16'):
+        comp = 'int8'
+    return dev, comp
+
+
+def load_whisper_model(model_name, device, compute_type, threads):
+    candidates = [(device, compute_type)]
+    if device != 'cpu':
+        candidates.append(('cpu', 'int8'))
+
+    last_exc = None
+    for dev, comp in candidates:
+        kwargs = {
+            'device': dev,
+            'compute_type': comp,
+        }
+        if dev == 'cpu':
+            kwargs['cpu_threads'] = threads
+        try:
+            return WhisperModel(model_name, local_files_only=True, **kwargs)
+        except Exception:
+            try:
+                return WhisperModel(model_name, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+    raise last_exc
+
+
 def main():
+    if _MISSING_DEPS:
+        emit({
+            'type': 'error',
+            'message': f"Missing Python ASR dependencies: {', '.join(_MISSING_DEPS)}",
+        })
+        sys.exit(1)
+
     raw_input = sys.stdin.read().strip()
     if not raw_input:
         emit({'type': 'error', 'message': 'Missing ASR configuration on stdin'})
         sys.exit(1)
 
     cfg = json.loads(raw_input)
-    model_name = str(cfg.get('model') or 'small').strip() or 'small'
+    model_name = str(cfg.get('model') or 'base').strip() or 'base'
+    device, compute_type = resolve_device_and_compute(cfg.get('device'), cfg.get('computeType'))
     threads = min(8, max(2, os.cpu_count() or 4))
-    try:
-        model = WhisperModel(
-            model_name,
-            device='cpu',
-            compute_type='int8',
-            cpu_threads=threads,
-            local_files_only=True,
-        )
-    except Exception:
-        model = WhisperModel(
-            model_name,
-            device='cpu',
-            compute_type='int8',
-            cpu_threads=threads,
-        )
+
+    emit({
+        'type': 'status',
+        'stage': 'loading_model',
+        'model': model_name,
+        'device': device,
+    })
+    model = load_whisper_model(model_name, device, compute_type, threads)
 
     stream_url = str(cfg.get('streamUrl') or '').strip()
     stream_type = str(cfg.get('streamType') or '').strip().lower()

@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../../core/user_activity_bus.dart';
 import '../../domain/models/app_settings.dart';
 import '../../domain/models/coin_models.dart';
+import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
 import '../../domain/models/viewer_profile.dart';
 import '../../domain/ports/auth_session_port.dart';
@@ -23,9 +26,11 @@ class UserSyncRepository extends ChangeNotifier {
     required this._profileRepository,
     required this._settingsRepository,
     required this._coinRepository,
+    this.activityBus,
   });
 
   static const keyLastSyncedUserId = 'cloud_sync_last_user_id_v1';
+  static const keyLastSyncedAt = 'cloud_sync_last_synced_at_v1';
 
   final ApiClient _apiClient;
   final AuthSessionPort _authSession;
@@ -34,6 +39,7 @@ class UserSyncRepository extends ChangeNotifier {
   final ProfileRepository _profileRepository;
   final SettingsRepository _settingsRepository;
   final CoinRepository _coinRepository;
+  final UserActivityBus? activityBus;
 
   bool isSyncing = false;
   DateTime? lastSyncedAt;
@@ -41,45 +47,80 @@ class UserSyncRepository extends ChangeNotifier {
   int lastMergedCoins = 0;
   int syncVersion = 0;
 
+  int _syncEpoch = 0;
+  bool _pendingResync = false;
   Future<void>? _inFlightSync;
+  Future<void>? _inFlightClear;
 
-  Future<void> syncNow() {
+  Future<void>? get inFlightSync => _inFlightSync;
+
+  Future<void> syncNow({bool forceResync = false}) {
     if (!_authSession.isSignedIn) {
       return Future<void>.value();
     }
     final active = _inFlightSync;
     if (active != null) {
+      if (forceResync) {
+        _pendingResync = true;
+      }
       return active;
     }
-    final future = _performSync().whenComplete(() {
+    final future = _runSyncLoop().whenComplete(() {
       _inFlightSync = null;
     });
     _inFlightSync = future;
     return future;
   }
 
-  Future<void> _performSync() async {
+  Future<void> _runSyncLoop() async {
+    do {
+      _pendingResync = false;
+      final clearInFlight = _inFlightClear;
+      if (clearInFlight != null) {
+        await clearInFlight;
+      }
+      if (!_authSession.isSignedIn) {
+        break;
+      }
+      final epochBefore = _syncEpoch;
+      await _performSync(epochBefore);
+      if (epochBefore != _syncEpoch) {
+        break;
+      }
+    } while (_pendingResync && _authSession.isSignedIn);
+  }
+
+  Future<void> _performSync(int epoch) async {
+    if (epoch != _syncEpoch || !_authSession.isSignedIn) return;
+    final expectedUserId = _authSession.currentUserId?.trim();
+    if (expectedUserId == null || expectedUserId.isEmpty) return;
+
     isSyncing = true;
     lastSyncError = null;
     notifyListeners();
 
     try {
-      final currentUserId = _authSession.currentUserId?.trim();
       final lastUserId =
           (await _localDb.getSetting(keyLastSyncedUserId))?.trim();
+      if (epoch != _syncEpoch ||
+          !_authSession.isSignedIn ||
+          _authSession.currentUserId?.trim() != expectedUserId) {
+        return;
+      }
       if (lastUserId != null &&
           lastUserId.isNotEmpty &&
-          currentUserId != null &&
-          currentUserId.isNotEmpty &&
-          lastUserId != currentUserId) {
+          lastUserId != expectedUserId) {
         await _localDb.clearUserSyncData();
         await _secureStore.delete(key: ProfileRepository.keyKidsPinHash);
+        await _secureStore.delete(key: keyLastSyncedAt);
         await _profileRepository.load();
         await _settingsRepository.load();
       }
 
+      final syncStartedAt = DateTime.now().toUtc();
       final fingerprint = await _authSession.getOrCreateDeviceFingerprint();
       final localProfiles = await _localDb.listViewerProfiles();
+      final localTombstones = await _localDb.listSyncTombstones();
       final activeProfileId =
           await _localDb.getSetting(ProfileRepository.keyActiveProfileId) ??
               _profileRepository.activeProfileId;
@@ -108,7 +149,6 @@ class UserSyncRepository extends ChangeNotifier {
       final watchProgressPayload = <Map<String, dynamic>>[];
       final watchlistPayload = <Map<String, dynamic>>[];
       final searchHistoryPayload = <Map<String, dynamic>>[];
-      final nowUtc = DateTime.now().toUtc();
 
       for (final profile in localProfiles) {
         final progressItems = await _localDb.listWatchHistory(
@@ -122,31 +162,40 @@ class UserSyncRepository extends ChangeNotifier {
           });
         }
 
-        final watchlistItems =
-            await _localDb.listWatchlist(profileId: profile.id);
-        for (final item in watchlistItems) {
+        final watchlistItems = await _localDb.listWatchlistWithTimestamps(
+          profileId: profile.id,
+        );
+        for (final entry in watchlistItems) {
           watchlistPayload.add({
-            ...item.toJson(),
+            ...entry.title.toJson(),
             'profileId': profile.id,
+            'savedAt': entry.savedAt.toUtc().toIso8601String(),
           });
         }
 
-        final queries = await _localDb.listSearchHistory(
-          limit: 50,
+        final queries = await _localDb.listSearchHistoryWithTimestamps(
+          limit: 200,
           profileId: profile.id,
         );
-        for (var i = 0; i < queries.length; i++) {
-          final query = queries[i].trim();
+        for (final entry in queries) {
+          final query = entry.query.trim();
           if (query.isEmpty) continue;
           searchHistoryPayload.add({
             'profileId': profile.id,
             'query': query,
-            'searchedAt':
-                nowUtc.subtract(Duration(milliseconds: i)).toIso8601String(),
+            'searchedAt': entry.searchedAt.toUtc().toIso8601String(),
           });
         }
       }
 
+      if (epoch != _syncEpoch ||
+          !_authSession.isSignedIn ||
+          _authSession.currentUserId?.trim() != expectedUserId) {
+        return;
+      }
+
+      final hasSettingsTimestamp =
+          settingsUpdatedAt != null && settingsUpdatedAt.isNotEmpty;
       final rawResponse = await _apiClient.postJson(
         '/v1/activity/sync/bootstrap',
         headers: {'x-device-fingerprint': fingerprint},
@@ -157,34 +206,67 @@ class UserSyncRepository extends ChangeNotifier {
               .map((p) => p.toJson())
               .toList(growable: false),
           'settings': settingsJson,
-          if (settingsUpdatedAt != null && settingsUpdatedAt.isNotEmpty)
-            'settingsUpdatedAt': settingsUpdatedAt,
+          if (hasSettingsTimestamp) 'settingsUpdatedAt': settingsUpdatedAt,
           if (kidsPinHash != null && kidsPinHash.isNotEmpty)
-            'kidsPinHash': kidsPinHash,
+            'kidsPinHash': kidsPinHash
+          else if (hasSettingsTimestamp)
+            'kidsPinHash': null,
           'watchProgress': watchProgressPayload,
           'watchlist': watchlistPayload,
           'searchHistory': searchHistoryPayload,
+          if (localTombstones.isNotEmpty)
+            'tombstones': localTombstones
+                .map((t) => t.toJson())
+                .toList(growable: false),
         },
       );
+
+      if (epoch != _syncEpoch ||
+          !_authSession.isSignedIn ||
+          _authSession.currentUserId?.trim() != expectedUserId) {
+        return;
+      }
 
       final responseMap = _asStringMap(rawResponse);
       if (responseMap == null) {
         throw const FormatException('Phản hồi đồng bộ không hợp lệ.');
       }
 
-      await _applyCloudSnapshot(responseMap, currentUserId: currentUserId);
+      await _applyCloudSnapshot(
+        responseMap,
+        currentUserId: expectedUserId,
+        syncStartedAt: syncStartedAt,
+        epoch: epoch,
+      );
     } catch (e) {
-      lastSyncError = e.toString();
+      if (epoch == _syncEpoch) {
+        lastSyncError = e.toString();
+      }
     } finally {
       isSyncing = false;
       notifyListeners();
     }
   }
 
-  Future<void> clearLocalUserDataOnSignOut() async {
+  Future<void> clearLocalUserDataOnSignOut() {
+    _syncEpoch += 1;
+    _pendingResync = false;
+    final activeClear = _inFlightClear;
+    if (activeClear != null) {
+      return activeClear;
+    }
+    final clearFuture = _performClearLocalUserData().whenComplete(() {
+      _inFlightClear = null;
+    });
+    _inFlightClear = clearFuture;
+    return clearFuture;
+  }
+
+  Future<void> _performClearLocalUserData() async {
     await _localDb.clearUserSyncData();
     await _localDb.setSetting(keyLastSyncedUserId, '');
     await _secureStore.delete(key: ProfileRepository.keyKidsPinHash);
+    await _secureStore.delete(key: keyLastSyncedAt);
     lastSyncedAt = null;
     lastSyncError = null;
     lastMergedCoins = 0;
@@ -193,27 +275,69 @@ class UserSyncRepository extends ChangeNotifier {
     await _settingsRepository.load();
     syncVersion += 1;
     notifyListeners();
+    activityBus?.notifyAllSynced();
   }
 
   Future<void> _applyCloudSnapshot(
     Map<String, dynamic> data, {
-    String? currentUserId,
+    required String currentUserId,
+    required DateTime syncStartedAt,
+    required int epoch,
   }) async {
+    if (epoch != _syncEpoch ||
+        !_authSession.isSignedIn ||
+        _authSession.currentUserId?.trim() != currentUserId) {
+      return;
+    }
+
+    await _localDb.clearSyncDirtyBefore(syncStartedAt);
+
+    final cloudTombstones = <SyncTombstone>[];
+    final rawTombstones = data['tombstones'];
+    if (rawTombstones is List) {
+      for (final entry in rawTombstones) {
+        final map = _asStringMap(entry);
+        if (map == null) continue;
+        final tombstone = SyncTombstone.fromJson(map);
+        if (tombstone.entityType.isNotEmpty &&
+            tombstone.entityId.isNotEmpty) {
+          cloudTombstones.add(tombstone);
+        }
+      }
+    }
+
     final cloudProfiles = <ViewerProfile>[];
     final rawProfiles = data['profiles'];
     if (rawProfiles is List) {
       for (final entry in rawProfiles) {
         final map = _asStringMap(entry);
         if (map == null) continue;
-        final id = map['id']?.toString().trim() ?? '';
+        final id = (map['id'] ?? map['profileId'])?.toString().trim() ?? '';
         if (id.isEmpty) continue;
         cloudProfiles.add(ViewerProfile.fromJson(map));
       }
-      await _localDb.replaceViewerProfiles(cloudProfiles);
+      await _localDb.mergeViewerProfiles(
+        cloudProfiles,
+        syncStartedAt: syncStartedAt,
+        tombstones: cloudTombstones,
+        pruneMissingBeforeSync: true,
+      );
     }
 
+    if (epoch != _syncEpoch) return;
+
+    final localSettingsUpdatedRaw =
+        await _localDb.getSetting(SettingsRepository.settingsUpdatedAtKey);
+    final localSettingsUpdatedAt = localSettingsUpdatedRaw != null
+        ? DateTime.tryParse(localSettingsUpdatedRaw)?.toUtc()
+        : null;
+    final hasConcurrentLocalSettingsEdit = localSettingsUpdatedAt != null &&
+        !localSettingsUpdatedAt.isBefore(syncStartedAt);
+
     final cloudActiveProfileId = data['activeProfileId']?.toString().trim();
-    if (cloudActiveProfileId != null && cloudActiveProfileId.isNotEmpty) {
+    if (!hasConcurrentLocalSettingsEdit &&
+        cloudActiveProfileId != null &&
+        cloudActiveProfileId.isNotEmpty) {
       await _localDb.setSetting(
         ProfileRepository.keyActiveProfileId,
         cloudActiveProfileId,
@@ -221,7 +345,9 @@ class UserSyncRepository extends ChangeNotifier {
     }
 
     final rawSettings = _asStringMap(data['settings']);
-    if (rawSettings != null && rawSettings.isNotEmpty) {
+    if (!hasConcurrentLocalSettingsEdit &&
+        rawSettings != null &&
+        rawSettings.isNotEmpty) {
       final sanitized = AppSettings.fromJson(rawSettings);
       await _localDb.setSetting(
         SettingsRepository.settingsKey,
@@ -236,15 +362,17 @@ class UserSyncRepository extends ChangeNotifier {
       );
     }
 
-    if (data.containsKey('kidsPinHash') || data['hasKidsPin'] == false) {
+    if (!hasConcurrentLocalSettingsEdit &&
+        (data.containsKey('kidsPinHash') || data['hasKidsPin'] == false)) {
       await _profileRepository.applyCloudPinHash(
         data['kidsPinHash']?.toString(),
       );
     }
 
+    final mergedProfiles = await _localDb.listViewerProfiles();
     final knownProfileIds = <String>{
       ViewerProfile.defaultProfileId,
-      for (final p in cloudProfiles) p.id,
+      for (final p in mergedProfiles) p.id,
       if (cloudActiveProfileId != null && cloudActiveProfileId.isNotEmpty)
         cloudActiveProfileId,
     };
@@ -265,71 +393,145 @@ class UserSyncRepository extends ChangeNotifier {
             .add(item);
       }
       for (final entry in progressByProfile.entries) {
-        await _localDb.replaceProfileContinueWatching(entry.key, entry.value);
+        if (epoch != _syncEpoch) return;
+        await _localDb.mergeProfileContinueWatching(
+          entry.key,
+          entry.value,
+          syncStartedAt: syncStartedAt,
+          tombstones: cloudTombstones,
+          pruneMissingBeforeSync: true,
+        );
       }
     }
 
     final rawWatchlist = data['watchlist'];
     if (rawWatchlist is List) {
-      final watchlistByProfile = <String, List<TitleSummary>>{
-        for (final pid in knownProfileIds) pid: <TitleSummary>[],
+      final watchlistByProfile = <String, List<TimestampedWatchlistItem>>{
+        for (final pid in knownProfileIds) pid: <TimestampedWatchlistItem>[],
       };
+      var untimestampedIndex = 0;
       for (final entry in rawWatchlist) {
         final map = _asStringMap(entry);
         if (map == null) continue;
         final title = _parseTitleSummary(map);
         if (title == null) continue;
+        final parsedSavedAt = DateTime.tryParse(
+          (map['savedAt'] ?? map['saved_at'])?.toString() ?? '',
+        )?.toUtc();
+        final savedAt = parsedSavedAt ??
+            syncStartedAt.subtract(
+              Duration(milliseconds: (++untimestampedIndex)),
+            );
         final profileId = _resolveProfileId(map['profileId']);
         watchlistByProfile
-            .putIfAbsent(profileId, () => <TitleSummary>[])
-            .add(title);
+            .putIfAbsent(profileId, () => <TimestampedWatchlistItem>[])
+            .add(
+              TimestampedWatchlistItem(
+                title: title,
+                savedAt: savedAt,
+                hasExplicitTimestamp: parsedSavedAt != null,
+              ),
+            );
       }
       for (final entry in watchlistByProfile.entries) {
-        await _localDb.replaceProfileWatchlist(entry.key, entry.value);
+        if (epoch != _syncEpoch) return;
+        await _localDb.mergeProfileWatchlist(
+          entry.key,
+          entry.value,
+          syncStartedAt: syncStartedAt,
+          tombstones: cloudTombstones,
+          pruneMissingBeforeSync: true,
+        );
       }
     }
 
     final rawSearchHistory = _asStringMap(data['searchHistoryByProfile']);
     if (rawSearchHistory != null) {
-      final queriesByProfile = <String, List<String>>{
-        for (final pid in knownProfileIds) pid: <String>[],
+      final queriesByProfile = <String, List<TimestampedSearchHistoryItem>>{
+        for (final pid in knownProfileIds)
+          pid: <TimestampedSearchHistoryItem>[],
       };
       for (final entry in rawSearchHistory.entries) {
         final profileId = _resolveProfileId(entry.key);
         final rawQueries = entry.value;
         if (rawQueries is! List) continue;
-        final list = queriesByProfile.putIfAbsent(profileId, () => <String>[]);
+        final list = queriesByProfile.putIfAbsent(
+          profileId,
+          () => <TimestampedSearchHistoryItem>[],
+        );
+        var untimestampedIndex = 0;
         for (final rawQuery in rawQueries) {
-          final query = rawQuery is Map
-              ? (rawQuery['query'] ?? '').toString().trim()
-              : (rawQuery?.toString().trim() ?? '');
-          if (query.isNotEmpty) {
-            list.add(query);
+          if (rawQuery is Map) {
+            final query = (rawQuery['query'] ?? '').toString().trim();
+            if (query.isEmpty) continue;
+            final parsedSearchedAt = DateTime.tryParse(
+              (rawQuery['searchedAt'] ?? rawQuery['searched_at'])?.toString() ??
+                  '',
+            )?.toUtc();
+            final searchedAt = parsedSearchedAt ??
+                syncStartedAt.subtract(
+                  Duration(milliseconds: (++untimestampedIndex)),
+                );
+            list.add(
+              TimestampedSearchHistoryItem(
+                query: query,
+                searchedAt: searchedAt,
+                hasExplicitTimestamp: parsedSearchedAt != null,
+              ),
+            );
+          } else {
+            final query = rawQuery?.toString().trim() ?? '';
+            if (query.isEmpty) continue;
+            list.add(
+              TimestampedSearchHistoryItem(
+                query: query,
+                searchedAt: syncStartedAt.subtract(
+                  Duration(milliseconds: (++untimestampedIndex)),
+                ),
+                hasExplicitTimestamp: false,
+              ),
+            );
           }
         }
       }
       for (final entry in queriesByProfile.entries) {
-        await _localDb.replaceProfileSearchHistory(entry.key, entry.value);
+        if (epoch != _syncEpoch) return;
+        await _localDb.mergeProfileSearchHistory(
+          entry.key,
+          entry.value,
+          syncStartedAt: syncStartedAt,
+          tombstones: cloudTombstones,
+          pruneMissingBeforeSync: true,
+        );
       }
     }
 
+    if (epoch != _syncEpoch) return;
+
     await _profileRepository.load();
     await _settingsRepository.load();
+
+    if (epoch != _syncEpoch) return;
 
     final rawWallet = _asStringMap(data['wallet']);
     if (rawWallet != null) {
       _coinRepository.applySyncedWallet(CoinWalletSummary.fromJson(rawWallet));
     }
 
-    if (currentUserId != null && currentUserId.isNotEmpty) {
+    if (currentUserId.isNotEmpty) {
       await _localDb.setSetting(keyLastSyncedUserId, currentUserId);
     }
 
     lastMergedCoins = (data['mergedCoins'] as num?)?.toInt() ?? 0;
     lastSyncedAt =
-        DateTime.tryParse(data['syncedAt']?.toString() ?? '') ??
+        DateTime.tryParse(data['syncedAt']?.toString() ?? '')?.toUtc() ??
             DateTime.now().toUtc();
+    await _secureStore.write(
+      key: keyLastSyncedAt,
+      value: lastSyncedAt!.toIso8601String(),
+    );
     syncVersion += 1;
+    activityBus?.notifyAllSynced();
   }
 
   String _resolveProfileId(Object? raw) {

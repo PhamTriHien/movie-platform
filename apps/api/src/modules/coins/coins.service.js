@@ -5,6 +5,11 @@ import { createJsonStore } from '../../common/json-store.js';
 import { env } from '../../config/env.js';
 import { query, withTransaction } from '../../database/db.js';
 import { isSupabaseRestEnabled, supabaseRestRequest, supabaseRpc } from '../../database/supabase-rest.js';
+import {
+  canonicalTitleSlug,
+  resolveAnyLiveEpisodeById,
+  resolveAnyLiveEpisodeByIdAsync,
+} from '../../integrations/video-provider/multi-source.aggregator.js';
 import { getAdSchedule } from '../ads/ads.service.js';
 import { createSingleUseRewardVoucher, grantSubscriptionDays } from '../billing/billing.service.js';
 
@@ -14,6 +19,56 @@ export const EPISODE_UNLOCK_COST_COINS = 20;
 export const AD_REWARD_COINS = 20;
 export const AD_REWARD_MIN_WATCH_SECONDS = 10;
 export const DAILY_AD_REWARD_LIMIT = 20;
+
+function parseEpisodeNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isInteger(n) ? n : null;
+}
+
+function isActiveUnlockRecord(unlock, nowMs = Date.now()) {
+  if (!unlock) return false;
+  return !unlock.expiresAt || Date.parse(unlock.expiresAt) > nowMs;
+}
+
+function matchesCanonicalUnlock(unlock, episodeId, canonSlug, episodeNumber, nowMs = Date.now()) {
+  if (!isActiveUnlockRecord(unlock, nowMs)) return false;
+  if (episodeId && unlock.episodeId === episodeId) return true;
+  const recordNum = parseEpisodeNumber(unlock.episodeNumber);
+  if (canonSlug && episodeNumber !== null && recordNum !== null) {
+    return canonicalTitleSlug(unlock.titleSlug) === canonSlug && recordNum === episodeNumber;
+  }
+  return false;
+}
+
+async function resolveUnlockTargetMetadata({
+  episodeId,
+  titleSlug = null,
+  episodeNumber = null,
+}) {
+  let cleanSlug =
+    typeof titleSlug === 'string' && titleSlug.trim() && titleSlug.trim() !== 'unknown'
+      ? titleSlug.trim()
+      : '';
+  let parsedNumber = parseEpisodeNumber(episodeNumber);
+  if (parsedNumber === null || !cleanSlug) {
+    const liveEp = await resolveAnyLiveEpisodeByIdAsync(episodeId, {
+      titleSlug: cleanSlug || null,
+    }).catch(() => null);
+    if (liveEp) {
+      if (parsedNumber === null) {
+        parsedNumber = parseEpisodeNumber(liveEp.episodeNumber);
+      }
+      if (!cleanSlug && typeof liveEp.titleSlug === 'string' && liveEp.titleSlug.trim()) {
+        cleanSlug = liveEp.titleSlug.trim();
+      }
+    }
+  }
+  return {
+    titleSlug: cleanSlug || 'unknown',
+    episodeNumber: parsedNumber,
+  };
+}
 
 const DEFAULT_REWARD_ITEMS = [
   {
@@ -563,6 +618,15 @@ export async function completeAdReward({
     throw new HttpError(400, 'tokenId is required');
   }
 
+  const autoUnlockMeta =
+    typeof autoUnlockEpisodeId === 'string' && autoUnlockEpisodeId.trim()
+      ? await resolveUnlockTargetMetadata({
+          episodeId: autoUnlockEpisodeId.trim(),
+          titleSlug,
+          episodeNumber,
+        })
+      : null;
+
   if (isSupabaseRestEnabled()) {
     const res = await supabaseRpc(
       'rpc_coin_complete_ad_reward',
@@ -573,11 +637,8 @@ export async function completeAdReward({
           typeof autoUnlockEpisodeId === 'string' && autoUnlockEpisodeId.trim()
             ? autoUnlockEpisodeId.trim()
             : null,
-        p_title_slug: titleSlug ?? null,
-        p_episode_number:
-          episodeNumber !== null && episodeNumber !== undefined && Number.isInteger(Number(episodeNumber))
-            ? Number(episodeNumber)
-            : null,
+        p_title_slug: autoUnlockMeta ? autoUnlockMeta.titleSlug : (titleSlug ?? null),
+        p_episode_number: autoUnlockMeta ? autoUnlockMeta.episodeNumber : parseEpisodeNumber(episodeNumber),
       },
       { accessToken }
     );
@@ -656,9 +717,21 @@ export async function completeAdReward({
 
       if (typeof autoUnlockEpisodeId === 'string' && autoUnlockEpisodeId.trim()) {
         const cleanEp = autoUnlockEpisodeId.trim();
+        const unlockSlug = autoUnlockMeta?.titleSlug || titleSlug || 'unknown';
+        const unlockNum = autoUnlockMeta?.episodeNumber ?? parseEpisodeNumber(episodeNumber);
+        const canonUnlockSlug = canonicalTitleSlug(unlockSlug === 'unknown' ? '' : unlockSlug);
         const existingUnlock = await client.query(
-          `SELECT id FROM movie.episode_unlocks WHERE actor_key = $1 AND episode_id = $2`,
-          [actor.actorKey, cleanEp]
+          `SELECT id FROM movie.episode_unlocks
+           WHERE actor_key = $1
+             AND (expires_at IS NULL OR expires_at > now())
+             AND (
+               episode_id = $2
+               OR ($3 <> '' AND $4::integer IS NOT NULL
+                   AND regexp_replace(lower(title_slug), '^(nc|vs|op):', '') = $3
+                   AND episode_number = $4::integer)
+             )
+           LIMIT 1`,
+          [actor.actorKey, cleanEp, canonUnlockSlug, unlockNum]
         );
         if (existingUnlock.rowCount === 0 && finalBalance >= EPISODE_UNLOCK_COST_COINS) {
           finalBalance -= EPISODE_UNLOCK_COST_COINS;
@@ -678,9 +751,9 @@ export async function completeAdReward({
             [
               actor.actorKey,
               actor.userId,
-              titleSlug || 'unknown',
+              unlockSlug,
               cleanEp,
-              episodeNumber ?? null,
+              unlockNum,
               EPISODE_UNLOCK_COST_COINS,
             ]
           );
@@ -695,7 +768,7 @@ export async function completeAdReward({
               -EPISODE_UNLOCK_COST_COINS,
               finalBalance,
               cleanEp,
-              episodeNumber ? `Mở khóa Tập ${episodeNumber}` : 'Mở khóa tập phim',
+              unlockNum ? `Mở khóa Tập ${unlockNum}` : 'Mở khóa tập phim',
             ]
           );
         } else if (existingUnlock.rowCount > 0) {
@@ -749,9 +822,12 @@ export async function completeAdReward({
       let unlockedEpisodeId = null;
       if (typeof autoUnlockEpisodeId === 'string' && autoUnlockEpisodeId.trim()) {
         const cleanEp = autoUnlockEpisodeId.trim();
+        const unlockSlug = autoUnlockMeta?.titleSlug || titleSlug || 'unknown';
+        const unlockNum = autoUnlockMeta?.episodeNumber ?? parseEpisodeNumber(episodeNumber);
+        const canonUnlockSlug = canonicalTitleSlug(unlockSlug === 'unknown' ? '' : unlockSlug);
         if (!Array.isArray(state.unlocks)) state.unlocks = [];
         const already = state.unlocks.some(
-          (u) => u.actorKey === actor.actorKey && u.episodeId === cleanEp
+          (u) => u.actorKey === actor.actorKey && matchesCanonicalUnlock(u, cleanEp, canonUnlockSlug, unlockNum)
         );
         if (already) {
           unlockedEpisodeId = cleanEp;
@@ -763,9 +839,9 @@ export async function completeAdReward({
             id: crypto.randomUUID(),
             actorKey: actor.actorKey,
             userId: actor.userId,
-            titleSlug: titleSlug || 'unknown',
+            titleSlug: unlockSlug,
             episodeId: cleanEp,
-            episodeNumber: episodeNumber ?? null,
+            episodeNumber: unlockNum,
             unlockMethod: 'ad_direct',
             coinsSpent: EPISODE_UNLOCK_COST_COINS,
             unlockedAt: new Date().toISOString(),
@@ -779,7 +855,7 @@ export async function completeAdReward({
             balanceAfter: wallet.balance,
             refType: 'episode',
             refId: cleanEp,
-            description: episodeNumber ? `Mở khóa Tập ${episodeNumber}` : 'Mở khóa tập phim',
+            description: unlockNum ? `Mở khóa Tập ${unlockNum}` : 'Mở khóa tập phim',
             createdAt: new Date().toISOString(),
           });
         }
@@ -797,18 +873,42 @@ export async function hasUnlockedEpisode({
   userId = null,
   deviceFingerprint = null,
   episodeId,
+  titleSlug = null,
+  episodeNumber = null,
   accessToken = null,
 } = {}) {
-  if (!episodeId || (!userId && (!deviceFingerprint || deviceFingerprint.trim().length < 4))) {
+  const cleanEp = typeof episodeId === 'string' ? episodeId.trim() : '';
+  if (!cleanEp || (!userId && (!deviceFingerprint || deviceFingerprint.trim().length < 4))) {
     return false;
   }
   const actor = resolveCoinActor({ userId, deviceFingerprint });
+
+  let cleanSlug =
+    typeof titleSlug === 'string' && titleSlug.trim() && titleSlug.trim() !== 'unknown'
+      ? titleSlug.trim()
+      : '';
+  let parsedNum = parseEpisodeNumber(episodeNumber);
+  if (!cleanSlug || parsedNum === null) {
+    const indexed = resolveAnyLiveEpisodeById(cleanEp);
+    if (indexed) {
+      if (!cleanSlug && indexed.titleSlug) {
+        cleanSlug = String(indexed.titleSlug).trim();
+      }
+      if (parsedNum === null) {
+        parsedNum = parseEpisodeNumber(indexed.episodeNumber);
+      }
+    }
+  }
+  const canonSlug = canonicalTitleSlug(cleanSlug);
+
   if (isSupabaseRestEnabled()) {
     const unlocked = await supabaseRpc(
       'rpc_coin_has_unlocked',
       {
-        p_episode_id: episodeId,
+        p_episode_id: cleanEp,
         p_device_fp: actor.userId ? null : actor.deviceFingerprint,
+        p_title_slug: cleanSlug || null,
+        p_episode_number: parsedNum,
       },
       { accessToken }
     );
@@ -818,17 +918,23 @@ export async function hasUnlockedEpisode({
     const res = await query(
       `SELECT id
        FROM movie.episode_unlocks
-       WHERE actor_key = $1 AND episode_id = $2
+       WHERE actor_key = $1
          AND (expires_at IS NULL OR expires_at > now())
+         AND (
+           episode_id = $2
+           OR ($3 <> '' AND $4::integer IS NOT NULL
+               AND regexp_replace(lower(title_slug), '^(nc|vs|op):', '') = $3
+               AND episode_number = $4::integer)
+         )
        LIMIT 1`,
-      [actor.actorKey, episodeId]
+      [actor.actorKey, cleanEp, canonSlug, parsedNum]
     );
     return res.rowCount > 0;
   }
 
   const state = await coinsStore.read();
   return (Array.isArray(state.unlocks) ? state.unlocks : []).some(
-    (u) => u.actorKey === actor.actorKey && u.episodeId === episodeId
+    (u) => u.actorKey === actor.actorKey && matchesCanonicalUnlock(u, cleanEp, canonSlug, parsedNum)
   );
 }
 
@@ -842,6 +948,7 @@ export async function listUnlockedEpisodesForTitle({
   if (!cleanSlug) {
     throw new HttpError(400, 'titleSlug is required');
   }
+  const canonSlug = canonicalTitleSlug(cleanSlug);
 
   if (!userId && (!deviceFingerprint || deviceFingerprint.trim().length < 4)) {
     return {
@@ -849,6 +956,7 @@ export async function listUnlockedEpisodesForTitle({
       freeEpisodeLimit: FREE_EPISODE_LIMIT,
       unlockCostCoins: EPISODE_UNLOCK_COST_COINS,
       unlockedEpisodeIds: [],
+      unlockedEpisodeNumbers: [],
     };
   }
 
@@ -867,34 +975,51 @@ export async function listUnlockedEpisodesForTitle({
       freeEpisodeLimit: Number(res?.freeEpisodeLimit ?? FREE_EPISODE_LIMIT),
       unlockCostCoins: Number(res?.unlockCostCoins ?? EPISODE_UNLOCK_COST_COINS),
       unlockedEpisodeIds: Array.isArray(res?.unlockedEpisodeIds) ? res.unlockedEpisodeIds : [],
+      unlockedEpisodeNumbers: Array.isArray(res?.unlockedEpisodeNumbers)
+        ? res.unlockedEpisodeNumbers.map(Number).filter((n) => Number.isInteger(n))
+        : [],
     };
   }
   if (env.hasDatabaseUrl) {
     const res = await query(
-      `SELECT episode_id
+      `SELECT episode_id, episode_number
        FROM movie.episode_unlocks
-       WHERE actor_key = $1 AND title_slug = $2
+       WHERE actor_key = $1
+         AND regexp_replace(lower(title_slug), '^(nc|vs|op):', '') = $2
          AND (expires_at IS NULL OR expires_at > now())`,
-      [actor.actorKey, cleanSlug]
+      [actor.actorKey, canonSlug]
+    );
+    const unlockedEpisodeIds = res.rows.map((r) => r.episode_id);
+    const unlockedEpisodeNumbers = Array.from(
+      new Set(res.rows.map((r) => parseEpisodeNumber(r.episode_number)).filter((n) => n !== null))
     );
     return {
       titleSlug: cleanSlug,
       freeEpisodeLimit: FREE_EPISODE_LIMIT,
       unlockCostCoins: EPISODE_UNLOCK_COST_COINS,
-      unlockedEpisodeIds: res.rows.map((r) => r.episode_id),
+      unlockedEpisodeIds,
+      unlockedEpisodeNumbers,
     };
   }
 
   const state = await coinsStore.read();
-  const unlockedEpisodeIds = (Array.isArray(state.unlocks) ? state.unlocks : [])
-    .filter((u) => u.actorKey === actor.actorKey && u.titleSlug === cleanSlug)
-    .map((u) => u.episodeId);
+  const matching = (Array.isArray(state.unlocks) ? state.unlocks : []).filter(
+    (u) =>
+      u.actorKey === actor.actorKey &&
+      isActiveUnlockRecord(u) &&
+      canonicalTitleSlug(u.titleSlug) === canonSlug
+  );
+  const unlockedEpisodeIds = matching.map((u) => u.episodeId);
+  const unlockedEpisodeNumbers = Array.from(
+    new Set(matching.map((u) => parseEpisodeNumber(u.episodeNumber)).filter((n) => n !== null))
+  );
 
   return {
     titleSlug: cleanSlug,
     freeEpisodeLimit: FREE_EPISODE_LIMIT,
     unlockCostCoins: EPISODE_UNLOCK_COST_COINS,
     unlockedEpisodeIds,
+    unlockedEpisodeNumbers,
   };
 }
 
@@ -912,17 +1037,21 @@ export async function unlockEpisodeWithCoins({
     throw new HttpError(400, 'episodeId is required');
   }
 
-  const parsedNumber =
-    episodeNumber !== null && episodeNumber !== undefined && Number.isInteger(Number(episodeNumber))
-      ? Number(episodeNumber)
-      : null;
+  const resolvedMeta = await resolveUnlockTargetMetadata({
+    episodeId: cleanEp,
+    titleSlug,
+    episodeNumber,
+  });
+  const effectiveTitleSlug = resolvedMeta.titleSlug;
+  const parsedNumber = resolvedMeta.episodeNumber;
+  const canonSlug = canonicalTitleSlug(effectiveTitleSlug === 'unknown' ? '' : effectiveTitleSlug);
 
   if (isSupabaseRestEnabled()) {
     const res = await supabaseRpc(
       'rpc_coin_unlock_episode',
       {
         p_episode_id: cleanEp,
-        p_title_slug: titleSlug || 'unknown',
+        p_title_slug: effectiveTitleSlug,
         p_episode_number: parsedNumber,
         p_device_fp: actor.userId ? null : actor.deviceFingerprint,
       },
@@ -945,8 +1074,17 @@ export async function unlockEpisodeWithCoins({
   if (env.hasDatabaseUrl) {
     const res = await withTransaction(async (client) => {
       const existing = await client.query(
-        `SELECT id FROM movie.episode_unlocks WHERE actor_key = $1 AND episode_id = $2`,
-        [actor.actorKey, cleanEp]
+        `SELECT id FROM movie.episode_unlocks
+         WHERE actor_key = $1
+           AND (expires_at IS NULL OR expires_at > now())
+           AND (
+             episode_id = $2
+             OR ($3 <> '' AND $4::integer IS NOT NULL
+                 AND regexp_replace(lower(title_slug), '^(nc|vs|op):', '') = $3
+                 AND episode_number = $4::integer)
+           )
+         LIMIT 1`,
+        [actor.actorKey, cleanEp, canonSlug, parsedNumber]
       );
       if (existing.rowCount > 0) {
         return { unlocked: true, episodeId: cleanEp, alreadyUnlocked: true, coinsSpent: 0 };
@@ -989,7 +1127,7 @@ export async function unlockEpisodeWithCoins({
            actor_key, user_id, title_slug, episode_id, episode_number, unlock_method, coins_spent
          )
          VALUES ($1, $2, $3, $4, $5, 'coins', $6)`,
-        [actor.actorKey, actor.userId, titleSlug, cleanEp, parsedNumber, EPISODE_UNLOCK_COST_COINS]
+        [actor.actorKey, actor.userId, effectiveTitleSlug, cleanEp, parsedNumber, EPISODE_UNLOCK_COST_COINS]
       );
       await client.query(
         `INSERT INTO movie.coin_transactions (
@@ -1019,7 +1157,11 @@ export async function unlockEpisodeWithCoins({
 
   const outcome = await coinsStore.mutate((state) => {
     if (!Array.isArray(state.unlocks)) state.unlocks = [];
-    if (state.unlocks.some((u) => u.actorKey === actor.actorKey && u.episodeId === cleanEp)) {
+    if (
+      state.unlocks.some(
+        (u) => u.actorKey === actor.actorKey && matchesCanonicalUnlock(u, cleanEp, canonSlug, parsedNumber)
+      )
+    ) {
       return { unlocked: true, episodeId: cleanEp, alreadyUnlocked: true, coinsSpent: 0 };
     }
 
@@ -1045,7 +1187,7 @@ export async function unlockEpisodeWithCoins({
       id: crypto.randomUUID(),
       actorKey: actor.actorKey,
       userId: actor.userId,
-      titleSlug,
+      titleSlug: effectiveTitleSlug,
       episodeId: cleanEp,
       episodeNumber: parsedNumber,
       unlockMethod: 'coins',

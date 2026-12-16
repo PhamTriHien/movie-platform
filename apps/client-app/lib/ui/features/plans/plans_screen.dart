@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../../core/platform/platform_info.dart';
 
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/billing_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
@@ -22,6 +23,7 @@ class PlansScreen extends StatefulWidget {
     required this.authSession,
     this.commercialRepository,
     this.userSyncRepository,
+    this.activityBus,
     this.initialPaymentStatus,
   });
 
@@ -29,6 +31,7 @@ class PlansScreen extends StatefulWidget {
   final AuthSessionPort authSession;
   final CommercialRepository? commercialRepository;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
   final String? initialPaymentStatus;
 
   @override
@@ -51,6 +54,7 @@ class _PlansScreenState extends State<PlansScreen> {
       authSession: widget.authSession,
       commercialRepository: widget.commercialRepository,
       userSyncRepository: widget.userSyncRepository,
+      activityBus: widget.activityBus,
     )..load();
     _applyPaymentReturnStatus(widget.initialPaymentStatus, triggerReload: false);
   }
@@ -253,6 +257,13 @@ class _PlansScreenState extends State<PlansScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        leading: !Navigator.of(context).canPop()
+            ? IconButton(
+                tooltip: 'Trang chủ',
+                onPressed: () => context.go('/'),
+                icon: const Icon(Icons.arrow_back),
+              )
+            : null,
         title: const Text('Gói cước'),
         actions: [
           IconButton(

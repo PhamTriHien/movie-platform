@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../../../core/platform/platform_info.dart';
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/billing_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
@@ -15,11 +16,14 @@ class PlansViewModel extends ChangeNotifier {
     required this._authSession,
     this.commercialRepository,
     this.userSyncRepository,
+    this.activityBus,
   }) {
     _wasSignedIn = _authSession.isSignedIn;
     _lastSyncVersion = userSyncRepository?.syncVersion ?? 0;
+    _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
     _authSession.addListener(_onAuthChanged);
     userSyncRepository?.addListener(_onSyncChanged);
+    activityBus?.addListener(_onActivityBusChanged);
     _billingRepository.startGooglePlayPurchaseListener();
     _playUpdateSub =
         _billingRepository.googlePlaySubscriptionUpdates.listen((status) {
@@ -34,10 +38,22 @@ class PlansViewModel extends ChangeNotifier {
   final AuthSessionPort _authSession;
   final CommercialRepository? commercialRepository;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
   StreamSubscription<SubscriptionStatus>? _playUpdateSub;
   bool _wasSignedIn = false;
   int _lastSyncVersion = 0;
+  int _lastEntitlementVersion = 0;
   bool _disposed = false;
+
+  void _onActivityBusChanged() {
+    if (_disposed) return;
+    final bus = activityBus;
+    if (bus == null || bus.entitlementVersion == _lastEntitlementVersion) {
+      return;
+    }
+    _lastEntitlementVersion = bus.entitlementVersion;
+    load();
+  }
 
   void _onAuthChanged() {
     if (_disposed) return;
@@ -53,6 +69,10 @@ class PlansViewModel extends ChangeNotifier {
     final repo = userSyncRepository;
     if (repo == null || repo.syncVersion == _lastSyncVersion) return;
     _lastSyncVersion = repo.syncVersion;
+    final bus = activityBus;
+    if (bus != null) {
+      _lastEntitlementVersion = bus.entitlementVersion;
+    }
     load();
   }
 
@@ -317,6 +337,7 @@ class PlansViewModel extends ChangeNotifier {
     _playUpdateSub?.cancel();
     _authSession.removeListener(_onAuthChanged);
     userSyncRepository?.removeListener(_onSyncChanged);
+    activityBus?.removeListener(_onActivityBusChanged);
     super.dispose();
   }
 }

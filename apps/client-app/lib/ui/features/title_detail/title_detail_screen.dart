@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/platform/platform_info.dart';
+import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/billing_repository.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
@@ -37,6 +38,7 @@ class TitleDetailScreen extends StatefulWidget {
     this.commercialRepository,
     this.coinRepository,
     this.userSyncRepository,
+    this.activityBus,
   });
 
   final String slug;
@@ -48,13 +50,14 @@ class TitleDetailScreen extends StatefulWidget {
   final CommercialRepository? commercialRepository;
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
+  final UserActivityBus? activityBus;
 
   @override
   State<TitleDetailScreen> createState() => _TitleDetailScreenState();
 }
 
 class _TitleDetailScreenState extends State<TitleDetailScreen> {
-  late final TitleDetailViewModel _viewModel;
+  late TitleDetailViewModel _viewModel;
   String _episodeFilter = '';
   int _selectedEpisodeRangeIndex = 0;
   static const int _episodeRangeSize = 24;
@@ -62,7 +65,11 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
   @override
   void initState() {
     super.initState();
-    _viewModel = TitleDetailViewModel(
+    _viewModel = _createViewModel()..load();
+  }
+
+  TitleDetailViewModel _createViewModel() {
+    return TitleDetailViewModel(
       slug: widget.slug,
       catalogRepository: widget.catalogRepository,
       offlineRepository: widget.offlineRepository,
@@ -72,7 +79,19 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
       commercialRepository: widget.commercialRepository,
       coinRepository: widget.coinRepository,
       userSyncRepository: widget.userSyncRepository,
-    )..load();
+      activityBus: widget.activityBus,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant TitleDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.slug != widget.slug) {
+      _viewModel.dispose();
+      _episodeFilter = '';
+      _selectedEpisodeRangeIndex = 0;
+      _viewModel = _createViewModel()..load();
+    }
   }
 
   @override
@@ -107,9 +126,16 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
     }
   }
 
-  Future<void> _handleBatchDownload(List<EpisodeItem> episodes) async {
+  Future<void> _handleBatchDownload(
+    List<EpisodeItem> episodes, {
+    bool isSingleMovie = false,
+  }) async {
     final undownloaded = episodes
-        .where((ep) => !_viewModel.downloadedEpisodeIds.contains(ep.id))
+        .where(
+          (ep) =>
+              ep.supportsDownload &&
+              !_viewModel.downloadedEpisodeIds.contains(ep.id),
+        )
         .toList(growable: false);
     if (undownloaded.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -172,7 +198,12 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                           return CheckboxListTile(
                             value: checked,
                             dense: true,
-                            title: Text('Tập ${ep.episodeNumber}: ${ep.title}'),
+                            title: Text(
+                              _formatEpisodeTileTitle(
+                                ep,
+                                isSingleMovie: isSingleMovie,
+                              ),
+                            ),
                             onChanged: (val) {
                               setDialogState(() {
                                 if (val == true) {
@@ -688,10 +719,18 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                 Map<String, ActiveDownloadTask>>(
               valueListenable: _viewModel.activeDownloads,
               builder: (context, activeMap, _) {
+                final isSingleMovie = detail.type == TitleType.movie &&
+                    episodesToShow.length <= 1;
+                final downloadableEpisodes = episodesToShow
+                    .where((e) => e.supportsDownload)
+                    .toList(growable: false);
                 return _EpisodesBlock(
                   seasons: seasons,
                   selectedSeasonIndex: _viewModel.selectedSeasonIndex,
                   episodes: episodesToShow,
+                  isSingleMovie: isSingleMovie,
+                  singleMovieDurationFallback:
+                      _resolveSingleMovieDurationFallback(detail),
                   isUpcoming: detail.isUpcoming,
                   downloadedEpisodeIds: _viewModel.downloadedEpisodeIds,
                   activeDownloads: activeMap,
@@ -712,7 +751,12 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                       _viewModel.refreshUnlocksAndPlan();
                     }
                   },
-                  onOpenPlans: () => context.push('/plans'),
+                  onOpenPlans: () async {
+                    await context.push('/plans');
+                    if (mounted) {
+                      _viewModel.refreshUnlocksAndPlan();
+                    }
+                  },
                   rangeSize: _episodeRangeSize,
                   selectedRangeIndex: _selectedEpisodeRangeIndex,
                   filterQuery: _episodeFilter,
@@ -739,8 +783,14 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                   },
                   onDownloadEpisode: _handleDownload,
                   onCancelDownload: _viewModel.cancelDownload,
-                  onBatchDownload: !PlatformInfo.isWeb && episodesToShow.length > 1
-                      ? () => _handleBatchDownload(episodesToShow)
+                  onBatchDownload: !PlatformInfo.isWeb &&
+                          downloadableEpisodes.length > 1
+                      ? () => _handleBatchDownload(
+                            downloadableEpisodes,
+                            isSingleMovie:
+                                detail.type == TitleType.movie &&
+                                    episodesToShow.length <= 1,
+                          )
                       : null,
                 );
               },
@@ -752,6 +802,8 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
               defaultAuthorName: _defaultAuthorName(),
             );
 
+            final allRelatedLandscape = relatedTitles.isNotEmpty &&
+                relatedTitles.every((t) => t.isLandscapePoster);
             final relatedContent = relatedTitles.isEmpty
                 ? const Card(
                     child: Padding(
@@ -765,18 +817,29 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                 : GridView.builder(
                     shrinkWrap: true,
                     physics: const NeverScrollableScrollPhysics(),
-                    gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                      maxCrossAxisExtent: 185,
-                      mainAxisSpacing: 16,
-                      crossAxisSpacing: 16,
-                      childAspectRatio: 0.52,
-                    ),
+                    gridDelegate: allRelatedLandscape
+                        ? SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: 280,
+                            mainAxisSpacing: 16,
+                            crossAxisSpacing: 16,
+                            childAspectRatio:
+                                MediaQuery.sizeOf(context).width < 520
+                                    ? 1.0
+                                    : 1.15,
+                          )
+                        : const SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: 185,
+                            mainAxisSpacing: 16,
+                            crossAxisSpacing: 16,
+                            childAspectRatio: 0.52,
+                          ),
                     itemCount: relatedTitles.length,
                     itemBuilder: (context, index) {
                       final item = relatedTitles[index];
                       return TitleCard(
                         title: item,
                         width: double.infinity,
+                        aspectRatio: allRelatedLandscape ? 16 / 9 : 2 / 3,
                         onTap: () => context.push(buildTitleRoute(item.slug)),
                       );
                     },
@@ -901,7 +964,9 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
                                       SizedBox(
-                                        width: 240,
+                                        width: detail.isLandscapePoster
+                                            ? 280
+                                            : 240,
                                         child: Column(
                                           crossAxisAlignment:
                                               CrossAxisAlignment.stretch,
@@ -910,6 +975,10 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                                               posterUrl: detail.posterUrl,
                                               apiBaseUrl:
                                                   widget.authSession.apiBaseUrl,
+                                              aspectRatio:
+                                                  detail.isLandscapePoster
+                                                      ? 16 / 9
+                                                      : 2 / 3,
                                             ),
                                             const SizedBox(height: 16),
                                             ...actionButtons,
@@ -1214,22 +1283,25 @@ class _PosterCard extends StatelessWidget {
   const _PosterCard({
     required this.posterUrl,
     this.apiBaseUrl,
+    this.aspectRatio = 2 / 3,
   });
 
   final String? posterUrl;
   final String? apiBaseUrl;
+  final double aspectRatio;
 
   @override
   Widget build(BuildContext context) {
+    final isLandscape = aspectRatio >= 1.2;
     final resolvedPoster = resolveDisplayImageUrl(
       posterUrl,
       apiBaseUrl: apiBaseUrl,
-      maxWidth: kIsWeb ? 480 : null,
-      maxHeight: kIsWeb ? 720 : null,
+      maxWidth: kIsWeb ? (isLandscape ? 640 : 480) : null,
+      maxHeight: kIsWeb ? (isLandscape ? 360 : 720) : null,
       fit: kIsWeb ? 'cover' : null,
     );
     return AspectRatio(
-      aspectRatio: 2 / 3,
+      aspectRatio: aspectRatio,
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -1239,7 +1311,8 @@ class _PosterCard extends StatelessWidget {
                 ? FadeInNetworkImage(
                     url: resolvedPoster,
                     fit: BoxFit.cover,
-                    cacheHeight: kIsWeb ? null : 720,
+                    cacheWidth: kIsWeb ? null : (isLandscape ? 640 : null),
+                    cacheHeight: kIsWeb ? null : (isLandscape ? null : 720),
                     errorBuilder: (_, _, _) => const ColoredBox(
                       color: AppTheme.surfaceElevated,
                       child: Center(
@@ -1307,12 +1380,9 @@ class _MetadataSectionState extends State<_MetadataSection> {
     final detail = widget.detail;
     final onSearchRoute = widget.onSearchRoute;
 
-    final episodeProgress = [
-      if (detail.episodeCurrent != null && detail.episodeCurrent!.isNotEmpty)
-        detail.episodeCurrent!,
-      if (detail.episodeTotal != null && detail.episodeTotal!.isNotEmpty)
-        detail.episodeTotal!,
-    ].join(' / ');
+    final isSingleMovie =
+        detail.type == TitleType.movie && detail.allEpisodes.length <= 1;
+    final episodeProgress = _formatEpisodeProgressLabel(detail);
 
     final releasePeriod = detail.formattedReleasePeriod;
     final releaseDateFull = detail.formattedReleaseDateFull;
@@ -1345,7 +1415,9 @@ class _MetadataSectionState extends State<_MetadataSection> {
       if (detail.durationText != null &&
           detail.durationText!.trim().isNotEmpty)
         ('Thời lượng', detail.durationText!.trim()),
-      if (episodeProgress.trim().isNotEmpty)
+      if (!isSingleMovie &&
+          episodeProgress != null &&
+          episodeProgress.trim().isNotEmpty)
         ('Số tập', episodeProgress.trim()),
       if (countryDisplay != null && countryDisplay.isNotEmpty)
         ('Quốc gia', countryDisplay),
@@ -1491,7 +1563,7 @@ class _MetadataSectionState extends State<_MetadataSection> {
             if (detail.durationText != null &&
                 detail.durationText!.trim().isNotEmpty)
               Chip(label: Text(detail.durationText!.trim())),
-            if (episodeProgress.isNotEmpty)
+            if (episodeProgress != null && episodeProgress.isNotEmpty)
               Chip(label: Text(episodeProgress)),
             if (releasePeriod != null && releasePeriod.isNotEmpty)
               Chip(label: Text(releasePeriod)),
@@ -1717,6 +1789,8 @@ class _EpisodesBlock extends StatelessWidget {
     required this.seasons,
     required this.selectedSeasonIndex,
     required this.episodes,
+    this.isSingleMovie = false,
+    this.singleMovieDurationFallback,
     this.isUpcoming = false,
     required this.downloadedEpisodeIds,
     required this.activeDownloads,
@@ -1744,6 +1818,8 @@ class _EpisodesBlock extends StatelessWidget {
   final List<SeasonItem> seasons;
   final int selectedSeasonIndex;
   final List<EpisodeItem> episodes;
+  final bool isSingleMovie;
+  final String? singleMovieDurationFallback;
   final bool isUpcoming;
   final Set<String> downloadedEpisodeIds;
   final Map<String, ActiveDownloadTask> activeDownloads;
@@ -1935,6 +2011,9 @@ class _EpisodesBlock extends StatelessWidget {
           for (final episode in visibleEpisodes)
             _EpisodeTile(
               episode: episode,
+              isSingleMovie: isSingleMovie,
+              durationFallback:
+                  isSingleMovie ? singleMovieDurationFallback : null,
               isDownloaded: downloadedEpisodeIds.contains(episode.id),
               isCurrentProgress: activeProgressEpisodeId == episode.id,
               isLocked: isEpisodeLocked?.call(episode) ?? false,
@@ -1955,6 +2034,8 @@ class _EpisodesBlock extends StatelessWidget {
 class _EpisodeTile extends StatelessWidget {
   const _EpisodeTile({
     required this.episode,
+    this.isSingleMovie = false,
+    this.durationFallback,
     required this.isDownloaded,
     required this.isCurrentProgress,
     this.isLocked = false,
@@ -1968,6 +2049,8 @@ class _EpisodeTile extends StatelessWidget {
   });
 
   final EpisodeItem episode;
+  final bool isSingleMovie;
+  final String? durationFallback;
   final bool isDownloaded;
   final bool isCurrentProgress;
   final bool isLocked;
@@ -1982,6 +2065,14 @@ class _EpisodeTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDownloading = activeTask != null || downloadProgress != null;
+    final tileTitle = _formatEpisodeTileTitle(
+      episode,
+      isSingleMovie: isSingleMovie,
+    );
+    final subtitleText = _formatEpisodeSubtitle(
+      episode,
+      fallbackDurationText: durationFallback,
+    );
 
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
@@ -2003,7 +2094,7 @@ class _EpisodeTile extends StatelessWidget {
                     children: [
                       Flexible(
                         child: Text(
-                          'Tập ${episode.episodeNumber}: ${episode.title}',
+                          tileTitle,
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                       ),
@@ -2064,14 +2155,16 @@ class _EpisodeTile extends StatelessWidget {
                       ],
                     ],
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '${formatDurationShort(episode.durationSeconds)}${episode.isFreePreview ? ' · Miễn phí' : ''}',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: AppTheme.textSecondary,
+                  if (subtitleText != null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      subtitleText,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppTheme.textSecondary,
+                      ),
                     ),
-                  ),
+                  ],
                   if (isDownloading) ...[
                     const SizedBox(height: 8),
                     LinearProgressIndicator(
@@ -2083,7 +2176,8 @@ class _EpisodeTile extends StatelessWidget {
                 ],
               ),
             ),
-            if (!PlatformInfo.isWeb) ...[
+            if (!PlatformInfo.isWeb &&
+                (episode.supportsDownload || isDownloading)) ...[
               if (isDownloading)
                 IconButton(
                   tooltip: 'Hủy tải',
@@ -2112,6 +2206,122 @@ class _EpisodeTile extends StatelessWidget {
       ),
     );
   }
+}
+
+String? _resolveSingleMovieDurationFallback(TitleDetail detail) {
+  final raw = detail.durationText?.trim();
+  if (raw != null &&
+      raw.isNotEmpty &&
+      !RegExp(r'^(?:0{1,2}:0{2}(?::0{2})?|0+\s*(?:phút|m|min|s))$',
+              caseSensitive: false)
+          .hasMatch(raw)) {
+    return raw;
+  }
+  final mins = detail.durationMinutes;
+  if (mins != null && mins > 0) {
+    return '$mins phút';
+  }
+  return null;
+}
+
+String? _formatEpisodeProgressLabel(TitleDetail detail) {
+  final current = detail.episodeCurrent?.trim();
+  final total = detail.episodeTotal?.trim();
+  final isSingleMovie =
+      detail.type == TitleType.movie && detail.allEpisodes.length <= 1;
+
+  if (isSingleMovie) {
+    if (current != null && current.isNotEmpty && current != '1') {
+      return current;
+    }
+    return detail.allEpisodes.isNotEmpty ? 'Full' : null;
+  }
+
+  final hasCurrent = current != null && current.isNotEmpty;
+  final hasTotal = total != null && total.isNotEmpty;
+  if (hasCurrent && hasTotal) {
+    if (current.contains('/')) {
+      return current;
+    }
+    return '$current / $total';
+  }
+  if (hasCurrent) return current;
+  if (hasTotal) return '$total tập';
+  return null;
+}
+
+String _formatEpisodeTileTitle(
+  EpisodeItem episode, {
+  bool isSingleMovie = false,
+}) {
+  final raw = episode.title.trim();
+  if (raw.isEmpty) {
+    return isSingleMovie ? 'Full' : 'Tập ${episode.episodeNumber}';
+  }
+  if (raw.toLowerCase() == 'full') {
+    return 'Full';
+  }
+
+  final numericOnly = RegExp(r'^0*(\d+)$').firstMatch(raw);
+  if (numericOnly != null) {
+    final n = int.tryParse(numericOnly.group(1)!) ?? episode.episodeNumber;
+    return 'Tập $n';
+  }
+
+  final dupPrefix = RegExp(
+    r'^Tập\s+0*(\d+)\s*[:|\-–—·/]+\s*Tập\s+0*\1(?:\s*[:|\-–—·/]+\s*(.*))?$',
+    caseSensitive: false,
+  ).firstMatch(raw);
+  if (dupPrefix != null) {
+    final n = int.tryParse(dupPrefix.group(1)!) ?? episode.episodeNumber;
+    final rest = dupPrefix.group(2)?.trim();
+    return (rest != null && rest.isNotEmpty) ? 'Tập $n: $rest' : 'Tập $n';
+  }
+
+  final tapOnly = RegExp(
+    r'^(?:Tập|EP\.?|Episode)\s*0*(\d+)$',
+    caseSensitive: false,
+  ).firstMatch(raw);
+  if (tapOnly != null) {
+    final n = int.tryParse(tapOnly.group(1)!) ?? episode.episodeNumber;
+    return 'Tập $n';
+  }
+
+  final tapWithRest = RegExp(
+    r'^(?:Tập|EP\.?|Episode)\s*0*(\d+)\s*[:|\-–—·]?\s+(.+)$',
+    caseSensitive: false,
+  ).firstMatch(raw);
+  if (tapWithRest != null) {
+    final n = int.tryParse(tapWithRest.group(1)!) ?? episode.episodeNumber;
+    final rest = tapWithRest.group(2)!.trim();
+    if (rest.toLowerCase() == 'full') {
+      return 'Full';
+    }
+    return 'Tập $n: $rest';
+  }
+
+  if (isSingleMovie) {
+    return raw;
+  }
+  return 'Tập ${episode.episodeNumber}: $raw';
+}
+
+String? _formatEpisodeSubtitle(
+  EpisodeItem episode, {
+  String? fallbackDurationText,
+}) {
+  final parts = <String>[];
+  if (episode.durationSeconds > 0) {
+    parts.add(formatDurationShort(episode.durationSeconds));
+  } else if (fallbackDurationText != null &&
+      fallbackDurationText.trim().isNotEmpty) {
+    parts.add(fallbackDurationText.trim());
+  }
+  if (episode.isFreePreview) {
+    parts.add('Miễn phí');
+  }
+  if (parts.isEmpty) return null;
+  return parts.join(' · ');
 }
 
 String _sanitizeSourceLabel(String raw) {
@@ -2168,6 +2378,12 @@ class _ReviewsSectionState extends State<_ReviewsSection> {
   @override
   void didUpdateWidget(covariant _ReviewsSection oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.viewModel != widget.viewModel) {
+      _syncedMyReviewKey = null;
+      _selectedRating = 5;
+      _commentController.clear();
+      _authorController.text = widget.defaultAuthorName;
+    }
     _syncFromMyReview();
   }
 
