@@ -100,6 +100,14 @@ function normalizeNasaMediaUrl(rawUrl) {
   return isHttpsUrl(encoded) ? encoded : null;
 }
 
+function upgradeNasaPreviewUrl(rawUrl) {
+  const normalized = normalizeNasaMediaUrl(rawUrl);
+  if (!normalized) {
+    return null;
+  }
+  return normalized.replace(/~thumb(\.[a-z0-9]+)(?=$|\?)/i, '~large$1');
+}
+
 function mp4Priority(url) {
   const lower = url.toLowerCase();
   if (lower.includes('~large.mp4')) return 0;
@@ -145,7 +153,7 @@ function mapNasaItemToSummary(
   const previewLink =
     links.find((l) => l?.rel === 'preview' && l?.href) ||
     links.find((l) => l?.render === 'image' && l?.href);
-  const posterUrl = normalizeNasaMediaUrl(previewLink?.href);
+  const posterUrl = upgradeNasaPreviewUrl(previewLink?.href);
   if (!posterUrl) {
     return null;
   }

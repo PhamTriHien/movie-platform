@@ -19,6 +19,7 @@ import {
   enrichTitleDetailMetadata,
   fetchCinemetaMetadata,
   fetchWikidataReleaseDatesBatch,
+  isLowResBackdropUrl,
 } from '../metadata/metadata-enrichment.service.js';
 import {
   loadImdbDatasetFromFile,
@@ -4197,6 +4198,367 @@ test('multi-source.aggregator translates CJK/JP/KR/RU titles into VietSub and en
     env.cinemetaBaseUrl = originalCinemeta;
     env.wikidataSparqlUrl = originalWikidata;
     env.dataDir = originalDataDir;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('Cinemeta HD artwork upgrades low-res KKPhim/NguonC posters & backdrops in enrichTitleDetailMetadata, hydrateHeroCandidates, and mergeSecondaryWithPhimApi', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalCinemeta = env.cinemetaBaseUrl;
+  const originalWikidata = env.wikidataSparqlUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  clearMetadataEnrichmentCache();
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearVsmovCache();
+  clearArchiveCache();
+  clearAggregatorCache();
+
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  env.vsmovBaseUrl = 'https://vsmov.test/api';
+  env.archiveBaseUrl = 'https://archive.test';
+  env.cinemetaBaseUrl = 'https://cinemeta.test';
+  env.wikidataSparqlUrl = '';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+
+    if (parsed.hostname === 'cinemeta.test') {
+      if (parsed.pathname === '/meta/movie/tt9012345.json') {
+        return jsonResponse({
+          meta: {
+            background: 'https://images.metahub.space/background/medium/tt9012345/img',
+            poster: 'https://images.metahub.space/poster/small/tt9012345/img',
+          },
+        });
+      }
+      if (parsed.pathname === '/meta/movie/tt9054321.json') {
+        return jsonResponse({
+          meta: {
+            background: 'https://images.metahub.space/background/medium/tt9054321/img',
+            poster: 'https://images.metahub.space/poster/small/tt9054321/img',
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    }
+
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        return jsonResponse({
+          items: [
+            {
+              slug: 'hero-low-res-kk',
+              name: 'Hero Low Res KK',
+              type: 'single',
+              year: 2026,
+              poster_url: 'https://phimimg.com/uploads/movies/12345/hero-poster.webp',
+              thumb_url: 'https://phimimg.com/uploads/movies/12345/hero-thumb.webp',
+              modified: { time: '2026-12-10T10:00:00.000Z' },
+            },
+          ],
+          pagination: { totalItems: 1 },
+        });
+      }
+      if (parsed.pathname === '/phim/hero-low-res-kk') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'hero-low-res-kk',
+            name: 'Hero Low Res KK',
+            type: 'single',
+            content: 'Hero full synopsis',
+            time: '125 phút',
+            status: 'completed',
+            poster_url: 'https://phimimg.com/uploads/movies/12345/hero-poster.webp',
+            thumb_url: 'https://phimimg.com/uploads/movies/12345/hero-thumb.webp',
+            imdb: { id: 'tt9012345' },
+            tmdb: { id: 887766 },
+          },
+          episodes: [],
+        });
+      }
+      if (parsed.pathname === '/phim/shared-nc-kk') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'shared-nc-kk',
+            name: 'Shared NC KK',
+            type: 'single',
+            poster_url: 'https://phimimg.com/uploads/movies/77777/shared-poster.webp',
+            thumb_url: 'https://phimimg.com/uploads/movies/77777/shared-thumb.webp',
+            imdb: { id: 'tt9054321' },
+          },
+          episodes: [
+            {
+              server_name: 'Vietsub #1',
+              server_data: [{ name: 'Full', slug: 'full', link_m3u8: 'https://kk.test/shared.m3u8' }],
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/phim/shared-vs-kk') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'shared-vs-kk',
+            name: 'Shared VS KK',
+            type: 'single',
+            poster_url: 'https://phimimg.com/uploads/movies/88888/vs-poster.webp',
+            thumb_url: 'https://phimimg.com/uploads/movies/88888/vs-hd-backdrop.webp',
+          },
+          episodes: [],
+        });
+      }
+      if (parsed.pathname === '/the-loai' || parsed.pathname === '/quoc-gia') {
+        return jsonResponse([]);
+      }
+      return jsonResponse({ data: { items: [] } }, parsed.pathname.startsWith('/phim/') ? 404 : 200);
+    }
+
+    if (parsed.hostname === 'nguonc.test') {
+      if (parsed.pathname === '/api/film/shared-nc-kk') {
+        return jsonResponse({
+          status: 'success',
+          movie: {
+            slug: 'shared-nc-kk',
+            name: 'Shared NC KK',
+            thumb_url_webp: 'https://img.nguonc.com/shared-portrait.webp',
+            poster_url_webp: 'https://img.nguonc.com/shared-landscape.webp',
+            episodes: [
+              {
+                server_name: 'Vietsub',
+                items: [{ name: 'Full', slug: 'full', m3u8: 'https://nc.test/shared.m3u8' }],
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({ status: 'success', items: [] });
+    }
+
+    if (parsed.hostname === 'vsmov.test') {
+      if (parsed.pathname === '/api/phim/shared-vs-kk') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'shared-vs-kk',
+            name: 'Shared VS KK',
+            type: 'single',
+            thumb_url: 'https://vsmov.test/vs-only-thumb.jpg',
+            poster_url: {},
+          },
+          episodes: [
+            {
+              server_name: 'Vietsub',
+              server_data: [{ name: 'Full', slug: 'full', link_m3u8: 'https://vs.test/shared.m3u8' }],
+            },
+          ],
+        });
+      }
+      return jsonResponse({ status: true, items: [] });
+    }
+
+    if (parsed.hostname === 'archive.test') {
+      return jsonResponse({ response: { numFound: 0, docs: [] } });
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    assert.equal(isLowResBackdropUrl('', ''), true);
+    assert.equal(isLowResBackdropUrl('https://cdn.test/a.jpg', 'https://cdn.test/a.jpg'), true);
+    assert.equal(
+      isLowResBackdropUrl('https://phimimg.com/uploads/movies/12345/hero-thumb.webp', 'https://cdn.test/p.jpg'),
+      true
+    );
+    assert.equal(
+      isLowResBackdropUrl('https://images.metahub.space/background/medium/tt9012345/img', 'https://cdn.test/p.jpg'),
+      false
+    );
+
+    const cinemeta = await fetchCinemetaMetadata('tt9012345', 'movie');
+    assert.equal(cinemeta.background, 'https://images.metahub.space/background/medium/tt9012345/img');
+    assert.equal(cinemeta.poster, 'https://images.metahub.space/poster/large/tt9012345/img');
+
+    const enrichedDetail = await enrichTitleDetailMetadata({
+      slug: 'kk-complete-text',
+      type: 'movie',
+      imdbId: 'tt9012345',
+      synopsis: 'Already has synopsis',
+      releaseMonth: 12,
+      releaseYear: 2026,
+      durationText: '120 phút',
+      ageRating: 'PG-13',
+      awards: 'Winner',
+      writers: ['W'],
+      directors: ['D'],
+      actors: ['A'],
+      posterUrl: 'https://phimimg.com/uploads/movies/12345/hero-poster.webp',
+      backdropUrl: 'https://phimimg.com/uploads/movies/12345/hero-thumb.webp',
+    });
+    assert.equal(enrichedDetail.backdropUrl, 'https://images.metahub.space/background/medium/tt9012345/img');
+    assert.equal(enrichedDetail.posterUrl, 'https://images.metahub.space/poster/large/tt9012345/img');
+
+    const enrichedNguonC = await enrichTitleDetailMetadata({
+      slug: 'nc-low-poster',
+      type: 'movie',
+      imdbId: 'tt9012345',
+      synopsis: 'Already has synopsis',
+      releaseMonth: 12,
+      releaseYear: 2026,
+      durationText: '120 phút',
+      ageRating: 'PG-13',
+      awards: 'Winner',
+      writers: ['W'],
+      directors: ['D'],
+      actors: ['A'],
+      posterUrl: 'https://img.nguonc.com/2026/poster.webp',
+      backdropUrl: 'https://cdn.custom.test/hd-backdrop.jpg',
+    });
+    assert.equal(enrichedNguonC.posterUrl, 'https://images.metahub.space/poster/large/tt9012345/img');
+    assert.equal(enrichedNguonC.backdropUrl, 'https://cdn.custom.test/hd-backdrop.jpg');
+
+    const home = await getAggregatedHomeCatalog();
+    assert.equal(home.featured.slug, 'hero-low-res-kk');
+    assert.equal(home.featured.imdbId, 'tt9012345');
+    assert.equal(home.featured.tmdbId, '887766');
+    assert.equal(home.featured.posterUrl, 'https://images.metahub.space/poster/large/tt9012345/img');
+    assert.equal(home.featured.backdropUrl, 'https://images.metahub.space/background/medium/tt9012345/img');
+
+    const mergedNc = await getAggregatedTitleBySlug('nc:shared-nc-kk');
+    assert.equal(mergedNc.posterUrl, 'https://images.metahub.space/poster/large/tt9054321/img');
+    assert.equal(mergedNc.backdropUrl, 'https://img.nguonc.com/shared-landscape.webp');
+
+    const mergedVs = await getAggregatedTitleBySlug('vs:shared-vs-kk');
+    assert.equal(mergedVs.posterUrl, 'https://vsmov.test/vs-only-thumb.jpg');
+    assert.equal(mergedVs.backdropUrl, 'https://phimimg.com/uploads/movies/88888/vs-hd-backdrop.webp');
+  } finally {
+    clearMetadataEnrichmentCache();
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearVsmovCache();
+    clearArchiveCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.cinemetaBaseUrl = originalCinemeta;
+    env.wikidataSparqlUrl = originalWikidata;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('getAggregatedHomeCatalog prefers HD landscape backdrop candidate for home.featured over low-res KKPhim thumb without IMDb', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalCinemeta = env.cinemetaBaseUrl;
+  const originalWikidata = env.wikidataSparqlUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  clearMetadataEnrichmentCache();
+  clearPhimApiCache();
+  clearVsmovCache();
+  clearAggregatorCache();
+
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.cinemetaBaseUrl = 'https://cinemeta.test';
+  env.wikidataSparqlUrl = '';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        return jsonResponse({
+          items: [
+            {
+              slug: 'no-imdb-low-res',
+              name: 'No IMDb Low Res',
+              type: 'series',
+              year: 2026,
+              poster_url: 'https://phimimg.com/uploads/movies/20261216/no-imdb-poster.webp',
+              thumb_url: 'https://phimimg.com/uploads/movies/20261216/no-imdb-thumb.webp',
+              modified: { time: '2026-12-16T10:00:00.000Z' },
+            },
+            {
+              slug: 'hd-cinemeta-hero',
+              name: 'HD Cinemeta Hero',
+              type: 'series',
+              year: 2026,
+              poster_url: 'https://phimimg.com/uploads/movies/20261216/hd-hero-poster.webp',
+              thumb_url: 'https://phimimg.com/uploads/movies/20261216/hd-hero-thumb.webp',
+              modified: { time: '2026-12-16T09:00:00.000Z' },
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/phim/no-imdb-low-res') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'no-imdb-low-res',
+            name: 'No IMDb Low Res',
+            type: 'series',
+            content: 'Mo ta co san',
+            poster_url: 'https://phimimg.com/uploads/movies/20261216/no-imdb-poster.webp',
+            thumb_url: 'https://phimimg.com/uploads/movies/20261216/no-imdb-thumb.webp',
+          },
+          episodes: [],
+        });
+      }
+      if (parsed.pathname === '/phim/hd-cinemeta-hero') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'hd-cinemeta-hero',
+            name: 'HD Cinemeta Hero',
+            type: 'series',
+            content: 'Mo ta co san',
+            poster_url: 'https://phimimg.com/uploads/movies/20261216/hd-hero-poster.webp',
+            thumb_url: 'https://phimimg.com/uploads/movies/20261216/hd-hero-thumb.webp',
+            imdb: { id: 'tt9911223' },
+          },
+          episodes: [],
+        });
+      }
+      return jsonResponse({ status: true, items: [] });
+    }
+    if (parsed.hostname === 'cinemeta.test' && parsed.pathname === '/meta/series/tt9911223.json') {
+      return jsonResponse({
+        meta: {
+          background: 'https://images.metahub.space/background/medium/tt9911223/img',
+          poster: 'https://images.metahub.space/poster/small/tt9911223/img',
+        },
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const home = await getAggregatedHomeCatalog();
+    assert.equal(home.featured.slug, 'hd-cinemeta-hero');
+    assert.equal(home.featured.backdropUrl, 'https://images.metahub.space/background/medium/tt9911223/img');
+    assert.equal(home.featured.posterUrl, 'https://images.metahub.space/poster/large/tt9911223/img');
+  } finally {
+    clearMetadataEnrichmentCache();
+    clearPhimApiCache();
+    clearVsmovCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.cinemetaBaseUrl = originalCinemeta;
+    env.wikidataSparqlUrl = originalWikidata;
     restoreProviderEnv(savedProviderEnv);
   }
 });

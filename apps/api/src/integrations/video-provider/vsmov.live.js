@@ -210,8 +210,8 @@ function mapSummaryItem(item, { prefixSlug = true } = {}) {
     .filter((c) => c.slug && c.name);
   const firstCountry = countries[0] || null;
 
-  const posterUrl = resolveImageUrl(item.poster_url) || resolveImageUrl(item.thumb_url);
-  const backdropUrl = resolveImageUrl(item.thumb_url) || posterUrl;
+  const posterUrl = resolveImageUrl(item.thumb_url) || resolveImageUrl(item.poster_url);
+  const backdropUrl = resolveImageUrl(item.poster_url) || posterUrl;
   const episodeCurrent =
     typeof item.episode_current === 'string' ? item.episode_current.trim() || null : null;
   const releaseYear = parseReleaseYear(item.year);

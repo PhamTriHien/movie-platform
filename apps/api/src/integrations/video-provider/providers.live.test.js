@@ -209,6 +209,8 @@ test('nguonc.live maps latest, search, detail with nc: prefix, actors, embeds, a
     assert.equal(latest.items[0].source, 'nguonc');
     assert.equal(latest.items[0].imdbId, 'tt9991111');
     assert.equal(latest.items[0].tmdbId, '12345');
+    assert.equal(latest.items[0].posterUrl, 'https://img.nguonc.test/thumb.webp');
+    assert.equal(latest.items[0].backdropUrl, 'https://img.nguonc.test/poster.webp');
 
     const searched = await searchNguonCTitles({ q: 'hit' });
     assert.equal(searched.items[0].slug, 'nc:search-hit');
@@ -216,6 +218,9 @@ test('nguonc.live maps latest, search, detail with nc: prefix, actors, embeds, a
     const detail = await getNguonCTitleBySlug('nc:nguonc-unique-film');
     assert.equal(detail.slug, 'nc:nguonc-unique-film');
     assert.equal(detail.type, 'series');
+    assert.equal(detail.posterUrl, 'https://img.nguonc.test/thumb.webp');
+    assert.equal(detail.backdropUrl, 'https://img.nguonc.test/poster.webp');
+    assert.equal(detail.episodes[0].stillUrl, 'https://img.nguonc.test/poster.webp');
     assert.deepEqual(detail.actors, ['Actor One', 'Actor Two']);
     assert.deepEqual(detail.directors, ['Director Alpha']);
     assert.equal(detail.countries[0].slug, 'nhat-ban');
@@ -555,6 +560,8 @@ test('peertube.live maps SepiaSearch films, pt: slugs, SSRF check, and HLS/MP4/E
     assert.equal(list.items[0].slug, `pt:peertube.test~${validUuid}`);
     assert.equal(list.items[0].source, 'peertube');
     assert.equal(list.items[0].sourceLabel, 'PeerTube');
+    assert.equal(list.items[0].posterUrl, 'https://sepiasearch.test/preview.jpg');
+    assert.equal(list.items[0].backdropUrl, 'https://sepiasearch.test/preview.jpg');
 
     await assert.rejects(() => getPeerTubeTitleBySlug('pt:bad-slug'), { statusCode: 400 });
     await assert.rejects(
@@ -563,6 +570,8 @@ test('peertube.live maps SepiaSearch films, pt: slugs, SSRF check, and HLS/MP4/E
     );
 
     const detail = await getPeerTubeTitleBySlug(`pt:peertube.test~${validUuid}`);
+    assert.equal(detail.posterUrl, 'https://peertube.test/static/preview.jpg');
+    assert.equal(detail.backdropUrl, 'https://peertube.test/static/preview.jpg');
     assert.deepEqual(detail.directors, ['Open Cinema Studio']);
     assert.deepEqual(detail.episodes[0].availableServers, [
       'PeerTube HLS',
@@ -688,6 +697,8 @@ test('dailymotion.live maps list with languages=vi fallback, search, dm: slug va
     await assert.rejects(() => getDailymotionTitleBySlug('dm:bad/id!'), { statusCode: 400 });
 
     const detail = await getDailymotionTitleBySlug('dm:x9vi001');
+    assert.equal(detail.posterUrl, 'https://img.dm.test/vi1-1080.jpg');
+    assert.equal(detail.backdropUrl, 'https://img.dm.test/vi1-1080.jpg');
     assert.deepEqual(detail.directors, ['Studio VN']);
     assert.equal(detail.countryCode, 'vn');
     assert.equal(detail.sourceLabel, 'Dailymotion');
@@ -2304,7 +2315,7 @@ test('getPeerTubeInstanceFilms resolves relative thumbnails, filters nsfw, respe
     assert.equal(blender.items[0].sourceLabel, 'Blender Studio');
     assert.equal(
       blender.items[0].posterUrl,
-      'https://video.blender.org/static/thumbnails/spring.jpg'
+      'https://video.blender.org/static/previews/spring.jpg'
     );
     assert.equal(
       blender.items[0].backdropUrl,
@@ -3068,7 +3079,7 @@ test('odysee.live, vimeo.live, nasa.live, wikimedia.live, and acfun.live list, f
     const { optimizeOdyseeThumbnailUrl } = await import('./provider-utils.js');
     assert.equal(
       optimizeOdyseeThumbnailUrl('https://thumbs.odycdn.com/abc.webp'),
-      'https://thumbnails.odycdn.com/optimize/s:480:0/quality:85/plain/https://thumbs.odycdn.com/abc.webp'
+      'https://thumbnails.odycdn.com/optimize/s:1280:0/quality:85/plain/https://thumbs.odycdn.com/abc.webp'
     );
     assert.equal(
       optimizeOdyseeThumbnailUrl('https://cdn.example.test/poster.jpg'),
@@ -3584,6 +3595,26 @@ test('k20-anime.live, youtube.live, juliang/ddzy/qlys, bilibili JP anime, and ex
     }
 
     if (parsed.hostname === 'yt-feed.test') {
+      const channelId = parsed.searchParams.get('channel_id') || '';
+      if (channelId === 'UC7HSkveUtUDfvHoqzAk4Qmg') {
+        const fallbackXml = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">
+  <entry>
+    <yt:videoId>noHq720Vid1</yt:videoId>
+    <title>Fallback SD Thumb</title>
+    <published>2026-12-15T17:30:35+00:00</published>
+  </entry>
+  <entry>
+    <yt:videoId>noSdEither2</yt:videoId>
+    <title>Fallback HQ Default Thumb</title>
+    <published>2026-12-15T16:30:35+00:00</published>
+  </entry>
+</feed>`;
+        return new Response(fallbackXml, {
+          status: 200,
+          headers: { 'content-type': 'application/atom+xml' },
+        });
+      }
       const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">
   <entry>
@@ -3600,6 +3631,19 @@ test('k20-anime.live, youtube.live, juliang/ddzy/qlys, bilibili JP anime, and ex
         status: 200,
         headers: { 'content-type': 'application/atom+xml' },
       });
+    }
+
+    if (parsed.hostname === 'i.ytimg.com') {
+      if (parsed.pathname === '/vi/noHq720Vid1/hq720.jpg') {
+        return new Response(null, { status: 404 });
+      }
+      if (parsed.pathname === '/vi/noHq720Vid1/sddefault.jpg') {
+        return new Response(null, { status: 200 });
+      }
+      if (parsed.pathname === '/vi/noSdEither2/hq720.jpg' || parsed.pathname === '/vi/noSdEither2/sddefault.jpg') {
+        return new Response(null, { status: 404 });
+      }
+      return new Response(null, { status: 200 });
     }
 
     if (parsed.hostname === 'www.youtube.com' && parsed.pathname === '/oembed') {
@@ -3746,7 +3790,8 @@ test('k20-anime.live, youtube.live, juliang/ddzy/qlys, bilibili JP anime, and ex
     assert.equal(ytList.items.length, 1);
     assert.equal(ytList.items[0].slug, 'yt:WhC2qGNqYsg');
     assert.equal(ytList.items[0].title, "Tập 26 & Đặc Biệt 'Shangri-La'");
-    assert.equal(ytList.items[0].posterUrl, 'https://i.ytimg.com/vi/WhC2qGNqYsg/hqdefault.jpg');
+    assert.equal(ytList.items[0].posterUrl, 'https://i.ytimg.com/vi/WhC2qGNqYsg/hq720.jpg');
+    assert.equal(ytList.items[0].backdropUrl, 'https://i.ytimg.com/vi/WhC2qGNqYsg/hq720.jpg');
     const ytWarm = await getYouTubeTitleBySlug('yt:WhC2qGNqYsg');
     assert.equal(
       resolveYouTubeEpisodeById(ytWarm.episodes[0].id).embedUrl,
@@ -3754,6 +3799,11 @@ test('k20-anime.live, youtube.live, juliang/ddzy/qlys, bilibili JP anime, and ex
     );
     const ytCold = await getYouTubeTitleBySlug('yt:dQw4w9WgXcQ');
     assert.equal(ytCold.title, 'Cold OEmbed Movie');
+    const ytFallbackList = await getYouTubeFilms({ sourceKey: 'yt_anione_vn', page: 1, limit: 10 });
+    assert.equal(ytFallbackList.items[0].posterUrl, 'https://i.ytimg.com/vi/noHq720Vid1/sddefault.jpg');
+    assert.equal(ytFallbackList.items[0].backdropUrl, 'https://i.ytimg.com/vi/noHq720Vid1/sddefault.jpg');
+    assert.equal(ytFallbackList.items[1].posterUrl, 'https://i.ytimg.com/vi/noSdEither2/hqdefault.jpg');
+    assert.equal(ytFallbackList.items[1].backdropUrl, 'https://i.ytimg.com/vi/noSdEither2/hqdefault.jpg');
 
     assert.equal(isMacCmsSlug('jl:631334224166650095'), true);
     assert.equal(isMacCmsSlug('dd:8002'), true);
@@ -3772,7 +3822,8 @@ test('k20-anime.live, youtube.live, juliang/ddzy/qlys, bilibili JP anime, and ex
     assert.equal(jlBlockedEp.manifestUrl, 'https://jimaoys97.com/s/blocked96');
     const ptFed = await getPeerTubeInstanceFilms({ sourceKey: 'pt_filmfreedom', page: 1, limit: 5 });
     assert.equal(ptFed.items[0].slug, 'pt:peertube.touhoppai.moe~62db14e1-da3e-4f4f-816f-c57673303d25');
-    assert.equal(ptFed.items[0].posterUrl, 'https://tv.filmfreedom.net/lazy-static/thumbnails/fed-thumb.jpg');
+    assert.equal(ptFed.items[0].posterUrl, 'https://tv.filmfreedom.net/lazy-static/previews/fed-prev.jpg');
+    assert.equal(ptFed.items[0].backdropUrl, 'https://tv.filmfreedom.net/lazy-static/previews/fed-prev.jpg');
     const ddList = await getMacCmsLatest({ providerKey: 'ddzy', category: 'movies' });
     assert.deepEqual(
       ddList.items.map((i) => i.slug),
@@ -3798,6 +3849,495 @@ test('k20-anime.live, youtube.live, juliang/ddzy/qlys, bilibili JP anime, and ex
     clearBilibiliCache();
     clearMacCmsCache();
     clearPeerTubeCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    restoreProviderEnv(savedEnv);
+  }
+});
+
+test('image orientation swaps and HD artwork URL upgrades work across VSMov, OPhim, Bilibili, Vimeo, NASA, Wikimedia, Internet Archive, MacCMS, and AI Films', async () => {
+  const { clearBilibiliCache, getBilibiliFilms, getBilibiliTitleBySlug } = await import('./bilibili.live.js');
+  const { clearVimeoCache, getVimeoFilms } = await import('./vimeo.live.js');
+  const { clearNasaCache, getNasaFilms, getNasaTitleBySlug } = await import('./nasa.live.js');
+  const { clearWikimediaCache, getWikimediaFilms, getWikimediaTitleBySlug } = await import('./wikimedia.live.js');
+  const { clearMacCmsCache, getMacCmsLatest, getMacCmsTitleBySlug } = await import('./maccms.live.js');
+  const { clearCnAiFilmsCache, fetchAllCnAiBuckets, getCnMacCmsAiDetail } = await import('./cn-ai-films.live.js');
+  const { clearYouTubeCache, getYouTubeTitleBySlug } = await import('./youtube.live.js');
+
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedEnv = snapshotAndClearProviderEnv();
+
+  clearVsmovCache();
+  clearOPhimCache();
+  clearBilibiliCache();
+  clearVimeoCache();
+  clearNasaCache();
+  clearWikimediaCache();
+  clearMacCmsCache();
+  clearCnAiFilmsCache();
+  clearArchiveCache();
+  clearAiFilmsCache();
+  clearYouTubeCache();
+
+  env.vsmovBaseUrl = 'https://vsmov.test/api';
+  env.ophimBaseUrl = 'https://ophim.test';
+  env.bilibiliApiBaseUrl = 'https://bili.test';
+  env.vimeoApiBaseUrl = 'https://vimeo.test/api/v2';
+  env.nasaApiBaseUrl = 'https://nasa.test';
+  env.wikimediaApiBaseUrl = 'https://commons.test/w/api.php';
+  env.ffzyBaseUrl = 'https://ffzy.test/api.php/provide/vod';
+  env.cnAiBfzyBaseUrl = 'https://bfzy.test/api.php/provide/vod';
+  env.archiveBaseUrl = 'https://archive.test';
+  env.peerTubeSearchBaseUrl = 'https://sepiasearch.test';
+  env.dailymotionApiBaseUrl = 'https://dailymotion.test';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const capturedWikimediaWidths = [];
+  const ptAiUuid = 'cccccccc-3333-4333-8333-333333333333';
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+
+    if (parsed.hostname === 'vsmov.test') {
+      if (parsed.pathname === '/api/danh-sach/phim-moi-cap-nhat') {
+        return jsonResponse({
+          status: true,
+          pagination: { totalItems: 1 },
+          items: [
+            {
+              slug: 'oriented-vsmov',
+              name: 'Oriented VSMov',
+              type: 'single',
+              thumb_url: 'https://vsmov.test/portrait-thumb.jpg',
+              poster_url: '/storage/landscape-poster.jpg',
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/api/phim/oriented-vsmov') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'oriented-vsmov',
+            name: 'Oriented VSMov',
+            type: 'single',
+            thumb_url: '/storage/portrait-thumb.jpg',
+            poster_url: 'https://vsmov.test/landscape-poster.jpg',
+          },
+          episodes: [
+            {
+              server_name: 'Vietsub',
+              server_data: [{ name: 'Full', slug: 'full', link_m3u8: 'https://vsmov.test/full.m3u8' }],
+            },
+          ],
+        });
+      }
+    }
+
+    if (parsed.hostname === 'ophim.test') {
+      if (parsed.pathname === '/v1/api/danh-sach/phim-moi-cap-nhat') {
+        return jsonResponse({
+          data: {
+            APP_DOMAIN_CDN_IMAGE: 'https://img.ophim.test',
+            items: [
+              {
+                slug: 'oriented-ophim',
+                name: 'Oriented OPhim',
+                type: 'single',
+                thumb_url: 'uploads/movies/oriented-thumb.jpg',
+                poster_url: 'uploads/movies/oriented-poster.jpg',
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/v1/api/phim/oriented-ophim') {
+        return jsonResponse({
+          data: {
+            APP_DOMAIN_CDN_IMAGE: 'https://img.ophim.test',
+            item: {
+              slug: 'oriented-ophim',
+              name: 'Oriented OPhim',
+              type: 'single',
+              thumb_url: 'uploads/movies/oriented-thumb.jpg',
+              poster_url: 'uploads/movies/oriented-poster.jpg',
+              episodes: [
+                {
+                  server_name: 'Vietsub',
+                  server_data: [{ name: 'Full', slug: 'full', link_m3u8: 'https://ophim.test/full.m3u8' }],
+                },
+              ],
+            },
+          },
+        });
+      }
+    }
+
+    if (parsed.hostname === 'bili.test') {
+      if (parsed.pathname === '/x/frontend/finger/spi') {
+        return jsonResponse({ code: 0, data: { b_3: 'b3', b_4: 'b4' } });
+      }
+      if (parsed.pathname === '/pgc/season/index/result') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            total: 1,
+            list: [
+              {
+                season_id: 90123,
+                title: 'Bilibili Landscape Test',
+                cover: 'http://i0.hdslb.com/bfs/bangumi/vertical-cover.jpg',
+                is_finish: 1,
+                index_show: '全12集',
+                first_ep: {
+                  ep_id: 1,
+                  cover: '//i0.hdslb.com/bfs/bangumi/ep1-wide.jpg',
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/pgc/view/web/season') {
+        return jsonResponse({
+          code: 0,
+          result: {
+            season_id: 90123,
+            type: 1,
+            title: 'Bilibili Landscape Test',
+            cover: 'http://i0.hdslb.com/bfs/bangumi/vertical-cover.jpg',
+            publish: { is_finish: 1, pub_time: '2025-01-01 00:00:00' },
+            episodes: [
+              {
+                id: 501,
+                cid: 601,
+                bvid: 'BV1wide00001',
+                title: '1',
+                duration: 1400000,
+                badge_type: 0,
+                cover: 'http://i0.hdslb.com/bfs/bangumi/ep1-detail-wide.jpg',
+              },
+            ],
+          },
+        });
+      }
+    }
+
+    if (parsed.hostname === 'vimeo.test' && parsed.pathname === '/api/v2/channel/staffpicks/videos.json') {
+      return jsonResponse([
+        {
+          id: 12345001,
+          title: 'Vimeo 1280 Upgrade',
+          duration: 300,
+          height: 1080,
+          thumbnail_large: 'https://i.vimeocdn.com/video/12345001_640.jpg',
+          embed_privacy: 'anywhere',
+        },
+        {
+          id: 12345002,
+          title: 'Vimeo Sized Query Upgrade',
+          duration: 300,
+          height: 1080,
+          thumbnail_large: 'https://i.vimeocdn.com/video/12345002_640x360.webp?r=pad',
+          embed_privacy: 'anywhere',
+        },
+      ]);
+    }
+
+    if (parsed.hostname === 'nasa.test' && parsed.pathname === '/search') {
+      return jsonResponse({
+        collection: {
+          metadata: { total_hits: 1 },
+          items: [
+            {
+              href: 'https://images-assets.nasa.gov/video/NHQ_2025_Mars/collection.json',
+              data: [{ nasa_id: 'NHQ_2025_Mars', title: 'Mars Rover HD' }],
+              links: [
+                {
+                  rel: 'preview',
+                  href: 'http://images-assets.nasa.gov/video/NHQ_2025_Mars/NHQ_2025_Mars~thumb.jpg',
+                },
+              ],
+            },
+          ],
+        },
+      });
+    }
+    if (parsed.hostname === 'images-assets.nasa.gov') {
+      return jsonResponse(['https://images-assets.nasa.gov/video/NHQ_2025_Mars/NHQ_2025_Mars~large.mp4']);
+    }
+
+    if (parsed.hostname === 'commons.test' && parsed.pathname === '/w/api.php') {
+      capturedWikimediaWidths.push(parsed.searchParams.get('viurlwidth'));
+      return jsonResponse({
+        query: {
+          pages: {
+            778899: {
+              pageid: 778899,
+              title: 'File:HD_Wiki_Test.webm',
+              videoinfo: [
+                {
+                  url: 'https://upload.commons.test/wiki-hd.webm',
+                  thumburl: 'https://upload.commons.test/wiki-1280.jpg',
+                  mime: 'video/webm',
+                  duration: 120,
+                  height: 1080,
+                },
+              ],
+            },
+          },
+        },
+      });
+    }
+
+    if (parsed.hostname === 'archive.test' && parsed.pathname === '/metadata/HD_Thumb_Movie') {
+      return jsonResponse({
+        metadata: { title: 'HD Thumb Movie', year: '1970' },
+        files: [
+          { name: 'HD_Thumb_Movie.thumbs/HD_Thumb_Movie_000001.jpg' },
+          { name: 'HD_Thumb_Movie.thumbs/HD_Thumb_Movie_000030.jpg' },
+          { name: 'HD_Thumb_Movie.thumbs/HD_Thumb_Movie_000060.jpg' },
+          { name: 'HD_Thumb_Movie.thumbs/HD_Thumb_Movie_000090.jpg' },
+          { name: 'HD_Thumb_Movie.mp4', height: '720', size: '500000', length: '120' },
+        ],
+      });
+    }
+    if (parsed.hostname === 'archive.test' && parsed.pathname === '/metadata/Fallback_Thumb_Movie') {
+      return jsonResponse({
+        metadata: { title: 'Fallback Thumb Movie', year: '1971' },
+        files: [{ name: 'Fallback_Thumb_Movie.mp4', height: '720', size: '500000', length: '120' }],
+      });
+    }
+
+    if (parsed.hostname === 'ffzy.test') {
+      const ac = parsed.searchParams.get('ac');
+      const ids = parsed.searchParams.get('ids');
+      if (ac === 'detail' && !ids) {
+        return jsonResponse({
+          total: 1,
+          list: [
+            {
+              vod_id: 9001,
+              type_id: 1,
+              type_name: '动作片',
+              vod_name: 'Slide Feature',
+              vod_pic: 'https://cdn.ffzy.test/poster-9001.jpg',
+              vod_pic_slide: 'https://cdn.ffzy.test/slide-9001.jpg',
+              vod_play_from: 'ffm3u8',
+              vod_play_url: 'HD$https://cdn.ffzy.test/9001.m3u8',
+            },
+          ],
+        });
+      }
+      if (ids === '9001') {
+        return jsonResponse({
+          total: 1,
+          list: [
+            {
+              vod_id: 9001,
+              type_id: 1,
+              type_name: '动作片',
+              vod_name: 'Slide Feature',
+              vod_pic: 'https://cdn.ffzy.test/poster-9001.jpg',
+              vod_play_from: 'ffm3u8',
+              vod_play_url: 'HD$https://cdn.ffzy.test/9001.m3u8',
+            },
+          ],
+        });
+      }
+    }
+
+    if (parsed.hostname === 'bfzy.test') {
+      const ids = parsed.searchParams.get('ids');
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 68001,
+            type_id: 68,
+            type_name: 'AI短剧',
+            vod_name: 'CN AI Slide Test',
+            vod_pic: 'https://cdn.bfzy.test/poster-68001.jpg',
+            ...(ids ? {} : { vod_pic_slide: 'https://cdn.bfzy.test/slide-68001.jpg' }),
+            vod_play_from: 'bfzym3u8',
+            vod_play_url: 'HD$https://cdn.bfzy.test/68001.m3u8',
+          },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'sepiasearch.test' && parsed.pathname === '/api/v1/search/videos') {
+      return jsonResponse({
+        total: 1,
+        data: [
+          {
+            uuid: ptAiUuid,
+            name: 'AI Short Cinema',
+            description: 'AI short film',
+            category: { id: 2, label: 'Films' },
+            duration: 180,
+            thumbnailUrl: 'https://sepiasearch.test/ai-low.jpg',
+            previewUrl: 'https://sepiasearch.test/ai-hd-preview.jpg',
+            account: { host: 'peertube.test' },
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'peertube.test' && parsed.pathname === `/api/v1/videos/${ptAiUuid}`) {
+      return jsonResponse({
+        uuid: ptAiUuid,
+        name: 'AI Short Cinema',
+        duration: 180,
+        thumbnailPath: '/thumb-low.jpg',
+        previewPath: '/preview-hd.jpg',
+        files: [
+          { resolution: { id: 1080 }, mimeType: 'video/mp4', fileDownloadUrl: 'https://peertube.test/v.mp4' },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'dailymotion.test') {
+      if (parsed.pathname === '/videos') {
+        return jsonResponse({
+          total: 1,
+          list: [
+            {
+              id: 'x9aihd1',
+              title: 'AI Short Film Dailymotion',
+              duration: 180,
+              thumbnail_720_url: 'https://img.dm.test/ai-720.jpg',
+              thumbnail_1080_url: 'https://img.dm.test/ai-1080.jpg',
+              created_time: 1767225600,
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/video/x9aihd1') {
+        return jsonResponse({
+          id: 'x9aihd1',
+          title: 'AI Dailymotion HD',
+          duration: 180,
+          thumbnail_720_url: 'https://img.dm.test/ai-720.jpg',
+          thumbnail_1080_url: 'https://img.dm.test/ai-1080.jpg',
+          created_time: 1767225600,
+        });
+      }
+    }
+
+    if (parsed.hostname === 'www.youtube.com' && parsed.pathname === '/oembed') {
+      return jsonResponse({ title: 'YouTube Cold HD', author_name: 'Studio' });
+    }
+
+    if (parsed.hostname === 'i.ytimg.com') {
+      return new Response(null, { status: 200 });
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const vsList = await getVsmovLatest({ category: 'latest', page: 1, limit: 10 });
+    assert.equal(vsList.items[0].posterUrl, 'https://vsmov.test/portrait-thumb.jpg');
+    assert.equal(vsList.items[0].backdropUrl, 'https://vsmov.test/storage/landscape-poster.jpg');
+    const vsDetail = await getVsmovTitleBySlug('vs:oriented-vsmov');
+    assert.equal(vsDetail.posterUrl, 'https://vsmov.test/storage/portrait-thumb.jpg');
+    assert.equal(vsDetail.backdropUrl, 'https://vsmov.test/landscape-poster.jpg');
+    assert.equal(vsDetail.episodes[0].stillUrl, 'https://vsmov.test/landscape-poster.jpg');
+
+    const opList = await getOPhimLatest({ page: 1, limit: 10 });
+    assert.equal(opList.items[0].posterUrl, 'https://img.ophim.test/uploads/movies/oriented-thumb.jpg');
+    assert.equal(opList.items[0].backdropUrl, 'https://img.ophim.test/uploads/movies/oriented-poster.jpg');
+    const opDetail = await getOPhimTitleBySlug('oriented-ophim');
+    assert.equal(opDetail.posterUrl, 'https://img.ophim.test/uploads/movies/oriented-thumb.jpg');
+    assert.equal(opDetail.backdropUrl, 'https://img.ophim.test/uploads/movies/oriented-poster.jpg');
+
+    const biliList = await getBilibiliFilms({ sourceKey: 'bili_anime_jp' });
+    assert.equal(biliList.items[0].posterUrl, 'https://i0.hdslb.com/bfs/bangumi/vertical-cover.jpg');
+    assert.equal(biliList.items[0].backdropUrl, 'https://i0.hdslb.com/bfs/bangumi/ep1-wide.jpg');
+    const biliDetail = await getBilibiliTitleBySlug('bl:ss~90123');
+    assert.equal(biliDetail.posterUrl, 'https://i0.hdslb.com/bfs/bangumi/vertical-cover.jpg');
+    assert.equal(biliDetail.backdropUrl, 'https://i0.hdslb.com/bfs/bangumi/ep1-detail-wide.jpg');
+
+    const vmList = await getVimeoFilms({ sourceKey: 'vimeo' });
+    assert.equal(vmList.items[0].posterUrl, 'https://i.vimeocdn.com/video/12345001_1280.jpg');
+    assert.equal(vmList.items[1].posterUrl, 'https://i.vimeocdn.com/video/12345002_1280x360.webp?r=pad');
+
+    const nsList = await getNasaFilms({ sourceKey: 'nasa_mars' });
+    assert.equal(
+      nsList.items[0].posterUrl,
+      'https://images-assets.nasa.gov/video/NHQ_2025_Mars/NHQ_2025_Mars~large.jpg'
+    );
+    const nsDetail = await getNasaTitleBySlug('ns:NHQ_2025_Mars');
+    assert.equal(
+      nsDetail.backdropUrl,
+      'https://images-assets.nasa.gov/video/NHQ_2025_Mars/NHQ_2025_Mars~large.jpg'
+    );
+
+    await getWikimediaFilms({ sourceKey: 'wikimedia' });
+    await getWikimediaTitleBySlug('wm:778899');
+    assert.deepEqual(capturedWikimediaWidths, ['1280', '1280']);
+
+    const iaDetail = await getArchiveTitleBySlug('ia:HD_Thumb_Movie');
+    assert.equal(
+      iaDetail.backdropUrl,
+      'https://archive.test/download/HD_Thumb_Movie/HD_Thumb_Movie.thumbs/HD_Thumb_Movie_000060.jpg'
+    );
+    assert.equal(
+      iaDetail.posterUrl,
+      'https://archive.test/download/HD_Thumb_Movie/HD_Thumb_Movie.thumbs/HD_Thumb_Movie_000060.jpg'
+    );
+    assert.equal(iaDetail.episodes[0].stillUrl, iaDetail.backdropUrl);
+
+    const iaFallbackDetail = await getArchiveTitleBySlug('ia:Fallback_Thumb_Movie');
+    assert.equal(iaFallbackDetail.posterUrl, 'https://archive.test/services/img/Fallback_Thumb_Movie');
+    assert.equal(iaFallbackDetail.backdropUrl, 'https://archive.test/services/img/Fallback_Thumb_Movie');
+
+    const ffList = await getMacCmsLatest({ providerKey: 'ffzy', category: 'movies' });
+    assert.equal(ffList.items[0].posterUrl, 'https://cdn.ffzy.test/poster-9001.jpg');
+    assert.equal(ffList.items[0].backdropUrl, 'https://cdn.ffzy.test/slide-9001.jpg');
+    const ffDetail = await getMacCmsTitleBySlug('ff:9001');
+    assert.equal(ffDetail.posterUrl, 'https://cdn.ffzy.test/poster-9001.jpg');
+    assert.equal(ffDetail.backdropUrl, 'https://cdn.ffzy.test/slide-9001.jpg');
+    assert.equal(ffDetail.episodes[0].stillUrl, 'https://cdn.ffzy.test/slide-9001.jpg');
+
+    const cnAiList = (await fetchAllCnAiBuckets()).flat();
+    assert.equal(cnAiList[0].posterUrl, 'https://cdn.bfzy.test/poster-68001.jpg');
+    assert.equal(cnAiList[0].backdropUrl, 'https://cdn.bfzy.test/slide-68001.jpg');
+    const cnAiDetail = await getCnMacCmsAiDetail({
+      siteKey: 'bfzy',
+      vodId: '68001',
+      canonicalSlug: 'ai:cn~bfzy~68001',
+    });
+    assert.equal(cnAiDetail.posterUrl, 'https://cdn.bfzy.test/poster-68001.jpg');
+    assert.equal(cnAiDetail.backdropUrl, 'https://cdn.bfzy.test/slide-68001.jpg');
+
+    const aiList = await getAiFilms({ page: 1, limit: 10 });
+    const ptAiItem = aiList.items.find((i) => i.slug.startsWith('ai:pt~'));
+    const dmAiItem = aiList.items.find((i) => i.slug.startsWith('ai:dm~'));
+    assert.equal(ptAiItem.posterUrl, 'https://sepiasearch.test/ai-hd-preview.jpg');
+    assert.equal(dmAiItem.posterUrl, 'https://img.dm.test/ai-1080.jpg');
+    const ptAiDetail = await getAiFilmTitleBySlug(`ai:pt~peertube.test~${ptAiUuid}`);
+    assert.equal(ptAiDetail.posterUrl, 'https://peertube.test/preview-hd.jpg');
+    assert.equal(ptAiDetail.backdropUrl, 'https://peertube.test/preview-hd.jpg');
+    const dmAiDetail = await getAiFilmTitleBySlug('ai:dm~x9aihd1');
+    assert.equal(dmAiDetail.posterUrl, 'https://img.dm.test/ai-1080.jpg');
+
+    const ytCold = await getYouTubeTitleBySlug('yt:abcdefghijk');
+    assert.equal(ytCold.posterUrl, 'https://i.ytimg.com/vi/abcdefghijk/hq720.jpg');
+    assert.equal(ytCold.backdropUrl, 'https://i.ytimg.com/vi/abcdefghijk/hq720.jpg');
+  } finally {
+    clearVsmovCache();
+    clearOPhimCache();
+    clearBilibiliCache();
+    clearVimeoCache();
+    clearNasaCache();
+    clearWikimediaCache();
+    clearMacCmsCache();
+    clearCnAiFilmsCache();
+    clearArchiveCache();
+    clearAiFilmsCache();
+    clearYouTubeCache();
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;
     restoreProviderEnv(savedEnv);

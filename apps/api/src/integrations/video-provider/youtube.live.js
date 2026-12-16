@@ -15,6 +15,7 @@ import {
 import { toCanonicalGenreObjects } from './taxonomy.js';
 
 const FEED_CACHE_TTL_MS = 10 * 60 * 1000;
+const THUMB_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const YOUTUBE_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -47,6 +48,7 @@ const YOUTUBE_SOURCE_MAP = new Map(YOUTUBE_SOURCES.map((src) => [src.key, src]))
 export const YOUTUBE_SOURCE_KEYS = YOUTUBE_SOURCES.map((src) => src.key);
 
 const feedCache = createTtlCache(300);
+const thumbUrlCache = createTtlCache(5000);
 const videoMetaCache = createBoundedMap(2500);
 const episodeIndex = createBoundedMap(2500);
 
@@ -177,10 +179,55 @@ function parseYouTubeFeedXml(xmlText) {
   return entries;
 }
 
-function buildSummaryFromMeta(entry, cfg) {
+async function probeYouTubeThumbVariant(url) {
+  try {
+    const res = await fetch(url, {
+      method: 'HEAD',
+      headers: { 'user-agent': YOUTUBE_USER_AGENT },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (res.ok) return 'ok';
+    if (res.status === 404 || res.status === 410) return 'missing';
+    return 'error';
+  } catch {
+    return 'error';
+  }
+}
+
+async function resolveYouTubeThumbnailUrl(videoId) {
+  const cached = thumbUrlCache.get(videoId);
+  if (cached) {
+    return cached;
+  }
+
+  const hq720Url = `https://i.ytimg.com/vi/${videoId}/hq720.jpg`;
+  const hq720Status = await probeYouTubeThumbVariant(hq720Url);
+  if (hq720Status === 'ok') {
+    thumbUrlCache.set(videoId, hq720Url, THUMB_CACHE_TTL_MS);
+    return hq720Url;
+  }
+  if (hq720Status === 'error') {
+    return hq720Url;
+  }
+
+  const sdUrl = `https://i.ytimg.com/vi/${videoId}/sddefault.jpg`;
+  const sdStatus = await probeYouTubeThumbVariant(sdUrl);
+  if (sdStatus === 'ok') {
+    thumbUrlCache.set(videoId, sdUrl, THUMB_CACHE_TTL_MS);
+    return sdUrl;
+  }
+
+  const fallbackUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  if (sdStatus === 'missing') {
+    thumbUrlCache.set(videoId, fallbackUrl, THUMB_CACHE_TTL_MS);
+  }
+  return fallbackUrl;
+}
+
+function buildSummaryFromMeta(entry, cfg, posterUrlOverride = null) {
   const videoId = entry.videoId;
   const slug = `yt:${videoId}`;
-  const posterUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  const posterUrl = posterUrlOverride || `https://i.ytimg.com/vi/${videoId}/hq720.jpg`;
   const parsedDate = parseIsoReleaseDate(entry.publishedRaw);
   const releaseYear = parsedDate?.releaseYear ?? null;
   const releaseMonth = parsedDate?.releaseMonth ?? null;
@@ -310,6 +357,20 @@ export async function getYouTubeFilms({ sourceKey = 'yt_muse_vn', q = '', page =
   const offset = (safePage - 1) * safeLimit;
   const sliced = offset < total ? items.slice(offset, offset + safeLimit) : [];
 
+  await Promise.all(
+    sliced.map(async (item) => {
+      const videoId = item.slug.replace(/^yt:/, '');
+      const resolvedThumb = await resolveYouTubeThumbnailUrl(videoId);
+      item.posterUrl = resolvedThumb;
+      item.backdropUrl = resolvedThumb;
+      const meta = videoMetaCache.get(videoId);
+      if (meta) {
+        meta.summary.posterUrl = resolvedThumb;
+        meta.summary.backdropUrl = resolvedThumb;
+      }
+    })
+  );
+
   return {
     items: sliced,
     total,
@@ -321,28 +382,27 @@ export async function getYouTubeFilms({ sourceKey = 'yt_muse_vn', q = '', page =
 async function fetchColdYouTubeMeta(videoId) {
   const oembedUrl = `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`;
 
-  let oembed;
-  try {
-    oembed = await fetchSafeJson(oembedUrl, {
+  const [oembed, posterUrl] = await Promise.all([
+    fetchSafeJson(oembedUrl, {
       cache: feedCache,
       cacheKey: `yt:oembed:${videoId}`,
       ttlMs: FEED_CACHE_TTL_MS,
       providerLabel: 'YouTube',
       headers: { 'user-agent': YOUTUBE_USER_AGENT },
-    });
-  } catch (err) {
-    if (err instanceof HttpError) {
-      throw err;
-    }
-    throw new HttpError(502, `YouTube oEmbed request failed: ${err?.message || 'upstream error'}`, 'Bad Gateway');
-  }
+    }).catch((err) => {
+      if (err instanceof HttpError) {
+        throw err;
+      }
+      throw new HttpError(502, `YouTube oEmbed request failed: ${err?.message || 'upstream error'}`, 'Bad Gateway');
+    }),
+    resolveYouTubeThumbnailUrl(videoId),
+  ]);
 
   const title = typeof oembed?.title === 'string' ? oembed.title.trim() : '';
   if (!title) {
     throw new HttpError(404, 'Title not found on YouTube');
   }
 
-  const posterUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
   const authorName =
     typeof oembed.author_name === 'string' && oembed.author_name.trim()
       ? oembed.author_name.trim()
@@ -505,6 +565,7 @@ export function resolveYouTubeEpisodeById(episodeId) {
 
 export function clearYouTubeCache() {
   feedCache.clear();
+  thumbUrlCache.clear();
   videoMetaCache.clear();
   episodeIndex.clear();
 }

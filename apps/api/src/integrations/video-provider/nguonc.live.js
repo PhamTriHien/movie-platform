@@ -140,8 +140,8 @@ function mapSummaryItem(item, { prefixSlug = true, isUpcomingHint = false } = {}
   const { formatName, genres, countries } = extractCategoryGroups(item.category);
   const firstCountry = countries[0] || null;
 
-  const posterCandidates = [item.poster_url_webp, item.poster_url, item.thumb_url_webp, item.thumb_url];
-  const backdropCandidates = [item.thumb_url_webp, item.thumb_url, item.poster_url_webp, item.poster_url];
+  const posterCandidates = [item.thumb_url_webp, item.thumb_url, item.poster_url_webp, item.poster_url];
+  const backdropCandidates = [item.poster_url_webp, item.poster_url, item.thumb_url_webp, item.thumb_url];
   const posterUrl = posterCandidates.find((u) => isValidHttpUrl(u))?.trim() || null;
   const backdropUrl = backdropCandidates.find((u) => isValidHttpUrl(u))?.trim() || posterUrl;
 

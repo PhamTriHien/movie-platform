@@ -1,5 +1,6 @@
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
@@ -106,7 +107,8 @@ void main() {
     expect(find.byType(SkeletonBox), findsNWidgets(3));
   });
 
-  testWidgets('TitleCard uses bounded ResizeImage cacheWidth and handles hover',
+  testWidgets(
+      'TitleCard uses bounded ResizeImage cacheHeight with FilterQuality.medium and handles hover',
       (WidgetTester tester) async {
     tester.view.devicePixelRatio = 2.0;
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -136,9 +138,15 @@ void main() {
     );
 
     final image = tester.widget<Image>(find.byType(Image));
-    expect(image.image, isA<ResizeImage>());
-    final resized = image.image as ResizeImage;
-    expect(resized.width, 296);
+    expect(image.filterQuality, FilterQuality.medium);
+    if (!kIsWeb) {
+      expect(image.image, isA<ResizeImage>());
+      final resized = image.image as ResizeImage;
+      expect(resized.height, 444);
+      expect(resized.width, isNull);
+    } else {
+      expect(image.image, isNot(isA<ResizeImage>()));
+    }
 
     final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
     addTearDown(gesture.removePointer);
@@ -148,6 +156,51 @@ void main() {
     await tester.pump();
 
     expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
+  });
+
+  testWidgets(
+      'TitleCard resolves cacheHeight from parent constraints when width is infinite',
+      (WidgetTester tester) async {
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const sample = TitleSummary(
+      id: 'title-img-2',
+      slug: 'poster-infinite-width-test',
+      type: TitleType.series,
+      title: 'Phim Grid Responsive',
+      posterUrl: 'https://cdn.example.com/poster-grid.jpg',
+      genres: [],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark(),
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 200,
+              child: TitleCard(
+                title: sample,
+                width: double.infinity,
+                onTap: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final image = tester.widget<Image>(find.byType(Image));
+    expect(image.filterQuality, FilterQuality.medium);
+    if (!kIsWeb) {
+      expect(image.image, isA<ResizeImage>());
+      final resized = image.image as ResizeImage;
+      expect(resized.height, 600);
+      expect(resized.width, isNull);
+    } else {
+      expect(image.image, isNot(isA<ResizeImage>()));
+    }
   });
 
   testWidgets('SkeletonPulseScope drives multiple SkeletonBox instances cleanly',

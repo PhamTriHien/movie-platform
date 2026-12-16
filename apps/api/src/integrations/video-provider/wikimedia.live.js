@@ -263,7 +263,7 @@ export async function getWikimediaFilms({ sourceKey = 'wikimedia', q = '', page 
     gcmlimit: '50',
     prop: 'videoinfo|info',
     viprop: 'url|size|mime|extmetadata|derivatives',
-    viurlwidth: '640',
+    viurlwidth: '1280',
     format: 'json',
     origin: '*',
   });
@@ -318,7 +318,7 @@ export async function getWikimediaTitleBySlug(slug) {
     pageids: pageId,
     prop: 'videoinfo|info',
     viprop: 'url|size|mime|extmetadata|derivatives',
-    viurlwidth: '640',
+    viurlwidth: '1280',
     format: 'json',
     origin: '*',
   });

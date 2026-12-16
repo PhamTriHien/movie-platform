@@ -533,8 +533,8 @@ async function fetchPeerTubeAiBucket(keyword) {
       seenSlugs.add(slug);
 
       const parsedDate = parseIsoReleaseDate(rawItem.publishedAt);
-      const posterUrl = resolveHttpsImage(rawItem.thumbnailUrl, rawItem.previewUrl);
-      const backdropUrl = resolveHttpsImage(rawItem.previewUrl, rawItem.thumbnailUrl) || posterUrl;
+      const posterUrl = resolveHttpsImage(rawItem.previewUrl, rawItem.thumbnailUrl);
+      const backdropUrl = posterUrl;
 
       items.push(
         buildAiSummaryItem({
@@ -645,9 +645,9 @@ async function getPeerTubeAiDetail({ host, uuid, canonicalSlug }) {
       ? `https://${host}${payload.previewPath}`
       : isHttpsUrl(payload.previewUrl)
         ? payload.previewUrl.trim()
-        : rawThumb;
+        : null;
 
-  const posterUrl = rawThumb || rawPreview || cachedThumbs?.posterUrl || null;
+  const posterUrl = rawPreview || rawThumb || cachedThumbs?.posterUrl || null;
   const backdropUrl = rawPreview || rawThumb || cachedThumbs?.backdropUrl || posterUrl;
 
   const summary = buildAiSummaryItem({
@@ -1035,8 +1035,8 @@ async function fetchDailymotionAiBucket(keyword) {
       const { releaseYear, releaseMonth, releaseDate, modifiedAt } = formatUnixTimestamp(
         rawItem.created_time
       );
-      const posterUrl = resolveHttpsImage(rawItem.thumbnail_720_url, rawItem.thumbnail_1080_url);
-      const backdropUrl = resolveHttpsImage(rawItem.thumbnail_1080_url, posterUrl);
+      const posterUrl = resolveHttpsImage(rawItem.thumbnail_1080_url, rawItem.thumbnail_720_url);
+      const backdropUrl = posterUrl;
       const countryCode =
         typeof rawItem.country === 'string' && /^[a-z]{2}$/i.test(rawItem.country.trim())
           ? rawItem.country.trim().toLowerCase()
@@ -1100,8 +1100,8 @@ async function getDailymotionAiDetail({ videoId, canonicalSlug }) {
   const { releaseYear, releaseMonth, releaseDate, modifiedAt } = formatUnixTimestamp(
     payload.created_time
   );
-  const posterUrl = resolveHttpsImage(payload.thumbnail_720_url, payload.thumbnail_1080_url);
-  const backdropUrl = resolveHttpsImage(payload.thumbnail_1080_url, posterUrl);
+  const posterUrl = resolveHttpsImage(payload.thumbnail_1080_url, payload.thumbnail_720_url);
+  const backdropUrl = posterUrl;
   const countryCode =
     typeof payload.country === 'string' && /^[a-z]{2}$/i.test(payload.country.trim())
       ? payload.country.trim().toLowerCase()

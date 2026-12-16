@@ -851,8 +851,12 @@ function buildSummaryItem(rawItem, cfg, forcedType = null) {
     parseReleaseYear(rawItem.vod_year) ??
     (modifiedAt ? parseReleaseYear(modifiedAt.slice(0, 4)) : null);
   const thumb = resolveHttpsImage(rawItem.vod_pic);
-  if (thumb) {
-    summaryThumbCache.set(slug, { posterUrl: thumb, backdropUrl: thumb });
+  const backdrop = resolveHttpsImage(rawItem.vod_pic_slide, thumb);
+  if (thumb || backdrop) {
+    summaryThumbCache.set(slug, {
+      posterUrl: thumb || backdrop,
+      backdropUrl: backdrop || thumb,
+    });
   }
 
   const { countryCode, countryName } = mapAreaToCountry(rawItem.vod_area);
@@ -889,7 +893,7 @@ function buildSummaryItem(rawItem, cfg, forcedType = null) {
     countryName,
     ageRating: null,
     posterUrl: thumb,
-    backdropUrl: thumb,
+    backdropUrl: backdrop,
     quality: is4k ? '4K' : 'HD',
     lang:
       typeof rawItem.vod_lang === 'string' && rawItem.vod_lang.trim()
@@ -1134,15 +1138,24 @@ export async function getMacCmsTitleBySlug(slug) {
     throw new HttpError(404, `No playable streams found on ${cfg.label}`);
   }
 
+  const cachedThumb = summaryThumbCache.get(canonicalSlug);
   const summary = buildSummaryItem(rawItem, cfg);
   if (!summary) {
     throw new HttpError(404, `Title not found on ${cfg.label}`);
   }
 
-  const cachedThumb = summaryThumbCache.get(canonicalSlug);
   const posterUrl = resolveHttpsImage(rawItem.vod_pic, cachedThumb?.posterUrl);
+  const cachedDistinctBackdrop =
+    cachedThumb?.backdropUrl && cachedThumb.backdropUrl !== cachedThumb.posterUrl
+      ? cachedThumb.backdropUrl
+      : null;
+  const backdropUrl =
+    resolveHttpsImage(rawItem.vod_pic_slide, cachedDistinctBackdrop) ||
+    posterUrl ||
+    cachedThumb?.backdropUrl ||
+    null;
   summary.posterUrl = posterUrl;
-  summary.backdropUrl = posterUrl;
+  summary.backdropUrl = backdropUrl;
 
   const isSeries = summary.type === 'series';
   const maxResolution = summary.quality === '4K' ? '2160p' : '1080p';
@@ -1176,7 +1189,7 @@ export async function getMacCmsTitleBySlug(slug) {
       title: ep.title,
       synopsis: null,
       durationSeconds: (summary.durationMinutes || 0) * 60,
-      stillUrl: posterUrl,
+      stillUrl: backdropUrl,
       isFreePreview: ep.isFreePreview,
       drmProtected: false,
       availableServers: orderedSources.map((s) => s.serverName),

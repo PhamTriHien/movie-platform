@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import '../../domain/models/title_models.dart';
@@ -57,25 +58,25 @@ class _TitleCardState extends State<TitleCard> {
     ];
     final subtitleText = subtitleParts.join(' · ');
 
-    final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.5);
-    final resolvedWidth =
-        widget.width.isFinite && widget.width > 0 ? widget.width : 220.0;
-    final cacheWidth = (resolvedWidth * dpr).round().clamp(180, 480);
+    final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0);
+    final hasExplicitWidth = widget.width.isFinite && widget.width > 0;
 
-    final posterStack = Stack(
-      fit: StackFit.expand,
-      children: [
-        if (posterUrl != null)
-          Image.network(
-            posterUrl,
-            fit: BoxFit.cover,
-            cacheWidth: cacheWidth,
-            gaplessPlayback: true,
-            filterQuality: FilterQuality.low,
-            errorBuilder: (_, _, _) => const _PosterFallback(),
-          )
-        else
-          const _PosterFallback(),
+    Widget buildPosterImage(double resolvedWidth) {
+      if (posterUrl == null) return const _PosterFallback();
+      final int? cacheHeight = kIsWeb
+          ? null
+          : (resolvedWidth * 1.5 * dpr).round().clamp(360, 1200);
+      return Image.network(
+        posterUrl,
+        fit: BoxFit.cover,
+        cacheHeight: cacheHeight,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.medium,
+        errorBuilder: (_, _, _) => const _PosterFallback(),
+      );
+    }
+
+    final posterOverlays = <Widget>[
         if (bottomBadge != null || title.isUpcoming)
           Positioned(
             left: 0,
@@ -245,8 +246,48 @@ class _TitleCardState extends State<TitleCard> {
             ),
           ),
         ),
-      ],
-    );
+    ];
+
+    Widget buildPosterFrame(double resolvedWidth) {
+      final posterStack = Stack(
+        fit: StackFit.expand,
+        children: [
+          buildPosterImage(resolvedWidth),
+          ...posterOverlays,
+        ],
+      );
+
+      return AspectRatio(
+        aspectRatio: 2 / 3,
+        child: ValueListenableBuilder<bool>(
+          valueListenable: _hovered,
+          child: posterStack,
+          builder: (context, isHovered, child) {
+            return Container(
+              decoration: BoxDecoration(
+                color: AppTheme.surfaceElevated,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: isHovered ? AppTheme.primary : AppTheme.borderSubtle,
+                  width: 1.5,
+                ),
+                boxShadow: isHovered
+                    ? [
+                        BoxShadow(
+                          color: AppTheme.primary.withValues(alpha: 0.16),
+                          blurRadius: 12,
+                          offset: const Offset(0, 4),
+                        ),
+                      ]
+                    : null,
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: child,
+            );
+          },
+        ),
+      );
+    }
 
     return RepaintBoundary(
       child: MouseRegion(
@@ -261,39 +302,19 @@ class _TitleCardState extends State<TitleCard> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                AspectRatio(
-                  aspectRatio: 2 / 3,
-                  child: ValueListenableBuilder<bool>(
-                    valueListenable: _hovered,
-                    child: posterStack,
-                    builder: (context, isHovered, child) {
-                      return Container(
-                        decoration: BoxDecoration(
-                          color: AppTheme.surfaceElevated,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: isHovered
-                                ? AppTheme.primary
-                                : AppTheme.borderSubtle,
-                            width: 1.5,
-                          ),
-                          boxShadow: isHovered
-                              ? [
-                                  BoxShadow(
-                                    color:
-                                        AppTheme.primary.withValues(alpha: 0.16),
-                                    blurRadius: 12,
-                                    offset: const Offset(0, 4),
-                                  ),
-                                ]
-                              : null,
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        child: child,
-                      );
+                if (hasExplicitWidth)
+                  buildPosterFrame(widget.width)
+                else
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final resolvedWidth =
+                          constraints.maxWidth.isFinite &&
+                                  constraints.maxWidth > 0
+                              ? constraints.maxWidth
+                              : 220.0;
+                      return buildPosterFrame(resolvedWidth);
                     },
                   ),
-                ),
                 const SizedBox(height: 8),
                 Text(
                   title.title,

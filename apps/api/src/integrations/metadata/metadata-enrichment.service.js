@@ -4,6 +4,7 @@ import {
   createTtlCache,
   extractDateFromVietnameseText,
   formatReleaseLabel,
+  isValidHttpUrl,
   normalizeImdbId,
   normalizeSynopsis,
   normalizeTmdbId,
@@ -44,6 +45,36 @@ function cleanOptionalText(raw) {
   }
   const trimmed = raw.trim();
   return trimmed || null;
+}
+
+function normalizeMetahubPosterUrl(rawUrl) {
+  if (!isValidHttpUrl(rawUrl)) {
+    return null;
+  }
+  return rawUrl.trim().replace(/\/poster\/small\//i, '/poster/large/');
+}
+
+export function isLowResBackdropUrl(backdropUrl, posterUrl) {
+  const cleanBackdrop = typeof backdropUrl === 'string' ? backdropUrl.trim() : '';
+  if (!cleanBackdrop) {
+    return true;
+  }
+  const cleanPoster = typeof posterUrl === 'string' ? posterUrl.trim() : '';
+  if (cleanPoster && cleanBackdrop === cleanPoster) {
+    return true;
+  }
+  return /phimimg\.com\/uploads\/movies\/\d+\/.*-thumb.*\.webp/i.test(cleanBackdrop);
+}
+
+function isLowResPosterUrl(posterUrl) {
+  const cleanPoster = typeof posterUrl === 'string' ? posterUrl.trim() : '';
+  if (!cleanPoster) {
+    return true;
+  }
+  return (
+    /img\.nguonc\.com\//i.test(cleanPoster) ||
+    /phimimg\.com\/uploads\/movies\/\d+\/.*-poster.*\.webp/i.test(cleanPoster)
+  );
 }
 
 function isEarlierReleaseDate(candidate, existing) {
@@ -147,6 +178,8 @@ export async function fetchCinemetaMetadata(imdbId, mediaTypeHint) {
         writers: cleanStringList(meta.writer ?? meta.writers),
         ageRating: cleanOptionalText(meta.ageRating ?? meta.certification),
         imdbRating,
+        background: isValidHttpUrl(meta.background) ? meta.background.trim() : null,
+        poster: normalizeMetahubPosterUrl(meta.poster),
       };
 
       cinemetaCache.set(cacheKey, normalizedMeta, CINEMETA_TTL_MS);
@@ -461,11 +494,19 @@ export async function enrichTitleDetailMetadata(detail) {
       !Array.isArray(enriched.directors) ||
       enriched.directors.length === 0 ||
       !Array.isArray(enriched.actors) ||
-      enriched.actors.length === 0);
+      enriched.actors.length === 0 ||
+      isLowResBackdropUrl(enriched.backdropUrl, enriched.posterUrl) ||
+      isLowResPosterUrl(enriched.posterUrl));
 
   if (needsCinemeta) {
     const meta = await fetchCinemetaMetadata(enriched.imdbId, enriched.type);
     if (meta) {
+      if (meta.background && isLowResBackdropUrl(enriched.backdropUrl, enriched.posterUrl)) {
+        enriched.backdropUrl = meta.background;
+      }
+      if (meta.poster && isLowResPosterUrl(enriched.posterUrl)) {
+        enriched.posterUrl = meta.poster;
+      }
       if (!hasSynopsis && meta.description) {
         enriched.synopsis = meta.description;
       }

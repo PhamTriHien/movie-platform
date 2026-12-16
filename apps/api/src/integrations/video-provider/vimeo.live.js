@@ -84,10 +84,21 @@ function parseVimeoSlug(slug) {
 }
 
 function resolveVimeoThumb(item) {
-  return (
+  const resolved =
     resolveHttpsImage(item?.thumbnail_large, item?.thumbnail_medium) ||
-    resolveHttpsImage(item?.thumbnail_small)
-  );
+    resolveHttpsImage(item?.thumbnail_small);
+  if (!resolved) {
+    return null;
+  }
+  try {
+    const parsed = new URL(resolved);
+    if (parsed.hostname.toLowerCase() === 'i.vimeocdn.com') {
+      return resolved.replace(/_640(?=(?:x\d+)?(?:\.[a-z0-9]+)?(?:\?|$))/i, '_1280');
+    }
+  } catch {
+    return resolved;
+  }
+  return resolved;
 }
 
 function isQualifiedVimeoItem(item) {

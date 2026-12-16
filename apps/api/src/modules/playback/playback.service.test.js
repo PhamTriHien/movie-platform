@@ -389,6 +389,16 @@ test('HLS resolution cap, range proxy, strict lease ownership, revoked device bl
         },
       });
     }
+    if (parsed.hostname === 'i.ytimg.com' && parsed.pathname === '/vi/gqk1KmNDYWI/hq720.jpg') {
+      return new Response(null, { status: 404 });
+    }
+    if (parsed.hostname === 'i.ytimg.com' && parsed.pathname === '/vi/gqk1KmNDYWI/sddefault.jpg') {
+      imageFetchCount += 1;
+      return new Response(Buffer.from('yt-sd-bytes'), {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg' },
+      });
+    }
     return jsonResponse({}, 404);
   };
 
@@ -509,6 +519,14 @@ test('HLS resolution cap, range proxy, strict lease ownership, revoked device bl
     const bareImg = await proxyRemoteImage('https://img.example.com/bare-jpg');
     assert.equal(bareImg.contentType, 'image/jpeg');
     assert.equal(bareImg.buffer.toString(), 'jpeg-bytes');
+
+    const ytFallbackImg = await proxyRemoteImage('https://i.ytimg.com/vi/gqk1KmNDYWI/hq720.jpg');
+    assert.equal(ytFallbackImg.contentType, 'image/jpeg');
+    assert.equal(ytFallbackImg.buffer.toString(), 'yt-sd-bytes');
+    assert.equal(imageFetchCount, 3);
+    const ytFallbackCached = await proxyRemoteImage('https://i.ytimg.com/vi/gqk1KmNDYWI/hq720.jpg');
+    assert.equal(ytFallbackCached.buffer.toString(), 'yt-sd-bytes');
+    assert.equal(imageFetchCount, 3);
 
     await assert.rejects(
       () => proxyRemoteImage('https://img.example.com/vector.svg'),

@@ -384,6 +384,7 @@ function mapMacCmsItemSummary(rawItem, site) {
     parseReleaseYear(rawItem.vod_year) ??
     (modifiedAt ? parseReleaseYear(modifiedAt.slice(0, 4)) : null);
   const thumb = resolveHttpsImage(rawItem.vod_pic);
+  const backdropUrl = resolveHttpsImage(rawItem.vod_pic_slide, thumb);
 
   return buildCnAiSummary({
     seedKey: `ai:cn:title:${site.key}:${vodId}`,
@@ -396,7 +397,7 @@ function mapMacCmsItemSummary(rawItem, site) {
     status: isCompleted ? 'completed' : 'ongoing',
     statusLabel: isCompleted ? 'Hoàn tất' : 'Đang chiếu',
     posterUrl: thumb,
-    backdropUrl: thumb,
+    backdropUrl,
     quality: 'HD',
     lang: typeof rawItem.vod_lang === 'string' && rawItem.vod_lang.trim() ? rawItem.vod_lang.trim() : 'Tiếng Trung',
     episodeCurrent: remarks || (isSeries ? `Tập ${episodes.length}` : 'Full'),
@@ -516,6 +517,15 @@ export async function getCnMacCmsAiDetail({ siteKey, vodId, canonicalSlug }) {
 
   const cachedThumb = summaryThumbCache.get(canonicalSlug);
   const posterUrl = resolveHttpsImage(rawItem.vod_pic, cachedThumb?.posterUrl);
+  const cachedDistinctBackdrop =
+    cachedThumb?.backdropUrl && cachedThumb.backdropUrl !== cachedThumb.posterUrl
+      ? cachedThumb.backdropUrl
+      : null;
+  const backdropUrl =
+    resolveHttpsImage(rawItem.vod_pic_slide, cachedDistinctBackdrop) ||
+    posterUrl ||
+    cachedThumb?.backdropUrl ||
+    null;
   const isSeries = episodes.length > 1;
   const remarks = String(rawItem.vod_remarks || '').trim();
   const isCompleted = /完结|全集|full/i.test(remarks) || !isSeries;
@@ -536,7 +546,7 @@ export async function getCnMacCmsAiDetail({ siteKey, vodId, canonicalSlug }) {
     status: isCompleted ? 'completed' : 'ongoing',
     statusLabel: isCompleted ? 'Hoàn tất' : 'Đang chiếu',
     posterUrl,
-    backdropUrl: posterUrl,
+    backdropUrl,
     quality: 'HD',
     lang:
       typeof rawItem.vod_lang === 'string' && rawItem.vod_lang.trim()

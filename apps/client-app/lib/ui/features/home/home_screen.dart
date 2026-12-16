@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:go_router/go_router.dart';
@@ -678,6 +680,12 @@ class _HomeLoadingSkeleton extends StatelessWidget {
   }
 }
 
+double _resolveHeroHeight(double width) {
+  if (width >= 1000) return 440.0;
+  if (width >= 720) return 360.0;
+  return 300.0;
+}
+
 class _HeroCarousel extends StatefulWidget {
   const _HeroCarousel({
     required this.items,
@@ -753,11 +761,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
   @override
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
-    final heroHeight = width >= 1000
-        ? 440.0
-        : width >= 720
-            ? 360.0
-            : 300.0;
+    final heroHeight = _resolveHeroHeight(width);
     final showArrows = width >= 720 && widget.items.length > 1;
 
     return MouseRegion(
@@ -886,6 +890,15 @@ class _HeroSlide extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
+    final safeWidth = width.isFinite && width > 0 ? width : 1280.0;
+    final heroHeight = _resolveHeroHeight(safeWidth);
+    final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0);
+    final int? cacheWidth = kIsWeb
+        ? null
+        : math
+            .max(safeWidth * dpr, heroHeight * dpr * (16 / 9))
+            .round()
+            .clamp(1280, 2560);
     final imageUrl = resolveDisplayImageUrl(title.backdropUrl ?? title.posterUrl);
     final horizontalPad = width >= 720 ? 48.0 : 16.0;
     final period = title.formattedReleasePeriod;
@@ -914,13 +927,9 @@ class _HeroSlide extends StatelessWidget {
           Image.network(
             imageUrl,
             fit: BoxFit.cover,
-            cacheWidth:
-                ((width.isFinite && width > 0 ? width : 1280.0) *
-                        MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.0))
-                    .round()
-                    .clamp(640, 1440),
+            cacheWidth: cacheWidth,
             gaplessPlayback: true,
-            filterQuality: FilterQuality.low,
+            filterQuality: FilterQuality.medium,
             errorBuilder: (_, _, _) =>
                 const ColoredBox(color: AppTheme.surfaceElevated),
           )
@@ -1142,6 +1151,11 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
   @override
   Widget build(BuildContext context) {
     final isWide = MediaQuery.sizeOf(context).width >= 720;
+    final int? cacheWidth = kIsWeb
+        ? null
+        : (240 * MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0))
+            .round()
+            .clamp(480, 960);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1165,7 +1179,6 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
             itemBuilder: (context, index) {
               final item = widget.items[index];
               final itemPosterUrl = resolveDisplayImageUrl(item.posterUrl);
-              final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.5);
               return SizedBox(
                 width: 240,
                 child: Card(
@@ -1184,9 +1197,9 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
                                 Image.network(
                                   itemPosterUrl,
                                   fit: BoxFit.cover,
-                                  cacheWidth: (240 * dpr).round().clamp(320, 640),
+                                  cacheWidth: cacheWidth,
                                   gaplessPlayback: true,
-                                  filterQuality: FilterQuality.low,
+                                  filterQuality: FilterQuality.medium,
                                   errorBuilder: (_, _, _) => const ColoredBox(
                                     color: AppTheme.surfaceElevated,
                                   ),

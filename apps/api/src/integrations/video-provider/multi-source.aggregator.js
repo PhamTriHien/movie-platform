@@ -13,6 +13,7 @@ import {
   clearMetadataEnrichmentCache,
   enrichItemsWithReleaseDates,
   enrichTitleDetailMetadata,
+  isLowResBackdropUrl,
 } from '../metadata/metadata-enrichment.service.js';
 import { lookupImdbRating, lookupMovieLensRating } from '../ratings/ratings-dataset.service.js';
 import {
@@ -990,8 +991,14 @@ async function hydrateHeroCandidates(items) {
   const targets = [];
 
   for (let i = 0; i < candidateLimit; i += 1) {
-    if (!hydrated[i]?.synopsis) {
-      targets.push({ index: i, item: hydrated[i] });
+    const candidate = hydrated[i];
+    if (
+      candidate &&
+      (!candidate.synopsis ||
+        !candidate.imdbId ||
+        isLowResBackdropUrl(candidate.backdropUrl, candidate.posterUrl))
+    ) {
+      targets.push({ index: i, item: candidate });
     }
   }
 
@@ -1010,21 +1017,26 @@ async function hydrateHeroCandidates(items) {
         if (!detail) {
           return;
         }
+        const enrichedDetail = await enrichTitleDetailMetadata(detail);
         hydrated[index] = {
           ...item,
-          synopsis: item.synopsis || detail.synopsis || null,
-          durationText: item.durationText || detail.durationText || null,
-          durationMinutes: item.durationMinutes ?? detail.durationMinutes ?? null,
-          status: item.status || detail.status || null,
-          statusLabel: item.statusLabel || detail.statusLabel || null,
-          isUpcoming: Boolean(item.isUpcoming || detail.isUpcoming),
-          releaseDate: item.releaseDate || detail.releaseDate || null,
-          releaseMonth: item.releaseMonth ?? detail.releaseMonth ?? null,
-          releaseYear: item.releaseYear ?? detail.releaseYear ?? null,
-          releaseLabel: item.releaseLabel || detail.releaseLabel || null,
-          ageRating: item.ageRating || detail.ageRating || null,
-          rating: item.rating ?? detail.rating ?? null,
-          voteCount: item.voteCount ?? detail.voteCount ?? null,
+          synopsis: item.synopsis || enrichedDetail.synopsis || null,
+          durationText: item.durationText || enrichedDetail.durationText || null,
+          durationMinutes: item.durationMinutes ?? enrichedDetail.durationMinutes ?? null,
+          status: item.status || enrichedDetail.status || null,
+          statusLabel: item.statusLabel || enrichedDetail.statusLabel || null,
+          isUpcoming: Boolean(item.isUpcoming || enrichedDetail.isUpcoming),
+          releaseDate: item.releaseDate || enrichedDetail.releaseDate || null,
+          releaseMonth: item.releaseMonth ?? enrichedDetail.releaseMonth ?? null,
+          releaseYear: item.releaseYear ?? enrichedDetail.releaseYear ?? null,
+          releaseLabel: item.releaseLabel || enrichedDetail.releaseLabel || null,
+          ageRating: item.ageRating || enrichedDetail.ageRating || null,
+          rating: item.rating ?? enrichedDetail.rating ?? null,
+          voteCount: item.voteCount ?? enrichedDetail.voteCount ?? null,
+          posterUrl: enrichedDetail.posterUrl || item.posterUrl || null,
+          backdropUrl: enrichedDetail.backdropUrl || item.backdropUrl || null,
+          imdbId: enrichedDetail.imdbId || item.imdbId || null,
+          tmdbId: enrichedDetail.tmdbId || item.tmdbId || null,
         };
       } catch {
         // Non-fatal hero candidate hydration
@@ -1230,6 +1242,18 @@ async function fetchTheatersCatalog({ page = 1, limit = 24 } = {}) {
     page: safePage,
     limit: safeLimit,
   });
+}
+
+function selectBestFeaturedTitle(candidateLists, fallbackCandidates) {
+  for (const list of candidateLists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (item?.backdropUrl && !isLowResBackdropUrl(item.backdropUrl, item.posterUrl)) {
+        return item;
+      }
+    }
+  }
+  return fallbackCandidates.find(Boolean) ?? null;
 }
 
 async function fetchFreshHomeCatalog() {
@@ -1607,35 +1631,46 @@ async function fetchFreshHomeCatalog() {
     taxonomiesRes.status === 'fulfilled' ? taxonomiesRes.value : { genres: [], countries: [] };
 
   const response = {
-    featured:
-      localizedLatest[0] ??
-      localizedUpcoming[0] ??
-      localizedTheaters[0] ??
-      localizedVietnam[0] ??
-      localizedInternational[0] ??
-      localizedMovies[0] ??
-      localizedVsmov[0] ??
-      localizedSuoni[0] ??
-      localizedZuid[0] ??
-      localizedNiuniu[0] ??
-      localizedWujin[0] ??
-      localizedRycj[0] ??
-      localizedSdzy[0] ??
-      localizedBfzy[0] ??
-      localizedLzi[0] ??
-      localizedDytt[0] ??
-      localizedModu[0] ??
-      localizedYzzy[0] ??
-      localizedHongniu[0] ??
-      localizedArchive[0] ??
-      localizedPeerTube[0] ??
-      localizedDailymotion[0] ??
-      localizedAi[0] ??
-      localizedBilibili[0] ??
-      localizedChangzhang[0] ??
-      localizedK20Anime[0] ??
-      localizedYtMuse[0] ??
-      null,
+    featured: selectBestFeaturedTitle(
+      [
+        localizedLatest.slice(0, 8),
+        localizedTheaters.slice(0, 5),
+        localizedVsmov.slice(0, 5),
+        localizedUpcoming.slice(0, 5),
+        localizedVietnam.slice(0, 5),
+        localizedInternational.slice(0, 5),
+        localizedMovies.slice(0, 5),
+      ],
+      [
+        localizedLatest[0],
+        localizedUpcoming[0],
+        localizedTheaters[0],
+        localizedVietnam[0],
+        localizedInternational[0],
+        localizedMovies[0],
+        localizedVsmov[0],
+        localizedSuoni[0],
+        localizedZuid[0],
+        localizedNiuniu[0],
+        localizedWujin[0],
+        localizedRycj[0],
+        localizedSdzy[0],
+        localizedBfzy[0],
+        localizedLzi[0],
+        localizedDytt[0],
+        localizedModu[0],
+        localizedYzzy[0],
+        localizedHongniu[0],
+        localizedArchive[0],
+        localizedPeerTube[0],
+        localizedDailymotion[0],
+        localizedAi[0],
+        localizedBilibili[0],
+        localizedChangzhang[0],
+        localizedK20Anime[0],
+        localizedYtMuse[0],
+      ]
+    ),
     rails,
     genres: mergeCanonicalGenres(taxonomies.genres),
     countries: taxonomies.countries,
@@ -2137,8 +2172,24 @@ function mergeSecondaryWithPhimApi(
         : secondaryDetail.seasons;
   }
 
+  const isNguonCPoster =
+    typeof secondaryDetail.posterUrl === 'string' &&
+    /img\.nguonc\.com/i.test(secondaryDetail.posterUrl);
+  const bestPosterUrl =
+    (!secondaryDetail.posterUrl || isNguonCPoster) && phimApiDetail.posterUrl
+      ? phimApiDetail.posterUrl
+      : secondaryDetail.posterUrl || phimApiDetail.posterUrl || null;
+  const hasDistinctSecondaryBackdrop =
+    Boolean(secondaryDetail.backdropUrl) &&
+    secondaryDetail.backdropUrl !== secondaryDetail.posterUrl;
+  const bestBackdropUrl = hasDistinctSecondaryBackdrop
+    ? secondaryDetail.backdropUrl
+    : phimApiDetail.backdropUrl || secondaryDetail.backdropUrl || null;
+
   return {
     ...secondaryDetail,
+    posterUrl: bestPosterUrl,
+    backdropUrl: bestBackdropUrl,
     synopsis: secondaryDetail.synopsis || phimApiDetail.synopsis || null,
     durationText: secondaryDetail.durationText || phimApiDetail.durationText || null,
     durationMinutes: secondaryDetail.durationMinutes ?? phimApiDetail.durationMinutes ?? null,

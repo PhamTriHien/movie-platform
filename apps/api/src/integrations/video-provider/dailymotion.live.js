@@ -708,14 +708,12 @@ function mapSummaryItem(
   const durationSeconds = Math.max(0, Math.round(Number(item.duration) || 0));
   const durationMinutes = durationSeconds > 0 ? Math.max(1, Math.round(durationSeconds / 60)) : null;
   const durationText = durationMinutes ? `${durationMinutes} phút` : null;
-  const posterUrl = isValidHttpUrl(item.thumbnail_720_url)
-    ? item.thumbnail_720_url.trim()
-    : isValidHttpUrl(item.thumbnail_1080_url)
-      ? item.thumbnail_1080_url.trim()
-      : null;
-  const backdropUrl = isValidHttpUrl(item.thumbnail_1080_url)
+  const posterUrl = isValidHttpUrl(item.thumbnail_1080_url)
     ? item.thumbnail_1080_url.trim()
-    : posterUrl;
+    : isValidHttpUrl(item.thumbnail_720_url)
+      ? item.thumbnail_720_url.trim()
+      : null;
+  const backdropUrl = posterUrl;
   const rawItemCountry =
     typeof item.country === 'string' && /^[a-z]{2}$/i.test(item.country.trim())
       ? item.country.trim().toLowerCase()

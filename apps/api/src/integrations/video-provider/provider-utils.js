@@ -383,7 +383,7 @@ export function optimizeOdyseeThumbnailUrl(rawUrl, fallback = null) {
     return null;
   }
   if (/^https:\/\/thumbs\.odycdn\.com\//i.test(resolved)) {
-    return `https://thumbnails.odycdn.com/optimize/s:480:0/quality:85/plain/${resolved}`;
+    return `https://thumbnails.odycdn.com/optimize/s:1280:0/quality:85/plain/${resolved}`;
   }
   return resolved;
 }

@@ -194,13 +194,10 @@ function mapSummaryItem(item, { source = 'peertube', sourceLabel = 'PeerTube', f
   const durationMinutes = durationSeconds > 0 ? Math.max(1, Math.round(durationSeconds / 60)) : null;
   const durationText = durationMinutes ? `${durationMinutes} phút` : null;
   const imageHost = String(fallbackHost || host || '').trim().toLowerCase();
-  const posterUrl =
-    resolveImage(item.thumbnailUrl, item.previewUrl, imageHost) ||
-    resolveImage(item.thumbnailPath, item.previewPath, imageHost);
-  const backdropUrl =
-    resolveImage(item.previewUrl, item.thumbnailUrl, imageHost) ||
-    resolveImage(item.previewPath, item.thumbnailPath, imageHost) ||
-    posterUrl;
+  const previewUrl = resolveImage(item.previewUrl, item.previewPath, imageHost);
+  const thumbUrl = resolveImage(item.thumbnailUrl, item.thumbnailPath, imageHost);
+  const posterUrl = previewUrl || thumbUrl;
+  const backdropUrl = previewUrl || thumbUrl;
 
   return {
     id: deterministicUuid(`peertube:title:${host}:${uuid}`),
@@ -429,9 +426,9 @@ export async function getPeerTubeTitleBySlug(slug) {
   const durationText = durationMinutes ? `${durationMinutes} phút` : null;
 
   const thumbUrl = resolveImage(payload.thumbnailPath, payload.thumbnailUrl, host);
-  const previewUrl = resolveImage(payload.previewPath, payload.previewUrl, host) || thumbUrl;
-  const posterUrl = thumbUrl || previewUrl;
-  const backdropUrl = previewUrl || posterUrl;
+  const previewUrl = resolveImage(payload.previewPath, payload.previewUrl, host);
+  const posterUrl = previewUrl || thumbUrl;
+  const backdropUrl = previewUrl || thumbUrl;
 
   const creatorName =
     String(payload.channel?.displayName || payload.account?.displayName || payload.account?.name || '').trim() ||

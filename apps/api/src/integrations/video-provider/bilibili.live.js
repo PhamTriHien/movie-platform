@@ -253,7 +253,7 @@ function mapPgcSummaryItem(item, cfg) {
     countryName,
     ageRating: null,
     posterUrl: coverUrl,
-    backdropUrl: coverUrl,
+    backdropUrl: normalizeBilibiliImage(item.first_ep?.cover, coverUrl),
     quality: 'HD',
     lang,
     episodeCurrent:
@@ -855,7 +855,7 @@ async function getPgcSeasonDetail(seasonId, canonicalSlug, baseUrl, cookie) {
     countryName: regionInfo.countryName,
     ageRating: null,
     posterUrl,
-    backdropUrl: posterUrl,
+    backdropUrl: normalizeBilibiliImage(usableEpisodes[0]?.cover, posterUrl),
     quality: 'HD',
     lang: regionInfo.lang,
     episodeCurrent: result.new_ep?.desc || (isSeries ? `Tập ${episodeDtos.length}` : 'Full'),

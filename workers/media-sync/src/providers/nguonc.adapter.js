@@ -152,8 +152,8 @@ export function normalizeNguonCDetail(rawDetail) {
   }
 
   const type = formatName.includes('phim lẻ') || movie.tmdb?.type === 'movie' ? 'movie' : 'series';
-  const posterCandidates = [movie.poster_url_webp, movie.poster_url, movie.thumb_url_webp, movie.thumb_url];
-  const backdropCandidates = [movie.thumb_url_webp, movie.thumb_url, movie.poster_url_webp, movie.poster_url];
+  const posterCandidates = [movie.thumb_url_webp, movie.thumb_url, movie.poster_url_webp, movie.poster_url];
+  const backdropCandidates = [movie.poster_url_webp, movie.poster_url, movie.thumb_url_webp, movie.thumb_url];
   const posterUrl = posterCandidates.find((u) => isValidHttpUrl(u))?.trim() || null;
   const backdropUrl = backdropCandidates.find((u) => isValidHttpUrl(u))?.trim() || posterUrl;
 

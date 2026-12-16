@@ -46,11 +46,11 @@ function mapSummaryItem(item, cdnBase = DEFAULT_OPHIM_CDN, { isUpcomingHint = fa
   const countries = toArray(item.country);
   const firstCountry = countries[0];
   const posterUrl =
-    resolveImageUrl(item.poster_url, cdnBase) ||
-    resolveImageUrl(item.thumb_url, cdnBase);
-  const backdropUrl =
     resolveImageUrl(item.thumb_url, cdnBase) ||
     resolveImageUrl(item.poster_url, cdnBase);
+  const backdropUrl =
+    resolveImageUrl(item.poster_url, cdnBase) ||
+    resolveImageUrl(item.thumb_url, cdnBase);
 
   const episodeCurrent =
     typeof item.episode_current === 'string' ? item.episode_current.trim() || null : null;

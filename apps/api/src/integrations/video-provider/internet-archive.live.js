@@ -136,6 +136,29 @@ function selectBestMp4File(files) {
   return mp4Files[0];
 }
 
+function selectBestThumbFile(files) {
+  if (!Array.isArray(files)) {
+    return null;
+  }
+  const thumbFiles = files
+    .filter(
+      (file) =>
+        file &&
+        typeof file.name === 'string' &&
+        /\.thumbs\/.*\.jpg$/i.test(file.name.trim())
+    )
+    .sort((a, b) => a.name.localeCompare(b.name));
+  if (thumbFiles.length === 0) {
+    return null;
+  }
+  const nonFirst =
+    thumbFiles.length > 1
+      ? thumbFiles.filter((file) => !/_000001\.jpg$/i.test(file.name.trim()))
+      : thumbFiles;
+  const candidates = nonFirst.length > 0 ? nonFirst : thumbFiles;
+  return candidates[Math.floor(candidates.length / 2)];
+}
+
 function buildDownloadUrl(identifier, fileName) {
   const encodedId = encodeURIComponent(identifier);
   const encodedPath = String(fileName)
@@ -372,7 +395,11 @@ export async function getArchiveTitleBySlug(slug) {
   const rawDesc = Array.isArray(meta.description) ? meta.description[0] : meta.description;
   const synopsis = normalizeSynopsis(rawDesc);
   const releaseYear = parseReleaseYear(Array.isArray(meta.year) ? meta.year[0] : meta.year);
-  const posterUrl = `${getBaseUrl()}/services/img/${encodeURIComponent(identifier)}`;
+  const defaultThumbUrl = `${getBaseUrl()}/services/img/${encodeURIComponent(identifier)}`;
+  const thumbFile = selectBestThumbFile(payload.files);
+  const hdThumbUrl = thumbFile ? buildDownloadUrl(identifier, thumbFile.name.trim()) : null;
+  const posterUrl = hdThumbUrl || defaultThumbUrl;
+  const backdropUrl = hdThumbUrl || posterUrl;
   const mp4Url = buildDownloadUrl(identifier, mp4File.name);
   const durationSeconds = Math.max(0, Math.round(Number.parseFloat(String(mp4File.length || '0')) || 0));
   const durationMinutes = durationSeconds > 0 ? Math.max(1, Math.round(durationSeconds / 60)) : null;
@@ -435,7 +462,7 @@ export async function getArchiveTitleBySlug(slug) {
     countryName: 'Quốc tế',
     ageRating: null,
     posterUrl,
-    backdropUrl: posterUrl,
+    backdropUrl,
     quality: maxResolution === '1080p' || maxResolution === '2160p' ? 'FHD' : 'HD',
     lang: 'Original',
     episodeCurrent: 'Full',
@@ -479,7 +506,7 @@ export async function getArchiveTitleBySlug(slug) {
         title,
         synopsis,
         durationSeconds,
-        stillUrl: posterUrl,
+        stillUrl: backdropUrl,
         isFreePreview: true,
         drmProtected: false,
         availableServers: ['Internet Archive MP4'],
