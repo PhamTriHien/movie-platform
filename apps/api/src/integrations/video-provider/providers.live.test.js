@@ -90,6 +90,11 @@ const PROVIDER_ENV_KEYS = Array.from(
     'changzhangBaseUrl',
     'jijiBaseUrl',
     'zy360BaseUrl',
+    'k20AnimeBaseUrl',
+    'youtubeFeedBaseUrl',
+    'juliangBaseUrl',
+    'ddzyBaseUrl',
+    'qlysBaseUrl',
     ...MACCMS_PROVIDER_ENV_KEYS,
   ])
 );
@@ -1791,7 +1796,7 @@ test('maccms.live supports suoni, zuid, sdzy, rycj with 4K resolution, vietnam m
   };
 
   try {
-    assert.equal(MACCMS_PROVIDER_KEYS.length, 38);
+    assert.equal(MACCMS_PROVIDER_KEYS.length, 41);
     assert.deepEqual(MACCMS_PROVIDER_KEYS.slice(0, 14), [
       'ffzy',
       'ikun',
@@ -2766,10 +2771,10 @@ test('odysee.live, vimeo.live, nasa.live, wikimedia.live, and acfun.live list, f
     resolveAcFunEpisodeById,
   } = await import('./acfun.live.js');
 
-  assert.equal(ODYSEE_SOURCE_KEYS.length, 14);
-  assert.equal(VIMEO_SOURCE_KEYS.length, 12);
+  assert.equal(ODYSEE_SOURCE_KEYS.length, 30);
+  assert.equal(VIMEO_SOURCE_KEYS.length, 32);
   assert.equal(NASA_SOURCE_KEYS.length, 6);
-  assert.equal(WIKIMEDIA_SOURCE_KEYS.length, 5);
+  assert.equal(WIKIMEDIA_SOURCE_KEYS.length, 18);
   assert.equal(ACFUN_SOURCE_KEYS.length, 8);
   assert.equal(isOdyseeSource('od_reddirt'), true);
   assert.equal(isVimeoSource('vm_scifi'), true);
@@ -3153,10 +3158,10 @@ test('bilibili.live, changzhang/jiji/zy360, dailymotion CN channels, acfun CN fe
   const { ACFUN_SOURCE_KEYS } = await import('./acfun.live.js');
   const { ARCHIVE_COLLECTION_SOURCE_KEYS } = await import('./internet-archive.live.js');
 
-  assert.equal(BILIBILI_SOURCE_KEYS.length, 27);
-  assert.equal(DAILYMOTION_CHANNEL_SOURCE_KEYS.length, 46);
+  assert.equal(BILIBILI_SOURCE_KEYS.length, 35);
+  assert.equal(DAILYMOTION_CHANNEL_SOURCE_KEYS.length, 93);
   assert.equal(ACFUN_SOURCE_KEYS.length, 8);
-  assert.equal(ARCHIVE_COLLECTION_SOURCE_KEYS.length, 26);
+  assert.equal(ARCHIVE_COLLECTION_SOURCE_KEYS.length, 52);
   assert.equal(isBilibiliSource('bilibili'), true);
   assert.equal(isBilibiliSource('bili_donghua_fantasy'), true);
   assert.equal(isBilibiliSource('bili_missing'), false);
@@ -3423,6 +3428,376 @@ test('bilibili.live, changzhang/jiji/zy360, dailymotion CN channels, acfun CN fe
     clearMacCmsCache();
     clearDailymotionCache();
     clearArchiveCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    restoreProviderEnv(savedEnv);
+  }
+});
+
+test('k20-anime.live, youtube.live, juliang/ddzy/qlys, bilibili JP anime, and expanded ecosystem counts work cleanly', async () => {
+  const { HttpError } = await import('../../common/errors.js');
+  const {
+    clearK20Cache,
+    getK20Films,
+    getK20TitleBySlug,
+    isK20Source,
+    K20_SOURCE_KEYS,
+    K20_USER_AGENT,
+    resolveK20EpisodeById,
+  } = await import('./k20-anime.live.js');
+  const {
+    clearYouTubeCache,
+    getYouTubeFilms,
+    getYouTubeTitleBySlug,
+    isYouTubeSource,
+    resolveYouTubeEpisodeById,
+    YOUTUBE_SOURCE_KEYS,
+  } = await import('./youtube.live.js');
+  const {
+    clearBilibiliCache,
+    getBilibiliFilms,
+    getBilibiliTitleBySlug,
+    BILIBILI_SOURCE_KEYS,
+  } = await import('./bilibili.live.js');
+  const {
+    clearMacCmsCache,
+    getMacCmsLatest,
+    getMacCmsTitleBySlug,
+    isMacCmsSlug,
+    MACCMS_PROVIDER_KEYS,
+    resolveMacCmsEpisodeById,
+  } = await import('./maccms.live.js');
+  const { DAILYMOTION_CHANNEL_SOURCE_KEYS } = await import('./dailymotion.live.js');
+  const { ARCHIVE_COLLECTION_SOURCE_KEYS } = await import('./internet-archive.live.js');
+  const {
+    clearPeerTubeCache,
+    getPeerTubeInstanceFilms,
+    PEERTUBE_INSTANCE_SOURCE_KEYS,
+  } = await import('./peertube.live.js');
+  const { VIMEO_SOURCE_KEYS } = await import('./vimeo.live.js');
+  const { ODYSEE_SOURCE_KEYS } = await import('./odysee.live.js');
+  const { WIKIMEDIA_SOURCE_KEYS } = await import('./wikimedia.live.js');
+
+  assert.equal(K20_SOURCE_KEYS.length, 5);
+  assert.equal(YOUTUBE_SOURCE_KEYS.length, 21);
+  assert.equal(PEERTUBE_INSTANCE_SOURCE_KEYS.length, 55);
+  assert.equal(MACCMS_PROVIDER_KEYS.length, 41);
+  assert.equal(BILIBILI_SOURCE_KEYS.length, 35);
+  assert.equal(DAILYMOTION_CHANNEL_SOURCE_KEYS.length, 93);
+  assert.equal(ARCHIVE_COLLECTION_SOURCE_KEYS.length, 52);
+  assert.equal(VIMEO_SOURCE_KEYS.length, 32);
+  assert.equal(ODYSEE_SOURCE_KEYS.length, 30);
+  assert.equal(WIKIMEDIA_SOURCE_KEYS.length, 18);
+  assert.equal(isK20Source('k20_anime'), true);
+  assert.equal(isK20Source('k20_missing'), false);
+  assert.equal(isYouTubeSource('yt_muse_vn'), true);
+  assert.equal(isYouTubeSource('yt_missing'), false);
+
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedEnv = snapshotAndClearProviderEnv();
+
+  clearK20Cache();
+  clearYouTubeCache();
+  clearBilibiliCache();
+  clearMacCmsCache();
+  clearPeerTubeCache();
+
+  env.k20AnimeBaseUrl = 'https://k20.test';
+  env.youtubeFeedBaseUrl = 'https://yt-feed.test/feeds/videos.xml';
+  env.juliangBaseUrl = 'https://juliang.test/api/provide/vod';
+  env.ddzyBaseUrl = 'https://ddzy.test/api.php/provide/vod';
+  env.qlysBaseUrl = 'https://qlys.test/api.php/provide/vod';
+  env.bilibiliApiBaseUrl = 'https://bili-jp.test';
+  env.peerTubeSearchBaseUrl = 'https://sepiasearch.test';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let capturedK20Ua = '';
+
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+
+    if (parsed.hostname === 'k20.test') {
+      capturedK20Ua = init.headers?.['user-agent'] || init.headers?.['User-Agent'] || '';
+      if (parsed.pathname === '/catalog/series/animevietsub-latest.json') {
+        return jsonResponse({
+          metas: [
+            {
+              id: 'animevietsub:psyren-a6115',
+              type: 'series',
+              name: 'Psyren',
+              poster: 'https://img.k20.test/psyren.jpg',
+              releaseInfo: '2026',
+              genres: ['Action', 'Sci-Fi'],
+              description: 'Anime sci-fi action',
+            },
+            {
+              id: 'animevietsub:empty-stream-a6116',
+              type: 'series',
+              name: 'Empty Stream Show',
+              poster: 'https://img.k20.test/empty.jpg',
+              releaseInfo: '2026',
+              genres: ['Fantasy'],
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/meta/series/animevietsub%3Apsyren-a6115.json') {
+        return jsonResponse({
+          meta: {
+            id: 'animevietsub:psyren-a6115',
+            type: 'series',
+            name: 'Psyren',
+            poster: 'https://img.k20.test/psyren.jpg',
+            releaseInfo: '2026',
+            genres: ['Action'],
+            videos: [
+              { id: 'animevietsub:psyren-a6115:tap-01', title: 'Tập 1', episode: 1, season: 1 },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/meta/series/animevietsub%3Aempty-stream-a6116.json') {
+        return jsonResponse({
+          meta: {
+            id: 'animevietsub:empty-stream-a6116',
+            type: 'series',
+            name: 'Empty Stream Show',
+            poster: 'https://img.k20.test/empty.jpg',
+            videos: [
+              { id: 'animevietsub:empty-stream-a6116:tap-01', title: 'Tập 1', episode: 1 },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/stream/series/animevietsub%3Apsyren-a6115%3Atap-01.json') {
+        return jsonResponse({ streams: [] });
+      }
+      if (parsed.pathname === '/stream/series/animevietsub%3Apsyren-a6115.json') {
+        return jsonResponse({
+          streams: [{ name: 'HD', url: 'https://cdn.k20.test/psyren/index.m3u8' }],
+        });
+      }
+      if (parsed.pathname.startsWith('/stream/')) {
+        return jsonResponse({ streams: [] });
+      }
+    }
+
+    if (parsed.hostname === 'yt-feed.test') {
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">
+  <entry>
+    <yt:videoId>WhC2qGNqYsg</yt:videoId>
+    <title>Tập 26 &amp; Đặc Biệt &#39;Shangri-La&#39;</title>
+    <published>2026-12-15T17:30:35+00:00</published>
+    <media:group>
+      <media:thumbnail url="https://i4.ytimg.com/vi/WhC2qGNqYsg/hqdefault.jpg"/>
+      <media:description>Anime Vietsub bản quyền &amp; HD</media:description>
+    </media:group>
+  </entry>
+</feed>`;
+      return new Response(xml, {
+        status: 200,
+        headers: { 'content-type': 'application/atom+xml' },
+      });
+    }
+
+    if (parsed.hostname === 'www.youtube.com' && parsed.pathname === '/oembed') {
+      return jsonResponse({
+        title: 'Cold OEmbed Movie',
+        author_name: 'Muse Việt Nam',
+      });
+    }
+
+    if (parsed.hostname === 'juliang.test') {
+      const requestedIds = parsed.searchParams.get('ids');
+      const cleanItemJson = `{"vod_id":631334224166650095,"type_id":21,"type_name":"4K电影","vod_name":"jl Clean Feature","vod_area":"中国大陆","vod_remarks":"HD","vod_pic":"https://cdn.juliang.test/snowflake.jpg","vod_play_from":"jlm3u8$$$jlplayer","vod_play_url":"HD$https://jimaoys88.com/public/playback/snowflake/smart.m3u8$$$HD$https://jimaoys97.com/s/snowflake"}`;
+      const blockedShardJson = `{"vod_id":631334224166650096,"type_id":192,"type_name":"4K电影","vod_name":"jl Blocked Shard 4K","vod_area":"中国大陆","vod_remarks":"HD","vod_pic":"https://cdn.juliang.test/96.jpg","vod_play_from":"jlm3u8$$$jlplayer","vod_play_url":"HD$https://jimaoys96.com/public/playback/blocked96/smart.m3u8$$$HD$https://jimaoys97.com/s/blocked96"}`;
+      if (requestedIds) {
+        const matched =
+          requestedIds === '631334224166650095'
+            ? [cleanItemJson]
+            : requestedIds === '631334224166650096'
+              ? [blockedShardJson]
+              : [];
+        return new Response(`{"total":${matched.length},"list":[${matched.join(',')}]}`, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const snowflakePayload = `{"total":2,"list":[{"vod_id":8001,"type_id":191,"type_name":"写真热舞","vod_name":"Blocked Adult Dance","vod_pic":"https://cdn.juliang.test/8001.jpg","vod_play_from":"m3u8","vod_play_url":"HD$https://cdn.juliang.test/8001/index.m3u8"},${cleanItemJson}]}`;
+      return new Response(snowflakePayload, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    if (parsed.hostname === 'tv.filmfreedom.net' && parsed.pathname === '/api/v1/videos') {
+      return jsonResponse({
+        total: 1,
+        data: [
+          {
+            uuid: '62db14e1-da3e-4f4f-816f-c57673303d25',
+            name: 'Federated Indie Film',
+            duration: 900,
+            nsfw: false,
+            account: { host: 'peertube.touhoppai.moe' },
+            thumbnailPath: '/lazy-static/thumbnails/fed-thumb.jpg',
+            previewPath: '/lazy-static/previews/fed-prev.jpg',
+          },
+        ],
+      });
+    }
+
+    if (
+      parsed.hostname === 'ddzy.test' ||
+      parsed.hostname === 'qlys.test'
+    ) {
+      const prefix = parsed.hostname === 'ddzy.test' ? 'dd' : 'ql';
+      return jsonResponse({
+        total: 2,
+        list: [
+          {
+            vod_id: 8001,
+            type_id: 191,
+            type_name: '写真热舞',
+            vod_name: 'Blocked Adult Dance',
+            vod_pic: `https://cdn.${parsed.hostname}/8001.jpg`,
+            vod_play_from: 'm3u8',
+            vod_play_url: `HD$https://cdn.${parsed.hostname}/8001/index.m3u8`,
+          },
+          {
+            vod_id: 8002,
+            type_id: 21,
+            type_name: '4K电影',
+            vod_name: `${prefix} Clean Feature`,
+            vod_area: '中国大陆',
+            vod_remarks: 'HD',
+            vod_pic: `https://cdn.${parsed.hostname}/8002.jpg`,
+            vod_play_from: 'm3u8',
+            vod_play_url: `HD$https://cdn.${parsed.hostname}/8002/index.m3u8`,
+          },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'bili-jp.test') {
+      if (parsed.pathname === '/x/frontend/finger/spi') {
+        return jsonResponse({ code: 0, data: { b_3: 'b3-jp', b_4: 'b4-jp' } });
+      }
+      if (parsed.pathname === '/pgc/season/index/result') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            total: 1,
+            list: [
+              {
+                season_id: 877,
+                title: 'Hunter x Hunter',
+                cover: 'https://i0.hdslb.com/bfs/bangumi/hxh.jpg',
+                is_finish: 1,
+                index_show: '全148话',
+                first_ep: { ep_id: 12001 },
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.pathname === '/pgc/view/web/season') {
+        return jsonResponse({
+          code: 0,
+          result: {
+            season_id: 877,
+            type: 1,
+            title: 'Hunter x Hunter',
+            cover: 'https://i0.hdslb.com/bfs/bangumi/hxh.jpg',
+            areas: [{ id: 2, name: '日本' }],
+            publish: { is_finish: 1, pub_time: '2011-10-02 00:00:00' },
+            styles: ['热血', '奇幻'],
+            episodes: [{ id: 12001, cid: 55001, bvid: 'BV1hxh00001', title: '1', duration: 1400000, badge_type: 0 }],
+          },
+        });
+      }
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const k20List = await getK20Films({ sourceKey: 'k20_anime', q: 'psyren', page: 1, limit: 10 });
+    assert.equal(capturedK20Ua, K20_USER_AGENT);
+    assert.deepEqual(
+      k20List.items.map((i) => i.slug),
+      ['k20:s~psyren-a6115']
+    );
+    const k20Detail = await getK20TitleBySlug('k20:s~psyren-a6115');
+    assert.equal(k20Detail.episodes.length, 1);
+    const k20Ep = resolveK20EpisodeById(k20Detail.episodes[0].id);
+    const k20Resolved = await k20Ep.resolveLiveStream();
+    assert.equal(k20Resolved.hlsUrl, 'https://cdn.k20.test/psyren/index.m3u8');
+
+    const emptyDetail = await getK20TitleBySlug('k20:s~empty-stream-a6116');
+    await assert.rejects(
+      () => resolveK20EpisodeById(emptyDetail.episodes[0].id).resolveLiveStream(),
+      (err) => err instanceof HttpError && err.statusCode === 404
+    );
+
+    const ytList = await getYouTubeFilms({ sourceKey: 'yt_muse_vn', page: 1, limit: 10 });
+    assert.equal(ytList.items.length, 1);
+    assert.equal(ytList.items[0].slug, 'yt:WhC2qGNqYsg');
+    assert.equal(ytList.items[0].title, "Tập 26 & Đặc Biệt 'Shangri-La'");
+    assert.equal(ytList.items[0].posterUrl, 'https://i.ytimg.com/vi/WhC2qGNqYsg/hqdefault.jpg');
+    const ytWarm = await getYouTubeTitleBySlug('yt:WhC2qGNqYsg');
+    assert.equal(
+      resolveYouTubeEpisodeById(ytWarm.episodes[0].id).embedUrl,
+      'https://www.youtube-nocookie.com/embed/WhC2qGNqYsg?rel=0&modestbranding=1'
+    );
+    const ytCold = await getYouTubeTitleBySlug('yt:dQw4w9WgXcQ');
+    assert.equal(ytCold.title, 'Cold OEmbed Movie');
+
+    assert.equal(isMacCmsSlug('jl:631334224166650095'), true);
+    assert.equal(isMacCmsSlug('dd:8002'), true);
+    assert.equal(isMacCmsSlug('ql:8002'), true);
+    const jlList = await getMacCmsLatest({ providerKey: 'juliang', category: 'movies' });
+    assert.deepEqual(
+      jlList.items.map((i) => i.slug),
+      ['jl:631334224166650095']
+    );
+    const jlDetail = await getMacCmsTitleBySlug('jl:631334224166650095');
+    assert.equal(jlDetail.slug, 'jl:631334224166650095');
+    assert.equal(resolveMacCmsEpisodeById(jlDetail.episodes[0].id).streamType, 'hls');
+    const jlBlockedShardDetail = await getMacCmsTitleBySlug('jl:631334224166650096');
+    const jlBlockedEp = resolveMacCmsEpisodeById(jlBlockedShardDetail.episodes[0].id);
+    assert.equal(jlBlockedEp.streamType, 'embed');
+    assert.equal(jlBlockedEp.manifestUrl, 'https://jimaoys97.com/s/blocked96');
+    const ptFed = await getPeerTubeInstanceFilms({ sourceKey: 'pt_filmfreedom', page: 1, limit: 5 });
+    assert.equal(ptFed.items[0].slug, 'pt:peertube.touhoppai.moe~62db14e1-da3e-4f4f-816f-c57673303d25');
+    assert.equal(ptFed.items[0].posterUrl, 'https://tv.filmfreedom.net/lazy-static/thumbnails/fed-thumb.jpg');
+    const ddList = await getMacCmsLatest({ providerKey: 'ddzy', category: 'movies' });
+    assert.deepEqual(
+      ddList.items.map((i) => i.slug),
+      ['dd:8002']
+    );
+    const qlList = await getMacCmsLatest({ providerKey: 'qlys', category: 'movies' });
+    assert.deepEqual(
+      qlList.items.map((i) => i.slug),
+      ['ql:8002']
+    );
+
+    const biliJp = await getBilibiliFilms({ sourceKey: 'bili_anime_jp' });
+    assert.equal(biliJp.items[0].countryCode, 'nhat-ban');
+    assert.equal(biliJp.items[0].countryName, 'Nhật Bản');
+    assert.equal(biliJp.items[0].lang, 'Tiếng Nhật');
+    clearBilibiliCache();
+    const biliJpDetail = await getBilibiliTitleBySlug('bl:ss~877');
+    assert.equal(biliJpDetail.countryCode, 'nhat-ban');
+    assert.equal(biliJpDetail.countryName, 'Nhật Bản');
+  } finally {
+    clearK20Cache();
+    clearYouTubeCache();
+    clearBilibiliCache();
+    clearMacCmsCache();
+    clearPeerTubeCache();
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;
     restoreProviderEnv(savedEnv);

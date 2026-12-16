@@ -33,13 +33,33 @@ export const VIMEO_SOURCES = [
   { key: 'vm_best', channel: 'bestoftheyear', label: 'Vimeo Tuyển Chọn Năm', genres: ['phim-doc-lap'] },
   { key: 'vm_exp', channel: 'experimental', label: 'Vimeo Nghệ Thuật', genres: ['phim-doc-lap', 'phim-ngan'] },
   { key: 'vm_travel', channel: 'travel', label: 'Vimeo Du Lịch & Khám Phá', genres: ['tai-lieu', 'phim-doc-lap'] },
+  { key: 'vm_beyondshort', channel: 'beyondtheshort', label: 'Vimeo Beyond the Short', genres: ['phim-ngan', 'phim-doc-lap'] },
+  { key: 'vm_filmshortage', channel: 'filmshortage', label: 'Vimeo Film Shortage', genres: ['phim-ngan', 'chinh-kich'] },
+  { key: 'vm_nobudge', channel: 'nobudge', label: 'Vimeo NoBudge Indie', genres: ['phim-doc-lap', 'phim-ngan'] },
+  { key: 'vm_premieres', channel: 'premieres', label: 'Vimeo Staff Premieres', genres: ['phim-doc-lap', 'phim-ngan'] },
+  { key: 'vm_sundance', channel: 'sundanceshorts', label: 'Vimeo Sundance Shorts', genres: ['phim-ngan', 'phim-doc-lap'] },
+  { key: 'vm_oscars', channel: 'oscars', label: 'Vimeo Oscar Shorts', genres: ['phim-ngan', 'kinh-dien'] },
+  { key: 'vm_winecoffee', channel: 'wineaftercoffee', label: 'Vimeo Wine After Coffee', genres: ['hoat-hinh', 'phim-ngan'] },
+  { key: 'vm_allanim', channel: 'everythinganimated', label: 'Vimeo Everything Animated', genres: ['hoat-hinh'] },
+  { key: 'vm_motion', channel: 'motionographer', label: 'Vimeo Motionographer VFX', genres: ['hoat-hinh', 'phim-ngan'] },
+  { key: 'vm_supinfocom', channel: 'supinfocom', label: 'Vimeo Supinfocom 3D', genres: ['hoat-hinh', 'phim-ngan'] },
+  { key: 'vm_sheridan', channel: 'sheridan', label: 'Vimeo Sheridan Animation', genres: ['hoat-hinh', 'phim-ngan'] },
+  { key: 'vm_animshorts', channel: 'animatedshorts', label: 'Vimeo Hoạt Hình Ngắn', genres: ['hoat-hinh', 'phim-ngan'] },
+  { key: 'vm_gobelins', channel: 'gobelins', label: 'Vimeo Gobelins Paris', genres: ['hoat-hinh', 'phim-ngan'] },
+  { key: 'vm_annecy', channel: 'annecy', label: 'Vimeo Liên Hoan Phim Annecy', genres: ['hoat-hinh', 'phim-ngan'] },
+  { key: 'vm_docu', channel: 'documentary', label: 'Vimeo Phim Tài Liệu Chọn Lọc', genres: ['tai-lieu'] },
+  { key: 'vm_nowness', channel: 'nowness', label: 'Vimeo NOWNESS Nghệ Thuật', genres: ['phim-doc-lap', 'am-nhac'] },
+  { key: 'vm_nonfiction', channel: 'nonfiction', label: 'Vimeo Tài Liệu Phi Hư Cấu', genres: ['tai-lieu'] },
+  { key: 'vm_horror', channel: 'horrorshorts', label: 'Vimeo Kinh Dị Ngắn', genres: ['kinh-di', 'phim-ngan'] },
+  { key: 'vm_booooooom', channel: 'booooooom', label: 'Vimeo BOOOOOOOM Cinema', genres: ['phim-doc-lap', 'am-nhac'] },
+  { key: 'vm_musicvid', channel: 'musicvideos', label: 'Vimeo Phim Ca Nhạc', genres: ['am-nhac', 'phim-ngan'] },
 ];
 
 const VIMEO_SOURCE_MAP = new Map(VIMEO_SOURCES.map((src) => [src.key, src]));
 export const VIMEO_SOURCE_KEYS = VIMEO_SOURCES.map((src) => src.key);
 
-const responseCache = createTtlCache(300);
-const episodeIndex = createBoundedMap(1500);
+const responseCache = createTtlCache(600);
+const episodeIndex = createBoundedMap(2500);
 
 export function isVimeoSource(sourceKey) {
   return typeof sourceKey === 'string' && VIMEO_SOURCE_MAP.has(sourceKey.trim().toLowerCase());

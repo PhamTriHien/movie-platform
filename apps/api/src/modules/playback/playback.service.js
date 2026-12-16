@@ -275,6 +275,118 @@ function buildEpisodeLockedError({ episodeId, episodeNumber, currentBalance }) {
   );
 }
 
+function normalizeLivePlaybackSources(resolvedEpisode, episodeId, streamPatch = null) {
+  const hasPlayableSources =
+    Array.isArray(resolvedEpisode.sources) &&
+    resolvedEpisode.sources.some(
+      (src) => typeof src?.manifestUrl === 'string' && src.manifestUrl.trim()
+    );
+  const patchProvidedPlaySources = Boolean(
+    streamPatch &&
+      typeof streamPatch === 'object' &&
+      !Array.isArray(streamPatch.sources) &&
+      (Array.isArray(streamPatch.playSources) ||
+        streamPatch.hlsUrl ||
+        streamPatch.mp4Url ||
+        streamPatch.embedUrl)
+  );
+
+  if (hasPlayableSources && !patchProvidedPlaySources) {
+    return resolvedEpisode.sources.filter(
+      (src) => typeof src?.manifestUrl === 'string' && src.manifestUrl.trim()
+    );
+  }
+
+  if (Array.isArray(resolvedEpisode.playSources) && resolvedEpisode.playSources.length > 0) {
+    const converted = [];
+    for (let idx = 0; idx < resolvedEpisode.playSources.length; idx += 1) {
+      const ps = resolvedEpisode.playSources[idx];
+      if (!ps || typeof ps !== 'object') {
+        continue;
+      }
+      const displayName = ps.label || ps.name || ps.serverName || 'Default';
+      let streamType = ps.streamType || null;
+      let manifestUrl = typeof ps.manifestUrl === 'string' ? ps.manifestUrl.trim() : '';
+      if (!manifestUrl) {
+        if (typeof ps.hlsUrl === 'string' && ps.hlsUrl.trim()) {
+          streamType = 'hls';
+          manifestUrl = ps.hlsUrl.trim();
+        } else if (typeof ps.mp4Url === 'string' && ps.mp4Url.trim()) {
+          streamType = 'mp4';
+          manifestUrl = ps.mp4Url.trim();
+        } else if (typeof ps.embedUrl === 'string' && ps.embedUrl.trim()) {
+          streamType = 'embed';
+          manifestUrl = ps.embedUrl.trim();
+        }
+      }
+      if (!manifestUrl) {
+        continue;
+      }
+      converted.push({
+        id: ps.id || `${episodeId}:src:${idx}`,
+        label: displayName,
+        serverName: ps.serverName || displayName,
+        streamType: streamType || 'hls',
+        manifestUrl,
+        isDefault: ps.isDefault !== undefined ? Boolean(ps.isDefault) : converted.length === 0,
+      });
+    }
+    if (converted.length > 0) {
+      return converted;
+    }
+  }
+
+  const directSources = [];
+  if (typeof resolvedEpisode.hlsUrl === 'string' && resolvedEpisode.hlsUrl.trim()) {
+    directSources.push({
+      id: `${episodeId}:hls`,
+      label: 'HLS',
+      serverName: 'HLS',
+      streamType: 'hls',
+      manifestUrl: resolvedEpisode.hlsUrl.trim(),
+      isDefault: directSources.length === 0,
+    });
+  }
+  if (typeof resolvedEpisode.mp4Url === 'string' && resolvedEpisode.mp4Url.trim()) {
+    directSources.push({
+      id: `${episodeId}:mp4`,
+      label: 'MP4',
+      serverName: 'MP4',
+      streamType: 'mp4',
+      manifestUrl: resolvedEpisode.mp4Url.trim(),
+      isDefault: directSources.length === 0,
+    });
+  }
+  if (typeof resolvedEpisode.embedUrl === 'string' && resolvedEpisode.embedUrl.trim()) {
+    directSources.push({
+      id: `${episodeId}:embed`,
+      label: 'Embed',
+      serverName: 'Embed',
+      streamType: 'embed',
+      manifestUrl: resolvedEpisode.embedUrl.trim(),
+      isDefault: directSources.length === 0,
+    });
+  }
+  if (directSources.length > 0) {
+    return directSources;
+  }
+
+  if (typeof resolvedEpisode.manifestUrl === 'string' && resolvedEpisode.manifestUrl.trim()) {
+    return [
+      {
+        id: episodeId,
+        label: 'Default',
+        serverName: 'Default',
+        streamType: resolvedEpisode.streamType || 'hls',
+        manifestUrl: resolvedEpisode.manifestUrl.trim(),
+        isDefault: true,
+      },
+    ];
+  }
+
+  throw new HttpError(404, 'No playable media source available for this episode');
+}
+
 async function createLivePlaybackSession({
   user,
   episodeId,
@@ -290,11 +402,12 @@ async function createLivePlaybackSession({
   }
 
   let resolvedEpisode = liveEpisode;
+  let streamPatch = null;
   if (typeof liveEpisode.resolveLiveStream === 'function') {
-    const streamPatch = await liveEpisode.resolveLiveStream();
+    streamPatch = await liveEpisode.resolveLiveStream();
     resolvedEpisode = {
       ...liveEpisode,
-      ...streamPatch,
+      ...(streamPatch && typeof streamPatch === 'object' ? streamPatch : {}),
     };
   }
 
@@ -404,19 +517,7 @@ async function createLivePlaybackSession({
     expiresAtMs,
   });
 
-  const rawSources =
-    Array.isArray(resolvedEpisode.sources) && resolvedEpisode.sources.length > 0
-      ? resolvedEpisode.sources
-      : [
-          {
-            id: episodeId,
-            label: 'Default',
-            serverName: 'Default',
-            streamType: resolvedEpisode.streamType || 'hls',
-            manifestUrl: resolvedEpisode.manifestUrl,
-            isDefault: true,
-          },
-        ];
+  const rawSources = normalizeLivePlaybackSources(resolvedEpisode, episodeId, streamPatch);
 
   const hasCustomHeaders = Boolean(
     resolvedEpisode.headers && Object.keys(resolvedEpisode.headers).length > 0
@@ -1167,7 +1268,7 @@ export async function getLiveEpisodeSubtitles(episodeId) {
   if (
     !titleMeta?.imdbId &&
     liveEpisode.titleSlug &&
-    !/^(?:ia:|pt:|ai:|od:|vm:|ns:|wm:|ac:|bl:)/i.test(liveEpisode.titleSlug)
+    !/^(?:ia:|pt:|ai:|od:|vm:|ns:|wm:|ac:|bl:|k20:|yt:)/i.test(liveEpisode.titleSlug)
   ) {
     titleMeta = await getAggregatedTitleBySlug(liveEpisode.titleSlug).catch(() => titleMeta);
   }

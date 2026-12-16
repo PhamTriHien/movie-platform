@@ -196,6 +196,11 @@ export const env = {
     .trim()
     .replace(/\/+$/, ''),
   zy360BaseUrl: (process.env.ZY360_BASE_URL ?? 'https://360zy5.com/api.php/provide/vod').trim().replace(/\/+$/, ''),
+  k20AnimeBaseUrl: (process.env.K20_ANIME_BASE_URL ?? 'https://anime.k-20.xyz').trim().replace(/\/+$/, ''),
+  youtubeFeedBaseUrl: (process.env.YOUTUBE_FEED_BASE_URL ?? 'https://www.youtube.com/feeds/videos.xml').trim().replace(/\/+$/, ''),
+  juliangBaseUrl: (process.env.JULIANG_BASE_URL ?? 'https://api.juliang.live/api/provide/vod').trim().replace(/\/+$/, ''),
+  ddzyBaseUrl: (process.env.DDZY_BASE_URL ?? 'https://dd.jzcbed.xyz/api.php/provide/vod').trim().replace(/\/+$/, ''),
+  qlysBaseUrl: (process.env.QLYS_BASE_URL ?? 'https://www.qlys.cc/api.php/provide/vod').trim().replace(/\/+$/, ''),
   cinemetaBaseUrl: (process.env.CINEMETA_BASE_URL || 'https://v3-cinemeta.strem.io').trim().replace(/\/+$/, ''),
   wikidataSparqlUrl: (process.env.WIKIDATA_SPARQL_URL || 'https://query.wikidata.org/sparql').trim(),
   imdbRatingsDatasetUrl: (

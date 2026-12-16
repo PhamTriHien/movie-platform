@@ -61,14 +61,23 @@ export const BILIBILI_SOURCES = [
   { key: 'bili_variety', mode: 'pgc', seasonType: 7, label: 'Bilibili Show Giải Trí TQ', genres: ['truyen-hinh-thuc-te', 'tv-shows'] },
   { key: 'bili_shortdrama', mode: 'ugc', keyword: '国产微电影 完整版', durationParam: 0, label: 'Bilibili Đoản Kịch & Vi Phim TQ', genres: ['phim-ngan', 'chinh-kich'] },
   { key: 'bili_classic', mode: 'ugc', keyword: '国产老电影 完整版', durationParam: 3, label: 'Bilibili Điện Ảnh Kinh Điển TQ', genres: ['kinh-dien', 'chinh-kich'] },
+  { key: 'bili_anime_jp', mode: 'pgc', seasonType: 1, area: '2', isFinishParam: 1, countryCode: 'nhat-ban', countryName: 'Nhật Bản', lang: 'Tiếng Nhật', label: 'Bilibili Anime Nhật Bản', genres: ['hoat-hinh'] },
+  { key: 'bili_anime_action', mode: 'pgc', seasonType: 1, area: '2', styleId: 10020, isFinishParam: 1, countryCode: 'nhat-ban', countryName: 'Nhật Bản', lang: 'Tiếng Nhật', label: 'Bilibili Anime Hành Động Nhật', genres: ['hoat-hinh', 'hanh-dong'] },
+  { key: 'bili_anime_fantasy', mode: 'pgc', seasonType: 1, area: '2', styleId: 10018, isFinishParam: 1, countryCode: 'nhat-ban', countryName: 'Nhật Bản', lang: 'Tiếng Nhật', label: 'Bilibili Anime Giả Tưởng Nhật', genres: ['hoat-hinh', 'gia-tuong'] },
+  { key: 'bili_anime_shounen', mode: 'pgc', seasonType: 1, area: '2', styleId: 10016, isFinishParam: 1, countryCode: 'nhat-ban', countryName: 'Nhật Bản', lang: 'Tiếng Nhật', label: 'Bilibili Anime Nhiệt Huyết Nhật', genres: ['hoat-hinh', 'phieu-luu'] },
+  { key: 'bili_anime_comedy', mode: 'pgc', seasonType: 1, area: '2', styleId: 10021, isFinishParam: 1, countryCode: 'nhat-ban', countryName: 'Nhật Bản', lang: 'Tiếng Nhật', label: 'Bilibili Anime Hài Hước Nhật', genres: ['hoat-hinh', 'hai-huoc'] },
+  { key: 'bili_anime_scifi', mode: 'pgc', seasonType: 1, area: '2', styleId: 10023, isFinishParam: 1, countryCode: 'nhat-ban', countryName: 'Nhật Bản', lang: 'Tiếng Nhật', label: 'Bilibili Anime Viễn Tưởng Nhật', genres: ['hoat-hinh', 'khoa-hoc-vien-tuong'] },
+  { key: 'bili_anime_romance', mode: 'pgc', seasonType: 1, area: '2', styleId: 10029, isFinishParam: 1, countryCode: 'nhat-ban', countryName: 'Nhật Bản', lang: 'Tiếng Nhật', label: 'Bilibili Anime Tình Cảm Nhật', genres: ['hoat-hinh', 'lang-man'] },
+  { key: 'bili_anime_healing', mode: 'pgc', seasonType: 1, area: '2', styleId: 10025, isFinishParam: 1, countryCode: 'nhat-ban', countryName: 'Nhật Bản', lang: 'Tiếng Nhật', label: 'Bilibili Anime Chữa Lành Nhật', genres: ['hoat-hinh', 'tam-ly'] },
 ];
 
 const BILIBILI_SOURCE_MAP = new Map(BILIBILI_SOURCES.map((src) => [src.key, src]));
 export const BILIBILI_SOURCE_KEYS = BILIBILI_SOURCES.map((src) => src.key);
 
-const responseCache = createTtlCache(450);
+const responseCache = createTtlCache(600);
 const playUrlCache = createTtlCache(600);
-const episodeIndex = createBoundedMap(2500);
+const episodeIndex = createBoundedMap(3000);
+const seasonMetaCache = createBoundedMap(3000);
 let buvidCookieCache = null;
 let spiInFlight = null;
 
@@ -202,6 +211,18 @@ function mapPgcSummaryItem(item, cfg) {
   const dateInfo = parseReleaseFromIndexShow(item.index_show);
   const rawScore = Number(item.score);
   const rating = Number.isFinite(rawScore) && rawScore > 0 ? Number(rawScore.toFixed(1)) : null;
+  const countryCode = cfg.countryCode || 'trung-quoc';
+  const countryName = cfg.countryName || 'Trung Quốc';
+  const lang = cfg.lang || 'Tiếng Trung';
+
+  seasonMetaCache.set(seasonId, {
+    countryCode,
+    countryName,
+    lang,
+    source: cfg.key,
+    sourceLabel: cfg.label,
+    genres: cfg.genres,
+  });
 
   return {
     id: deterministicUuid(`bilibili:ss:${seasonId}`),
@@ -223,13 +244,13 @@ function mapPgcSummaryItem(item, cfg) {
     statusLabel: isFinished ? 'Hoàn tất' : 'Đang chiếu',
     isUpcoming: false,
     isTheatrical: false,
-    countryCode: 'trung-quoc',
-    countryName: 'Trung Quốc',
+    countryCode,
+    countryName,
     ageRating: null,
     posterUrl: coverUrl,
     backdropUrl: coverUrl,
     quality: 'HD',
-    lang: 'Tiếng Trung',
+    lang,
     episodeCurrent:
       typeof item.index_show === 'string' && item.index_show.trim()
         ? item.index_show.trim()
@@ -580,7 +601,7 @@ async function resolvePlayableDurl({ url, cacheKey, cookie, idPrefix, bvid, cid,
   throw new HttpError(502, 'Bilibili stream unavailable', 'Bad Gateway');
 }
 
-function mapSeasonGenres(result) {
+function mapSeasonGenres(result, fallbackGenres = null) {
   const rawType = Number(result?.type);
   const styles = toArray(result?.styles).map((s) =>
     typeof s === 'string' ? s : String(s?.name || '')
@@ -588,25 +609,84 @@ function mapSeasonGenres(result) {
   const joined = styles.join(' ');
   const slugs = [];
 
-  if (rawType === 4) slugs.push('hoat-hinh');
+  if (rawType === 1 || rawType === 4) slugs.push('hoat-hinh');
   if (rawType === 3) slugs.push('tai-lieu');
   if (rawType === 7) slugs.push('truyen-hinh-thuc-te', 'tv-shows');
   if (/古装/.test(joined)) slugs.push('co-trang');
   if (/奇幻|玄幻|仙侠/.test(joined)) slugs.push('tien-hiep', 'gia-tuong');
-  if (/动作|战斗/.test(joined)) slugs.push('hanh-dong');
+  if (/动作|战斗|热血/.test(joined)) slugs.push('hanh-dong');
   if (/喜剧|搞笑/.test(joined)) slugs.push('hai-huoc');
-  if (/爱情|情感/.test(joined)) slugs.push('tinh-cam');
+  if (/爱情|情感|恋爱/.test(joined)) slugs.push('tinh-cam');
   if (/悬疑/.test(joined)) slugs.push('bi-an');
   if (/历史/.test(joined)) slugs.push('lich-su');
   if (/短片/.test(joined)) slugs.push('phim-ngan');
   if (/青春/.test(joined)) slugs.push('thanh-xuan');
   if (/家庭/.test(joined)) slugs.push('gia-dinh');
   if (/科幻/.test(joined)) slugs.push('khoa-hoc-vien-tuong');
+  if (/治愈/.test(joined)) slugs.push('tam-ly');
 
   if (slugs.length === 0) {
+    if (Array.isArray(fallbackGenres) && fallbackGenres.length > 0) {
+      return toCanonicalGenreObjects(fallbackGenres.slice(0, 4));
+    }
     slugs.push('chinh-kich');
   }
   return toCanonicalGenreObjects(slugs.slice(0, 4));
+}
+
+function resolveSeasonRegionAndSource(result, seasonId) {
+  const cachedMeta = seasonMetaCache.get(seasonId);
+  if (cachedMeta) {
+    return cachedMeta;
+  }
+
+  const rawType = Number(result?.type);
+  const areas = toArray(result?.areas);
+  const isJapanByArea = areas.some((area) => {
+    if (area && typeof area === 'object' && Number(area.id) === 2) {
+      return true;
+    }
+    const name = typeof area === 'string' ? area : String(area?.name || '');
+    return /日本|japan/i.test(name);
+  });
+  const isChinaByArea = areas.some((area) => {
+    if (area && typeof area === 'object' && [1, 6, 7].includes(Number(area.id))) {
+      return true;
+    }
+    const name = typeof area === 'string' ? area : String(area?.name || '');
+    return /中国|大陆|内地|香港|台湾/.test(name);
+  });
+
+  if (isJapanByArea || (rawType === 1 && !isChinaByArea)) {
+    return {
+      countryCode: 'nhat-ban',
+      countryName: 'Nhật Bản',
+      lang: 'Tiếng Nhật',
+      source: 'bili_anime_jp',
+      sourceLabel: 'Bilibili Anime Nhật Bản',
+      genres: ['hoat-hinh'],
+    };
+  }
+
+  const source =
+    rawType === 4
+      ? 'bili_donghua'
+      : rawType === 3
+        ? 'bili_doc_cctv'
+        : rawType === 7
+          ? 'bili_variety'
+          : rawType === 2
+            ? 'bili_movie'
+            : 'bilibili';
+
+  return {
+    countryCode: 'trung-quoc',
+    countryName: 'Trung Quốc',
+    lang: 'Tiếng Trung',
+    source,
+    sourceLabel: 'Bilibili Trung Quốc',
+    genres: null,
+  };
 }
 
 async function getPgcSeasonDetail(seasonId, canonicalSlug, baseUrl, cookie) {
@@ -650,7 +730,8 @@ async function getPgcSeasonDetail(seasonId, canonicalSlug, baseUrl, cookie) {
   const rawScore = Number(result.rating?.score);
   const rating = Number.isFinite(rawScore) && rawScore > 0 ? Number(rawScore.toFixed(1)) : null;
   const voteCount = Number.isInteger(result.rating?.count) ? result.rating.count : null;
-  const genres = mapSeasonGenres(result);
+  const regionInfo = resolveSeasonRegionAndSource(result, seasonId);
+  const genres = mapSeasonGenres(result, regionInfo.genres);
   const titleId = deterministicUuid(`bilibili:ss:${seasonId}`);
 
   const episodeDtos = usableEpisodes.map((ep, idx) => {
@@ -765,21 +846,21 @@ async function getPgcSeasonDetail(seasonId, canonicalSlug, baseUrl, cookie) {
     statusLabel: isFinished ? 'Hoàn tất' : 'Đang chiếu',
     isUpcoming: false,
     isTheatrical: false,
-    countryCode: 'trung-quoc',
-    countryName: 'Trung Quốc',
+    countryCode: regionInfo.countryCode,
+    countryName: regionInfo.countryName,
     ageRating: null,
     posterUrl,
     backdropUrl: posterUrl,
     quality: 'HD',
-    lang: 'Tiếng Trung',
+    lang: regionInfo.lang,
     episodeCurrent: result.new_ep?.desc || (isSeries ? `Tập ${episodeDtos.length}` : 'Full'),
     rating,
     voteCount,
     imdbId: null,
     tmdbId: null,
     modifiedAt: null,
-    source: Number(result.type) === 4 ? 'bili_donghua' : Number(result.type) === 3 ? 'bili_doc_cctv' : Number(result.type) === 7 ? 'bili_variety' : Number(result.type) === 2 ? 'bili_movie' : 'bilibili',
-    sourceLabel: 'Bilibili Trung Quốc',
+    source: regionInfo.source,
+    sourceLabel: regionInfo.sourceLabel,
     drmProtected: false,
     genres,
     trailerUrl: null,
@@ -787,9 +868,9 @@ async function getPgcSeasonDetail(seasonId, canonicalSlug, baseUrl, cookie) {
     directors: [],
     countries: [
       {
-        id: deterministicUuid('country:trung-quoc'),
-        slug: 'trung-quoc',
-        name: 'Trung Quốc',
+        id: deterministicUuid(`country:${regionInfo.countryCode}`),
+        slug: regionInfo.countryCode,
+        name: regionInfo.countryName,
       },
     ],
     episodeTotal: String(episodeDtos.length),
@@ -1030,6 +1111,7 @@ export function clearBilibiliCache() {
   responseCache.clear();
   playUrlCache.clear();
   episodeIndex.clear();
+  seasonMetaCache.clear();
   buvidCookieCache = null;
   spiInFlight = null;
 }

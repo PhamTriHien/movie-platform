@@ -18,8 +18,8 @@ const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
 const HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const responseCache = createTtlCache(400);
-const episodeIndex = createBoundedMap(1000);
+const responseCache = createTtlCache(800);
+const episodeIndex = createBoundedMap(2500);
 
 export const PEERTUBE_INSTANCE_SOURCES = [
   { key: 'pt_peervideo', host: 'peervideo.ru', label: 'PeerVideo Cinema', mode: 'films' },
@@ -55,6 +55,28 @@ export const PEERTUBE_INSTANCE_SOURCES = [
   { key: 'pt_diode', host: 'diode.zone', label: 'DiodeZone Films', mode: 'films' },
   { key: 'pt_oplay', host: 'oplay.radiomercure.fr', label: 'OPlay Cinema', mode: 'films' },
   { key: 'pt_arthack', host: 'tube.arthack.nz', label: 'ArtHack Retro', mode: 'all' },
+  { key: 'pt_filmfreedom', host: 'tv.filmfreedom.net', label: 'FilmFreedom Indie Cinema', mode: 'films' },
+  { key: 'pt_kinowolnosc', host: 'kinowolnosc.pl', label: 'KinoWolność Điện Ảnh Ba Lan', mode: 'films' },
+  { key: 'pt_spectra', host: 'spectra.video', label: 'Spectra Indie Creators', mode: 'films' },
+  { key: 'pt_watch', host: 'peertube.watch', label: 'PeerTube Watch Cinema', mode: 'films' },
+  { key: 'pt_fairtube', host: 'fair.tube', label: 'FairTube Open Culture', mode: 'films', genres: ['tai-lieu'] },
+  { key: 'pt_tilvids', host: 'tilvids.com', label: 'TILvids Edutainment & Film', mode: 'films', genres: ['tai-lieu'] },
+  { key: 'pt_uno', host: 'peertube.uno', label: 'PeerTube Italia Cinema', mode: 'films' },
+  { key: 'pt_tedomum', host: 'video.tedomum.net', label: 'TeDomum Phim & Tài Liệu Pháp', mode: 'films', genres: ['tai-lieu'] },
+  { key: 'pt_trom', host: 'videos.trom.tf', label: 'TROM Tài Liệu Khoa Học', mode: 'films', genres: ['tai-lieu', 'vu-tru-khoa-hoc'] },
+  { key: 'pt_indymotion', host: 'indymotion.fr', label: 'IndyMotion Cinema Pháp', mode: 'films', genres: ['phim-doc-lap'] },
+  { key: 'pt_domainepublic', host: 'videos.domainepublic.net', label: 'DomainePublic Cinema Pháp', mode: 'films', genres: ['kinh-dien'] },
+  { key: 'pt_anartist', host: 'video.anartist.org', label: 'Anartist Creative Cinema', mode: 'films', genres: ['phim-doc-lap'] },
+  { key: 'pt_rankett', host: 'rankett.net', label: 'Rankett Music & Visuals', mode: 'films', genres: ['am-nhac'] },
+  { key: 'pt_scanlines', host: 'videos.scanlines.xyz', label: 'Scanlines Nghệ Thuật DIY', mode: 'films', genres: ['phim-doc-lap', 'phim-ngan'] },
+  { key: 'pt_khberlin', host: 'tube.kh-berlin.de', label: 'KH Berlin Điện Ảnh Sinh Viên', mode: 'films', genres: ['phim-ngan', 'phim-doc-lap'] },
+  { key: 'pt_futuretic', host: 'tube.futuretic.fr', label: 'Futuretic Nghệ Thuật Số', mode: 'all', genres: ['phim-ngan', 'phim-doc-lap'] },
+  { key: 'pt_liberta', host: 'video.liberta.vip', label: 'Liberta Classic & Animation', mode: 'films', genres: ['kinh-dien', 'hoat-hinh'] },
+  { key: 'pt_be', host: 'peertube.be', label: 'PeerTube Belgium Cinema', mode: 'films' },
+  { key: 'pt_cemea', host: 'videos.cemea.org', label: 'CEMEA Giáo Dục & Hoạt Hình', mode: 'films', genres: ['hoat-hinh', 'tai-lieu'] },
+  { key: 'pt_kolektiva', host: 'kolektiva.media', label: 'Kolektiva Phim Tài Liệu', mode: 'films', genres: ['tai-lieu'] },
+  { key: 'pt_snipesearch', host: 'snipesearch.video', label: 'SnipeSearch Sci-Fi & Cult', mode: 'films', genres: ['khoa-hoc-vien-tuong', 'kinh-dien'] },
+  { key: 'pt_tv', host: 'peertube.tv', label: 'PeerTube TV Hub', mode: 'films' },
 ];
 
 const PEERTUBE_INSTANCE_MAP = new Map(PEERTUBE_INSTANCE_SOURCES.map((src) => [src.key, src]));
@@ -171,12 +193,13 @@ function mapSummaryItem(item, { source = 'peertube', sourceLabel = 'PeerTube', f
   const durationSeconds = Math.max(0, Math.round(Number(item.duration) || 0));
   const durationMinutes = durationSeconds > 0 ? Math.max(1, Math.round(durationSeconds / 60)) : null;
   const durationText = durationMinutes ? `${durationMinutes} phút` : null;
+  const imageHost = String(fallbackHost || host || '').trim().toLowerCase();
   const posterUrl =
-    resolveImage(item.thumbnailUrl, item.previewUrl, host) ||
-    resolveImage(item.thumbnailPath, item.previewPath, host);
+    resolveImage(item.thumbnailUrl, item.previewUrl, imageHost) ||
+    resolveImage(item.thumbnailPath, item.previewPath, imageHost);
   const backdropUrl =
-    resolveImage(item.previewUrl, item.thumbnailUrl, host) ||
-    resolveImage(item.previewPath, item.thumbnailPath, host) ||
+    resolveImage(item.previewUrl, item.thumbnailUrl, imageHost) ||
+    resolveImage(item.previewPath, item.thumbnailPath, imageHost) ||
     posterUrl;
 
   return {

@@ -58,6 +58,15 @@ import {
   searchMacCmsTitles,
 } from './maccms.live.js';
 import {
+  clearK20Cache,
+  getK20Films,
+  getK20TitleBySlug,
+  isK20Source,
+  K20_SOURCE_KEYS,
+  K20_SOURCES,
+  resolveK20EpisodeById,
+} from './k20-anime.live.js';
+import {
   clearNasaCache,
   getNasaFilms,
   getNasaTitleBySlug,
@@ -137,6 +146,15 @@ import {
   WIKIMEDIA_SOURCE_KEYS,
   WIKIMEDIA_SOURCES,
 } from './wikimedia.live.js';
+import {
+  clearYouTubeCache,
+  getYouTubeFilms,
+  getYouTubeTitleBySlug,
+  isYouTubeSource,
+  resolveYouTubeEpisodeById,
+  YOUTUBE_SOURCE_KEYS,
+  YOUTUBE_SOURCES,
+} from './youtube.live.js';
 
 const HOME_CACHE_TTL_MS = 5 * 60 * 1000;
 const HOME_STALE_TTL_MS = 30 * 60 * 1000;
@@ -163,6 +181,8 @@ const VALID_SOURCES = new Set([
   ...WIKIMEDIA_SOURCE_KEYS,
   ...ACFUN_SOURCE_KEYS,
   ...BILIBILI_SOURCE_KEYS,
+  ...K20_SOURCE_KEYS,
+  ...YOUTUBE_SOURCE_KEYS,
   'ophim',
 ]);
 const VALID_CATEGORIES = new Set([
@@ -689,6 +709,8 @@ export function getCatalogSourcesStatus() {
   appendSources(WIKIMEDIA_SOURCES, Boolean(env.wikimediaApiBaseUrl));
   appendSources(ACFUN_SOURCES, Boolean(env.acfunBaseUrl));
   appendSources(BILIBILI_SOURCES, Boolean(env.bilibiliApiBaseUrl));
+  appendSources(K20_SOURCES, Boolean(env.k20AnimeBaseUrl));
+  appendSources(YOUTUBE_SOURCES, Boolean(env.youtubeFeedBaseUrl));
 
   if (env.ophimBaseUrl) {
     sources.push({
@@ -951,6 +973,8 @@ async function fetchFreshHomeCatalog() {
     ikunRes,
     bilibiliRes,
     changzhangRes,
+    k20AnimeRes,
+    ytMuseRes,
     taxonomiesRes,
   ] = await Promise.allSettled([
     getLivePhimApiCategory({ category: 'latest', page: 1, limit: 24 }),
@@ -1018,6 +1042,12 @@ async function fetchFreshHomeCatalog() {
     env.changzhangBaseUrl
       ? getMacCmsLatest({ providerKey: 'changzhang', category: 'china', page: 1, limit: 12 })
       : Promise.resolve({ items: [] }),
+    env.k20AnimeBaseUrl
+      ? getK20Films({ sourceKey: 'k20_anime', page: 1, limit: 12 })
+      : Promise.resolve({ items: [] }),
+    env.youtubeFeedBaseUrl
+      ? getYouTubeFilms({ sourceKey: 'yt_muse_vn', page: 1, limit: 12 })
+      : Promise.resolve({ items: [] }),
     getLiveTaxonomies(),
   ]);
 
@@ -1078,6 +1108,8 @@ async function fetchFreshHomeCatalog() {
   const ikunItems = ikunRes.status === 'fulfilled' ? ikunRes.value.items : [];
   const bilibiliItems = bilibiliRes.status === 'fulfilled' ? bilibiliRes.value.items : [];
   const changzhangItems = changzhangRes.status === 'fulfilled' ? changzhangRes.value.items : [];
+  const k20AnimeItems = k20AnimeRes.status === 'fulfilled' ? k20AnimeRes.value.items : [];
+  const ytMuseItems = ytMuseRes.status === 'fulfilled' ? ytMuseRes.value.items : [];
 
   if (
     latestItems.length === 0 &&
@@ -1109,7 +1141,9 @@ async function fetchFreshHomeCatalog() {
     ffzyItems.length === 0 &&
     ikunItems.length === 0 &&
     bilibiliItems.length === 0 &&
-    changzhangItems.length === 0
+    changzhangItems.length === 0 &&
+    k20AnimeItems.length === 0 &&
+    ytMuseItems.length === 0
   ) {
     throw new HttpError(502, 'Unable to load live catalog from any configured provider', 'Bad Gateway');
   }
@@ -1145,6 +1179,8 @@ async function fetchFreshHomeCatalog() {
     ikunItems,
     bilibiliItems,
     changzhangItems,
+    k20AnimeItems,
+    ytMuseItems,
   ]) {
     indexItems(list);
   }
@@ -1198,6 +1234,12 @@ async function fetchFreshHomeCatalog() {
   if (changzhangItems.length > 0) {
     rails.push({ key: 'changzhang', title: 'Phim Trung Quốc HD · ChangZhang', items: changzhangItems });
   }
+  if (k20AnimeItems.length > 0) {
+    rails.push({ key: 'k20_anime', title: 'K20 AnimeVietsub HD', items: k20AnimeItems });
+  }
+  if (ytMuseItems.length > 0) {
+    rails.push({ key: 'yt_muse_vn', title: 'YouTube Bản Quyền · Anime & Phim Việt', items: ytMuseItems });
+  }
 
   const taxonomies =
     taxonomiesRes.status === 'fulfilled' ? taxonomiesRes.value : { genres: [], countries: [] };
@@ -1229,6 +1271,8 @@ async function fetchFreshHomeCatalog() {
       aiItems[0] ??
       bilibiliItems[0] ??
       changzhangItems[0] ??
+      k20AnimeItems[0] ??
+      ytMuseItems[0] ??
       null,
     rails,
     genres: mergeCanonicalGenres(taxonomies.genres),
@@ -1594,6 +1638,8 @@ export async function getAggregatedLatestTitles({
     [isWikimediaSource, getWikimediaFilms],
     [isAcFunSource, getAcFunFilms],
     [isBilibiliSource, getBilibiliFilms],
+    [isK20Source, getK20Films],
+    [isYouTubeSource, getYouTubeFilms],
   ]) {
     if (matchesSource(cleanSource)) {
       const res = await fetchFn({ sourceKey: cleanSource, page: safePage, limit: safeLimit });
@@ -1806,6 +1852,8 @@ export async function getAggregatedTitleBySlug(slug) {
     [/^wm:/i, getWikimediaTitleBySlug],
     [/^ac:/i, getAcFunTitleBySlug],
     [/^bl:/i, getBilibiliTitleBySlug],
+    [/^k20:/i, getK20TitleBySlug],
+    [/^yt:/i, getYouTubeTitleBySlug],
   ]) {
     if (pattern.test(cleanSlug)) {
       const detail = await enrichTitleDetailMetadata(await loadDetail(cleanSlug));
@@ -2238,8 +2286,13 @@ export async function searchAggregatedTitles({
     });
   }
 
-  if (isBilibiliSource(cleanSource)) {
-    const res = await getBilibiliFilms({
+  for (const [matchesSource, fetchFn] of [
+    [isBilibiliSource, getBilibiliFilms],
+    [isK20Source, getK20Films],
+    [isYouTubeSource, getYouTubeFilms],
+  ]) {
+    if (!matchesSource(cleanSource)) continue;
+    const res = await fetchFn({
       sourceKey: cleanSource,
       q: keyword,
       page: safePage,
@@ -2417,12 +2470,57 @@ export async function searchAggregatedTitles({
       tasks.push(getWikimediaFilms({ sourceKey: 'wikimedia', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
     }
   }
+  if (cleanGenre === 'hoat-hinh') {
+    if (env.k20AnimeBaseUrl) {
+      tasks.push(
+        getK20Films({
+          sourceKey: type === 'movie' ? 'k20_movie' : 'k20_anime',
+          q: keyword,
+          page: safePage,
+          limit: Math.min(safeLimit, 12),
+        })
+      );
+    }
+    if (env.bilibiliApiBaseUrl) {
+      tasks.push(
+        getBilibiliFilms({
+          sourceKey: 'bili_anime_jp',
+          q: keyword,
+          page: safePage,
+          limit: Math.min(safeLimit, 10),
+        })
+      );
+    }
+    if (type !== 'series' && env.youtubeFeedBaseUrl) {
+      tasks.push(
+        getYouTubeFilms({
+          sourceKey: 'yt_muse_vn',
+          q: keyword,
+          page: safePage,
+          limit: Math.min(safeLimit, 10),
+        })
+      );
+    }
+  }
+  if (cleanGenre === 'phim-ngan' && type !== 'series' && env.youtubeFeedBaseUrl) {
+    tasks.push(
+      getYouTubeFilms({
+        sourceKey: 'yt_omeleto',
+        q: keyword,
+        page: safePage,
+        limit: Math.min(safeLimit, 8),
+      })
+    );
+  }
   if (cleanGenre === 'tai-lieu' && type !== 'series') {
     if (env.nasaApiBaseUrl) {
       tasks.push(getNasaFilms({ sourceKey: 'nasa', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
     }
     if (env.odyseeApiBaseUrl) {
       tasks.push(getOdyseeFilms({ sourceKey: 'od_doc', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
+    }
+    if (env.youtubeFeedBaseUrl) {
+      tasks.push(getYouTubeFilms({ sourceKey: 'yt_dw_doc', q: keyword, page: safePage, limit: Math.min(safeLimit, 8) }));
     }
   }
   if (cleanGenre === 'co-trang' && env.bilibiliApiBaseUrl) {
@@ -2476,6 +2574,44 @@ export async function searchAggregatedTitles({
       );
     }
   }
+  if (country && countryMatchesFilter('nhat-ban', country) && !cleanGenre && !keyword) {
+    if (env.k20AnimeBaseUrl) {
+      tasks.push(
+        getK20Films({
+          sourceKey: type === 'movie' ? 'k20_movie' : 'k20_anime',
+          page: safePage,
+          limit: Math.min(safeLimit, 12),
+        })
+      );
+    }
+    if (env.bilibiliApiBaseUrl) {
+      tasks.push(
+        getBilibiliFilms({
+          sourceKey: 'bili_anime_jp',
+          page: safePage,
+          limit: Math.min(safeLimit, 10),
+        })
+      );
+    }
+    if (type !== 'series' && env.youtubeFeedBaseUrl) {
+      tasks.push(
+        getYouTubeFilms({
+          sourceKey: 'yt_muse_vn',
+          page: safePage,
+          limit: Math.min(safeLimit, 10),
+        })
+      );
+    }
+  }
+  if (country && countryMatchesFilter('viet-nam', country) && !cleanGenre && !keyword && type !== 'series' && env.youtubeFeedBaseUrl) {
+    tasks.push(
+      getYouTubeFilms({
+        sourceKey: 'yt_vtv_giaitri',
+        page: safePage,
+        limit: Math.min(safeLimit, 10),
+      })
+    );
+  }
 
   if (keyword && type !== 'series' && !cleanGenre && (!country || countryMatchesFilter('us', country))) {
     tasks.push(getArchiveFeatureFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 8) }));
@@ -2513,6 +2649,26 @@ export async function searchAggregatedTitles({
         })
       );
     }
+    if (env.k20AnimeBaseUrl) {
+      tasks.push(
+        getK20Films({
+          sourceKey: type === 'movie' ? 'k20_movie' : 'k20_anime',
+          q: keyword,
+          page: safePage,
+          limit: Math.min(safeLimit, 6),
+        })
+      );
+    }
+    if (type !== 'series' && env.youtubeFeedBaseUrl) {
+      tasks.push(
+        getYouTubeFilms({
+          sourceKey: 'yt_muse_vn',
+          q: keyword,
+          page: safePage,
+          limit: Math.min(safeLimit, 6),
+        })
+      );
+    }
     for (const [providerKey, envKey, providerLimit] of [
       ['ffzy', 'ffzyBaseUrl', 6],
       ['ikun', 'ikunBaseUrl', 6],
@@ -2533,6 +2689,9 @@ export async function searchAggregatedTitles({
       ['changzhang', 'changzhangBaseUrl', 4],
       ['jiji', 'jijiBaseUrl', 4],
       ['zy360', 'zy360BaseUrl', 4],
+      ['juliang', 'juliangBaseUrl', 4],
+      ['ddzy', 'ddzyBaseUrl', 4],
+      ['qlys', 'qlysBaseUrl', 4],
     ]) {
       if (env[envKey]) {
         tasks.push(
@@ -2781,6 +2940,8 @@ export function resolveAnyLiveEpisodeById(episodeId) {
     resolveWikimediaEpisodeById(episodeId) ||
     resolveAcFunEpisodeById(episodeId) ||
     resolveBilibiliEpisodeById(episodeId) ||
+    resolveK20EpisodeById(episodeId) ||
+    resolveYouTubeEpisodeById(episodeId) ||
     resolveAiFilmEpisodeById(episodeId) ||
     resolveMacCmsEpisodeById(episodeId) ||
     resolveOPhimEpisodeById(episodeId) ||
@@ -2808,4 +2969,6 @@ export function clearAggregatorCache() {
   clearWikimediaCache();
   clearAcFunCache();
   clearBilibiliCache();
+  clearK20Cache();
+  clearYouTubeCache();
 }

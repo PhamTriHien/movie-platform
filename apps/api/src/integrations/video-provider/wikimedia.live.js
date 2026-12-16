@@ -56,13 +56,91 @@ export const WIKIMEDIA_SOURCES = [
     label: 'Wikimedia Phim Tài Liệu',
     genres: ['tai-lieu', 'lich-su', 'kinh-dien'],
   },
+  {
+    key: 'wm_silent',
+    category: 'Category:Silent_films_videos',
+    label: 'Wikimedia Phim Câm Cổ',
+    genres: ['kinh-dien'],
+  },
+  {
+    key: 'wm_comedy',
+    category: 'Category:Comedy_films_videos',
+    label: 'Wikimedia Phim Hài Cổ',
+    genres: ['hai-huoc', 'kinh-dien'],
+  },
+  {
+    key: 'wm_western',
+    category: 'Category:Western_film_videos',
+    label: 'Wikimedia Phim Viễn Tây',
+    genres: ['hanh-dong', 'kinh-dien'],
+  },
+  {
+    key: 'wm_horror',
+    category: 'Category:Horror_films_videos',
+    label: 'Wikimedia Phim Kinh Dị Cổ',
+    genres: ['kinh-di', 'kinh-dien'],
+  },
+  {
+    key: 'wm_chaplin',
+    category: 'Category:Videos_of_Charlie_Chaplin',
+    label: 'Wikimedia Charlie Chaplin',
+    genres: ['hai-huoc', 'kinh-dien'],
+  },
+  {
+    key: 'wm_soviet_anim',
+    category: 'Category:Videos_of_animated_films_of_the_Soviet_Union',
+    label: 'Wikimedia Hoạt Hình Liên Xô',
+    genres: ['hoat-hinh', 'kinh-dien'],
+  },
+  {
+    key: 'wm_stopmotion',
+    category: 'Category:Stop-motion_animated_films',
+    label: 'Wikimedia Hoạt Hình Stop-Motion',
+    genres: ['hoat-hinh', 'phim-ngan'],
+  },
+  {
+    key: 'wm_bw_cartoons',
+    category: 'Category:Black_and_white_videos_of_cartoons',
+    label: 'Wikimedia Hoạt Hình Trắng Đen',
+    genres: ['hoat-hinh', 'kinh-dien'],
+  },
+  {
+    key: 'wm_doc_vid',
+    category: 'Category:Documentary_films_videos',
+    label: 'Wikimedia Tư Liệu Video',
+    genres: ['tai-lieu', 'lich-su'],
+  },
+  {
+    key: 'wm_prelinger',
+    category: 'Category:Videos_from_the_Prelinger_Archives',
+    label: 'Wikimedia Prelinger Archives',
+    genres: ['tai-lieu', 'lich-su'],
+  },
+  {
+    key: 'wm_usgov',
+    category: 'Category:Videos_of_films_from_the_United_States_government',
+    label: 'Wikimedia Tư Liệu Lịch Sử Mỹ',
+    genres: ['tai-lieu', 'lich-su'],
+  },
+  {
+    key: 'wm_publicdomain',
+    category: 'Category:Videos_of_films_in_the_public_domain',
+    label: 'Wikimedia Điện Ảnh Công Cộng',
+    genres: ['kinh-dien'],
+  },
+  {
+    key: 'wm_trailers',
+    category: 'Category:Film_trailer_videos',
+    label: 'Wikimedia Trailer Kinh Điển',
+    genres: ['kinh-dien'],
+  },
 ];
 
 const WIKIMEDIA_SOURCE_MAP = new Map(WIKIMEDIA_SOURCES.map((src) => [src.key, src]));
 export const WIKIMEDIA_SOURCE_KEYS = WIKIMEDIA_SOURCES.map((src) => src.key);
 
-const responseCache = createTtlCache(300);
-const episodeIndex = createBoundedMap(1500);
+const responseCache = createTtlCache(500);
+const episodeIndex = createBoundedMap(2500);
 
 export function isWikimediaSource(sourceKey) {
   return typeof sourceKey === 'string' && WIKIMEDIA_SOURCE_MAP.has(sourceKey.trim().toLowerCase());

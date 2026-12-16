@@ -18,10 +18,10 @@ import {
 
 const LIST_CACHE_TTL_MS = 5 * 60 * 1000;
 const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
-const VOD_ID_RE = /^\d{1,12}$/;
+const VOD_ID_RE = /^\d{1,20}$/;
 
 const EXCLUDE_ADULT_RE =
-  /(?:伦理|福利|色情|情色|里番|擦边|成人|无码|porn|nsfw|adult|xxx|nude)/i;
+  /(?:伦理|福利|色情|情色|里番|擦边|写真|成人|无码|porn|nsfw|adult|xxx|nude)/i;
 
 const PROVIDERS = {
   ffzy: {
@@ -641,6 +641,50 @@ const PROVIDERS = {
       china: [13, 14, 30, 38, 46],
     },
   },
+  juliang: {
+    key: 'juliang',
+    prefix: 'jl',
+    label: 'JuLiang 4K HD',
+    envKey: 'juliangBaseUrl',
+    fourKTypeIds: new Set([192]),
+    blockedTypeIds: new Set([190, 191, 590]),
+    categories: {
+      latest: [501, 302, 5, 401],
+      theaters: [192, 101, 102, 104],
+      china: [201, 202, 203, 501, 502, 504],
+      international: [204, 205, 206, 207],
+      movies: [1, 192, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112],
+      series: [2, 201, 202, 203, 204, 205, 206, 207],
+      animation: [3, 301, 302, 303, 304, 305, 306, 307, 701],
+    },
+  },
+  ddzy: {
+    key: 'ddzy',
+    prefix: 'dd',
+    label: 'DDZY HD',
+    envKey: 'ddzyBaseUrl',
+    blockedTypeIds: new Set([20]),
+    categories: {
+      movies: [21],
+      series: [22, 25],
+      china: [22, 25],
+      animation: [24],
+    },
+  },
+  qlys: {
+    key: 'qlys',
+    prefix: 'ql',
+    label: 'QiLin HD',
+    envKey: 'qlysBaseUrl',
+    blockedTypeIds: new Set([]),
+    categories: {
+      movies: [1, 10, 11, 12, 13, 14, 15, 16, 17],
+      series: [2, 3, 6, 7, 8, 9, 22],
+      china: [6, 7, 3, 18],
+      international: [8, 9, 22],
+      animation: [4, 18, 19, 20, 21, 23, 24],
+    },
+  },
 };
 
 export const MACCMS_PROVIDER_KEYS = Object.keys(PROVIDERS);
@@ -659,8 +703,8 @@ export function isMacCmsSlug(slug) {
   return Object.values(PROVIDERS).some((cfg) => clean.startsWith(`${cfg.prefix}:`));
 }
 
-const responseCache = createTtlCache(800);
-const macCmsEpisodeIndex = createBoundedMap(8000);
+const responseCache = createTtlCache(1000);
+const macCmsEpisodeIndex = createBoundedMap(10000);
 const summaryThumbCache = createBoundedMap(2000);
 
 const AREA_COUNTRY_RULES = [
@@ -756,7 +800,7 @@ function isQualifiedItem(rawItem, cfg) {
     return false;
   }
   const typeId = Number(rawItem.type_id);
-  if (Number.isInteger(typeId) && cfg.blockedTypeIds.has(typeId)) {
+  if (Number.isInteger(typeId) && cfg.blockedTypeIds?.has(typeId)) {
     return false;
   }
   const haystack = [
@@ -884,6 +928,7 @@ export async function getMacCmsLatest({ providerKey, category = 'latest', page =
         cacheKey: `${cfg.key}:list:${cleanCat}:${typeId ?? 'all'}:p${safePage}`,
         ttlMs: LIST_CACHE_TTL_MS,
         providerLabel: cfg.label,
+        preserveLargeIds: true,
       });
       return {
         list: Array.isArray(payload?.list) ? payload.list : [],
@@ -1002,6 +1047,7 @@ export async function searchMacCmsTitles({ providerKey, q = '', type, page = 1, 
     cacheKey: `${cfg.key}:search:${keyword.toLowerCase()}:p${safePage}`,
     ttlMs: LIST_CACHE_TTL_MS,
     providerLabel: cfg.label,
+    preserveLargeIds: true,
   });
 
   const list = Array.isArray(payload?.list) ? payload.list : [];
@@ -1038,6 +1084,33 @@ function parseMacCmsSlug(slug) {
   throw new HttpError(400, 'Invalid MacCMS title slug');
 }
 
+const JULIANG_HOTLINK_BLOCKED_RE = /^https?:\/\/jimaoys(?:94|96)\.com\//i;
+
+function prioritizePlayableSources(cfg, sources) {
+  if (
+    cfg.key !== 'juliang' ||
+    !Array.isArray(sources) ||
+    sources.length < 2 ||
+    sources[0]?.streamType !== 'hls' ||
+    !JULIANG_HOTLINK_BLOCKED_RE.test(sources[0].manifestUrl || '')
+  ) {
+    return sources;
+  }
+  const embedIdx = sources.findIndex((s) => s?.streamType === 'embed' && s.manifestUrl);
+  if (embedIdx <= 0) {
+    return sources;
+  }
+  const reordered = [
+    sources[embedIdx],
+    ...sources.slice(0, embedIdx),
+    ...sources.slice(embedIdx + 1),
+  ];
+  return reordered.map((src, idx) => ({
+    ...src,
+    isDefault: idx === 0,
+  }));
+}
+
 export async function getMacCmsTitleBySlug(slug) {
   const { cfg, vodId, canonicalSlug } = parseMacCmsSlug(slug);
   const { baseUrl } = getProviderConfig(cfg.key);
@@ -1047,6 +1120,7 @@ export async function getMacCmsTitleBySlug(slug) {
     cacheKey: `${cfg.key}:detail:${vodId}`,
     ttlMs: DETAIL_CACHE_TTL_MS,
     providerLabel: cfg.label,
+    preserveLargeIds: true,
   });
 
   const rawItem = Array.isArray(payload?.list) ? payload.list[0] : null;
@@ -1080,7 +1154,8 @@ export async function getMacCmsTitleBySlug(slug) {
   const episodeDtos = episodes.map((ep) => {
     const episodeId = deterministicUuid(`${cfg.key}:episode:${vodId}:${ep.episodeNumber}`);
     const episodeSlug = `${canonicalSlug}-${ep.slugSuffix}`;
-    const defaultSource = ep.sources[0];
+    const orderedSources = prioritizePlayableSources(cfg, ep.sources);
+    const defaultSource = orderedSources[0];
 
     macCmsEpisodeIndex.set(episodeId, {
       episodeId,
@@ -1090,7 +1165,7 @@ export async function getMacCmsTitleBySlug(slug) {
       episodeSlug,
       episodeNumber: ep.episodeNumber,
       manifestUrl: defaultSource.manifestUrl,
-      sources: ep.sources,
+      sources: orderedSources,
       streamType: defaultSource.streamType,
       durationSeconds: (summary.durationMinutes || 0) * 60,
       isFreePreview: ep.isFreePreview,
@@ -1109,7 +1184,7 @@ export async function getMacCmsTitleBySlug(slug) {
       stillUrl: posterUrl,
       isFreePreview: ep.isFreePreview,
       drmProtected: false,
-      availableServers: ep.sources.map((s) => s.serverName),
+      availableServers: orderedSources.map((s) => s.serverName),
     };
   });
 

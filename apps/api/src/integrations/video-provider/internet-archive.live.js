@@ -16,8 +16,8 @@ const ARCHIVE_BASE_QUERY =
 const LIST_CACHE_TTL_MS = 10 * 60 * 1000;
 const DETAIL_CACHE_TTL_MS = 10 * 60 * 1000;
 
-const responseCache = createTtlCache(400);
-const episodeIndex = createBoundedMap(1000);
+const responseCache = createTtlCache(800);
+const episodeIndex = createBoundedMap(2500);
 const reviewsCache = createBoundedMap(300);
 const statsCache = createBoundedMap(500);
 
@@ -56,6 +56,32 @@ export const ARCHIVE_COLLECTION_SOURCES = [
     countryName: 'Hồng Kông',
     genres: ['vo-thuat', 'hanh-dong', 'kinh-dien'],
   },
+  { key: 'ia_vhsmovies', collection: 'vhsmovies', label: 'Archive Băng Hình VHS Cổ', genres: ['kinh-dien'] },
+  { key: 'ia_billsprague', collection: 'billspraguefilm', label: 'Archive Bill Sprague Kinh Điển', genres: ['kinh-dien'] },
+  { key: 'ia_tvmovies', collection: 'televisionmovies', label: 'Archive Phim Truyền Hình Cổ', genres: ['chinh-kich', 'kinh-dien'] },
+  { key: 'ia_picfixer', collection: 'feature_films_picfixer', label: 'Archive Phim Phục Chế Picfixer', genres: ['kinh-dien'] },
+  { key: 'ia_videocellar', collection: 'TheVideoCellarCollection', label: 'Archive Hầm Phim Cổ Điển', genres: ['chinh-kich', 'kinh-dien'] },
+  { key: 'ia_aufstx', collection: 'aufstx', label: 'Archive Phim Độc Lập Austin', genres: ['phim-doc-lap'] },
+  { key: 'ia_filmscifi', collection: 'film_scifi', label: 'Archive Khoa Học Viễn Tưởng', genres: ['khoa-hoc-vien-tuong', 'kinh-dien'] },
+  { key: 'ia_nfpf', collection: 'nationalfilmpreservationfoundation', label: 'Archive Bảo Tồn Điện Ảnh Mỹ', genres: ['kinh-dien', 'lich-su'] },
+  { key: 'ia_cliffhangers', collection: 'cliffhangers', label: 'Archive Series Hồi Hộp Cổ', genres: ['hanh-dong', 'phieu-luu'] },
+  { key: 'ia_satcartoons', collection: 'saturdaymorningcartoons', label: 'Archive Hoạt Hình Cuối Tuần', genres: ['hoat-hinh'] },
+  { key: 'ia_brickfilms', collection: 'brick_films', label: 'Archive Hoạt Hình Stop-Motion LEGO', genres: ['hoat-hinh', 'phim-ngan'] },
+  { key: 'ia_rusanim', collection: 'russiananimationcartoons', label: 'Archive Hoạt Hình Nga Cổ Điển', countryCode: 'nga', countryName: 'Nga', genres: ['hoat-hinh', 'kinh-dien'] },
+  { key: 'ia_animemisc', collection: 'anime_miscellaneous', label: 'Archive Kho Anime Tổng Hợp', countryCode: 'nhat-ban', countryName: 'Nhật Bản', genres: ['hoat-hinh'] },
+  { key: 'ia_cultural', collection: 'culturalandacademicfilms', label: 'Archive Tài Liệu Văn Hóa', genres: ['tai-lieu'] },
+  { key: 'ia_fedflix', collection: 'FedFlix', label: 'Archive Tư Liệu FedFlix Mỹ', genres: ['tai-lieu', 'lich-su'] },
+  { key: 'ia_edufilms', collection: 'educationalfilms', label: 'Archive Phim Giáo Dục Cổ', genres: ['tai-lieu'] },
+  { key: 'ia_tv50s', collection: 'classic_tv_1950s', label: 'Archive Truyền Hình Thập Niên 50', genres: ['kinh-dien'] },
+  { key: 'ia_tv60s', collection: 'classic_tv_1960s', label: 'Archive Truyền Hình Thập Niên 60', genres: ['kinh-dien'] },
+  { key: 'ia_tv70s', collection: 'classic_tv_1970s', label: 'Archive Truyền Hình Thập Niên 70', genres: ['kinh-dien'] },
+  { key: 'ia_tv90s', collection: 'classic_tv_1990s', label: 'Archive Truyền Hình Thập Niên 90', genres: ['kinh-dien'] },
+  { key: 'ia_german', collection: 'mid-century-german-film', label: 'Archive Điện Ảnh Đức Cổ', countryCode: 'duc', countryName: 'Đức', genres: ['kinh-dien', 'lich-su'] },
+  { key: 'ia_kinofilm', collection: 'KINOfilm', label: 'Archive Điện Ảnh Pháp Kino', countryCode: 'phap', countryName: 'Pháp', genres: ['phim-doc-lap', 'kinh-dien'] },
+  { key: 'ia_dutch', collection: 'collectie_filmcollectief', label: 'Archive Điện Ảnh Hà Lan', countryCode: 'ha-lan', countryName: 'Hà Lan', genres: ['tai-lieu', 'kinh-dien'] },
+  { key: 'ia_jptv', collection: 'miscellaneous-japanese-tv', label: 'Archive Truyền Hình Nhật Bản', countryCode: 'nhat-ban', countryName: 'Nhật Bản', genres: ['kinh-dien'] },
+  { key: 'ia_krtv', collection: 'southkoreantv', label: 'Archive Truyền Hình Hàn Quốc', countryCode: 'han-quoc', countryName: 'Hàn Quốc', genres: ['kinh-dien'] },
+  { key: 'ia_thtv', collection: 'thaitelevision', label: 'Archive Truyền Hình Thái Lan', countryCode: 'thai-lan', countryName: 'Thái Lan', genres: ['kinh-dien'] },
 ];
 
 function defaultArchiveGenres(genreSlugs = ['kinh-dien']) {

@@ -508,6 +508,7 @@ export async function fetchSafeJson(
     method = 'GET',
     body,
     headers,
+    preserveLargeIds = false,
   } = {}
 ) {
   if (cache && cacheKey) {
@@ -545,7 +546,9 @@ export async function fetchSafeJson(
     throw new HttpError(502, `${providerLabel} returned HTTP ${response.status}`, 'Bad Gateway');
   }
 
-  const payload = await response.json();
+  const payload = preserveLargeIds
+    ? JSON.parse((await response.text()).replace(/("vod_id"\s*:\s*)(\d{16,20})(?=[,\s}])/g, '$1"$2"'))
+    : await response.json();
   if (cache && cacheKey && ttlMs > 0) {
     cache.set(cacheKey, payload, ttlMs);
   }

@@ -111,13 +111,109 @@ export const ODYSEE_SOURCES = [
     label: 'Bouras Classics',
     genres: ['kinh-dien', 'phim-doc-lap'],
   },
+  {
+    key: 'od_horror_live',
+    channelId: '450a4952e611f333ac2a5fb08b2a4bb421b4a406',
+    label: 'Odysee Kinh Dị Kinh Điển',
+    genres: ['kinh-di', 'kinh-dien'],
+  },
+  {
+    key: 'od_blender',
+    channelId: '2a1c2131dbf82d3d326b6f156701930925faec06',
+    label: 'Odysee Blender Open Movies',
+    genres: ['hoat-hinh', 'phim-ngan'],
+  },
+  {
+    key: 'od_publicdomain',
+    channelId: 'e6db7175b63048211bd21cd0234dcbfe77004e9e',
+    label: 'Odysee Public Domain TV',
+    genres: ['kinh-dien', 'chinh-kich'],
+  },
+  {
+    key: 'od_movievault',
+    channelId: '1e3022eb65d337a54bb8fa1ddb7929c0edceb5f1',
+    label: 'Odysee Kho Phim MovieVault',
+    genres: ['kinh-dien', 'khoa-hoc-vien-tuong'],
+  },
+  {
+    key: 'od_freemovies',
+    channelId: 'a68e2f8fcf4a2e201bdc700fedcfcd0eb429bb7f',
+    label: 'Odysee FreeMovies Cổ Điển',
+    genres: ['kinh-dien'],
+  },
+  {
+    key: 'od_kartonok',
+    channelId: 'be1881e673b084106d5ccb4b1311c40d9b3def5f',
+    label: 'Odysee Kartonok Hoạt Hình',
+    genres: ['hoat-hinh', 'kinh-dien'],
+  },
+  {
+    key: 'od_classicmov',
+    channelId: '2ce55ca6f9ff2d2255c955687e57f22e6422a93f',
+    label: 'Odysee Classic Cinema Noir',
+    genres: ['kinh-dien', 'bi-an'],
+  },
+  {
+    key: 'od_vintage',
+    channelId: '36731f3330869d88f53f161fee1f0651bbd7e574',
+    label: 'Odysee Vintage Connoisseur',
+    genres: ['kinh-dien', 'hai-huoc'],
+  },
+  {
+    key: 'od_mrlondell',
+    channelId: '95763f6ebe03bcbfaea23f1f1ab5628e81e66102',
+    label: 'Odysee Miền Tây & Cổ Điển',
+    genres: ['kinh-dien', 'hanh-dong'],
+  },
+  {
+    key: 'od_anime',
+    channelId: 'a09948122f7ce60b63e3733381e66698ec00df90',
+    label: 'Odysee Kho Anime Retro',
+    genres: ['hoat-hinh'],
+  },
+  {
+    key: 'od_abrigo',
+    channelId: '660603927dd53df315a78545f856cb3ef8878c01',
+    label: 'Odysee Golden Age Hollywood',
+    genres: ['kinh-dien', 'chinh-kich'],
+  },
+  {
+    key: 'od_hollywood',
+    channelId: 'e9e142141e466003c6c48a0357b3572e64d7d2ff',
+    label: 'Odysee Phim Lẻ Kinh Dị',
+    genres: ['kinh-di'],
+  },
+  {
+    key: 'od_docplus',
+    channelId: '46709a0fb547e8e70c4d07c102b664963eed7390',
+    label: 'Odysee Documentaries Plus',
+    genres: ['tai-lieu', 'lich-su'],
+  },
+  {
+    key: 'od_colorized',
+    channelId: '8b3556df157626699017a1eb3302395f42ed49eb',
+    label: 'Odysee Phim Cổ Phục Chế Màu',
+    genres: ['kinh-dien'],
+  },
+  {
+    key: 'od_phenomena',
+    channelId: '6d2fa1036a48bbb56c7246cfe15ba5733f520c0f',
+    label: 'Odysee Phenomena Điều Tra',
+    genres: ['tai-lieu', 'bi-an'],
+  },
+  {
+    key: 'od_bwmovies',
+    channelId: 'e84161f7c823c8934dc1be3a8010c9d09cfe4e16',
+    label: 'Odysee Điện Ảnh Trắng Đen',
+    genres: ['kinh-dien', 'hinh-su'],
+  },
 ];
 
 const ODYSEE_SOURCE_MAP = new Map(ODYSEE_SOURCES.map((src) => [src.key, src]));
 export const ODYSEE_SOURCE_KEYS = ODYSEE_SOURCES.map((src) => src.key);
 
-const responseCache = createTtlCache(400);
-const episodeIndex = createBoundedMap(1500);
+const responseCache = createTtlCache(600);
+const episodeIndex = createBoundedMap(2500);
 
 export function isOdyseeSource(sourceKey) {
   return typeof sourceKey === 'string' && ODYSEE_SOURCE_MAP.has(sourceKey.trim().toLowerCase());

@@ -100,6 +100,11 @@ const PROVIDER_ENV_KEYS = Array.from(
     'changzhangBaseUrl',
     'jijiBaseUrl',
     'zy360BaseUrl',
+    'k20AnimeBaseUrl',
+    'youtubeFeedBaseUrl',
+    'juliangBaseUrl',
+    'ddzyBaseUrl',
+    'qlysBaseUrl',
     ...MACCMS_PROVIDER_ENV_KEYS,
   ])
 );
@@ -284,8 +289,8 @@ test('multi-source.aggregator deduplicates, sorts latest, cross-checks nc: with 
 
   try {
     const sources = getCatalogSourcesStatus();
-    assert.equal(sources.length, 222);
-    assert.equal(new Set(sources.map((s) => s.key)).size, 222);
+    assert.equal(sources.length, 403);
+    assert.equal(new Set(sources.map((s) => s.key)).size, 403);
     assert.deepEqual(
       sources.slice(0, 21).map((s) => s.key),
       [
@@ -1695,7 +1700,7 @@ test('multi-source.aggregator integrates VSMov (Phim4K), PeerTube, and Dailymoti
 
   try {
     const sources = getCatalogSourcesStatus();
-    assert.equal(sources.length, 222);
+    assert.equal(sources.length, 403);
     assert.deepEqual(
       sources.slice(0, 21).map((s) => ({ key: s.key, label: s.label })),
       [
@@ -2761,7 +2766,7 @@ test('getAggregatedHomeCatalog deduplicates concurrent fetches and jsonCompressi
   assert.deepEqual(unzipped, largePayload);
 });
 
-test('multi-source.aggregator exposes all 222 sources and routes hgyx, okzy, pt_blender, ia_noir, and dm_phimle', async () => {
+test('multi-source.aggregator exposes all 403 sources and routes hgyx, okzy, pt_blender, ia_noir, and dm_phimle', async () => {
   const originalFetch = globalThis.fetch;
   const originalLookup = dns.lookup;
   const originalHasDb = env.hasDatabaseUrl;
@@ -2874,8 +2879,8 @@ test('multi-source.aggregator exposes all 222 sources and routes hgyx, okzy, pt_
 
   try {
     const sources = getCatalogSourcesStatus();
-    assert.equal(sources.length, 222);
-    assert.equal(new Set(sources.map((s) => s.key)).size, 222);
+    assert.equal(sources.length, 403);
+    assert.equal(new Set(sources.map((s) => s.key)).size, 403);
     const byKey = new Map(sources.map((s) => [s.key, s]));
     for (const key of ['hgyx', 'okzy', 'pt_blender', 'ia_noir', 'dm_phimle']) {
       assert.equal(byKey.get(key)?.available, true, `Expected ${key} available`);
@@ -3295,8 +3300,8 @@ test('multi-source.aggregator wires 47 new sources, 44 merged genres, source=all
 
   try {
     const statuses = getCatalogSourcesStatus();
-    assert.equal(statuses.length, 222);
-    assert.equal(new Set(statuses.map((s) => s.key)).size, 222);
+    assert.equal(statuses.length, 403);
+    assert.equal(new Set(statuses.map((s) => s.key)).size, 403);
     const statusMap = new Map(statuses.map((s) => [s.key, s]));
     for (const key of [
       'jisu',
@@ -3403,7 +3408,7 @@ test('multi-source.aggregator wires 47 new sources, 44 merged genres, source=all
   }
 });
 
-test('multi-source.aggregator wires 222 sources, lazy Bilibili playback proxy for web & windows, and Chinese search routing', async () => {
+test('multi-source.aggregator wires 403 sources, lazy Bilibili playback proxy for web & windows, and Chinese search routing', async () => {
   const { clearBilibiliCache } = await import('./bilibili.live.js');
   const { getLiveEpisodeSubtitles } = await import('../../modules/playback/playback.service.js');
   const originalFetch = globalThis.fetch;
@@ -3524,8 +3529,8 @@ test('multi-source.aggregator wires 222 sources, lazy Bilibili playback proxy fo
 
   try {
     const statuses = getCatalogSourcesStatus();
-    assert.equal(statuses.length, 222);
-    assert.equal(new Set(statuses.map((s) => s.key)).size, 222);
+    assert.equal(statuses.length, 403);
+    assert.equal(new Set(statuses.map((s) => s.key)).size, 403);
     const statusMap = new Map(statuses.map((s) => [s.key, s]));
     for (const key of [
       'bilibili',
@@ -3596,6 +3601,213 @@ test('multi-source.aggregator wires 222 sources, lazy Bilibili playback proxy fo
     clearMacCmsCache();
     clearArchiveCache();
     clearDailymotionCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.playbackSigningSecret = originalSecret;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('multi-source.aggregator wires 403 sources across K20, YouTube RSS, MacCMS10, Bilibili JP anime, and expanded ecosystems', async () => {
+  const { clearK20Cache } = await import('./k20-anime.live.js');
+  const { clearYouTubeCache } = await import('./youtube.live.js');
+  const { clearBilibiliCache } = await import('./bilibili.live.js');
+  const { getLiveEpisodeSubtitles } = await import('../../modules/playback/playback.service.js');
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSecret = env.playbackSigningSecret;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  env.hasDatabaseUrl = false;
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.k20AnimeBaseUrl = 'https://k20.test';
+  env.youtubeFeedBaseUrl = 'https://yt-feed.test/feeds/videos.xml';
+  env.juliangBaseUrl = 'https://juliang.test/api/provide/vod';
+  env.ddzyBaseUrl = 'https://ddzy.test/api.php/provide/vod';
+  env.qlysBaseUrl = 'https://qlys.test/api.php/provide/vod';
+  env.bilibiliApiBaseUrl = 'https://bili.test';
+  env.dailymotionApiBaseUrl = 'https://dailymotion.test';
+  env.archiveBaseUrl = 'https://archive.test';
+  env.peerTubeSearchBaseUrl = 'https://sepiasearch.test';
+  env.vimeoApiBaseUrl = 'https://vimeo.test/api/v2';
+  env.odyseeApiBaseUrl = 'https://odysee.test';
+  env.wikimediaApiBaseUrl = 'https://commons.test/w/api.php';
+
+  clearPhimApiCache();
+  clearK20Cache();
+  clearYouTubeCache();
+  clearBilibiliCache();
+  clearMacCmsCache();
+  clearDailymotionCache();
+  clearArchiveCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let phimDetailCalls = 0;
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname.startsWith('/phim/')) {
+        phimDetailCalls += 1;
+      }
+      return jsonResponse({ data: { items: [] } });
+    }
+    if (parsed.hostname === 'k20.test') {
+      if (parsed.pathname === '/catalog/series/animevietsub-latest.json') {
+        return jsonResponse({
+          metas: [
+            {
+              id: 'animevietsub:psyren-a6115',
+              type: 'series',
+              name: 'Psyren K20',
+              poster: 'https://img.k20.test/psyren.jpg',
+              releaseInfo: '2026',
+              genres: ['Action'],
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === '/meta/series/animevietsub%3Apsyren-a6115.json') {
+        return jsonResponse({
+          meta: {
+            id: 'animevietsub:psyren-a6115',
+            type: 'series',
+            name: 'Psyren K20',
+            poster: 'https://img.k20.test/psyren.jpg',
+            videos: [{ id: 'animevietsub:psyren-a6115:tap-01', title: 'Tập 1', episode: 1 }],
+          },
+        });
+      }
+      if (parsed.pathname === '/stream/series/animevietsub%3Apsyren-a6115%3Atap-01.json') {
+        return jsonResponse({ streams: [{ url: 'https://cdn.k20.test/psyren/index.m3u8' }] });
+      }
+    }
+    if (parsed.hostname === 'yt-feed.test') {
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?><feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/"><entry><yt:videoId>WhC2qGNqYsg</yt:videoId><title>Muse VN Ep 1</title><published>2026-12-15T00:00:00Z</published><media:group><media:description>Official Anime</media:description></media:group></entry></feed>`,
+        { status: 200, headers: { 'content-type': 'application/atom+xml' } }
+      );
+    }
+    if (parsed.hostname === 'juliang.test') {
+      return jsonResponse({
+        total: 1,
+        list: [
+          {
+            vod_id: 9501,
+            type_id: 192,
+            type_name: '4K电影',
+            vod_name: 'JuLiang 4K Movie',
+            vod_pic: 'https://cdn.juliang.test/9501.jpg',
+            vod_play_from: 'jlm3u8',
+            vod_play_url: 'HD$https://cdn.juliang.test/9501/index.m3u8',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'bili.test') {
+      if (parsed.pathname === '/x/frontend/finger/spi') {
+        return jsonResponse({ code: 0, data: { b_3: 'b3', b_4: 'b4' } });
+      }
+      if (parsed.pathname === '/pgc/season/index/result') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            total: 1,
+            list: [
+              {
+                season_id: 877,
+                title: 'Hunter x Hunter',
+                cover: 'https://i0.hdslb.com/bfs/bangumi/hxh.jpg',
+                is_finish: 1,
+                index_show: '全148话',
+                first_ep: { ep_id: 12001 },
+              },
+            ],
+          },
+        });
+      }
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const statuses = getCatalogSourcesStatus();
+    assert.equal(statuses.length, 403);
+    assert.equal(new Set(statuses.map((s) => s.key)).size, 403);
+    const statusMap = new Map(statuses.map((s) => [s.key, s]));
+    for (const key of [
+      'k20_anime',
+      'k20_hh3d',
+      'yt_muse_vn',
+      'yt_vtv_giaitri',
+      'yt_omeleto',
+      'juliang',
+      'ddzy',
+      'qlys',
+      'bili_anime_jp',
+      'dm_hpmedia',
+      'ia_vhsmovies',
+      'pt_filmfreedom',
+      'vm_sundance',
+      'od_horror_live',
+      'wm_silent',
+    ]) {
+      assert.equal(statusMap.get(key)?.available, true, `Expected ${key} available`);
+    }
+
+    const k20Detail = await getAggregatedTitleBySlug('k20:s~psyren-a6115');
+    const k20Session = await createPlaybackSession({
+      episodeId: k20Detail.episodes[0].id,
+      deviceFingerprint: 'k20-device-001',
+      platform: 'web',
+    });
+    assert.equal(k20Session.streamType, 'hls');
+    assert.ok(k20Session.manifestUrl.includes('/v1/playback/hls-proxy?token='));
+
+    const ytLatest = await getAggregatedLatestTitles({ source: 'yt_muse_vn' });
+    assert.equal(ytLatest.items[0].slug, 'yt:WhC2qGNqYsg');
+    const ytDetail = await getAggregatedTitleBySlug('yt:WhC2qGNqYsg');
+    const ytSession = await createPlaybackSession({
+      episodeId: ytDetail.episodes[0].id,
+      deviceFingerprint: 'yt-device-001',
+      platform: 'web',
+    });
+    assert.equal(ytSession.streamType, 'embed');
+    assert.equal(
+      ytSession.manifestUrl,
+      'https://www.youtube-nocookie.com/embed/WhC2qGNqYsg?rel=0&modestbranding=1'
+    );
+
+    phimDetailCalls = 0;
+    await getLiveEpisodeSubtitles(k20Detail.episodes[0].id);
+    await getLiveEpisodeSubtitles(ytDetail.episodes[0].id);
+    assert.equal(phimDetailCalls, 0);
+
+    const jlLatest = await getAggregatedLatestTitles({ source: 'juliang' });
+    assert.equal(jlLatest.items[0].slug, 'jl:9501');
+
+    const animeSearch = await searchAggregatedTitles({ genre: 'hoat-hinh', source: 'all' });
+    const animeSlugs = animeSearch.items.map((i) => i.slug);
+    assert.ok(animeSlugs.includes('k20:s~psyren-a6115'));
+    assert.ok(animeSlugs.includes('bl:ss~877'));
+    assert.ok(animeSlugs.includes('yt:WhC2qGNqYsg'));
+
+    const home = await getAggregatedHomeCatalog();
+    assert.ok(home.rails.some((r) => r.key === 'k20_anime'));
+    assert.ok(home.rails.some((r) => r.key === 'yt_muse_vn'));
+  } finally {
+    clearPhimApiCache();
+    clearK20Cache();
+    clearYouTubeCache();
+    clearBilibiliCache();
+    clearMacCmsCache();
+    clearDailymotionCache();
+    clearArchiveCache();
     clearAggregatorCache();
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;
