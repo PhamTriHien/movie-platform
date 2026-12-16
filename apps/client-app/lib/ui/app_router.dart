@@ -144,6 +144,7 @@ GoRouter createAppRouter(
   GoRouter.optionURLReflectsImperativeAPIs = true;
   final rootNavigatorKey = GlobalKey<NavigatorState>();
   final shellNavigatorKey = GlobalKey<NavigatorState>();
+  final homeRetapSignal = ValueNotifier<int>(0);
 
   return GoRouter(
     navigatorKey: rootNavigatorKey,
@@ -156,6 +157,7 @@ GoRouter createAppRouter(
         builder: (context, state, child) {
           return AppShell(
             location: _resolveShellLocation(context, state),
+            onReselectHome: () => homeRetapSignal.value++,
             child: child,
           );
         },
@@ -171,6 +173,7 @@ GoRouter createAppRouter(
                 commercialRepository: deps.commercialRepository,
                 coinRepository: deps.coinRepository,
                 userSyncRepository: deps.userSyncRepository,
+                homeRetapSignal: homeRetapSignal,
               ),
             ),
           ),

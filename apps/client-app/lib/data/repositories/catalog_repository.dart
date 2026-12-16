@@ -74,9 +74,9 @@ class CatalogRepository {
     } catch (_) {}
   }
 
-  Future<HomeCatalogResponse> fetchHome() async {
+  Future<HomeCatalogResponse> fetchHome({bool forceRefresh = false}) async {
     final json = await _apiClient.getJson(
-      '/v1/catalog/home',
+      forceRefresh ? '/v1/catalog/home?refresh=1' : '/v1/catalog/home',
       authenticated: false,
     );
     final rawMap = json as Map<String, dynamic>;

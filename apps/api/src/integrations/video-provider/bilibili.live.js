@@ -74,7 +74,7 @@ export const BILIBILI_SOURCES = [
 const BILIBILI_SOURCE_MAP = new Map(BILIBILI_SOURCES.map((src) => [src.key, src]));
 export const BILIBILI_SOURCE_KEYS = BILIBILI_SOURCES.map((src) => src.key);
 
-const responseCache = createTtlCache(600);
+const responseCache = createTtlCache(600, { bypassOnRefresh: true });
 const playUrlCache = createTtlCache(600);
 const episodeIndex = createBoundedMap(3000);
 const seasonMetaCache = createBoundedMap(3000);

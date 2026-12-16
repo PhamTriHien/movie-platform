@@ -19,7 +19,7 @@ const VIDEO_ID_RE = /^[a-z0-9]{5,12}$/i;
 const DM_FIELDS =
   'id,title,duration,thumbnail_720_url,thumbnail_1080_url,embed_url,created_time,description,views_total,language,country,tags,owner.screenname';
 
-const responseCache = createTtlCache(800);
+const responseCache = createTtlCache(800, { bypassOnRefresh: true });
 const episodeIndex = createBoundedMap(2500);
 
 export const DAILYMOTION_CHANNEL_SOURCES = [

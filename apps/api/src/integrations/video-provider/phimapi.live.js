@@ -25,7 +25,7 @@ const DEFAULT_CDN_BASE = 'https://phimimg.com';
 const HOME_CACHE_TTL_MS = 5 * 60 * 1000;
 const DETAIL_CACHE_TTL_MS = 2 * 60 * 1000;
 
-const responseCache = createTtlCache(200);
+const responseCache = createTtlCache(200, { bypassOnRefresh: true });
 const episodeIndex = createBoundedMap(1000);
 
 const CATEGORY_ENDPOINT_MAP = {

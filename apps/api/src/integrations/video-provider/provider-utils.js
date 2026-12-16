@@ -1,8 +1,14 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import { HttpError } from '../../common/errors.js';
 import { assertSafeExternalUrl } from '../../common/ssrf.js';
 
 export const REQUEST_TIMEOUT_MS = 10000;
+const providerCacheBypassStorage = new AsyncLocalStorage();
+
+export function runWithProviderCacheBypass(fn) {
+  return providerCacheBypassStorage.run(true, fn);
+}
 
 export function deterministicUuid(seed) {
   const hex = crypto.createHash('sha256').update(String(seed)).digest('hex');
@@ -35,10 +41,13 @@ export function createBoundedMap(maxEntries = 1000) {
   };
 }
 
-export function createTtlCache(maxEntries = 200) {
+export function createTtlCache(maxEntries = 200, { bypassOnRefresh = false } = {}) {
   const store = new Map();
   return {
     get(key) {
+      if (bypassOnRefresh && providerCacheBypassStorage.getStore() === true) {
+        return null;
+      }
       const entry = store.get(key);
       if (!entry) {
         return null;

@@ -138,6 +138,7 @@ class HomeViewModel extends ChangeNotifier {
   ];
 
   bool isLoading = false;
+  bool isRefreshing = false;
   bool isLoadingLatest = false;
   String? errorMessage;
   String? latestErrorMessage;
@@ -156,6 +157,7 @@ class HomeViewModel extends ChangeNotifier {
   int unreadNotificationsCount = 0;
   int? coinBalance;
   int _latestRequestEpoch = 0;
+  int _loadEpoch = 0;
   bool _disposed = false;
 
   List<TitleSummary> get heroItems => _cachedHeroItems;
@@ -225,34 +227,40 @@ class HomeViewModel extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> load() async {
+  Future<void> load({bool forceRefresh = false}) async {
+    if (isRefreshing) return;
+    final requestEpoch = ++_loadEpoch;
     errorMessage = null;
     if (catalog == null) {
       final cached = await _catalogRepository.readCachedHome();
-      if (_disposed) return;
+      if (_disposed || requestEpoch != _loadEpoch) return;
       if (cached != null) {
         catalog = cached;
         _rebuildDerivedCatalog();
         isLoading = false;
+        isRefreshing = true;
+        _notifyHeaderState();
         notifyListeners();
       } else {
         isLoading = true;
         notifyListeners();
       }
     } else {
-      isLoading = true;
-      notifyListeners();
+      isRefreshing = true;
+      _notifyHeaderState();
     }
 
     try {
-      final homeFuture = _catalogRepository.fetchHome();
+      final homeFuture = _catalogRepository.fetchHome(
+        forceRefresh: forceRefresh,
+      );
       final latestFuture = _loadLatestTitles(
         notifyLoading: false,
         notifyOnComplete: false,
       );
 
       final homeData = await homeFuture;
-      if (_disposed) return;
+      if (_disposed || requestEpoch != _loadEpoch) return;
       catalog = homeData;
       errorMessage = null;
       isLoading = false;
@@ -266,17 +274,19 @@ class HomeViewModel extends ChangeNotifier {
         refreshUnreadNotifications(notify: false),
         refreshCoinBalance(notify: false),
       ]);
-      if (!_disposed) {
+      if (!_disposed && requestEpoch == _loadEpoch) {
         await _loadRecommendations();
       }
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || requestEpoch != _loadEpoch) return;
       if (catalog == null) {
         errorMessage = e.toString();
       }
     } finally {
-      if (!_disposed) {
+      if (!_disposed && requestEpoch == _loadEpoch) {
+        isRefreshing = false;
         isLoading = false;
+        _notifyHeaderState();
         notifyListeners();
       }
     }

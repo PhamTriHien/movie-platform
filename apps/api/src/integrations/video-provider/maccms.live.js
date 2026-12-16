@@ -709,7 +709,7 @@ export function hasMacCmsServerSearch(providerKey) {
   return PROVIDERS[clean]?.supportsServerSearch !== false;
 }
 
-const responseCache = createTtlCache(1000);
+const responseCache = createTtlCache(1000, { bypassOnRefresh: true });
 const macCmsEpisodeIndex = createBoundedMap(10000);
 const summaryThumbCache = createBoundedMap(2000);
 

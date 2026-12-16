@@ -47,7 +47,7 @@ export const YOUTUBE_SOURCES = [
 const YOUTUBE_SOURCE_MAP = new Map(YOUTUBE_SOURCES.map((src) => [src.key, src]));
 export const YOUTUBE_SOURCE_KEYS = YOUTUBE_SOURCES.map((src) => src.key);
 
-const feedCache = createTtlCache(300);
+const feedCache = createTtlCache(300, { bypassOnRefresh: true });
 const thumbUrlCache = createTtlCache(5000);
 const videoMetaCache = createBoundedMap(2500);
 const episodeIndex = createBoundedMap(2500);

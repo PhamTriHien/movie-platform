@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
+import { createApp } from '../../app.js';
 import { HttpError } from '../../common/errors.js';
 import { jsonCompressionMiddleware } from '../../common/compression.middleware.js';
 import { env } from '../../config/env.js';
-import { getReleaseSchedule, listLatestTitles } from '../../modules/catalog/catalog.service.js';
+import {
+  getHomeCatalog,
+  getReleaseSchedule,
+  listLatestTitles,
+} from '../../modules/catalog/catalog.service.js';
 import { authorizeOfflineDownload } from '../../modules/offline/offline.service.js';
 import { signHlsProxyToken, verifyHlsProxyToken } from '../../modules/playback/playback-token.service.js';
 import { createPlaybackSession } from '../../modules/playback/playback.service.js';
@@ -4553,6 +4559,213 @@ test('getAggregatedHomeCatalog prefers HD landscape backdrop candidate for home.
     clearMetadataEnrichmentCache();
     clearPhimApiCache();
     clearVsmovCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.cinemetaBaseUrl = originalCinemeta;
+    env.wikidataSparqlUrl = originalWikidata;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('getHomeCatalog caches home response and bypasses caches when forceRefresh is true', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalCinemeta = env.cinemetaBaseUrl;
+  const originalWikidata = env.wikidataSparqlUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  clearMetadataEnrichmentCache();
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearVsmovCache();
+  clearArchiveCache();
+  clearMacCmsCache();
+  clearAiFilmsCache();
+  clearAggregatorCache();
+
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.cinemetaBaseUrl = '';
+  env.wikidataSparqlUrl = '';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let fetchCount = 0;
+  let upstreamTitle = 'Initial Upstream Title';
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        fetchCount += 1;
+        return jsonResponse({
+          items: [
+            {
+              slug: 'refresh-home-film',
+              name: upstreamTitle,
+              type: 'single',
+              year: 2026,
+              content: 'Mo ta co san',
+              poster_url: 'https://cdn.example.test/poster.jpg',
+              thumb_url: 'https://cdn.example.test/backdrop.jpg',
+              imdb: { id: 'tt1234567' },
+              modified: { time: '2026-12-16T12:00:00.000Z' },
+            },
+          ],
+        });
+      }
+      return jsonResponse({ status: true, data: { items: [] } });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const first = await getHomeCatalog();
+    assert.equal(fetchCount, 1);
+    assert.equal(first.rails.find((rail) => rail.key === 'latest')?.items[0]?.title, 'Initial Upstream Title');
+    assert.equal(first.featured?.title, 'Initial Upstream Title');
+
+    const cached = await getHomeCatalog();
+    assert.equal(fetchCount, 1);
+    assert.equal(cached.rails.find((rail) => rail.key === 'latest')?.items[0]?.title, 'Initial Upstream Title');
+
+    upstreamTitle = 'Updated Upstream Title';
+    const stillCached = await getHomeCatalog();
+    assert.equal(fetchCount, 1);
+    assert.equal(
+      stillCached.rails.find((rail) => rail.key === 'latest')?.items[0]?.title,
+      'Initial Upstream Title'
+    );
+
+    const refreshed = await getHomeCatalog({ forceRefresh: true });
+    assert.equal(fetchCount, 2);
+    assert.equal(
+      refreshed.rails.find((rail) => rail.key === 'latest')?.items[0]?.title,
+      'Updated Upstream Title'
+    );
+    assert.equal(refreshed.featured?.title, 'Updated Upstream Title');
+
+    const cachedAfterRefresh = await getHomeCatalog();
+    assert.equal(fetchCount, 2);
+    assert.equal(
+      cachedAfterRefresh.rails.find((rail) => rail.key === 'latest')?.items[0]?.title,
+      'Updated Upstream Title'
+    );
+  } finally {
+    clearMetadataEnrichmentCache();
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearVsmovCache();
+    clearArchiveCache();
+    clearMacCmsCache();
+    clearAiFilmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.cinemetaBaseUrl = originalCinemeta;
+    env.wikidataSparqlUrl = originalWikidata;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('GET /v1/catalog/home supports refresh=1 and refresh=true to bypass home cache', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalCinemeta = env.cinemetaBaseUrl;
+  const originalWikidata = env.wikidataSparqlUrl;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  clearMetadataEnrichmentCache();
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearVsmovCache();
+  clearArchiveCache();
+  clearMacCmsCache();
+  clearAiFilmsCache();
+  clearAggregatorCache();
+
+  env.hasDatabaseUrl = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.cinemetaBaseUrl = '';
+  env.wikidataSparqlUrl = '';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let fetchCount = 0;
+  let upstreamTitle = 'Route Initial Title';
+
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === '127.0.0.1') {
+      return originalFetch(url, init);
+    }
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        fetchCount += 1;
+        return jsonResponse({
+          items: [
+            {
+              slug: 'route-refresh-film',
+              name: upstreamTitle,
+              type: 'single',
+              year: 2026,
+              content: 'Mo ta co san',
+              poster_url: 'https://cdn.example.test/poster.jpg',
+              thumb_url: 'https://cdn.example.test/backdrop.jpg',
+              imdb: { id: 'tt7654321' },
+              modified: { time: '2026-12-16T12:00:00.000Z' },
+            },
+          ],
+        });
+      }
+      return jsonResponse({ status: true, data: { items: [] } });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  const server = http.createServer(createApp());
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const initialRes = await originalFetch(`${baseUrl}/v1/catalog/home`);
+    assert.equal(initialRes.status, 200);
+    const initialJson = await initialRes.json();
+    assert.equal(fetchCount, 1);
+    assert.equal(initialJson.featured?.title, 'Route Initial Title');
+
+    upstreamTitle = 'Route Refresh One Title';
+    const cachedRes = await originalFetch(`${baseUrl}/v1/catalog/home?refresh=0`);
+    assert.equal(cachedRes.status, 200);
+    const cachedJson = await cachedRes.json();
+    assert.equal(fetchCount, 1);
+    assert.equal(cachedJson.featured?.title, 'Route Initial Title');
+
+    const refreshOneRes = await originalFetch(`${baseUrl}/v1/catalog/home?refresh=1`);
+    assert.equal(refreshOneRes.status, 200);
+    const refreshOneJson = await refreshOneRes.json();
+    assert.equal(fetchCount, 2);
+    assert.equal(refreshOneJson.featured?.title, 'Route Refresh One Title');
+
+    upstreamTitle = 'Route Refresh True Title';
+    const refreshTrueRes = await originalFetch(`${baseUrl}/v1/catalog/home?refresh=true`);
+    assert.equal(refreshTrueRes.status, 200);
+    const refreshTrueJson = await refreshTrueRes.json();
+    assert.equal(fetchCount, 3);
+    assert.equal(refreshTrueJson.featured?.title, 'Route Refresh True Title');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    clearMetadataEnrichmentCache();
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearVsmovCache();
+    clearArchiveCache();
+    clearMacCmsCache();
+    clearAiFilmsCache();
     clearAggregatorCache();
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;

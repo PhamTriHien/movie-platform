@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/ui/core/app_brand_logo.dart';
 import 'package:movie_client_app/ui/core/app_shell.dart';
@@ -224,5 +225,102 @@ void main() {
 
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.byType(SkeletonBox), findsNWidgets(2));
+  });
+
+  testWidgets(
+      'AppShell invokes onReselectHome on home retap and navigates normally from other tabs',
+      (WidgetTester tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+
+    var reselectCount = 0;
+    final router = GoRouter(
+      initialLocation: '/',
+      routes: [
+        ShellRoute(
+          builder: (context, state, child) => AppShell(
+            location: state.uri.path,
+            onReselectHome: () => reselectCount++,
+            child: child,
+          ),
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (_, _) => const Scaffold(body: Text('Home Tab')),
+            ),
+            GoRoute(
+              path: '/search',
+              builder: (_, _) => const Scaffold(body: Text('Search Tab')),
+            ),
+            GoRoute(
+              path: '/library',
+              builder: (_, _) => const Scaffold(body: Text('Library Tab')),
+            ),
+            GoRoute(
+              path: '/account',
+              builder: (_, _) => const Scaffold(body: Text('Account Tab')),
+            ),
+          ],
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+
+    tester.view.physicalSize = const Size(1280, 800);
+    await tester.pumpWidget(
+      MaterialApp.router(
+        theme: AppTheme.dark(),
+        routerConfig: router,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Home Tab'), findsOneWidget);
+
+    await tester.tap(find.text('Khám phá'));
+    await tester.pump();
+    expect(reselectCount, 1);
+    expect(find.text('Home Tab'), findsOneWidget);
+
+    await tester.tap(find.byType(AppBrandLogo));
+    await tester.pump();
+    expect(reselectCount, 2);
+    expect(find.text('Home Tab'), findsOneWidget);
+
+    await tester.tap(find.text('Tìm kiếm'));
+    await tester.pumpAndSettle();
+    expect(find.text('Search Tab'), findsOneWidget);
+    expect(reselectCount, 2);
+
+    await tester.tap(find.text('Khám phá'));
+    await tester.pumpAndSettle();
+    expect(find.text('Home Tab'), findsOneWidget);
+    expect(reselectCount, 2);
+
+    await tester.tap(find.text('Tìm kiếm'));
+    await tester.pumpAndSettle();
+    expect(find.text('Search Tab'), findsOneWidget);
+
+    await tester.tap(find.byType(AppBrandLogo));
+    await tester.pumpAndSettle();
+    expect(find.text('Home Tab'), findsOneWidget);
+    expect(reselectCount, 2);
+
+    tester.view.physicalSize = const Size(480, 800);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Khám phá'));
+    await tester.pump();
+    expect(reselectCount, 3);
+
+    await tester.tap(find.text('Tìm kiếm'));
+    await tester.pumpAndSettle();
+    expect(find.text('Search Tab'), findsOneWidget);
+
+    await tester.tap(find.text('Khám phá'));
+    await tester.pumpAndSettle();
+    expect(find.text('Home Tab'), findsOneWidget);
+    expect(reselectCount, 3);
   });
 }

@@ -129,6 +129,7 @@ import {
   createTtlCache,
   matchesSearchKeyword,
   normalizeSearchText,
+  runWithProviderCacheBypass,
 } from './provider-utils.js';
 import {
   countryMatchesFilter,
@@ -220,6 +221,8 @@ const VALID_SORTS = new Set(['latest', 'rating', 'year']);
 const homeCache = createTtlCache(20);
 let homeCatalogCacheEntry = null;
 let homeCatalogInFlight = null;
+let homeCatalogForceInFlight = null;
+let homeCatalogGeneration = 0;
 const titleMetaIndex = createBoundedMap(2000);
 const MAX_SEARCHABLE_CATALOG_ENTRIES = 4000;
 const searchableTitleCatalog = new Map();
@@ -1256,7 +1259,7 @@ function selectBestFeaturedTitle(candidateLists, fallbackCandidates) {
   return fallbackCandidates.find(Boolean) ?? null;
 }
 
-async function fetchFreshHomeCatalog() {
+async function fetchFreshHomeCatalog(expectedGeneration = homeCatalogGeneration) {
   const [
     phimLatestRes,
     nguoncLatestRes,
@@ -1677,26 +1680,43 @@ async function fetchFreshHomeCatalog() {
     sources: getCatalogSourcesStatus(),
   };
 
-  const now = Date.now();
-  homeCatalogCacheEntry = {
-    data: response,
-    freshUntil: now + HOME_CACHE_TTL_MS,
-    staleUntil: now + HOME_STALE_TTL_MS,
-  };
-  homeCache.set('aggregated:home:v1', response, HOME_CACHE_TTL_MS);
+  if (expectedGeneration === homeCatalogGeneration) {
+    const now = Date.now();
+    homeCatalogCacheEntry = {
+      data: response,
+      freshUntil: now + HOME_CACHE_TTL_MS,
+      staleUntil: now + HOME_STALE_TTL_MS,
+    };
+    homeCache.set('aggregated:home:v1', response, HOME_CACHE_TTL_MS);
+  }
   return response;
 }
 
 export async function getAggregatedHomeCatalog({ forceRefresh = false } = {}) {
   const now = Date.now();
 
-  if (!forceRefresh && homeCatalogCacheEntry) {
+  if (forceRefresh) {
+    if (homeCatalogForceInFlight) {
+      return await homeCatalogForceInFlight;
+    }
+    homeCatalogGeneration += 1;
+    const generation = homeCatalogGeneration;
+    homeCatalogForceInFlight = runWithProviderCacheBypass(() =>
+      fetchFreshHomeCatalog(generation)
+    ).finally(() => {
+      homeCatalogForceInFlight = null;
+    });
+    return await homeCatalogForceInFlight;
+  }
+
+  if (homeCatalogCacheEntry) {
     if (now < homeCatalogCacheEntry.freshUntil) {
       return homeCatalogCacheEntry.data;
     }
     if (now < homeCatalogCacheEntry.staleUntil) {
-      if (!homeCatalogInFlight) {
-        homeCatalogInFlight = fetchFreshHomeCatalog()
+      if (!homeCatalogInFlight && !homeCatalogForceInFlight) {
+        const generation = homeCatalogGeneration;
+        homeCatalogInFlight = fetchFreshHomeCatalog(generation)
           .catch(() => null)
           .finally(() => {
             homeCatalogInFlight = null;
@@ -1706,11 +1726,16 @@ export async function getAggregatedHomeCatalog({ forceRefresh = false } = {}) {
     }
   }
 
+  if (homeCatalogForceInFlight) {
+    return await homeCatalogForceInFlight;
+  }
+
   if (homeCatalogInFlight) {
     return await homeCatalogInFlight;
   }
 
-  homeCatalogInFlight = fetchFreshHomeCatalog().finally(() => {
+  const generation = homeCatalogGeneration;
+  homeCatalogInFlight = fetchFreshHomeCatalog(generation).finally(() => {
     homeCatalogInFlight = null;
   });
   return await homeCatalogInFlight;
@@ -3983,6 +4008,8 @@ export function clearAggregatorCache() {
   homeCache.clear();
   homeCatalogCacheEntry = null;
   homeCatalogInFlight = null;
+  homeCatalogForceInFlight = null;
+  homeCatalogGeneration += 1;
   titleMetaIndex.clear();
   searchableTitleCatalog.clear();
   aggregatedEpisodeIndex.clear();

@@ -79,7 +79,7 @@ export const K20_SOURCES = [
 const K20_SOURCE_MAP = new Map(K20_SOURCES.map((src) => [src.key, src]));
 export const K20_SOURCE_KEYS = K20_SOURCES.map((src) => src.key);
 
-const catalogCache = createTtlCache(100);
+const catalogCache = createTtlCache(100, { bypassOnRefresh: true });
 const detailCache = createTtlCache(200);
 const streamCache = createTtlCache(600);
 const episodeIndex = createBoundedMap(2500);

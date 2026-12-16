@@ -18,7 +18,7 @@ const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
 const HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const responseCache = createTtlCache(800);
+const responseCache = createTtlCache(800, { bypassOnRefresh: true });
 const episodeIndex = createBoundedMap(2500);
 
 export const PEERTUBE_INSTANCE_SOURCES = [

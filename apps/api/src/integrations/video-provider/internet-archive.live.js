@@ -16,7 +16,7 @@ const ARCHIVE_BASE_QUERY =
 const LIST_CACHE_TTL_MS = 10 * 60 * 1000;
 const DETAIL_CACHE_TTL_MS = 10 * 60 * 1000;
 
-const responseCache = createTtlCache(800);
+const responseCache = createTtlCache(800, { bypassOnRefresh: true });
 const episodeIndex = createBoundedMap(2500);
 const reviewsCache = createBoundedMap(300);
 const statsCache = createBoundedMap(500);

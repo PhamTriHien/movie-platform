@@ -1133,5 +1133,260 @@ void main() {
         expect(find.text('Chưa có lịch phát sóng tuần này.'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'HomeScreen scrolls smoothly back to top on homeRetapSignal when scrolled and calls ?refresh=1 when already at top',
+      (tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 960);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+
+        final homeRequests = <Uri>[];
+        final client = MockClient((request) async {
+          if (request.url.path == '/v1/catalog/home') {
+            homeRequests.add(request.url);
+            return _jsonResponse({
+              'featured': _movieJson(
+                id: 'feat-1',
+                slug: 'feat-1',
+                title: 'Phim Tiêu Điểm',
+              ),
+              'rails': [
+                for (var r = 1; r <= 4; r++)
+                  {
+                    'key': 'rail-$r',
+                    'title': 'Danh mục $r',
+                    'items': [
+                      for (var i = 1; i <= 4; i++)
+                        _movieJson(
+                          id: 'r$r-$i',
+                          slug: 'r$r-$i',
+                          title: 'Phim $r-$i',
+                        ),
+                    ],
+                  },
+              ],
+              'genres': const [],
+              'countries': const [],
+              'sources': const [],
+            });
+          }
+          if (request.url.path == '/v1/catalog/latest') {
+            return _jsonResponse({
+              'items': [
+                _movieJson(id: 'm-1', slug: 'm-1', title: 'Phim Mới 1'),
+              ],
+              'total': 1,
+              'page': 1,
+              'limit': 16,
+            });
+          }
+          return _jsonResponse({'message': 'Not found'}, 404);
+        });
+
+        final retapSignal = ValueNotifier<int>(0);
+        addTearDown(retapSignal.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: HomeScreen(
+              catalogRepository: CatalogRepository(
+                apiClient: ApiClient(
+                  baseUrl: 'http://localhost:4000',
+                  httpClient: client,
+                ),
+              ),
+              authSession: _TestAuthSession(),
+              homeRetapSignal: retapSignal,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(homeRequests, hasLength(1));
+        expect(homeRequests.first.queryParameters['refresh'], isNull);
+
+        final outerScrollable = find
+            .descendant(
+              of: find.byType(RefreshIndicator),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        await tester.drag(outerScrollable, const Offset(0, -500));
+        await tester.pumpAndSettle();
+
+        expect(
+          tester.state<ScrollableState>(outerScrollable).position.pixels,
+          greaterThan(8),
+        );
+
+        retapSignal.value++;
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pumpAndSettle();
+
+        expect(
+          tester.state<ScrollableState>(outerScrollable).position.pixels,
+          0.0,
+        );
+        expect(homeRequests, hasLength(1));
+
+        retapSignal.value++;
+        await tester.pumpAndSettle();
+
+        expect(homeRequests, hasLength(2));
+        expect(homeRequests.last.queryParameters['refresh'], '1');
+
+        await tester.drag(outerScrollable, const Offset(0, -450));
+        await tester.pumpAndSettle();
+        expect(
+          tester.state<ScrollableState>(outerScrollable).position.pixels,
+          greaterThan(8),
+        );
+
+        await tester.tap(find.text('Khám phá'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pumpAndSettle();
+
+        expect(
+          tester.state<ScrollableState>(outerScrollable).position.pixels,
+          0.0,
+        );
+        expect(homeRequests, hasLength(2));
+
+        await tester.tap(find.text('Khám phá'));
+        await tester.pumpAndSettle();
+
+        expect(homeRequests, hasLength(3));
+        expect(homeRequests.last.queryParameters['refresh'], '1');
+      },
+    );
+
+    testWidgets(
+      'HomeScreen Làm mới button calls ?refresh=1, shows LinearProgressIndicator, disables duplicate taps, and recovers cleanly',
+      (tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 960);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+
+        final homeRequests = <Uri>[];
+        Completer<http.Response>? refreshCompleter;
+
+        final client = MockClient((request) async {
+          if (request.url.path == '/v1/catalog/home') {
+            homeRequests.add(request.url);
+            if (refreshCompleter != null) {
+              return refreshCompleter.future;
+            }
+            return _jsonResponse({
+              'featured': _movieJson(
+                id: 'feat-1',
+                slug: 'feat-1',
+                title: 'Phim Ban Đầu',
+              ),
+              'rails': const [],
+              'genres': const [],
+              'countries': const [],
+              'sources': const [],
+            });
+          }
+          if (request.url.path == '/v1/catalog/latest') {
+            return _jsonResponse({
+              'items': [
+                _movieJson(id: 'm-1', slug: 'm-1', title: 'Phim Mới 1'),
+              ],
+              'total': 1,
+              'page': 1,
+              'limit': 16,
+            });
+          }
+          return _jsonResponse({'message': 'Not found'}, 404);
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: HomeScreen(
+              catalogRepository: CatalogRepository(
+                apiClient: ApiClient(
+                  baseUrl: 'http://localhost:4000',
+                  httpClient: client,
+                ),
+              ),
+              authSession: _TestAuthSession(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(LinearProgressIndicator), findsNothing);
+        expect(find.byTooltip('Làm mới'), findsOneWidget);
+        expect(find.text('Phim Ban Đầu'), findsOneWidget);
+
+        refreshCompleter = Completer<http.Response>();
+        await tester.tap(find.byTooltip('Làm mới'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(homeRequests, hasLength(2));
+        expect(
+          homeRequests.last.toString(),
+          endsWith('/v1/catalog/home?refresh=1'),
+        );
+        expect(find.byType(LinearProgressIndicator), findsOneWidget);
+        expect(find.byKey(const ValueKey('home-loading')), findsNothing);
+        expect(find.byKey(const ValueKey('home-content')), findsOneWidget);
+
+        final refreshingBtn = tester.widget<IconButton>(
+          find.ancestor(
+            of: find.byIcon(Icons.refresh),
+            matching: find.byType(IconButton),
+          ),
+        );
+        expect(refreshingBtn.onPressed, isNull);
+        expect(refreshingBtn.tooltip, 'Đang làm mới...');
+
+        await tester.tap(find.byTooltip('Đang làm mới...'));
+        await tester.pump();
+        expect(homeRequests, hasLength(2));
+
+        refreshCompleter.complete(
+          _jsonResponse({
+            'featured': _movieJson(
+              id: 'feat-2',
+              slug: 'feat-2',
+              title: 'Phim Sau Làm Mới',
+            ),
+            'rails': const [],
+            'genres': const [],
+            'countries': const [],
+            'sources': const [],
+          }),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(LinearProgressIndicator), findsNothing);
+        expect(find.byTooltip('Làm mới'), findsOneWidget);
+        expect(find.text('Phim Sau Làm Mới'), findsOneWidget);
+
+        refreshCompleter = Completer<http.Response>();
+        await tester.tap(find.byTooltip('Làm mới'));
+        await tester.pump();
+        expect(find.byType(LinearProgressIndicator), findsOneWidget);
+        expect(homeRequests, hasLength(3));
+
+        refreshCompleter.complete(_jsonResponse({'message': 'Error'}, 500));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(LinearProgressIndicator), findsNothing);
+        expect(find.byTooltip('Làm mới'), findsOneWidget);
+        expect(find.byKey(const ValueKey('home-content')), findsOneWidget);
+        expect(find.text('Phim Sau Làm Mới'), findsOneWidget);
+      },
+    );
   });
 }

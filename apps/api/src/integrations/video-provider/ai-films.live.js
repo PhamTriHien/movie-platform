@@ -80,7 +80,7 @@ const DM_DEFAULT_QUERIES = [
   { search: '"ai movie"', minSec: 1800, maxSec: 9000, limit: 15 },
 ];
 
-const responseCache = createTtlCache(300);
+const responseCache = createTtlCache(300, { bypassOnRefresh: true });
 const episodeIndex = createBoundedMap(1500);
 const summaryThumbCache = createBoundedMap(1000);
 

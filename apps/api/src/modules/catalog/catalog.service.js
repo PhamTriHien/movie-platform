@@ -411,18 +411,20 @@ export async function listLatestTitles({ source = 'all', category = 'latest', pa
   return listTitles({ type: mappedType, page, limit });
 }
 
-export async function getHomeCatalog() {
+export async function getHomeCatalog({ forceRefresh = false } = {}) {
   if (!env.hasDatabaseUrl) {
-    return getAggregatedHomeCatalog();
+    return getAggregatedHomeCatalog({ forceRefresh });
   }
 
-  try {
-    const cached = await getJson(HOME_CACHE_KEY);
-    if (cached) {
-      return cached;
+  if (!forceRefresh) {
+    try {
+      const cached = await getJson(HOME_CACHE_KEY);
+      if (cached) {
+        return cached;
+      }
+    } catch {
+      // Proceed directly to PostgreSQL when Redis cache is unavailable
     }
-  } catch {
-    // Proceed directly to PostgreSQL when Redis cache is unavailable
   }
 
   const [genresResult, countriesResult, recentResult, moviesResult, seriesResult] = await Promise.all([

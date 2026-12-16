@@ -10,10 +10,12 @@ class AppShell extends StatelessWidget {
     super.key,
     required this.location,
     required this.child,
+    this.onReselectHome,
   });
 
   final String location;
   final Widget child;
+  final VoidCallback? onReselectHome;
 
   static const _destinations = <_NavDestination>[
     _NavDestination(
@@ -59,6 +61,10 @@ class AppShell extends StatelessWidget {
   }
 
   void _onSelect(BuildContext context, int index) {
+    if (index == 0 && location == '/') {
+      onReselectHome?.call();
+      return;
+    }
     context.go(_destinations[index].path);
   }
 
@@ -78,12 +84,28 @@ class AppShell extends StatelessWidget {
                     selectedIndex: selectedIndex,
                     onDestinationSelected: (index) => _onSelect(context, index),
                     labelType: NavigationRailLabelType.all,
-                    leading: const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 16),
-                      child: AppBrandLogo(
-                        size: 42,
-                        borderRadius: 12,
-                        showBorder: true,
+                    leading: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      child: Tooltip(
+                        message: 'Trang chủ',
+                        child: MouseRegion(
+                          cursor: SystemMouseCursors.click,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () {
+                              if (location == '/') {
+                                onReselectHome?.call();
+                              } else {
+                                context.go('/');
+                              }
+                            },
+                            child: const AppBrandLogo(
+                              size: 42,
+                              borderRadius: 12,
+                              showBorder: true,
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                     destinations: _destinations

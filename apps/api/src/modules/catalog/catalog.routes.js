@@ -145,8 +145,10 @@ catalogRouter.get('/latest', async (req, res) => {
   res.json(data);
 });
 
-catalogRouter.get('/home', async (_req, res) => {
-  const data = await getHomeCatalog();
+catalogRouter.get('/home', async (req, res) => {
+  const refreshParam = typeof req.query.refresh === 'string' ? req.query.refresh.trim().toLowerCase() : '';
+  const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+  const data = await getHomeCatalog({ forceRefresh });
   res.json(data);
 });
 

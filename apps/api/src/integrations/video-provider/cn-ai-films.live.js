@@ -48,7 +48,7 @@ export const CN_MACCMS_SITES = [
   { key: 'yzzy', label: 'YouZhi AI', envKey: 'cnAiYzzyBaseUrl', typeIds: [117] },
 ];
 
-const responseCache = createTtlCache(300);
+const responseCache = createTtlCache(300, { bypassOnRefresh: true });
 const cnEpisodeIndex = createBoundedMap(3000);
 const summaryThumbCache = createBoundedMap(1500);
 

@@ -38,7 +38,7 @@ const VSMOV_HEADERS = {
   referer: `${DEFAULT_VSMOV_SITE}/`,
 };
 
-const responseCache = createTtlCache(200);
+const responseCache = createTtlCache(200, { bypassOnRefresh: true });
 const episodeIndex = createBoundedMap(1000);
 
 const CATEGORY_ENDPOINT_MAP = {

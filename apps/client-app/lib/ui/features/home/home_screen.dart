@@ -33,6 +33,7 @@ class HomeScreen extends StatefulWidget {
     this.commercialRepository,
     this.coinRepository,
     this.userSyncRepository,
+    this.homeRetapSignal,
   });
 
   final CatalogRepository catalogRepository;
@@ -41,6 +42,7 @@ class HomeScreen extends StatefulWidget {
   final CommercialRepository? commercialRepository;
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
+  final ValueListenable<int>? homeRetapSignal;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -55,6 +57,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _scrollController.addListener(_onHomeScroll);
+    widget.homeRetapSignal?.addListener(_handleHomeRetap);
     _viewModel = HomeViewModel(
       catalogRepository: widget.catalogRepository,
       authSession: widget.authSession,
@@ -63,6 +66,32 @@ class _HomeScreenState extends State<HomeScreen> {
       coinRepository: widget.coinRepository,
       userSyncRepository: widget.userSyncRepository,
     )..load();
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.homeRetapSignal != widget.homeRetapSignal) {
+      oldWidget.homeRetapSignal?.removeListener(_handleHomeRetap);
+      widget.homeRetapSignal?.addListener(_handleHomeRetap);
+    }
+  }
+
+  void _handleHomeRetap() {
+    if (!mounted) return;
+    if (_scrollController.hasClients && _scrollController.offset > 8) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _scrollController.jumpTo(0);
+      } else {
+        _scrollController.animateTo(
+          0,
+          duration: const Duration(milliseconds: 360),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    } else {
+      _viewModel.load(forceRefresh: true);
+    }
   }
 
   void _onHomeScroll() {
@@ -76,6 +105,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    widget.homeRetapSignal?.removeListener(_handleHomeRetap);
     _scrollController.removeListener(_onHomeScroll);
     _scrollController.dispose();
     _heroVisible.dispose();
@@ -212,7 +242,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
                 body = RefreshIndicator(
                   key: const ValueKey('home-content'),
-                  onRefresh: _viewModel.load,
+                  onRefresh: () => _viewModel.load(forceRefresh: true),
                   child: CustomScrollView(
                     controller: _scrollController,
                     scrollCacheExtent: const ScrollCacheExtent.pixels(360),
@@ -413,29 +443,31 @@ class _HomeScreenState extends State<HomeScreen> {
                   _viewModel.headerStateVersion,
                 ]),
                 builder: (context, _) => _FloatingHomeHeader(
-                isKidsMode: _viewModel.isKidsMode,
-                isSignedIn: _viewModel.isSignedIn,
-                unreadNotificationsCount: _viewModel.unreadNotificationsCount,
-                coinBalance: _viewModel.coinBalance,
-                showRewardsPill: widget.coinRepository != null,
-                onTapRewards: () async {
-                  await context.push('/rewards');
-                  if (mounted) {
-                    _viewModel.refreshCoinBalance();
-                  }
-                },
-                onTapKidsBadge: () => context.go('/account'),
-                onOpenAccount: () => context.go('/account'),
-                onOpenSchedule: () => context.push('/schedule'),
-                onOpenNotifications: () async {
-                  await context.push('/notifications');
-                  if (mounted) {
-                    _viewModel.refreshUnreadNotifications();
-                  }
-                },
-                onSearch: () => context.go('/search'),
-                onRefresh: _viewModel.load,
-              ),
+                  isKidsMode: _viewModel.isKidsMode,
+                  isSignedIn: _viewModel.isSignedIn,
+                  isRefreshing: _viewModel.isRefreshing,
+                  unreadNotificationsCount: _viewModel.unreadNotificationsCount,
+                  coinBalance: _viewModel.coinBalance,
+                  showRewardsPill: widget.coinRepository != null,
+                  onTapRewards: () async {
+                    await context.push('/rewards');
+                    if (mounted) {
+                      _viewModel.refreshCoinBalance();
+                    }
+                  },
+                  onTapBrand: _handleHomeRetap,
+                  onTapKidsBadge: () => context.go('/account'),
+                  onOpenAccount: () => context.go('/account'),
+                  onOpenSchedule: () => context.push('/schedule'),
+                  onOpenNotifications: () async {
+                    await context.push('/notifications');
+                    if (mounted) {
+                      _viewModel.refreshUnreadNotifications();
+                    }
+                  },
+                  onSearch: () => context.go('/search'),
+                  onRefresh: () => _viewModel.load(forceRefresh: true),
+                ),
             ),
           ),
           ),
@@ -449,10 +481,12 @@ class _FloatingHomeHeader extends StatelessWidget {
   const _FloatingHomeHeader({
     required this.isKidsMode,
     required this.isSignedIn,
+    this.isRefreshing = false,
     required this.unreadNotificationsCount,
     this.coinBalance,
     this.showRewardsPill = false,
     this.onTapRewards,
+    this.onTapBrand,
     required this.onTapKidsBadge,
     required this.onOpenAccount,
     required this.onOpenSchedule,
@@ -463,10 +497,12 @@ class _FloatingHomeHeader extends StatelessWidget {
 
   final bool isKidsMode;
   final bool isSignedIn;
+  final bool isRefreshing;
   final int unreadNotificationsCount;
   final int? coinBalance;
   final bool showRewardsPill;
   final VoidCallback? onTapRewards;
+  final VoidCallback? onTapBrand;
   final VoidCallback onTapKidsBadge;
   final VoidCallback onOpenAccount;
   final VoidCallback onOpenSchedule;
@@ -486,38 +522,61 @@ class _FloatingHomeHeader extends StatelessWidget {
           compact ? MaterialTapTargetSize.shrinkWrap : MaterialTapTargetSize.padded,
     );
 
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            AppTheme.background.withValues(alpha: 0.88),
-            AppTheme.background.withValues(alpha: 0.45),
-            Colors.transparent,
-          ],
-        ),
-      ),
-      child: SafeArea(
-        bottom: false,
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(compact ? 10 : 16, 8, compact ? 10 : 12, 12),
-          child: Row(
-            children: [
-              const AppBrandLogo(size: 26, borderRadius: 7),
-              SizedBox(width: compact ? 6 : 8),
-              Expanded(
-                child: Text(
-                  'Khám phá',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w800,
-                        color: AppTheme.textPrimary,
-                        fontSize: compact ? 17 : null,
-                      ),
-                ),
+    return Stack(
+      children: [
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                AppTheme.background.withValues(alpha: 0.88),
+                AppTheme.background.withValues(alpha: 0.45),
+                Colors.transparent,
+              ],
+            ),
+          ),
+          child: SafeArea(
+            bottom: false,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                compact ? 10 : 16,
+                8,
+                compact ? 10 : 12,
+                12,
               ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onTapBrand,
+                        child: Row(
+                          children: [
+                            const AppBrandLogo(size: 26, borderRadius: 7),
+                            SizedBox(width: compact ? 6 : 8),
+                            Expanded(
+                              child: Text(
+                                'Khám phá',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleLarge
+                                    ?.copyWith(
+                                      fontWeight: FontWeight.w800,
+                                      color: AppTheme.textPrimary,
+                                      fontSize: compact ? 17 : null,
+                                    ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
               if (isKidsMode && !compact) ...[
                 const SizedBox(width: 10),
                 ActionChip(
@@ -618,10 +677,13 @@ class _FloatingHomeHeader extends StatelessWidget {
               ),
               SizedBox(width: compact ? 4 : 6),
               IconButton(
-                tooltip: 'Làm mới',
-                onPressed: onRefresh,
+                tooltip: isRefreshing ? 'Đang làm mới...' : 'Làm mới',
+                onPressed: isRefreshing ? null : onRefresh,
                 style: buttonStyle,
-                icon: Icon(Icons.refresh, size: compact ? 20 : 22),
+                icon: _SpinningRefreshIcon(
+                  spinning: isRefreshing,
+                  size: compact ? 20 : 22,
+                ),
               ),
               SizedBox(width: compact ? 4 : 6),
               if (isSignedIn)
@@ -672,6 +734,84 @@ class _FloatingHomeHeader extends StatelessWidget {
           ),
         ),
       ),
+        ),
+        if (isRefreshing)
+          const Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: LinearProgressIndicator(
+              minHeight: 2,
+              color: AppTheme.primary,
+              backgroundColor: Colors.transparent,
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _SpinningRefreshIcon extends StatefulWidget {
+  const _SpinningRefreshIcon({
+    required this.spinning,
+    required this.size,
+  });
+
+  final bool spinning;
+  final double size;
+
+  @override
+  State<_SpinningRefreshIcon> createState() => _SpinningRefreshIconState();
+}
+
+class _SpinningRefreshIconState extends State<_SpinningRefreshIcon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 800),
+  );
+
+  bool _disableAnimations = false;
+
+  void _syncAnimation() {
+    if (widget.spinning && !_disableAnimations) {
+      if (!_controller.isAnimating) {
+        _controller.repeat();
+      }
+    } else {
+      if (_controller.isAnimating || _controller.value != 0) {
+        _controller.stop();
+        _controller.reset();
+      }
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _disableAnimations = MediaQuery.disableAnimationsOf(context);
+    _syncAnimation();
+  }
+
+  @override
+  void didUpdateWidget(covariant _SpinningRefreshIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.spinning != widget.spinning) {
+      _syncAnimation();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RotationTransition(
+      turns: _controller,
+      child: Icon(Icons.refresh, size: widget.size),
     );
   }
 }
