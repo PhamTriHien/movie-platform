@@ -59,7 +59,18 @@ class CatalogRepository {
     final localDb = _localDb;
     if (localDb == null) return;
     try {
-      await localDb.setSetting(_homeCacheSettingKey, jsonEncode(rawJson));
+      final rawRails = rawJson['rails'];
+      final slimmedRails = rawRails is List
+          ? rawRails.take(10).toList(growable: false)
+          : const <dynamic>[];
+      final slimmed = <String, dynamic>{
+        if (rawJson['featured'] != null) 'featured': rawJson['featured'],
+        'rails': slimmedRails,
+        if (rawJson['genres'] != null) 'genres': rawJson['genres'],
+        if (rawJson['countries'] != null) 'countries': rawJson['countries'],
+        if (rawJson['sources'] != null) 'sources': rawJson['sources'],
+      };
+      await localDb.setSetting(_homeCacheSettingKey, jsonEncode(slimmed));
     } catch (_) {}
   }
 

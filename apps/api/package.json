@@ -1,6 +1,6 @@
 {
   "name": "@movie-platform/api",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "private": true,
   "type": "module",
   "scripts": {
@@ -20,6 +20,7 @@
     "js-yaml": "^4.1.0",
     "meilisearch": "^0.63.0",
     "pg": "^8.23.1",
+    "sharp": "^0.35.5",
     "swagger-ui-express": "^5.0.1",
     "ws": "^8.23.1"
   }

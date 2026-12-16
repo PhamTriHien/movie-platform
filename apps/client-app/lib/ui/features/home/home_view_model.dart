@@ -46,13 +46,37 @@ class HomeViewModel extends ChangeNotifier {
 
   bool get isSignedIn => _authSession.isSignedIn;
 
+  final ValueNotifier<int> headerStateVersion = ValueNotifier<int>(0);
+  final ValueNotifier<int> latestSectionVersion = ValueNotifier<int>(0);
+
+  void _notifyHeaderState() {
+    if (_disposed) return;
+    headerStateVersion.value++;
+  }
+
+  void _notifyLatestSection() {
+    if (_disposed) return;
+    latestSectionVersion.value++;
+  }
+
   void _onAuthChanged() {
     if (_disposed) return;
     final nowSignedIn = _authSession.isSignedIn;
     if (nowSignedIn != _wasSignedIn) {
       _wasSignedIn = nowSignedIn;
+      _notifyHeaderState();
+      final prevContinueIds =
+          continueWatching.map((item) => item.episodeId).toList(growable: false);
+      final prevWatchlistIds = watchlistIds;
       _loadUserActivity().then((_) {
-        if (!_disposed) notifyListeners();
+        if (_disposed) return;
+        final nextContinueIds =
+            continueWatching.map((item) => item.episodeId).toList(growable: false);
+        final activityChanged = !listEquals(prevContinueIds, nextContinueIds) ||
+            !setEquals(prevWatchlistIds, watchlistIds);
+        if (activityChanged) {
+          notifyListeners();
+        }
       });
       refreshCoinBalance();
     }
@@ -71,8 +95,10 @@ class HomeViewModel extends ChangeNotifier {
 
   void _onCoinChanged() {
     if (_disposed) return;
-    coinBalance = coinRepository?.balance;
-    notifyListeners();
+    final next = coinRepository?.balance;
+    if (next == coinBalance) return;
+    coinBalance = next;
+    _notifyHeaderState();
   }
 
   void _onProfileChanged() {
@@ -91,7 +117,7 @@ class HomeViewModel extends ChangeNotifier {
       _rebuildDerivedCatalog();
       load();
     } else {
-      notifyListeners();
+      _notifyHeaderState();
     }
   }
 
@@ -118,6 +144,7 @@ class HomeViewModel extends ChangeNotifier {
   HomeCatalogResponse? catalog;
   List<TitleSummary> _cachedHeroItems = const [];
   List<HomeRail> _cachedExtraRails = const [];
+  List<CatalogSourceOption> _cachedAvailableSources = const [];
   List<ContinueWatchingItem> continueWatching = const [];
   List<TitleSummary> watchlist = const [];
   Set<String> watchlistIds = const {};
@@ -128,18 +155,25 @@ class HomeViewModel extends ChangeNotifier {
   List<TitleSummary> latestTitles = const [];
   int unreadNotificationsCount = 0;
   int? coinBalance;
+  int _latestRequestEpoch = 0;
   bool _disposed = false;
 
   List<TitleSummary> get heroItems => _cachedHeroItems;
   List<HomeRail> get extraRails => _cachedExtraRails;
+  List<CatalogSourceOption> get availableSources => _cachedAvailableSources;
 
   void _rebuildDerivedCatalog() {
     final home = catalog;
     if (home == null) {
       _cachedHeroItems = const [];
       _cachedExtraRails = const [];
+      _cachedAvailableSources = const [];
       return;
     }
+
+    _cachedAvailableSources = List<CatalogSourceOption>.unmodifiable(
+      home.sources.where((src) => src.available),
+    );
 
     final kids = isKidsMode;
     final items = <TitleSummary>[];
@@ -307,7 +341,7 @@ class HomeViewModel extends ChangeNotifier {
       if (_disposed) return;
       unreadNotificationsCount = res.unreadCount;
       if (notify) {
-        notifyListeners();
+        _notifyHeaderState();
       }
     } catch (_) {}
   }
@@ -318,9 +352,10 @@ class HomeViewModel extends ChangeNotifier {
     try {
       final wallet = await repo.fetchWallet();
       if (_disposed) return;
+      final changed = coinBalance != wallet.balance;
       coinBalance = wallet.balance;
-      if (notify) {
-        notifyListeners();
+      if (notify && changed) {
+        _notifyHeaderState();
       }
     } catch (_) {}
   }
@@ -339,10 +374,11 @@ class HomeViewModel extends ChangeNotifier {
     bool notifyLoading = false,
     bool notifyOnComplete = true,
   }) async {
+    final requestEpoch = ++_latestRequestEpoch;
     isLoadingLatest = true;
     latestErrorMessage = null;
     if (notifyLoading && !_disposed) {
-      notifyListeners();
+      _notifyLatestSection();
     }
 
     try {
@@ -361,18 +397,18 @@ class HomeViewModel extends ChangeNotifier {
           limit: 16,
         );
       }
-      if (_disposed) return;
+      if (_disposed || requestEpoch != _latestRequestEpoch) return;
       latestTitles = isKidsMode
           ? response.items.where(isKidsSafeTitle).toList(growable: false)
           : response.items;
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || requestEpoch != _latestRequestEpoch) return;
       latestErrorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && requestEpoch == _latestRequestEpoch) {
         isLoadingLatest = false;
         if (notifyOnComplete) {
-          notifyListeners();
+          _notifyLatestSection();
         }
       }
     }
@@ -476,6 +512,8 @@ class HomeViewModel extends ChangeNotifier {
     profileRepository?.removeListener(_onProfileChanged);
     coinRepository?.removeListener(_onCoinChanged);
     userSyncRepository?.removeListener(_onSyncChanged);
+    headerStateVersion.dispose();
+    latestSectionVersion.dispose();
     super.dispose();
   }
 }

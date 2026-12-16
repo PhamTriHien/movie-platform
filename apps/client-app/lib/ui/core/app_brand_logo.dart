@@ -17,6 +17,8 @@ class AppBrandLogo extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final radius = BorderRadius.circular(borderRadius);
+    final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0);
+    final cacheWidth = (size * dpr).round().clamp(48, 160);
     return Container(
       width: size,
       height: size,
@@ -33,6 +35,7 @@ class AppBrandLogo extends StatelessWidget {
           'assets/images/app_logo.png',
           width: size,
           height: size,
+          cacheWidth: cacheWidth,
           fit: BoxFit.cover,
           filterQuality: FilterQuality.medium,
           semanticLabel: 'Rạp Phim Trực Tuyến',

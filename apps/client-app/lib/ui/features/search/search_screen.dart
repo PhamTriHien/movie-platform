@@ -377,26 +377,29 @@ class _SearchScreenState extends State<SearchScreen> {
             child: ListenableBuilder(
               listenable: _viewModel,
               builder: (context, _) {
+                final Widget stateChild;
                 if (_viewModel.isLoading) {
-                  return GridView.builder(
-                    padding: const EdgeInsets.all(16),
-                    physics: const NeverScrollableScrollPhysics(),
-                    gridDelegate:
-                        const SliverGridDelegateWithMaxCrossAxisExtent(
-                      maxCrossAxisExtent: 180,
-                      mainAxisSpacing: 16,
-                      crossAxisSpacing: 16,
-                      childAspectRatio: 0.56,
+                  stateChild = SkeletonPulseScope(
+                    key: const ValueKey('search-loading'),
+                    child: GridView.builder(
+                      padding: const EdgeInsets.all(16),
+                      physics: const NeverScrollableScrollPhysics(),
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 180,
+                        mainAxisSpacing: 16,
+                        crossAxisSpacing: 16,
+                        childAspectRatio: 0.56,
+                      ),
+                      itemCount: 12,
+                      itemBuilder: (_, _) =>
+                          const TitleCardSkeleton(width: double.infinity),
                     ),
-                    itemCount: 12,
-                    itemBuilder: (_, _) =>
-                        const TitleCardSkeleton(width: double.infinity),
                   );
-                }
-
-                if (_viewModel.errorMessage != null &&
+                } else if (_viewModel.errorMessage != null &&
                     _viewModel.results.isEmpty) {
-                  return Center(
+                  stateChild = Center(
+                    key: const ValueKey('search-error'),
                     child: Padding(
                       padding: const EdgeInsets.all(24),
                       child: Column(
@@ -421,10 +424,9 @@ class _SearchScreenState extends State<SearchScreen> {
                       ),
                     ),
                   );
-                }
-
-                if (_viewModel.results.isEmpty) {
-                  return const Center(
+                } else if (_viewModel.results.isEmpty) {
+                  stateChild = const Center(
+                    key: ValueKey('search-empty'),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -441,65 +443,75 @@ class _SearchScreenState extends State<SearchScreen> {
                       ],
                     ),
                   );
+                } else {
+                  stateChild = CustomScrollView(
+                    key: const ValueKey('search-results'),
+                    controller: _scrollController,
+                    slivers: [
+                      SliverPadding(
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                        sliver: SliverToBoxAdapter(
+                          child: Text(
+                            'Tìm thấy ${_viewModel.total} kết quả',
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: AppTheme.textSecondary,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ),
+                      SliverPadding(
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                        sliver: SliverGrid(
+                          gridDelegate:
+                              const SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: 180,
+                            mainAxisSpacing: 16,
+                            crossAxisSpacing: 16,
+                            childAspectRatio: 0.56,
+                          ),
+                          delegate: SliverChildBuilderDelegate(
+                            (context, index) {
+                              final item = _viewModel.results[index];
+                              return TitleCard(
+                                title: item,
+                                width: double.infinity,
+                                onTap: () =>
+                                    context.push(buildTitleRoute(item.slug)),
+                              );
+                            },
+                            childCount: _viewModel.results.length,
+                          ),
+                        ),
+                      ),
+                      if (_viewModel.hasMore)
+                        SliverPadding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                          sliver: SliverToBoxAdapter(
+                            child: Center(
+                              child: _viewModel.isLoadingMore
+                                  ? const Padding(
+                                      padding: EdgeInsets.all(12),
+                                      child: CircularProgressIndicator(),
+                                    )
+                                  : OutlinedButton(
+                                      onPressed: _viewModel.loadMore,
+                                      child: const Text('Tải thêm'),
+                                    ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
                 }
 
-                return CustomScrollView(
-                  controller: _scrollController,
-                  slivers: [
-                    SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                      sliver: SliverToBoxAdapter(
-                        child: Text(
-                          'Tìm thấy ${_viewModel.total} kết quả',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            color: AppTheme.textSecondary,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                    ),
-                    SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-                      sliver: SliverGrid(
-                        gridDelegate:
-                            const SliverGridDelegateWithMaxCrossAxisExtent(
-                          maxCrossAxisExtent: 180,
-                          mainAxisSpacing: 16,
-                          crossAxisSpacing: 16,
-                          childAspectRatio: 0.56,
-                        ),
-                        delegate: SliverChildBuilderDelegate(
-                          (context, index) {
-                            final item = _viewModel.results[index];
-                            return TitleCard(
-                              title: item,
-                              width: double.infinity,
-                              onTap: () => context.push(buildTitleRoute(item.slug)),
-                            );
-                          },
-                          childCount: _viewModel.results.length,
-                        ),
-                      ),
-                    ),
-                    if (_viewModel.hasMore)
-                      SliverPadding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-                        sliver: SliverToBoxAdapter(
-                          child: Center(
-                            child: _viewModel.isLoadingMore
-                                ? const Padding(
-                                    padding: EdgeInsets.all(12),
-                                    child: CircularProgressIndicator(),
-                                  )
-                                : OutlinedButton(
-                                    onPressed: _viewModel.loadMore,
-                                    child: const Text('Tải thêm'),
-                                  ),
-                          ),
-                        ),
-                      ),
-                  ],
+                return AnimatedSwitcher(
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 220),
+                  switchInCurve: Curves.easeOut,
+                  child: stateChild,
                 );
               },
             ),

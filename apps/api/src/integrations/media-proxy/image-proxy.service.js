@@ -1,12 +1,18 @@
+import sharp from 'sharp';
 import { HttpError } from '../../common/errors.js';
 import { assertSafeExternalUrl } from '../../common/ssrf.js';
 
-const MAX_CACHE_ENTRIES = 450;
+const MAX_CACHE_ENTRIES = 900;
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_CACHE_BYTES = 120 * 1024 * 1024;
 const MAX_SINGLE_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const REQUEST_TIMEOUT_MS = 15000;
+const MIN_RESIZE_DIMENSION = 64;
+const MAX_RESIZE_DIMENSION = 2560;
+const MIN_WEBP_QUALITY = 50;
+const MAX_WEBP_QUALITY = 92;
+const DEFAULT_WEBP_QUALITY = 82;
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/jpeg',
@@ -43,6 +49,7 @@ const IMAGE_REQUEST_HEADERS = {
 
 const imageCache = new Map();
 const inFlightImages = new Map();
+const inFlightRawImages = new Map();
 let totalCacheBytes = 0;
 
 function deleteCacheEntry(key) {
@@ -261,32 +268,55 @@ async function fetchImagePayload(startUrl) {
   throw new HttpError(502, 'Failed to fetch remote image', 'Bad Gateway');
 }
 
-export async function proxyRemoteImage(rawUrl) {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
-    throw new HttpError(400, 'url query parameter is required');
+function parseBoundedInt(rawValue, min, max, fallback) {
+  if (typeof rawValue !== 'number' && typeof rawValue !== 'string') {
+    return fallback;
+  }
+  if (typeof rawValue === 'string' && !rawValue.trim()) {
+    return fallback;
+  }
+  const numeric = typeof rawValue === 'number' ? rawValue : Number(rawValue.trim());
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return fallback;
+  }
+  const rounded = Math.round(numeric);
+  if (rounded <= 0) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, rounded));
+}
+
+export function normalizeResizeOptions(options = {}) {
+  if (!options || typeof options !== 'object') {
+    return null;
   }
 
-  let parsed;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    throw new HttpError(400, 'Invalid external URL');
+  const width = parseBoundedInt(options.width, MIN_RESIZE_DIMENSION, MAX_RESIZE_DIMENSION, null);
+  const height = parseBoundedInt(options.height, MIN_RESIZE_DIMENSION, MAX_RESIZE_DIMENSION, null);
+  if (!width && !height) {
+    return null;
   }
 
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new HttpError(400, 'Only HTTP and HTTPS protocols are permitted');
-  }
-  if (parsed.username || parsed.password) {
-    throw new HttpError(400, 'Credentials in URL are not permitted');
-  }
+  const rawFit = typeof options.fit === 'string' ? options.fit.trim().toLowerCase() : '';
+  const defaultFit = width && height ? 'cover' : 'inside';
+  const fit = rawFit === 'cover' || rawFit === 'inside' ? rawFit : defaultFit;
+  const quality = parseBoundedInt(
+    options.quality,
+    MIN_WEBP_QUALITY,
+    MAX_WEBP_QUALITY,
+    DEFAULT_WEBP_QUALITY
+  );
 
-  const cacheKey = parsed.toString();
+  return { width, height, fit, quality };
+}
+
+async function resolveRawImage(cacheKey) {
   const cached = getCachedImage(cacheKey);
   if (cached) {
     return cached;
   }
 
-  const existingInFlight = inFlightImages.get(cacheKey);
+  const existingInFlight = inFlightRawImages.get(cacheKey);
   if (existingInFlight) {
     return await existingInFlight;
   }
@@ -317,12 +347,98 @@ export async function proxyRemoteImage(rawUrl) {
     }
   })();
 
-  inFlightImages.set(cacheKey, fetchPromise);
+  inFlightRawImages.set(cacheKey, fetchPromise);
   try {
     return await fetchPromise;
   } finally {
-    if (inFlightImages.get(cacheKey) === fetchPromise) {
-      inFlightImages.delete(cacheKey);
+    if (inFlightRawImages.get(cacheKey) === fetchPromise) {
+      inFlightRawImages.delete(cacheKey);
+    }
+  }
+}
+
+async function resizeImagePayload(rawPayload, resize) {
+  if (!resize || rawPayload.contentType === 'image/gif') {
+    return rawPayload;
+  }
+
+  try {
+    const resizedBuffer = await sharp(rawPayload.buffer)
+      .rotate()
+      .resize({
+        width: resize.width || undefined,
+        height: resize.height || undefined,
+        fit: resize.fit,
+        position: 'centre',
+        withoutEnlargement: true,
+      })
+      .webp({ quality: resize.quality, effort: 3 })
+      .toBuffer();
+
+    return {
+      contentType: 'image/webp',
+      buffer: resizedBuffer,
+      cacheControl: 'public, max-age=86400',
+    };
+  } catch {
+    return rawPayload;
+  }
+}
+
+export async function proxyRemoteImage(rawUrl, options = {}) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new HttpError(400, 'url query parameter is required');
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new HttpError(400, 'Invalid external URL');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new HttpError(400, 'Only HTTP and HTTPS protocols are permitted');
+  }
+  if (parsed.username || parsed.password) {
+    throw new HttpError(400, 'Credentials in URL are not permitted');
+  }
+
+  const cacheKey = parsed.toString();
+  const resize = normalizeResizeOptions(options);
+  const variantKey = resize
+    ? `${cacheKey}|w=${resize.width || 0}|h=${resize.height || 0}|fit=${resize.fit}|q=${resize.quality}`
+    : cacheKey;
+
+  const cached = getCachedImage(variantKey);
+  if (cached) {
+    return cached;
+  }
+
+  const existingInFlight = inFlightImages.get(variantKey);
+  if (existingInFlight) {
+    return await existingInFlight;
+  }
+
+  const workPromise = (async () => {
+    const rawPayload = await resolveRawImage(cacheKey);
+    if (!resize || rawPayload.contentType === 'image/gif') {
+      return rawPayload;
+    }
+
+    const outputPayload = await resizeImagePayload(rawPayload, resize);
+    if (outputPayload !== rawPayload) {
+      setCachedImage(variantKey, outputPayload);
+    }
+    return outputPayload;
+  })();
+
+  inFlightImages.set(variantKey, workPromise);
+  try {
+    return await workPromise;
+  } finally {
+    if (inFlightImages.get(variantKey) === workPromise) {
+      inFlightImages.delete(variantKey);
     }
   }
 }
@@ -330,5 +446,6 @@ export async function proxyRemoteImage(rawUrl) {
 export function clearImageProxyCache() {
   imageCache.clear();
   inFlightImages.clear();
+  inFlightRawImages.clear();
   totalCacheBytes = 0;
 }

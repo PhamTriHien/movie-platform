@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../../domain/models/title_models.dart';
 import 'app_theme.dart';
+import 'fade_in_network_image.dart';
 import 'proxied_image_url.dart';
 
 class TitleCard extends StatefulWidget {
@@ -43,7 +44,6 @@ class _TitleCardState extends State<TitleCard> {
   @override
   Widget build(BuildContext context) {
     final title = widget.title;
-    final posterUrl = resolveDisplayImageUrl(title.posterUrl);
     final typeLabel = title.type == TitleType.series ? 'Phim bộ' : 'Phim lẻ';
     final bottomBadge = _bottomBadgeText(title);
     final period = title.formattedReleasePeriod;
@@ -62,16 +62,20 @@ class _TitleCardState extends State<TitleCard> {
     final hasExplicitWidth = widget.width.isFinite && widget.width > 0;
 
     Widget buildPosterImage(double resolvedWidth) {
+      final targetW = (resolvedWidth * dpr).round().clamp(220, 480);
+      final targetH = (resolvedWidth * 1.5 * dpr).round().clamp(240, 720);
+      final posterUrl = resolveDisplayImageUrl(
+        title.posterUrl,
+        maxWidth: kIsWeb ? targetW : null,
+        maxHeight: kIsWeb ? targetH : null,
+        fit: kIsWeb ? 'cover' : null,
+      );
       if (posterUrl == null) return const _PosterFallback();
-      final int? cacheHeight = kIsWeb
-          ? null
-          : (resolvedWidth * 1.5 * dpr).round().clamp(360, 1200);
-      return Image.network(
-        posterUrl,
+      return FadeInNetworkImage(
+        url: posterUrl,
         fit: BoxFit.cover,
-        cacheHeight: cacheHeight,
-        gaplessPlayback: true,
-        filterQuality: FilterQuality.medium,
+        cacheHeight: kIsWeb ? null : targetH,
+        filterQuality: kIsWeb ? FilterQuality.low : FilterQuality.medium,
         errorBuilder: (_, _, _) => const _PosterFallback(),
       );
     }
@@ -259,46 +263,58 @@ class _TitleCardState extends State<TitleCard> {
 
       return AspectRatio(
         aspectRatio: 2 / 3,
-        child: ValueListenableBuilder<bool>(
-          valueListenable: _hovered,
-          child: posterStack,
-          builder: (context, isHovered, child) {
-            return Container(
-              decoration: BoxDecoration(
-                color: AppTheme.surfaceElevated,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: isHovered ? AppTheme.primary : AppTheme.borderSubtle,
-                  width: 1.5,
-                ),
-                boxShadow: isHovered
-                    ? [
-                        BoxShadow(
-                          color: AppTheme.primary.withValues(alpha: 0.16),
-                          blurRadius: 12,
-                          offset: const Offset(0, 4),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: posterStack,
+            ),
+            Positioned.fill(
+              child: IgnorePointer(
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _hovered,
+                  builder: (context, isHovered, _) {
+                    return DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: isHovered
+                              ? AppTheme.primary
+                              : AppTheme.borderSubtle,
+                          width: 1.5,
                         ),
-                      ]
-                    : null,
+                      ),
+                    );
+                  },
+                ),
               ),
-              clipBehavior: Clip.antiAlias,
-              child: child,
-            );
-          },
+            ),
+          ],
         ),
       );
     }
 
-    return RepaintBoundary(
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => _hovered.value = true,
-        onExit: (_) => _hovered.value = false,
-        child: SizedBox(
-          width: widget.width,
-          child: InkWell(
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) {
+        if (!Scrollable.recommendDeferredLoadingForContext(context)) {
+          _hovered.value = true;
+        }
+      },
+      onExit: (_) {
+        if (_hovered.value) {
+          _hovered.value = false;
+        }
+      },
+      child: SizedBox(
+        width: widget.width,
+        child: Semantics(
+          button: true,
+          label: title.title,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
             onTap: widget.onTap,
-            borderRadius: BorderRadius.circular(10),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -351,11 +367,14 @@ class _PosterFallback extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return const Center(
-      child: Icon(
-        Icons.movie_outlined,
-        size: 36,
-        color: AppTheme.textSecondary,
+    return const ColoredBox(
+      color: AppTheme.surfaceElevated,
+      child: Center(
+        child: Icon(
+          Icons.movie_outlined,
+          size: 36,
+          color: AppTheme.textSecondary,
+        ),
       ),
     );
   }

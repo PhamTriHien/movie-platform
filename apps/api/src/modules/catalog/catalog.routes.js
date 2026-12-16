@@ -29,7 +29,12 @@ catalogRouter.get('/image-proxy', async (req, res) => {
     throw new HttpError(400, 'url query parameter is required');
   }
 
-  const proxied = await proxyRemoteImage(rawUrl);
+  const proxied = await proxyRemoteImage(rawUrl, {
+    width: typeof req.query.w === 'string' ? req.query.w : undefined,
+    height: typeof req.query.h === 'string' ? req.query.h : undefined,
+    fit: typeof req.query.fit === 'string' ? req.query.fit : undefined,
+    quality: typeof req.query.q === 'string' ? req.query.q : undefined,
+  });
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   res.setHeader('Content-Type', proxied.contentType);

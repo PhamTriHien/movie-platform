@@ -4,9 +4,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import sharp from 'sharp';
 import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
-import { clearImageProxyCache, proxyRemoteImage } from '../../integrations/media-proxy/image-proxy.service.js';
+import {
+  clearImageProxyCache,
+  normalizeResizeOptions,
+  proxyRemoteImage,
+} from '../../integrations/media-proxy/image-proxy.service.js';
 import { parseResolutionHeight, rewriteHlsManifest } from '../../integrations/video-provider/external-hls.provider.js';
 import { getLiveTitleBySlug } from '../../integrations/video-provider/phimapi.live.js';
 import { getWatchProgressByEpisode, upsertWatchProgress } from '../activity/activity.service.js';
@@ -550,5 +555,143 @@ test('HLS resolution cap, range proxy, strict lease ownership, revoked device bl
     env.playbackSigningSecret = originalSecret;
     env.phimApiBaseUrl = originalBase;
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('proxyRemoteImage resizes and converts images to WebP via sharp with variant caching', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  clearImageProxyCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  assert.equal(normalizeResizeOptions(), null);
+  assert.equal(normalizeResizeOptions({ width: '', height: null, quality: '80' }), null);
+  assert.equal(normalizeResizeOptions({ width: 0, height: -5 }), null);
+  assert.deepEqual(normalizeResizeOptions({ width: '296', height: '444' }), {
+    width: 296,
+    height: 444,
+    fit: 'cover',
+    quality: 82,
+  });
+  assert.deepEqual(normalizeResizeOptions({ width: 32, height: 4000, fit: 'inside', quality: 99 }), {
+    width: 64,
+    height: 2560,
+    fit: 'inside',
+    quality: 92,
+  });
+  assert.deepEqual(normalizeResizeOptions({ width: 400, quality: 20 }), {
+    width: 400,
+    height: null,
+    fit: 'inside',
+    quality: 50,
+  });
+
+  const rawPixels = Buffer.alloc(1600 * 900 * 3);
+  for (let i = 0; i < rawPixels.length; i += 3) {
+    rawPixels[i] = (i * 17) & 255;
+    rawPixels[i + 1] = ((i >> 4) * 31) & 255;
+    rawPixels[i + 2] = ((i >> 8) * 13) & 255;
+  }
+  const rawPng = await sharp(rawPixels, {
+    raw: { width: 1600, height: 900, channels: 3 },
+  })
+    .png()
+    .toBuffer();
+
+  let fetchCount = 0;
+  const targetUrl = 'https://img.example.com/huge-real.png';
+  const opaqueUrl = 'https://img.example.com/opaque-tiny.png';
+  const gifUrl = 'https://img.example.com/animated.gif';
+  const gifPayload = Buffer.from('GIF89a-mock-animated');
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.href === targetUrl) {
+      fetchCount += 1;
+      return new Response(rawPng, {
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+      });
+    }
+    if (parsed.href === opaqueUrl) {
+      fetchCount += 1;
+      return new Response(Buffer.from('opaque-not-an-image'), {
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+      });
+    }
+    if (parsed.href === gifUrl) {
+      fetchCount += 1;
+      return new Response(gifPayload, {
+        status: 200,
+        headers: { 'content-type': 'image/gif' },
+      });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  try {
+    const resized = await proxyRemoteImage(targetUrl, {
+      width: 296,
+      height: 444,
+      fit: 'cover',
+      quality: 82,
+    });
+    assert.equal(resized.contentType, 'image/webp');
+    assert.equal(resized.cacheControl, 'public, max-age=86400');
+    assert.equal(fetchCount, 1);
+
+    const resizedMeta = await sharp(resized.buffer).metadata();
+    assert.equal(resizedMeta.width, 296);
+    assert.equal(resizedMeta.height, 444);
+    assert.equal(resizedMeta.format, 'webp');
+    assert.ok(resized.buffer.length < rawPng.length);
+
+    const resizedCached = await proxyRemoteImage(targetUrl, {
+      width: 296,
+      height: 444,
+      fit: 'cover',
+      quality: 82,
+    });
+    assert.equal(resizedCached.contentType, 'image/webp');
+    assert.equal(Buffer.compare(resizedCached.buffer, resized.buffer), 0);
+    assert.equal(fetchCount, 1);
+
+    const singleDimResized = await proxyRemoteImage(targetUrl, { width: 400 });
+    assert.equal(singleDimResized.contentType, 'image/webp');
+    const singleDimMeta = await sharp(singleDimResized.buffer).metadata();
+    assert.equal(singleDimMeta.width, 400);
+    assert.equal(singleDimMeta.height, 225);
+    assert.equal(singleDimMeta.format, 'webp');
+    assert.equal(fetchCount, 1);
+
+    const untouched = await proxyRemoteImage(targetUrl);
+    assert.equal(untouched.contentType, 'image/png');
+    assert.equal(Buffer.compare(untouched.buffer, rawPng), 0);
+    assert.equal(fetchCount, 1);
+
+    const opaqueFallback = await proxyRemoteImage(opaqueUrl, {
+      width: 296,
+      height: 444,
+      fit: 'cover',
+      quality: 82,
+    });
+    assert.equal(opaqueFallback.contentType, 'image/png');
+    assert.equal(opaqueFallback.buffer.toString(), 'opaque-not-an-image');
+    assert.equal(fetchCount, 2);
+
+    const gifPassthrough = await proxyRemoteImage(gifUrl, {
+      width: 296,
+      height: 444,
+      fit: 'cover',
+      quality: 82,
+    });
+    assert.equal(gifPassthrough.contentType, 'image/gif');
+    assert.equal(Buffer.compare(gifPassthrough.buffer, gifPayload), 0);
+    assert.equal(fetchCount, 3);
+  } finally {
+    clearImageProxyCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
   }
 });

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'app_transitions.dart';
+
 class AppTheme {
   const AppTheme._();
 
@@ -36,6 +38,16 @@ class AppTheme {
       brightness: Brightness.dark,
       colorScheme: scheme,
       scaffoldBackgroundColor: background,
+      pageTransitionsTheme: const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.android: AppFadeSlidePageTransitionsBuilder(),
+          TargetPlatform.iOS: AppFadeSlidePageTransitionsBuilder(),
+          TargetPlatform.macOS: AppFadeSlidePageTransitionsBuilder(),
+          TargetPlatform.windows: AppFadeSlidePageTransitionsBuilder(),
+          TargetPlatform.linux: AppFadeSlidePageTransitionsBuilder(),
+          TargetPlatform.fuchsia: AppFadeSlidePageTransitionsBuilder(),
+        },
+      ),
       dividerTheme: const DividerThemeData(
         color: borderSubtle,
         thickness: 1,

@@ -158,17 +158,19 @@ class _LibraryScreenState extends State<LibraryScreen>
               _viewModel.watchHistory.isEmpty &&
               _viewModel.watchlist.isEmpty &&
               _viewModel.downloads.isEmpty) {
-            return Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 960),
-                child: ListView.separated(
-                  padding: const EdgeInsets.all(16),
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: 4,
-                  separatorBuilder: (_, _) => const SizedBox(height: 12),
-                  itemBuilder: (_, _) => const SkeletonBox(
-                    height: 92,
-                    borderRadius: 12,
+            return SkeletonPulseScope(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 960),
+                  child: ListView.separated(
+                    padding: const EdgeInsets.all(16),
+                    physics: const NeverScrollableScrollPhysics(),
+                    itemCount: 4,
+                    separatorBuilder: (_, _) => const SizedBox(height: 12),
+                    itemBuilder: (_, _) => const SkeletonBox(
+                      height: 92,
+                      borderRadius: 12,
+                    ),
                   ),
                 ),
               ),

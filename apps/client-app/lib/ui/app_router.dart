@@ -3,6 +3,7 @@ import 'package:go_router/go_router.dart';
 
 import '../core/app_dependencies.dart';
 import 'core/app_shell.dart';
+import 'core/app_transitions.dart';
 import 'features/account/account_screen.dart';
 import 'features/admin/admin_screen.dart';
 import 'features/home/home_screen.dart';
@@ -161,115 +162,148 @@ GoRouter createAppRouter(
         routes: [
           GoRoute(
             path: '/',
-            builder: (context, state) => HomeScreen(
-              catalogRepository: deps.catalogRepository,
-              authSession: deps.authRepository,
-              profileRepository: deps.profileRepository,
-              commercialRepository: deps.commercialRepository,
-              coinRepository: deps.coinRepository,
-              userSyncRepository: deps.userSyncRepository,
+            pageBuilder: (context, state) => buildShellTabPage(
+              key: state.pageKey,
+              child: HomeScreen(
+                catalogRepository: deps.catalogRepository,
+                authSession: deps.authRepository,
+                profileRepository: deps.profileRepository,
+                commercialRepository: deps.commercialRepository,
+                coinRepository: deps.coinRepository,
+                userSyncRepository: deps.userSyncRepository,
+              ),
             ),
           ),
           GoRoute(
             path: '/schedule',
-            builder: (context, state) => ScheduleScreen(
-              catalogRepository: deps.catalogRepository,
-              initialTab: state.uri.queryParameters['tab'],
+            pageBuilder: (context, state) => buildShellTabPage(
+              key: state.pageKey,
+              child: ScheduleScreen(
+                catalogRepository: deps.catalogRepository,
+                initialTab: state.uri.queryParameters['tab'],
+              ),
             ),
           ),
           GoRoute(
             path: '/notifications',
-            builder: (context, state) => NotificationsScreen(
-              commercialRepository: deps.commercialRepository,
+            pageBuilder: (context, state) => buildShellTabPage(
+              key: state.pageKey,
+              child: NotificationsScreen(
+                commercialRepository: deps.commercialRepository,
+              ),
             ),
           ),
           GoRoute(
             path: '/support',
-            builder: (context, state) => SupportScreen(
-              commercialRepository: deps.commercialRepository,
-              authSession: deps.authRepository,
+            pageBuilder: (context, state) => buildShellTabPage(
+              key: state.pageKey,
+              child: SupportScreen(
+                commercialRepository: deps.commercialRepository,
+                authSession: deps.authRepository,
+              ),
             ),
           ),
           GoRoute(
             path: '/search',
-            builder: (context, state) => SearchScreen(
-              catalogRepository: deps.catalogRepository,
-              profileRepository: deps.profileRepository,
-              authSession: deps.authRepository,
-              userSyncRepository: deps.userSyncRepository,
-              initialQuery: state.uri.queryParameters['q'],
-              initialSort: state.uri.queryParameters['sort'],
-              initialGenre: state.uri.queryParameters['genre'],
-              initialType: state.uri.queryParameters['type'],
-              initialCountry: state.uri.queryParameters['country'],
-              initialSource: state.uri.queryParameters['source'],
-              initialCategory: state.uri.queryParameters['category'],
-              initialYear: int.tryParse(state.uri.queryParameters['year'] ?? ''),
+            pageBuilder: (context, state) => buildShellTabPage(
+              key: state.pageKey,
+              child: SearchScreen(
+                catalogRepository: deps.catalogRepository,
+                profileRepository: deps.profileRepository,
+                authSession: deps.authRepository,
+                userSyncRepository: deps.userSyncRepository,
+                initialQuery: state.uri.queryParameters['q'],
+                initialSort: state.uri.queryParameters['sort'],
+                initialGenre: state.uri.queryParameters['genre'],
+                initialType: state.uri.queryParameters['type'],
+                initialCountry: state.uri.queryParameters['country'],
+                initialSource: state.uri.queryParameters['source'],
+                initialCategory: state.uri.queryParameters['category'],
+                initialYear: int.tryParse(state.uri.queryParameters['year'] ?? ''),
+              ),
             ),
           ),
           GoRoute(
             path: '/library',
-            builder: (context, state) {
+            pageBuilder: (context, state) {
               final tab =
                   int.tryParse(state.uri.queryParameters['tab'] ?? '0') ?? 0;
-              return LibraryScreen(
-                initialTab: tab,
-                catalogRepository: deps.catalogRepository,
-                offlineRepository: deps.offlineRepository,
-                authSession: deps.authRepository,
-                profileRepository: deps.profileRepository,
-                userSyncRepository: deps.userSyncRepository,
+              return buildShellTabPage(
+                key: state.pageKey,
+                child: LibraryScreen(
+                  initialTab: tab,
+                  catalogRepository: deps.catalogRepository,
+                  offlineRepository: deps.offlineRepository,
+                  authSession: deps.authRepository,
+                  profileRepository: deps.profileRepository,
+                  userSyncRepository: deps.userSyncRepository,
+                ),
               );
             },
           ),
           GoRoute(
             path: '/downloads',
-            builder: (context, state) => LibraryScreen(
-              initialTab: 3,
-              catalogRepository: deps.catalogRepository,
-              offlineRepository: deps.offlineRepository,
-              authSession: deps.authRepository,
-              profileRepository: deps.profileRepository,
-              userSyncRepository: deps.userSyncRepository,
+            pageBuilder: (context, state) => buildShellTabPage(
+              key: state.pageKey,
+              child: LibraryScreen(
+                initialTab: 3,
+                catalogRepository: deps.catalogRepository,
+                offlineRepository: deps.offlineRepository,
+                authSession: deps.authRepository,
+                profileRepository: deps.profileRepository,
+                userSyncRepository: deps.userSyncRepository,
+              ),
             ),
           ),
           GoRoute(
             path: '/plans',
-            builder: (context, state) => PlansScreen(
-              billingRepository: deps.billingRepository,
-              authSession: deps.authRepository,
-              commercialRepository: deps.commercialRepository,
-              userSyncRepository: deps.userSyncRepository,
-              initialPaymentStatus: state.uri.queryParameters['status'],
+            pageBuilder: (context, state) => buildShellTabPage(
+              key: state.pageKey,
+              child: PlansScreen(
+                billingRepository: deps.billingRepository,
+                authSession: deps.authRepository,
+                commercialRepository: deps.commercialRepository,
+                userSyncRepository: deps.userSyncRepository,
+                initialPaymentStatus: state.uri.queryParameters['status'],
+              ),
             ),
           ),
           GoRoute(
             path: '/rewards',
-            builder: (context, state) => RewardsScreen(
-              coinRepository: deps.coinRepository,
-              authSession: deps.authRepository,
+            pageBuilder: (context, state) => buildShellTabPage(
+              key: state.pageKey,
+              child: RewardsScreen(
+                coinRepository: deps.coinRepository,
+                authSession: deps.authRepository,
+              ),
             ),
           ),
           GoRoute(
             path: '/account',
-            builder: (context, state) => AccountScreen(
-              authSession: deps.authRepository,
-              billingRepository: deps.billingRepository,
-              settingsRepository: deps.settingsRepository,
-              profileRepository: deps.profileRepository,
-              coinRepository: deps.coinRepository,
-              userSyncRepository: deps.userSyncRepository,
-              consumePendingAuthError: deps.consumePendingAuthError,
+            pageBuilder: (context, state) => buildShellTabPage(
+              key: state.pageKey,
+              child: AccountScreen(
+                authSession: deps.authRepository,
+                billingRepository: deps.billingRepository,
+                settingsRepository: deps.settingsRepository,
+                profileRepository: deps.profileRepository,
+                coinRepository: deps.coinRepository,
+                userSyncRepository: deps.userSyncRepository,
+                consumePendingAuthError: deps.consumePendingAuthError,
+              ),
             ),
           ),
           GoRoute(
             path: '/admin',
-            builder: (context, state) => AdminScreen(
-              reviewRepository: deps.reviewRepository,
-              catalogRepository: deps.catalogRepository,
-              authSession: deps.authRepository,
-              commercialRepository: deps.commercialRepository,
-              billingRepository: deps.billingRepository,
+            pageBuilder: (context, state) => buildShellTabPage(
+              key: state.pageKey,
+              child: AdminScreen(
+                reviewRepository: deps.reviewRepository,
+                catalogRepository: deps.catalogRepository,
+                authSession: deps.authRepository,
+                commercialRepository: deps.commercialRepository,
+                billingRepository: deps.billingRepository,
+              ),
             ),
           ),
         ],
@@ -277,41 +311,47 @@ GoRouter createAppRouter(
       GoRoute(
         path: '/title/:slug',
         parentNavigatorKey: rootNavigatorKey,
-        builder: (context, state) {
+        pageBuilder: (context, state) {
           final slug = state.pathParameters['slug']!;
-          return TitleDetailScreen(
-            slug: slug,
-            catalogRepository: deps.catalogRepository,
-            offlineRepository: deps.offlineRepository,
-            reviewRepository: deps.reviewRepository,
-            authSession: deps.authRepository,
-            billingRepository: deps.billingRepository,
-            commercialRepository: deps.commercialRepository,
-            coinRepository: deps.coinRepository,
-            userSyncRepository: deps.userSyncRepository,
+          return buildDetailTransitionPage(
+            key: state.pageKey,
+            child: TitleDetailScreen(
+              slug: slug,
+              catalogRepository: deps.catalogRepository,
+              offlineRepository: deps.offlineRepository,
+              reviewRepository: deps.reviewRepository,
+              authSession: deps.authRepository,
+              billingRepository: deps.billingRepository,
+              commercialRepository: deps.commercialRepository,
+              coinRepository: deps.coinRepository,
+              userSyncRepository: deps.userSyncRepository,
+            ),
           );
         },
       ),
       GoRoute(
         path: '/watch/:slug',
         parentNavigatorKey: rootNavigatorKey,
-        builder: (context, state) {
+        pageBuilder: (context, state) {
           final slug = state.pathParameters['slug']!;
-          return WatchScreen(
-            slug: slug,
-            episodeId: state.uri.queryParameters['episodeId'],
-            offlineId: state.uri.queryParameters['offlineId'],
-            catalogRepository: deps.catalogRepository,
-            playbackRepository: deps.playbackRepository,
-            offlineRepository: deps.offlineRepository,
-            authSession: deps.authRepository,
-            windowControl: deps.windowControl,
-            playerEngineFactory: deps.playerEngineFactory,
-            settingsRepository: deps.settingsRepository,
-            reviewRepository: deps.reviewRepository,
-            commercialRepository: deps.commercialRepository,
-            watchPartyRepository: deps.watchPartyRepository,
-            coinRepository: deps.coinRepository,
+          return buildCinemaPlayerTransitionPage(
+            key: state.pageKey,
+            child: WatchScreen(
+              slug: slug,
+              episodeId: state.uri.queryParameters['episodeId'],
+              offlineId: state.uri.queryParameters['offlineId'],
+              catalogRepository: deps.catalogRepository,
+              playbackRepository: deps.playbackRepository,
+              offlineRepository: deps.offlineRepository,
+              authSession: deps.authRepository,
+              windowControl: deps.windowControl,
+              playerEngineFactory: deps.playerEngineFactory,
+              settingsRepository: deps.settingsRepository,
+              reviewRepository: deps.reviewRepository,
+              commercialRepository: deps.commercialRepository,
+              watchPartyRepository: deps.watchPartyRepository,
+              coinRepository: deps.coinRepository,
+            ),
           );
         },
       ),

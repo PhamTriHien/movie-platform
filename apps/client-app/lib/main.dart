@@ -24,8 +24,8 @@ class AppScrollBehavior extends MaterialScrollBehavior {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  PaintingBinding.instance.imageCache.maximumSize = 400;
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 150 << 20;
+  PaintingBinding.instance.imageCache.maximumSize = 500;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 200 << 20;
   initializePlatformBindings();
 
   final deps = AppDependencies.create();

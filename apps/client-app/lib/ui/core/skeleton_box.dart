@@ -23,10 +23,7 @@ class _SkeletonPulseScopeState extends State<SkeletonPulseScope>
     super.initState();
     _controller = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1100),
-      lowerBound: 0.4,
-      upperBound: 0.85,
-      value: 0.6,
+      duration: const Duration(milliseconds: 1350),
     );
   }
 
@@ -37,9 +34,9 @@ class _SkeletonPulseScopeState extends State<SkeletonPulseScope>
       if (_controller.isAnimating) {
         _controller.stop();
       }
-      _controller.value = 0.6;
+      _controller.value = 0.0;
     } else if (!_controller.isAnimating) {
-      _controller.repeat(reverse: true);
+      _controller.repeat();
     }
   }
 
@@ -77,6 +74,17 @@ class _SkeletonPulseInherited extends InheritedWidget {
       pulse != oldWidget.pulse;
 }
 
+class _ShimmerSlideTransform extends GradientTransform {
+  const _ShimmerSlideTransform(this.slidePercent);
+
+  final double slidePercent;
+
+  @override
+  Matrix4? transform(Rect bounds, {TextDirection? textDirection}) {
+    return Matrix4.translationValues(bounds.width * slidePercent, 0.0, 0.0);
+  }
+}
+
 class SkeletonBox extends StatefulWidget {
   const SkeletonBox({
     super.key,
@@ -95,12 +103,15 @@ class SkeletonBox extends StatefulWidget {
 
 class _SkeletonBoxState extends State<SkeletonBox>
     with SingleTickerProviderStateMixin {
+  static const Color _shimmerHighlight = Color(0xFF28314A);
+
   AnimationController? _ownController;
   Animation<double>? _sharedPulse;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
     final inherited = _SkeletonPulseInherited.maybeOf(context);
     if (inherited != null) {
       _sharedPulse = inherited;
@@ -110,20 +121,17 @@ class _SkeletonBoxState extends State<SkeletonBox>
     }
 
     _sharedPulse = null;
+    if (disableAnimations) {
+      _ownController?.stop();
+      return;
+    }
+
     final ctrl = _ownController ??= AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1100),
-      lowerBound: 0.4,
-      upperBound: 0.85,
-      value: 0.6,
+      duration: const Duration(milliseconds: 1350),
     );
-    if (MediaQuery.disableAnimationsOf(context)) {
-      if (ctrl.isAnimating) {
-        ctrl.stop();
-      }
-      ctrl.value = 0.6;
-    } else if (!ctrl.isAnimating) {
-      ctrl.repeat(reverse: true);
+    if (!ctrl.isAnimating) {
+      ctrl.repeat();
     }
   }
 
@@ -135,16 +143,49 @@ class _SkeletonBoxState extends State<SkeletonBox>
 
   @override
   Widget build(BuildContext context) {
-    return FadeTransition(
-      opacity: _sharedPulse ?? _ownController!,
-      child: Container(
+    final radius = BorderRadius.circular(widget.borderRadius);
+    final border = Border.all(color: AppTheme.borderSubtle);
+
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return SizedBox(
         width: widget.width,
         height: widget.height,
-        decoration: BoxDecoration(
-          color: AppTheme.surfaceElevated,
-          borderRadius: BorderRadius.circular(widget.borderRadius),
-          border: Border.all(color: AppTheme.borderSubtle),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: AppTheme.surfaceElevated,
+            borderRadius: radius,
+            border: border,
+          ),
         ),
+      );
+    }
+
+    final pulse = _sharedPulse ?? _ownController!;
+    return SizedBox(
+      width: widget.width,
+      height: widget.height,
+      child: AnimatedBuilder(
+        animation: pulse,
+        builder: (context, _) {
+          final slide = -1.5 + 3.0 * pulse.value;
+          return DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: radius,
+              border: border,
+              gradient: LinearGradient(
+                begin: Alignment.centerLeft,
+                end: Alignment.centerRight,
+                stops: const [0.15, 0.5, 0.85],
+                colors: const [
+                  AppTheme.surfaceElevated,
+                  _shimmerHighlight,
+                  AppTheme.surfaceElevated,
+                ],
+                transform: _ShimmerSlideTransform(slide),
+              ),
+            ),
+          );
+        },
       ),
     );
   }

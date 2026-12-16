@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
@@ -27,7 +28,9 @@ import '../../../player/ai_dubbing_models.dart';
 import '../../../player/app_player_engine.dart';
 import '../../app_router.dart';
 import '../../core/app_theme.dart';
+import '../../core/fade_in_network_image.dart';
 import '../../core/proxied_image_url.dart';
+import '../../core/skeleton_box.dart';
 import 'watch_community_section.dart';
 import 'watch_view_model.dart';
 
@@ -447,11 +450,10 @@ class _WatchScreenState extends State<WatchScreen> {
       _WatchOverlayPanel.none => const SizedBox.shrink(),
     };
 
-    return Positioned(
-      top: 0,
-      bottom: 0,
-      right: 0,
+    return SizedBox(
+      key: ValueKey(_activePanel),
       width: panelWidth,
+      height: double.infinity,
       child: ClipRect(
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
@@ -1535,6 +1537,80 @@ class _WatchScreenState extends State<WatchScreen> {
     );
   }
 
+  Widget _buildCinemaLoadingOverlay(BuildContext context) {
+    final isInitialLoad = _viewModel.isLoading;
+    final rawBackdrop = _viewModel.detail?.backdropUrl ??
+        _viewModel.detail?.posterUrl ??
+        _viewModel.offlineRecord?.posterUrl;
+    final backdropUrl = isInitialLoad
+        ? resolveDisplayImageUrl(
+            rawBackdrop,
+            apiBaseUrl: widget.authSession.apiBaseUrl,
+            maxWidth: kIsWeb ? 1280 : null,
+            fit: kIsWeb ? 'inside' : null,
+          )
+        : null;
+
+    return Stack(
+      key: ValueKey('cinema-loading-$isInitialLoad'),
+      fit: StackFit.expand,
+      children: [
+        if (backdropUrl != null) ...[
+          FadeInNetworkImage(
+            url: backdropUrl,
+            fit: BoxFit.cover,
+            cacheWidth: kIsWeb ? null : 1280,
+            filterQuality: FilterQuality.low,
+            errorBuilder: (_, _, _) => const ColoredBox(color: Colors.black),
+          ),
+          const ColoredBox(color: Color(0xBA000000)),
+        ] else
+          ColoredBox(
+            color: isInitialLoad
+                ? const Color(0xCC000000)
+                : const Color(0x55000000),
+          ),
+        Center(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: const Color(0xB80C1018),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: Colors.white12),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 20,
+                vertical: 14,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 3,
+                      color: AppTheme.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    isInitialLoad ? 'Đang tải phim...' : 'Đang đệm video...',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildPlayerCanvas(BuildContext context, Size screenSize) {
     final snapshot = _viewModel.playerSnapshot;
     final embedUrl = _viewModel.activeEmbedUrl;
@@ -1747,10 +1823,22 @@ class _WatchScreenState extends State<WatchScreen> {
                       ),
                     ),
                   ),
-                if (_viewModel.isLoading || snapshot.isBuffering)
-                  const IgnorePointer(
-                    child: Center(child: CircularProgressIndicator()),
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: AnimatedSwitcher(
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : const Duration(milliseconds: 200),
+                      child: (_viewModel.isLoading || snapshot.isBuffering) &&
+                              _viewModel.errorMessage == null &&
+                              snapshot.status != PlayerStatus.error
+                          ? _buildCinemaLoadingOverlay(context)
+                          : const SizedBox.shrink(
+                              key: ValueKey('cinema-loading-idle'),
+                            ),
+                    ),
                   ),
+                ),
                 if (_viewModel.errorMessage != null ||
                     snapshot.status == PlayerStatus.error)
                   Container(
@@ -2074,16 +2162,66 @@ class _WatchScreenState extends State<WatchScreen> {
                       ),
                     ),
                   ),
-                if (hasPanelOpen) ...[
-                  Positioned.fill(
+                Positioned.fill(
+                  child: IgnorePointer(
+                    ignoring: !hasPanelOpen,
                     child: GestureDetector(
                       behavior: HitTestBehavior.translucent,
                       onTap: _closePanel,
-                      child: const ColoredBox(color: Color(0x4D000000)),
+                      child: AnimatedOpacity(
+                        opacity: hasPanelOpen ? 1.0 : 0.0,
+                        duration: MediaQuery.disableAnimationsOf(context)
+                            ? Duration.zero
+                            : const Duration(milliseconds: 160),
+                        child: const ColoredBox(color: Color(0x4D000000)),
+                      ),
                     ),
                   ),
-                  _buildSideOverlayPanel(context, screenSize),
-                ],
+                ),
+                Positioned(
+                  top: 0,
+                  bottom: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    ignoring: !hasPanelOpen,
+                    child: AnimatedSwitcher(
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : const Duration(milliseconds: 180),
+                      reverseDuration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : const Duration(milliseconds: 160),
+                      switchInCurve: Curves.easeOutCubic,
+                      switchOutCurve: Curves.easeInCubic,
+                      layoutBuilder: (currentChild, previousChildren) {
+                        return Stack(
+                          alignment: Alignment.centerRight,
+                          children: [
+                            ...previousChildren,
+                            ?currentChild,
+                          ],
+                        );
+                      },
+                      transitionBuilder: (child, animation) {
+                        return SlideTransition(
+                          position: Tween<Offset>(
+                            begin: const Offset(1.0, 0.0),
+                            end: Offset.zero,
+                          ).animate(animation),
+                          child: FadeTransition(
+                            opacity: animation,
+                            child: child,
+                          ),
+                        );
+                      },
+                      child: hasPanelOpen
+                          ? _buildSideOverlayPanel(context, screenSize)
+                          : const SizedBox.shrink(
+                              key: ValueKey('watch-panel-closed'),
+                            ),
+                    ),
+                  ),
+                ),
                 if (embedUrl == null && _viewModel.isTouchLocked)
                   Positioned(
                     bottom: 20,
@@ -2848,11 +2986,15 @@ class _WatchScreenState extends State<WatchScreen> {
                           final posterUrl = resolveDisplayImageUrl(
                             item.posterUrl,
                             apiBaseUrl: widget.authSession.apiBaseUrl,
+                            maxWidth: kIsWeb ? 160 : null,
+                            maxHeight: kIsWeb ? 240 : null,
+                            fit: kIsWeb ? 'cover' : null,
                           );
                           return posterUrl != null
-                              ? Image.network(
-                                  posterUrl,
+                              ? FadeInNetworkImage(
+                                  url: posterUrl,
                                   fit: BoxFit.cover,
+                                  cacheHeight: kIsWeb ? null : 240,
                                   errorBuilder: (_, _, _) => const ColoredBox(
                                     color: AppTheme.surfaceElevated,
                                     child: Icon(
@@ -2913,6 +3055,40 @@ class _WatchScreenState extends State<WatchScreen> {
             ),
         ],
       ),
+    );
+  }
+
+  Widget _buildWatchHubLoadingSkeleton(bool isWide) {
+    const titleSkeleton = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SkeletonBox(width: 280, height: 26, borderRadius: 6),
+        SizedBox(height: 12),
+        SkeletonBox(width: double.infinity, height: 84, borderRadius: 12),
+        SizedBox(height: 16),
+        SkeletonBox(width: double.infinity, height: 140, borderRadius: 12),
+      ],
+    );
+    const sideSkeleton = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SkeletonBox(height: 180, borderRadius: 12),
+        SizedBox(height: 16),
+        SkeletonBox(height: 140, borderRadius: 12),
+      ],
+    );
+
+    return SkeletonPulseScope(
+      child: isWide
+          ? const Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(flex: 7, child: titleSkeleton),
+                SizedBox(width: 22),
+                SizedBox(width: 390, child: sideSkeleton),
+              ],
+            )
+          : titleSkeleton,
     );
   }
 
@@ -2997,6 +3173,21 @@ class _WatchScreenState extends State<WatchScreen> {
                             ],
                           ],
                         ),
+                ),
+              ),
+            )
+          else if (_viewModel.isLoading)
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 1420),
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    horizontalPadding,
+                    18,
+                    horizontalPadding,
+                    32,
+                  ),
+                  child: _buildWatchHubLoadingSkeleton(isWide),
                 ),
               ),
             ),

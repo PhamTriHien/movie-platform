@@ -131,23 +131,26 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   }
 
   Widget _buildBody() {
+    final Widget body;
     if (_isLoading && _schedule == null) {
-      return GridView.builder(
-        padding: const EdgeInsets.all(16),
-        physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-          maxCrossAxisExtent: 180,
-          mainAxisSpacing: 16,
-          crossAxisSpacing: 16,
-          childAspectRatio: 0.56,
+      body = SkeletonPulseScope(
+        key: const ValueKey('schedule-loading'),
+        child: GridView.builder(
+          padding: const EdgeInsets.all(16),
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+            maxCrossAxisExtent: 180,
+            mainAxisSpacing: 16,
+            crossAxisSpacing: 16,
+            childAspectRatio: 0.56,
+          ),
+          itemCount: 8,
+          itemBuilder: (_, _) => const TitleCardSkeleton(width: double.infinity),
         ),
-        itemCount: 8,
-        itemBuilder: (_, _) => const TitleCardSkeleton(),
       );
-    }
-
-    if (_errorMessage != null && _schedule == null) {
-      return Center(
+    } else if (_errorMessage != null && _schedule == null) {
+      body = Center(
+        key: const ValueKey('schedule-error'),
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
@@ -169,44 +172,53 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
           ),
         ),
       );
+    } else {
+      body = Center(
+        key: const ValueKey('schedule-content'),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1180),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                child: SegmentedButton<int>(
+                  showSelectedIcon: false,
+                  segments: [
+                    const ButtonSegment<int>(
+                      value: 0,
+                      icon: Icon(Icons.view_week_outlined, size: 18),
+                      label: Text('Lịch phát sóng'),
+                    ),
+                    ButtonSegment<int>(
+                      value: 1,
+                      icon: const Icon(Icons.upcoming_outlined, size: 18),
+                      label: Text('Sắp ra mắt · Công chiếu ($_upcomingTotal)'),
+                    ),
+                  ],
+                  selected: {_selectedMode},
+                  onSelectionChanged: (selection) {
+                    setState(() => _selectedMode = selection.first);
+                  },
+                ),
+              ),
+              Expanded(
+                child: _selectedMode == 0
+                    ? _buildBroadcastSchedule()
+                    : _buildUpcomingSchedule(),
+              ),
+            ],
+          ),
+        ),
+      );
     }
 
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1180),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: SegmentedButton<int>(
-                showSelectedIcon: false,
-                segments: [
-                  const ButtonSegment<int>(
-                    value: 0,
-                    icon: Icon(Icons.view_week_outlined, size: 18),
-                    label: Text('Lịch phát sóng'),
-                  ),
-                  ButtonSegment<int>(
-                    value: 1,
-                    icon: const Icon(Icons.upcoming_outlined, size: 18),
-                    label: Text('Sắp ra mắt · Công chiếu ($_upcomingTotal)'),
-                  ),
-                ],
-                selected: {_selectedMode},
-                onSelectionChanged: (selection) {
-                  setState(() => _selectedMode = selection.first);
-                },
-              ),
-            ),
-            Expanded(
-              child: _selectedMode == 0
-                  ? _buildBroadcastSchedule()
-                  : _buildUpcomingSchedule(),
-            ),
-          ],
-        ),
-      ),
+    return AnimatedSwitcher(
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 220),
+      switchInCurve: Curves.easeOut,
+      child: body,
     );
   }
 

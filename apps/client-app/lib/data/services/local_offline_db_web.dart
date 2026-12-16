@@ -433,11 +433,21 @@ class LocalOfflineDb {
   }
 
   Future<String?> getSetting(String key) async {
+    if (key.startsWith('cached_')) {
+      final direct = _getRaw('setting_$key');
+      if (direct != null) {
+        return direct;
+      }
+    }
     final map = _readMap('settings');
     return map[key]?.toString();
   }
 
   Future<void> setSetting(String key, String value) async {
+    if (key.startsWith('cached_')) {
+      _setRaw('setting_$key', value);
+      return;
+    }
     final map = _readMap('settings');
     map[key] = value;
     _writeMap('settings', map);
