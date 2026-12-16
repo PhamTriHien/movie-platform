@@ -1359,7 +1359,9 @@ class _MetadataSectionState extends State<_MetadataSection> {
               ),
         ),
         if (detail.originalTitle != null &&
-            detail.originalTitle!.isNotEmpty) ...[
+            detail.originalTitle!.trim().isNotEmpty &&
+            detail.originalTitle!.trim().toLowerCase() !=
+                detail.title.trim().toLowerCase()) ...[
           const SizedBox(height: 4),
           Text(
             detail.originalTitle!,

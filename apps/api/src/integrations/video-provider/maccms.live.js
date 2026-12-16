@@ -11,6 +11,7 @@ import {
   deterministicUuid,
   fetchSafeJson,
   formatReleaseLabel,
+  normalizeSearchText,
   normalizeSynopsis,
   parseReleaseYear,
   resolveHttpsImage,
@@ -703,6 +704,11 @@ export function isMacCmsSlug(slug) {
   return Object.values(PROVIDERS).some((cfg) => clean.startsWith(`${cfg.prefix}:`));
 }
 
+export function hasMacCmsServerSearch(providerKey) {
+  const clean = typeof providerKey === 'string' ? providerKey.trim().toLowerCase() : '';
+  return PROVIDERS[clean]?.supportsServerSearch !== false;
+}
+
 const responseCache = createTtlCache(1000);
 const macCmsEpisodeIndex = createBoundedMap(10000);
 const summaryThumbCache = createBoundedMap(2000);
@@ -968,17 +974,6 @@ export async function getMacCmsLatest({ providerKey, category = 'latest', page =
   };
 }
 
-function normalizeLocalSearchText(text) {
-  return String(text || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'D')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 export async function searchMacCmsTitles({ providerKey, q = '', type, page = 1, limit = 20 } = {}) {
   const { cfg, baseUrl } = getProviderConfig(providerKey);
   const keyword = typeof q === 'string' ? q.trim() : '';
@@ -1011,10 +1006,10 @@ export async function searchMacCmsTitles({ providerKey, q = '', type, page = 1, 
       }
     }
 
-    const normalizedKeyword = normalizeLocalSearchText(keyword);
+    const normalizedKeyword = normalizeSearchText(keyword);
     const matches = pool.filter((item) => {
       if (type && item.type !== type) return false;
-      const haystack = normalizeLocalSearchText(
+      const haystack = normalizeSearchText(
         [
           item.title,
           item.originalTitle,

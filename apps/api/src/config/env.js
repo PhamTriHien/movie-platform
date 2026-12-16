@@ -203,6 +203,11 @@ export const env = {
   qlysBaseUrl: (process.env.QLYS_BASE_URL ?? 'https://www.qlys.cc/api.php/provide/vod').trim().replace(/\/+$/, ''),
   cinemetaBaseUrl: (process.env.CINEMETA_BASE_URL || 'https://v3-cinemeta.strem.io').trim().replace(/\/+$/, ''),
   wikidataSparqlUrl: (process.env.WIKIDATA_SPARQL_URL || 'https://query.wikidata.org/sparql').trim(),
+  titleTranslateBaseUrl: (
+    process.env.TITLE_TRANSLATE_BASE_URL ?? 'https://translate.googleapis.com/translate_a/single'
+  )
+    .trim()
+    .replace(/\/+$/, ''),
   imdbRatingsDatasetUrl: (
     process.env.IMDB_RATINGS_DATASET_URL || 'https://datasets.imdbws.com/title.ratings.tsv.gz'
   ).trim(),

@@ -2,6 +2,7 @@ import { createApp } from './app.js';
 import { closeRedis } from './cache/redis.js';
 import { env } from './config/env.js';
 import { closePool } from './database/db.js';
+import { flushTitleTranslationCache } from './integrations/metadata/title-translation.service.js';
 import { warmUpRatingsDatasets } from './integrations/ratings/ratings-dataset.service.js';
 import { warmUpHomeCatalog } from './integrations/video-provider/multi-source.aggregator.js';
 import { attachWatchPartyWebSocketServer } from './modules/watch-party/watch-party.ws.js';
@@ -31,7 +32,7 @@ async function shutdown(signal) {
   server.close(async () => {
     try {
       watchPartyWs.close();
-      await Promise.allSettled([closePool(), closeRedis()]);
+      await Promise.allSettled([flushTitleTranslationCache(), closePool(), closeRedis()]);
     } finally {
       process.exit(0);
     }

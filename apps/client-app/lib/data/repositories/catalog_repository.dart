@@ -16,7 +16,7 @@ class CatalogRepository {
     this._authSession,
   });
 
-  static const _homeCacheSettingKey = 'cached_home_catalog_v1';
+  static const _homeCacheSettingKey = 'cached_home_catalog_v2';
 
   final ApiClient _apiClient;
   final LocalOfflineDb? _localDb;

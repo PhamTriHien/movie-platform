@@ -85,6 +85,11 @@ export function isBilibiliSource(sourceKey) {
   return typeof sourceKey === 'string' && BILIBILI_SOURCE_MAP.has(sourceKey.trim().toLowerCase());
 }
 
+export function isBilibiliUgcSource(sourceKey) {
+  if (typeof sourceKey !== 'string') return false;
+  return BILIBILI_SOURCE_MAP.get(sourceKey.trim().toLowerCase())?.mode === 'ugc';
+}
+
 function getBaseUrl() {
   if (!env.bilibiliApiBaseUrl) {
     throw new HttpError(503, 'BILIBILI_API_URL is not configured', 'Service Unavailable');

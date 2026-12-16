@@ -97,6 +97,7 @@ const PROVIDER_ENV_KEYS = Array.from(
     'jisuBaseUrl',
     'iqiyiBaseUrl',
     'bilibiliApiBaseUrl',
+    'titleTranslateBaseUrl',
     'changzhangBaseUrl',
     'jijiBaseUrl',
     'zy360BaseUrl',
@@ -3813,6 +3814,389 @@ test('multi-source.aggregator wires 403 sources across K20, YouTube RSS, MacCMS1
     globalThis.fetch = originalFetch;
     env.hasDatabaseUrl = originalHasDb;
     env.playbackSigningSecret = originalSecret;
+    restoreProviderEnv(savedProviderEnv);
+  }
+});
+
+test('multi-source.aggregator translates CJK/JP/KR/RU titles into VietSub and enables accented & unaccented Vietnamese cross-language search', async () => {
+  const { clearK20Cache } = await import('./k20-anime.live.js');
+  const { clearYouTubeCache } = await import('./youtube.live.js');
+  const { clearBilibiliCache } = await import('./bilibili.live.js');
+  const { flushTitleTranslationCache } = await import('../metadata/title-translation.service.js');
+
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSecret = env.playbackSigningSecret;
+  const originalCinemeta = env.cinemetaBaseUrl;
+  const originalWikidata = env.wikidataSparqlUrl;
+  const originalDataDir = env.dataDir;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agg-vietsub-test-'));
+  env.hasDatabaseUrl = false;
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  env.dataDir = tempDir;
+  env.cinemetaBaseUrl = '';
+  env.wikidataSparqlUrl = '';
+  env.titleTranslateBaseUrl = 'https://translate.test/single';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.suoniBaseUrl = 'https://suoni.test/api.php/provide/vod';
+  env.changzhangBaseUrl = 'https://changzhang.test/api.php/provide/vod';
+  env.bilibiliApiBaseUrl = 'https://bili.test';
+  env.youtubeFeedBaseUrl = 'https://yt-feed.test/feeds/videos.xml';
+
+  clearPhimApiCache();
+  clearMacCmsCache();
+  clearBilibiliCache();
+  clearK20Cache();
+  clearYouTubeCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const changzhangQueries = [];
+  const phimapiQueries = [];
+  const translateCalls = [];
+
+  const toViMap = {
+    'zh-CN': {
+      '美国往事': 'ngày xửa ngày xưa ở mỹ',
+      '仙剑奇侠传': 'Tiên Kiếm Kỳ Hiệp',
+      '庆余年': 'Khánh Dư Niên',
+      '斗罗大陆': 'Đấu La Đại Lục',
+      '西游记': 'Tây Du Ký',
+      '进击的巨人': 'Đại chiến người khổng lồ',
+    },
+    ja: {
+      '鬼滅の刃': 'Sát quỷ: Kimetsu no Yaiba',
+    },
+    ko: {
+      '오징어 게임': 'Trò chơi con mực',
+    },
+    ru: {
+      'Сталкер': 'Kẻ theo dõi',
+    },
+  };
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === 'translate.test') {
+      const sl = parsed.searchParams.get('sl') || 'auto';
+      const tl = parsed.searchParams.get('tl') || 'vi';
+      const qText = parsed.searchParams.get('q') || '';
+      translateCalls.push({ sl, tl, qText });
+
+      if (tl === 'vi') {
+        const lines = qText.split('\n');
+        const out = lines.map((line) => toViMap[sl]?.[line] || `[${sl}] ${line}`).join('\n');
+        return jsonResponse([[[out, qText, null, null, 1]], null, sl]);
+      }
+      if (tl === 'zh-CN') {
+        if (sl === 'vi' && /tây\s*du\s*ký/i.test(qText)) {
+          return jsonResponse([[['西游记', qText, null, null, 1]], null, 'vi']);
+        }
+        return jsonResponse([[[qText, qText, null, null, 1]], null, sl === 'auto' ? 'ro' : sl]);
+      }
+      return jsonResponse([], 404);
+    }
+
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/the-loai' || parsed.pathname === '/quoc-gia') {
+        return jsonResponse([]);
+      }
+      if (parsed.pathname === '/v1/api/tim-kiem') {
+        const kw = parsed.searchParams.get('keyword') || '';
+        phimapiQueries.push(kw);
+        if (/tay du ky|tây du ký/i.test(kw)) {
+          return jsonResponse({
+            data: {
+              items: [
+                {
+                  slug: 'tay-du-ky-1986',
+                  name: 'Tây Du Ký (1986)',
+                  origin_name: 'Journey to the West',
+                  type: 'series',
+                  year: 1986,
+                  poster_url: 'https://img.phimapi.test/tdk.jpg',
+                },
+              ],
+              params: { pagination: { totalItems: 1 } },
+            },
+          });
+        }
+        if (/khánh dư niên/i.test(kw)) {
+          return jsonResponse({
+            data: {
+              items: [
+                {
+                  slug: 'khanh-du-nien-2019',
+                  name: 'Khánh Dư Niên',
+                  origin_name: 'Joy of Life',
+                  type: 'series',
+                  year: 2019,
+                  poster_url: 'https://img.phimapi.test/kdn.jpg',
+                },
+              ],
+              params: { pagination: { totalItems: 1 } },
+            },
+          });
+        }
+      }
+      return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+    }
+
+    if (parsed.hostname === 'suoni.test') {
+      return jsonResponse({
+        total: 2,
+        list: [
+          {
+            vod_id: 6001,
+            type_id: 6,
+            type_name: '动作片',
+            vod_name: '美国往事国语4K',
+            vod_en: 'meiguowangshiguoyu4K',
+            vod_area: '美国',
+            vod_year: '1984',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.suoni.test/6001.jpg',
+            vod_play_from: 'snm3u8',
+            vod_play_url: 'HD$https://cdn.suoni.test/6001/index.m3u8',
+          },
+          {
+            vod_id: 6002,
+            type_id: 13,
+            type_name: '国产剧',
+            vod_name: '仙剑奇侠传',
+            vod_area: '中国大陆',
+            vod_year: '2005',
+            vod_remarks: '全34集',
+            vod_pic: 'https://cdn.suoni.test/6002.jpg',
+            vod_play_from: 'snm3u8',
+            vod_play_url: '第1集$https://cdn.suoni.test/6002/1.m3u8',
+          },
+        ],
+      });
+    }
+
+    if (parsed.hostname === 'changzhang.test') {
+      const wd = parsed.searchParams.get('wd');
+      const ids = parsed.searchParams.get('ids');
+      if (wd !== null) {
+        changzhangQueries.push(wd);
+        if (wd.includes('西游记')) {
+          return jsonResponse({
+            total: 1,
+            list: [
+              {
+                vod_id: 9901,
+                type_id: 201,
+                type_name: '国产剧',
+                vod_name: '西游记',
+                vod_area: '中国大陆',
+                vod_year: '1986',
+                vod_remarks: '全25集',
+                vod_pic: 'https://cdn.cz.test/9901.jpg',
+                vod_play_from: 'czm3u8',
+                vod_play_url: '第1集$https://cdn.cz.test/9901/1.m3u8',
+              },
+            ],
+          });
+        }
+        return jsonResponse({ total: 0, list: [] });
+      }
+      if (ids === '7001' || parsed.searchParams.get('ac') === 'detail') {
+        return jsonResponse({
+          total: 1,
+          list: [
+            {
+              vod_id: 7001,
+              type_id: 201,
+              type_name: '国产剧',
+              vod_name: '庆余年',
+              vod_area: '中国大陆',
+              vod_year: '2019',
+              vod_remarks: '全46集',
+              vod_pic: 'https://cdn.cz.test/7001.jpg',
+              vod_play_from: 'czm3u8',
+              vod_play_url: '第1集$https://cdn.cz.test/7001/1.m3u8',
+            },
+          ],
+        });
+      }
+    }
+
+    if (parsed.hostname === 'bili.test') {
+      if (parsed.pathname === '/x/frontend/finger/spi') {
+        return jsonResponse({ code: 0, data: { b_3: 'b3', b_4: 'b4' } });
+      }
+      if (parsed.pathname === '/pgc/season/index/result') {
+        const seasonType = parsed.searchParams.get('season_type');
+        if (seasonType === '1') {
+          return jsonResponse({
+            code: 0,
+            data: {
+              total: 2,
+              list: [
+                {
+                  season_id: 8801,
+                  title: '鬼滅の刃',
+                  cover: 'https://i0.hdslb.com/bfs/bangumi/kny.jpg',
+                  is_finish: 1,
+                  index_show: '全26话',
+                  first_ep: { ep_id: 18001 },
+                },
+                {
+                  season_id: 8802,
+                  title: '进击的巨人',
+                  cover: 'https://i0.hdslb.com/bfs/bangumi/aot.jpg',
+                  is_finish: 1,
+                  index_show: '全25话',
+                  first_ep: { ep_id: 18002 },
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({
+          code: 0,
+          data: {
+            total: 1,
+            list: [
+              {
+                season_id: 8901,
+                title: '斗罗大陆',
+                cover: 'https://i0.hdslb.com/bfs/bangumi/dl.jpg',
+                is_finish: 1,
+                index_show: '全263话',
+                first_ep: { ep_id: 19001 },
+              },
+            ],
+          },
+        });
+      }
+    }
+
+    if (parsed.hostname === 'yt-feed.test') {
+      const ch = parsed.searchParams.get('channel_id');
+      if (ch === 'UC5BMQOsAB8hKUyHu9KI6yig') {
+        return new Response(
+          `<?xml version="1.0" encoding="UTF-8"?><feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/"><entry><yt:videoId>dQw4w9WgXcQ</yt:videoId><title>오징어 게임</title><published>2026-12-10T00:00:00Z</published><media:group><media:description>KBS Drama</media:description></media:group></entry></feed>`,
+          { status: 200, headers: { 'content-type': 'application/atom+xml' } }
+        );
+      }
+      if (ch === 'UCEK3tT7DcfWGWJpNEDBdWog') {
+        return new Response(
+          `<?xml version="1.0" encoding="UTF-8"?><feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/"><entry><yt:videoId>AbCdEfGhIjK</yt:videoId><title>Сталкер</title><published>2026-12-10T00:00:00Z</published><media:group><media:description>Mosfilm Classic</media:description></media:group></entry></feed>`,
+          { status: 200, headers: { 'content-type': 'application/atom+xml' } }
+        );
+      }
+      return new Response('<?xml version="1.0" encoding="UTF-8"?><feed></feed>', {
+        status: 200,
+        headers: { 'content-type': 'application/atom+xml' },
+      });
+    }
+
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const home = await getAggregatedHomeCatalog();
+    const suoniRail = home.rails.find((r) => r.key === 'suoni');
+    assert.ok(suoniRail);
+    const onceUpon = suoniRail.items.find((i) => i.slug === 'sn:6001');
+    assert.equal(onceUpon.title, 'Ngày xửa ngày xưa ở mỹ');
+    assert.equal(onceUpon.originalTitle, '美国往事国语4K');
+
+    const czRail = home.rails.find((r) => r.key === 'changzhang');
+    assert.equal(czRail.items[0].title, 'Khánh Dư Niên');
+    assert.equal(czRail.items[0].originalTitle, '庆余年');
+
+    const biliRail = home.rails.find((r) => r.key === 'bilibili');
+    assert.equal(biliRail.items[0].title, 'Đấu La Đại Lục');
+    assert.equal(biliRail.items[0].originalTitle, '斗罗大陆');
+
+    const ytKbsLatest = await getAggregatedLatestTitles({ source: 'yt_kbs_world' });
+    assert.equal(ytKbsLatest.items[0].title, 'Trò chơi con mực');
+    assert.equal(ytKbsLatest.items[0].originalTitle, '오징어 게임');
+
+    const ytMosLatest = await getAggregatedLatestTitles({ source: 'yt_mosfilm' });
+    assert.equal(ytMosLatest.items[0].title, 'Kẻ theo dõi');
+    assert.equal(ytMosLatest.items[0].originalTitle, 'Сталкер');
+
+    const biliJpLatest = await getAggregatedLatestTitles({ source: 'bili_anime_jp' });
+    assert.equal(biliJpLatest.items[0].title, 'Sát quỷ: Kimetsu no Yaiba');
+    assert.equal(biliJpLatest.items[0].originalTitle, '鬼滅の刃');
+    assert.equal(biliJpLatest.items[1].title, 'Đại chiến người khổng lồ');
+    assert.equal(biliJpLatest.items[1].originalTitle, '进击的巨人');
+    assert.ok(translateCalls.some((c) => c.sl === 'ja' && c.qText.includes('鬼滅の刃')));
+    assert.ok(translateCalls.some((c) => c.sl === 'zh-CN' && c.qText.includes('进击的巨人')));
+
+    const czDetail = await getAggregatedTitleBySlug('cz:7001');
+    assert.equal(czDetail.title, 'Khánh Dư Niên');
+    assert.equal(czDetail.originalTitle, '庆余年');
+
+    const suoniUnaccentedSearch = await searchAggregatedTitles({
+      q: 'ngay xua o my',
+      source: 'suoni',
+    });
+    assert.equal(suoniUnaccentedSearch.items.length, 1);
+    assert.equal(suoniUnaccentedSearch.items[0].slug, 'sn:6001');
+
+    const kbsUnaccentedSearch = await searchAggregatedTitles({
+      q: 'tro choi con muc',
+      source: 'yt_kbs_world',
+    });
+    assert.equal(kbsUnaccentedSearch.items.length, 1);
+    assert.equal(kbsUnaccentedSearch.items[0].title, 'Trò chơi con mực');
+
+    changzhangQueries.length = 0;
+    const accentedCzSearch = await searchAggregatedTitles({
+      q: 'tây du ký',
+      source: 'changzhang',
+    });
+    assert.ok(changzhangQueries.includes('西游记'));
+    assert.equal(accentedCzSearch.items[0].slug, 'cz:9901');
+    assert.equal(accentedCzSearch.items[0].title, 'Tây Du Ký');
+    assert.equal(accentedCzSearch.items[0].originalTitle, '西游记');
+
+    // Clear catalog & provider caches so unaccented recovery proves live PhimAPI recovery + fresh ChangZhang query
+    clearPhimApiCache();
+    clearMacCmsCache();
+    clearAggregatorCache();
+    changzhangQueries.length = 0;
+    const unaccentedAllSearch = await searchAggregatedTitles({
+      q: 'tay du ky',
+      source: 'all',
+    });
+    assert.ok(changzhangQueries.includes('西游记'));
+    const allSlugs = unaccentedAllSearch.items.map((i) => i.slug);
+    assert.ok(allSlugs.includes('tay-du-ky-1986'));
+    assert.ok(allSlugs.includes('cz:9901'));
+
+    phimapiQueries.length = 0;
+    const foreignToViSearch = await searchAggregatedTitles({
+      q: '庆余年',
+      source: 'phimapi',
+    });
+    assert.ok(phimapiQueries.includes('Khánh Dư Niên'));
+    assert.equal(foreignToViSearch.items[0].slug, 'khanh-du-nien-2019');
+
+    await flushTitleTranslationCache();
+  } finally {
+    clearPhimApiCache();
+    clearMacCmsCache();
+    clearBilibiliCache();
+    clearK20Cache();
+    clearYouTubeCache();
+    clearAggregatorCache();
+    await fs.rm(tempDir, { recursive: true, force: true });
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.playbackSigningSecret = originalSecret;
+    env.cinemetaBaseUrl = originalCinemeta;
+    env.wikidataSparqlUrl = originalWikidata;
+    env.dataDir = originalDataDir;
     restoreProviderEnv(savedProviderEnv);
   }
 });

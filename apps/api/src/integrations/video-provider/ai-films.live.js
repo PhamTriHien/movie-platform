@@ -1368,13 +1368,14 @@ export function hasAnyAiSourceConfigured() {
   );
 }
 
-export async function getAiFilms({ q = '', country = '', type = '', page = 1, limit = 24 } = {}) {
+export async function getAiFilms({ q = '', cnQuery = '', country = '', type = '', page = 1, limit = 24 } = {}) {
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
   const keyword = typeof q === 'string' ? q.trim() : '';
+  const resolvedCnKeyword = (typeof cnQuery === 'string' && cnQuery.trim()) || keyword;
   const cleanCountry = typeof country === 'string' ? country.trim().toLowerCase() : '';
   const cleanType = typeof type === 'string' ? type.trim().toLowerCase() : '';
-  const poolCacheKey = `ai:all:pool:${cleanCountry}:${keyword.toLowerCase()}`;
+  const poolCacheKey = `ai:all:pool:${cleanCountry}:${keyword.toLowerCase()}:${resolvedCnKeyword.toLowerCase()}`;
 
   let pool = responseCache.get(poolCacheKey);
   if (!pool) {
@@ -1389,7 +1390,7 @@ export async function getAiFilms({ q = '', country = '', type = '', page = 1, li
           'Service Unavailable'
         );
       }
-      const cnBuckets = await fetchAllCnAiBuckets(keyword);
+      const cnBuckets = await fetchAllCnAiBuckets(resolvedCnKeyword);
       buckets.push(...cnBuckets);
     } else {
       const intlTasks = [];
@@ -1408,7 +1409,7 @@ export async function getAiFilms({ q = '', country = '', type = '', page = 1, li
       const [intlSettled, cnOutcome] = await Promise.all([
         Promise.allSettled(intlTasks),
         includeCn
-          ? fetchAllCnAiBuckets(keyword)
+          ? fetchAllCnAiBuckets(resolvedCnKeyword)
               .then((value) => ({ status: 'fulfilled', value }))
               .catch((reason) => ({ status: 'rejected', reason }))
           : Promise.resolve({ status: 'skipped' }),

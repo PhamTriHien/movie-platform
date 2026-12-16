@@ -443,12 +443,57 @@ export function resolutionStringFromHeight(height) {
   return '1080p';
 }
 
-export function matchesSearchKeyword(rawParts, keywordLower) {
-  if (!keywordLower) {
+export function normalizeSearchText(text) {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function matchesSearchKeyword(rawParts, keywordOrList) {
+  const rawCandidates = Array.isArray(keywordOrList) ? keywordOrList : [keywordOrList];
+  const candidates = [];
+  const seen = new Set();
+
+  for (const entry of rawCandidates) {
+    const trimmed = String(entry ?? '').trim();
+    if (!trimmed || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    candidates.push(trimmed);
+  }
+
+  if (candidates.length === 0) {
     return true;
   }
-  const haystack = rawParts.filter(Boolean).join(' ').toLowerCase();
-  return haystack.includes(keywordLower);
+
+  const rawHaystack = (Array.isArray(rawParts) ? rawParts : [rawParts]).filter(Boolean).join(' ');
+  const rawHaystackLower = rawHaystack.toLowerCase();
+  const normHaystack = normalizeSearchText(rawHaystack);
+
+  for (const q of candidates) {
+    if (rawHaystackLower.includes(q.toLowerCase())) {
+      return true;
+    }
+    const normQ = normalizeSearchText(q);
+    if (normQ && normHaystack.includes(normQ)) {
+      return true;
+    }
+    if (normQ) {
+      const tokens = normQ.split(' ').filter((token) => token.length >= 2);
+      if (tokens.length >= 2 && tokens.every((tok) => normHaystack.includes(tok))) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 export async function probeDirectStreamPlayable(rawUrl, timeoutMs = 3500) {
