@@ -122,7 +122,7 @@ class WatchViewModel extends ChangeNotifier {
   AppPlayerEngine get playerEngine => _playerEngine;
 
   bool isLoading = true;
-  bool isFullscreen = false;
+  bool isFullscreen = PlatformInfo.isAndroidTv;
   bool isAlwaysOnTop = false;
   bool showControls = true;
   bool isTouchLocked = false;
@@ -2605,6 +2605,14 @@ class WatchViewModel extends ChangeNotifier {
       notifyListeners();
     }
     _scheduleControlsHide();
+  }
+
+  void hideControls() {
+    if (_disposed) return;
+    _controlsTimer?.cancel();
+    if (!showControls) return;
+    showControls = false;
+    notifyListeners();
   }
 
   void toggleControlsVisibility() {

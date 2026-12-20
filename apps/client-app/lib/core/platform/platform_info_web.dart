@@ -7,6 +7,9 @@ import 'dart:math';
 import 'package:web/web.dart' as web;
 
 abstract final class PlatformInfo {
+  static bool get isAndroidTv => false;
+  static void setAndroidTv(bool value) {}
+
   static bool get isWeb => true;
   static bool get isAndroid => false;
   static bool get isIOS => false;

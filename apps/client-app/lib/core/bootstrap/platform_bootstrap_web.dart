@@ -5,3 +5,5 @@ void initializePlatformBindings() {
   usePathUrlStrategy();
   GoRouter.optionURLReflectsImperativeAPIs = true;
 }
+
+Future<void> detectAndroidTvEnvironment() async {}

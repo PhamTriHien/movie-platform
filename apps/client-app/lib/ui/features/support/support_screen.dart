@@ -5,6 +5,7 @@ import '../../../data/repositories/commercial_repository.dart';
 import '../../../domain/models/commercial_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../core/app_theme.dart';
+import '../../core/tv_focus_utils.dart';
 
 class SupportScreen extends StatefulWidget {
   const SupportScreen({
@@ -187,37 +188,54 @@ class _SupportScreenState extends State<SupportScreen> {
                         ],
                       ),
                       const SizedBox(height: 12),
-                      TextField(
+                      TvTextFieldEscape(
                         controller: _emailController,
-                        keyboardType: TextInputType.emailAddress,
-                        decoration: const InputDecoration(
-                          labelText: 'Email liên hệ',
+                        builder: (context, focusNode) => TextField(
+                          focusNode: focusNode,
+                          controller: _emailController,
+                          keyboardType: TextInputType.emailAddress,
+                          decoration: const InputDecoration(
+                            labelText: 'Email liên hệ',
+                          ),
                         ),
                       ),
                       const SizedBox(height: 10),
-                      TextField(
+                      TvTextFieldEscape(
                         controller: _titleSlugController,
-                        decoration: const InputDecoration(
-                          labelText: 'Mã hoặc tên phim liên quan (nếu có)',
+                        builder: (context, focusNode) => TextField(
+                          focusNode: focusNode,
+                          controller: _titleSlugController,
+                          decoration: const InputDecoration(
+                            labelText: 'Mã hoặc tên phim liên quan (nếu có)',
+                          ),
                         ),
                       ),
                       const SizedBox(height: 10),
-                      TextField(
+                      TvTextFieldEscape(
                         controller: _reasonController,
-                        decoration: const InputDecoration(
-                          labelText: 'Tiêu đề yêu cầu',
+                        builder: (context, focusNode) => TextField(
+                          focusNode: focusNode,
+                          controller: _reasonController,
+                          decoration: const InputDecoration(
+                            labelText: 'Tiêu đề yêu cầu',
+                          ),
                         ),
                       ),
                       const SizedBox(height: 10),
-                      TextField(
+                      TvTextFieldEscape(
                         controller: _detailsController,
-                        minLines: 3,
-                        maxLines: 5,
-                        decoration: InputDecoration(
-                          labelText: 'Mô tả chi tiết',
-                          hintText: _reportType == 'copyright_dmca'
-                              ? 'Nêu rõ tác phẩm sở hữu, liên kết vi phạm và thông tin xác minh...'
-                              : 'Mô tả vấn đề bạn đang gặp phải...',
+                        multiline: true,
+                        builder: (context, focusNode) => TextField(
+                          focusNode: focusNode,
+                          controller: _detailsController,
+                          minLines: 3,
+                          maxLines: 5,
+                          decoration: InputDecoration(
+                            labelText: 'Mô tả chi tiết',
+                            hintText: _reportType == 'copyright_dmca'
+                                ? 'Nêu rõ tác phẩm sở hữu, liên kết vi phạm và thông tin xác minh...'
+                                : 'Mô tả vấn đề bạn đang gặp phải...',
+                          ),
                         ),
                       ),
                       const SizedBox(height: 14),

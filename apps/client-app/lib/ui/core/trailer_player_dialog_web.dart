@@ -204,9 +204,21 @@ Future<void> showInlineTrailerDialog(
   }).toJS;
   onKeyDown = ((web.Event event) {
     final keyEvent = event as web.KeyboardEvent;
-    if (keyEvent.key == 'Escape') {
+    if (keyEvent.key == 'Escape' ||
+        keyEvent.key == 'GoBack' ||
+        keyEvent.key == 'BrowserBack') {
       event.preventDefault();
       closeModal();
+      return;
+    }
+    if (videoElement != null &&
+        (keyEvent.code == 'Space' || keyEvent.key == 'MediaPlayPause')) {
+      event.preventDefault();
+      if (videoElement.paused) {
+        unawaited(videoElement.play().toDart.catchError((_) => null));
+      } else {
+        videoElement.pause();
+      }
     }
   }).toJS;
   onPopState = ((web.Event _) {

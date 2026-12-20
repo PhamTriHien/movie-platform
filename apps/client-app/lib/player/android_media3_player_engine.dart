@@ -177,10 +177,12 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     if (defaultTargetPlatform != TargetPlatform.android) {
       return const ColoredBox(color: Colors.black);
     }
-    return AndroidView(
-      key: key,
-      viewType: _viewType,
-      creationParamsCodec: const StandardMessageCodec(),
+    return ExcludeFocus(
+      child: AndroidView(
+        key: key,
+        viewType: _viewType,
+        creationParamsCodec: const StandardMessageCodec(),
+      ),
     );
   }
 

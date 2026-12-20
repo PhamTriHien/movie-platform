@@ -12,6 +12,7 @@ import '../../app_router.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
+import '../../core/tv_focus_utils.dart';
 import '../../core/vi_text_matcher.dart';
 import 'search_view_model.dart';
 
@@ -54,7 +55,9 @@ class SearchScreen extends StatefulWidget {
 class _SearchScreenState extends State<SearchScreen> {
   late final SearchViewModel _viewModel;
   final _controller = TextEditingController();
+  final _searchFocusNode = FocusNode();
   final _scrollController = ScrollController();
+  bool _sortFocused = false;
 
   List<int> get _yearOptions {
     final currentYear = DateTime.now().year;
@@ -122,6 +125,7 @@ class _SearchScreenState extends State<SearchScreen> {
   void dispose() {
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
+    _searchFocusNode.dispose();
     _controller.dispose();
     _viewModel.dispose();
     super.dispose();
@@ -276,23 +280,33 @@ class _SearchScreenState extends State<SearchScreen> {
                           child: ValueListenableBuilder<TextEditingValue>(
                             valueListenable: _controller,
                             builder: (context, value, _) {
-                              return TextField(
+                              return TvTextFieldEscape(
                                 controller: _controller,
-                                onChanged: _viewModel.onQueryChanged,
-                                onSubmitted: (_) => _viewModel.search(),
-                                decoration: InputDecoration(
-                                  hintText:
-                                      'Nhập tên phim, diễn viên hoặc từ khóa...',
-                                  prefixIcon: const Icon(Icons.search),
-                                  suffixIcon: value.text.isNotEmpty
-                                      ? IconButton(
-                                          onPressed: () {
-                                            _controller.clear();
-                                            _viewModel.onQueryChanged('');
-                                          },
-                                          icon: const Icon(Icons.clear),
-                                        )
-                                      : null,
+                                focusNode: _searchFocusNode,
+                                builder: (context, focusNode) => TextField(
+                                  focusNode: focusNode,
+                                  controller: _controller,
+                                  onChanged: _viewModel.onQueryChanged,
+                                  onSubmitted: (_) {
+                                    _viewModel.search();
+                                    FocusScope.of(context).focusInDirection(
+                                      TraversalDirection.down,
+                                    );
+                                  },
+                                  decoration: InputDecoration(
+                                    hintText:
+                                        'Nhập tên phim, diễn viên hoặc từ khóa...',
+                                    prefixIcon: const Icon(Icons.search),
+                                    suffixIcon: value.text.isNotEmpty
+                                        ? IconButton(
+                                            onPressed: () {
+                                              _controller.clear();
+                                              _viewModel.onQueryChanged('');
+                                            },
+                                            icon: const Icon(Icons.clear),
+                                          )
+                                        : null,
+                                  ),
                                 ),
                               );
                             },
@@ -311,55 +325,83 @@ class _SearchScreenState extends State<SearchScreen> {
                           label: const Text('Bộ lọc'),
                         ),
                         const SizedBox(width: 8),
-                        PopupMenuButton<String>(
-                          tooltip: 'Sắp xếp',
-                          initialValue: _viewModel.selectedSort,
-                          onSelected: _viewModel.setSort,
-                          itemBuilder: (context) => [
-                            for (final opt in SearchViewModel.sortOptions)
-                              PopupMenuItem(
-                                value: opt.key,
-                                child: Row(
-                                  children: [
-                                    if (opt.key == _viewModel.selectedSort)
-                                      const Icon(
-                                        Icons.check,
-                                        size: 16,
-                                        color: AppTheme.primary,
-                                      )
-                                    else
-                                      const SizedBox(width: 16),
-                                    const SizedBox(width: 8),
-                                    Text(opt.label),
-                                  ],
-                                ),
-                              ),
-                          ],
-                          child: Container(
-                            height: 44,
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                        Focus(
+                          canRequestFocus: false,
+                          skipTraversal: true,
+                          onFocusChange: (focused) {
+                            if (_sortFocused != focused) {
+                              setState(() => _sortFocused = focused);
+                            }
+                          },
+                          child: DecoratedBox(
+                            position: DecorationPosition.foreground,
                             decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: _sortFocused
+                                    ? AppTheme.primary
+                                    : AppTheme.borderSubtle,
+                                width: _sortFocused ? 2.2 : 1,
+                              ),
+                            ),
+                            child: Material(
                               color: AppTheme.surfaceElevated,
                               borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: AppTheme.borderSubtle),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Icon(Icons.sort, size: 18),
-                                const SizedBox(width: 6),
-                                Text(
-                                  SearchViewModel.sortOptions
-                                      .firstWhere(
-                                        (s) => s.key == _viewModel.selectedSort,
-                                      )
-                                      .label,
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
+                              clipBehavior: Clip.antiAlias,
+                              child: PopupMenuButton<String>(
+                                tooltip: 'Sắp xếp',
+                                initialValue: _viewModel.selectedSort,
+                                onSelected: _viewModel.setSort,
+                                itemBuilder: (context) => [
+                                  for (final opt in SearchViewModel.sortOptions)
+                                    PopupMenuItem(
+                                      value: opt.key,
+                                      child: Row(
+                                        children: [
+                                          if (opt.key ==
+                                              _viewModel.selectedSort)
+                                            const Icon(
+                                              Icons.check,
+                                              size: 16,
+                                              color: AppTheme.primary,
+                                            )
+                                          else
+                                            const SizedBox(width: 16),
+                                          const SizedBox(width: 8),
+                                          Text(opt.label),
+                                        ],
+                                      ),
+                                    ),
+                                ],
+                                child: SizedBox(
+                                  height: 44,
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(Icons.sort, size: 18),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          SearchViewModel.sortOptions
+                                              .firstWhere(
+                                                (s) =>
+                                                    s.key ==
+                                                    _viewModel.selectedSort,
+                                              )
+                                              .label,
+                                          style: const TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                 ),
-                              ],
+                              ),
                             ),
                           ),
                         ),
@@ -736,22 +778,26 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
               ],
             ),
             const SizedBox(height: 12),
-            TextField(
+            TvTextFieldEscape(
               controller: _searchController,
-              onChanged: (value) => setState(() => _unifiedQuery = value),
-              decoration: InputDecoration(
-                isDense: true,
-                prefixIcon: const Icon(Icons.search),
-                hintText: 'Tìm thể loại, danh mục, quốc gia, năm...',
-                suffixIcon: _unifiedQuery.isNotEmpty
-                    ? IconButton(
-                        icon: const Icon(Icons.close),
-                        onPressed: () {
-                          _searchController.clear();
-                          setState(() => _unifiedQuery = '');
-                        },
-                      )
-                    : null,
+              builder: (context, focusNode) => TextField(
+                focusNode: focusNode,
+                controller: _searchController,
+                onChanged: (value) => setState(() => _unifiedQuery = value),
+                decoration: InputDecoration(
+                  isDense: true,
+                  prefixIcon: const Icon(Icons.search),
+                  hintText: 'Tìm thể loại, danh mục, quốc gia, năm...',
+                  suffixIcon: _unifiedQuery.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() => _unifiedQuery = '');
+                          },
+                        )
+                      : null,
+                ),
               ),
             ),
             if (hasUnifiedQuery)
@@ -1040,22 +1086,26 @@ class _FilterableChoiceChipsState<T> extends State<_FilterableChoiceChips<T>> {
       children: [
         Padding(
           padding: const EdgeInsets.only(bottom: 10),
-          child: TextField(
+          child: TvTextFieldEscape(
             controller: _filterController,
-            onChanged: (v) => setState(() => _filterQuery = v),
-            decoration: InputDecoration(
-              isDense: true,
-              prefixIcon: const Icon(Icons.search, size: 18),
-              hintText: widget.searchHint,
-              suffixIcon: _filterQuery.isNotEmpty
-                  ? IconButton(
-                      icon: const Icon(Icons.close, size: 16),
-                      onPressed: () {
-                        _filterController.clear();
-                        setState(() => _filterQuery = '');
-                      },
-                    )
-                  : null,
+            builder: (context, focusNode) => TextField(
+              focusNode: focusNode,
+              controller: _filterController,
+              onChanged: (v) => setState(() => _filterQuery = v),
+              decoration: InputDecoration(
+                isDense: true,
+                prefixIcon: const Icon(Icons.search, size: 18),
+                hintText: widget.searchHint,
+                suffixIcon: _filterQuery.isNotEmpty
+                    ? IconButton(
+                        icon: const Icon(Icons.close, size: 16),
+                        onPressed: () {
+                          _filterController.clear();
+                          setState(() => _filterQuery = '');
+                        },
+                      )
+                    : null,
+              ),
             ),
           ),
         ),

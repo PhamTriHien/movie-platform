@@ -2,6 +2,12 @@ import 'dart:convert';
 import 'dart:io';
 
 abstract final class PlatformInfo {
+  static bool _isAndroidTv = false;
+  static bool get isAndroidTv => _isAndroidTv;
+  static void setAndroidTv(bool value) {
+    _isAndroidTv = value;
+  }
+
   static bool get isWeb => false;
   static bool get isAndroid => Platform.isAndroid;
   static bool get isIOS => Platform.isIOS;
@@ -10,7 +16,8 @@ abstract final class PlatformInfo {
   static bool get isLinux => Platform.isLinux;
   static bool get isDesktop =>
       Platform.isWindows || Platform.isMacOS || Platform.isLinux;
-  static bool get isTouchDevice => Platform.isAndroid || Platform.isIOS;
+  static bool get isTouchDevice =>
+      (Platform.isAndroid && !_isAndroidTv) || Platform.isIOS;
 
   static String get platformName {
     if (Platform.isAndroid) return 'android';

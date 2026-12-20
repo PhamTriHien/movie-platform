@@ -4,8 +4,9 @@ import 'package:go_router/go_router.dart';
 
 import 'app_brand_logo.dart';
 import 'app_theme.dart';
+import 'tv_focus_utils.dart';
 
-class AppShell extends StatelessWidget {
+class AppShell extends StatefulWidget {
   const AppShell({
     super.key,
     this.navigationShell,
@@ -18,6 +19,14 @@ class AppShell extends StatelessWidget {
   final String? location;
   final Widget? child;
   final VoidCallback? onReselectHome;
+
+  @override
+  State<AppShell> createState() => _AppShellState();
+}
+
+class _AppShellState extends State<AppShell> {
+  final FocusScopeNode _navFocusScopeNode = FocusScopeNode();
+  final FocusScopeNode _contentFocusScopeNode = FocusScopeNode();
 
   static const _destinations = <_NavDestination>[
     _NavDestination(
@@ -46,11 +55,18 @@ class AppShell extends StatelessWidget {
     ),
   ];
 
+  @override
+  void dispose() {
+    _navFocusScopeNode.dispose();
+    _contentFocusScopeNode.dispose();
+    super.dispose();
+  }
+
   int _selectedIndex() {
-    if (navigationShell != null) {
-      return navigationShell!.currentIndex;
+    if (widget.navigationShell != null) {
+      return widget.navigationShell!.currentIndex;
     }
-    final loc = location ?? '/';
+    final loc = widget.location ?? '/';
     if (loc == '/') return 0;
     if (loc.startsWith('/search')) return 1;
     if (loc.startsWith('/library') || loc.startsWith('/downloads')) {
@@ -67,10 +83,10 @@ class AppShell extends StatelessWidget {
   }
 
   void _onSelect(BuildContext context, int index) {
-    final shell = navigationShell;
+    final shell = widget.navigationShell;
     if (shell != null) {
       if (index == 0 && shell.currentIndex == 0) {
-        onReselectHome?.call();
+        widget.onReselectHome?.call();
       }
       shell.goBranch(
         index,
@@ -78,18 +94,78 @@ class AppShell extends StatelessWidget {
       );
       return;
     }
-    if (index == 0 && (location ?? '/') == '/') {
-      onReselectHome?.call();
+    if (index == 0 && (widget.location ?? '/') == '/') {
+      widget.onReselectHome?.call();
       return;
     }
     context.go(_destinations[index].path);
+  }
+
+  void _openSearch() {
+    final shell = widget.navigationShell;
+    if (shell != null) {
+      shell.goBranch(1);
+    } else {
+      context.go('/search');
+    }
+  }
+
+  void _focusScopeTarget(FocusScopeNode targetNode) {
+    if (targetNode.focusedChild != null) {
+      targetNode.requestFocus();
+      return;
+    }
+    final descendants = targetNode.traversalDescendants.toList(growable: false);
+    if (descendants.isNotEmpty) {
+      descendants.first.requestFocus();
+    } else {
+      targetNode.requestFocus();
+    }
+  }
+
+  Widget _wrapDirectionalScope({
+    required FocusScopeNode node,
+    required TraversalDirection escapeDirection,
+    required FocusScopeNode targetNode,
+    required Widget child,
+  }) {
+    return FocusTraversalGroup(
+      child: Actions(
+        actions: <Type, Action<Intent>>{
+          DirectionalFocusIntent: CallbackAction<DirectionalFocusIntent>(
+            onInvoke: (intent) {
+              final moved =
+                  FocusManager.instance.primaryFocus?.focusInDirection(
+                        intent.direction,
+                      ) ??
+                      false;
+              if (!moved && intent.direction == escapeDirection) {
+                _focusScopeTarget(targetNode);
+                return true;
+              }
+              return moved;
+            },
+          ),
+        },
+        child: FocusScope(
+          node: node,
+          child: child,
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final selectedIndex = _selectedIndex();
     final isDesktop = MediaQuery.sizeOf(context).width >= 720;
-    final bodyContent = navigationShell ?? child ?? const SizedBox.shrink();
+    final bodyContent = _wrapDirectionalScope(
+      node: _contentFocusScopeNode,
+      escapeDirection:
+          isDesktop ? TraversalDirection.left : TraversalDirection.down,
+      targetNode: _navFocusScopeNode,
+      child: widget.navigationShell ?? widget.child ?? const SizedBox.shrink(),
+    );
 
     final scaffold = isDesktop
         ? Scaffold(
@@ -98,20 +174,25 @@ class AppShell extends StatelessWidget {
               bottom: false,
               child: Row(
                 children: [
-                  NavigationRail(
-                    selectedIndex: selectedIndex,
-                    onDestinationSelected: (index) => _onSelect(context, index),
-                    labelType: NavigationRailLabelType.all,
-                    leading: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      child: Tooltip(
-                        message: 'Trang chủ',
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
+                  _wrapDirectionalScope(
+                    node: _navFocusScopeNode,
+                    escapeDirection: TraversalDirection.right,
+                    targetNode: _contentFocusScopeNode,
+                    child: NavigationRail(
+                      selectedIndex: selectedIndex,
+                      onDestinationSelected: (index) =>
+                          _onSelect(context, index),
+                      labelType: NavigationRailLabelType.all,
+                      leading: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        child: Tooltip(
+                          message: 'Trang chủ',
+                          child: TvFocusable(
+                            borderRadius: BorderRadius.circular(12),
+                            ensureVisible: false,
+                            semanticLabel: 'Trang chủ',
                             onTap: () => _onSelect(context, 0),
-                            child: const AppBrandLogo(
+                            builder: (_, _, _) => const AppBrandLogo(
                               size: 42,
                               borderRadius: 12,
                               showBorder: true,
@@ -119,16 +200,16 @@ class AppShell extends StatelessWidget {
                           ),
                         ),
                       ),
+                      destinations: _destinations
+                          .map(
+                            (d) => NavigationRailDestination(
+                              icon: Icon(d.icon),
+                              selectedIcon: Icon(d.selectedIcon),
+                              label: Text(d.label),
+                            ),
+                          )
+                          .toList(growable: false),
                     ),
-                    destinations: _destinations
-                        .map(
-                          (d) => NavigationRailDestination(
-                            icon: Icon(d.icon),
-                            selectedIcon: Icon(d.selectedIcon),
-                            label: Text(d.label),
-                          ),
-                        )
-                        .toList(growable: false),
                   ),
                   const VerticalDivider(width: 1),
                   Expanded(child: bodyContent),
@@ -142,37 +223,46 @@ class AppShell extends StatelessWidget {
               bottom: false,
               child: bodyContent,
             ),
-            bottomNavigationBar: DecoratedBox(
-              decoration: const BoxDecoration(
-                border: Border(top: BorderSide(color: AppTheme.borderSubtle)),
-              ),
-              child: NavigationBar(
-                selectedIndex: selectedIndex,
-                onDestinationSelected: (index) => _onSelect(context, index),
-                destinations: _destinations
-                    .map(
-                      (d) => NavigationDestination(
-                        icon: Icon(d.icon),
-                        selectedIcon: Icon(d.selectedIcon),
-                        label: d.label,
-                      ),
-                    )
-                    .toList(growable: false),
+            bottomNavigationBar: _wrapDirectionalScope(
+              node: _navFocusScopeNode,
+              escapeDirection: TraversalDirection.up,
+              targetNode: _contentFocusScopeNode,
+              child: DecoratedBox(
+                decoration: const BoxDecoration(
+                  border: Border(top: BorderSide(color: AppTheme.borderSubtle)),
+                ),
+                child: NavigationBar(
+                  selectedIndex: selectedIndex,
+                  onDestinationSelected: (index) => _onSelect(context, index),
+                  destinations: _destinations
+                      .map(
+                        (d) => NavigationDestination(
+                          icon: Icon(d.icon),
+                          selectedIcon: Icon(d.selectedIcon),
+                          label: d.label,
+                        ),
+                      )
+                      .toList(growable: false),
+                ),
               ),
             ),
           );
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyK, control: true): () {
-          if (navigationShell != null) {
-            navigationShell!.goBranch(1);
-          } else {
-            context.go('/search');
-          }
-        },
+    return PopScope(
+      canPop: selectedIndex == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && selectedIndex != 0) {
+          _onSelect(context, 0);
+        }
       },
-      child: scaffold,
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+              _openSearch,
+          const SingleActivator(LogicalKeyboardKey.find): _openSearch,
+        },
+        child: scaffold,
+      ),
     );
   }
 }

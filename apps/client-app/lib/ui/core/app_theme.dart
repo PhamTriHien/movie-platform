@@ -38,6 +38,8 @@ class AppTheme {
       brightness: Brightness.dark,
       colorScheme: scheme,
       scaffoldBackgroundColor: background,
+      focusColor: primary.withValues(alpha: 0.24),
+      hoverColor: Colors.white.withValues(alpha: 0.08),
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
           TargetPlatform.android: AppFadeSlidePageTransitionsBuilder(),
@@ -79,6 +81,17 @@ class AppTheme {
             letterSpacing: 0.1,
           ),
           shape: shape10,
+        ).copyWith(
+          side: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.focused)
+                ? const BorderSide(color: Colors.white, width: 2.5)
+                : BorderSide.none,
+          ),
+          overlayColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.focused)
+                ? Colors.white.withValues(alpha: 0.16)
+                : null,
+          ),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
@@ -86,9 +99,26 @@ class AppTheme {
           foregroundColor: textPrimary,
           minimumSize: const Size(0, 44),
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-          side: const BorderSide(color: Color(0x29FFFFFF)),
           textStyle: const TextStyle(fontWeight: FontWeight.w600),
           shape: shape10,
+        ).copyWith(
+          side: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.focused)) {
+              return const BorderSide(color: primary, width: 2.5);
+            }
+            if (states.contains(WidgetState.hovered)) {
+              return BorderSide(
+                color: primary.withValues(alpha: 0.65),
+                width: 1.5,
+              );
+            }
+            return const BorderSide(color: Color(0x29FFFFFF));
+          }),
+          overlayColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.focused)
+                ? primary.withValues(alpha: 0.18)
+                : null,
+          ),
         ),
       ),
       textButtonTheme: TextButtonThemeData(
@@ -96,13 +126,47 @@ class AppTheme {
           foregroundColor: primary,
           minimumSize: const Size(0, 40),
           textStyle: const TextStyle(fontWeight: FontWeight.w600),
+        ).copyWith(
+          shape: WidgetStatePropertyAll(shape10),
+          side: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.focused)
+                ? const BorderSide(color: primary, width: 2.0)
+                : BorderSide.none,
+          ),
+          overlayColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.focused)
+                ? primary.withValues(alpha: 0.18)
+                : null,
+          ),
+        ),
+      ),
+      iconButtonTheme: IconButtonThemeData(
+        style: ButtonStyle(
+          side: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.focused)
+                ? const BorderSide(color: primary, width: 2.0)
+                : BorderSide.none,
+          ),
+          backgroundColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.focused)
+                ? primary.withValues(alpha: 0.18)
+                : null,
+          ),
         ),
       ),
       chipTheme: ChipThemeData(
         backgroundColor: surfaceElevated,
         selectedColor: navIndicator,
         disabledColor: surface,
-        side: const BorderSide(color: borderSubtle),
+        side: WidgetStateBorderSide.resolveWith((states) {
+          if (states.contains(WidgetState.focused)) {
+            return const BorderSide(color: primary, width: 2.2);
+          }
+          if (states.contains(WidgetState.selected)) {
+            return BorderSide(color: primary.withValues(alpha: 0.7));
+          }
+          return const BorderSide(color: borderSubtle);
+        }),
         shape: shape10,
         labelStyle: const TextStyle(
           color: textPrimary,
@@ -133,25 +197,40 @@ class AppTheme {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: primary, width: 1.5),
+          borderSide: const BorderSide(color: primary, width: 2.2),
         ),
+      ),
+      listTileTheme: ListTileThemeData(
+        shape: shape10,
       ),
       navigationBarTheme: NavigationBarThemeData(
         backgroundColor: surface,
         surfaceTintColor: Colors.transparent,
         indicatorColor: navIndicator,
+        overlayColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.focused)) {
+            return primary.withValues(alpha: 0.24);
+          }
+          if (states.contains(WidgetState.hovered)) {
+            return Colors.white.withValues(alpha: 0.08);
+          }
+          return null;
+        }),
         iconTheme: WidgetStateProperty.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
+          final active = states.contains(WidgetState.selected) ||
+              states.contains(WidgetState.focused);
           return IconThemeData(
-            color: selected ? primary : textSecondary,
+            color: active ? primary : textSecondary,
           );
         }),
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
+          final focused = states.contains(WidgetState.focused);
           return TextStyle(
             fontSize: 12,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-            color: selected ? primary : textSecondary,
+            fontWeight:
+                (selected || focused) ? FontWeight.w600 : FontWeight.w500,
+            color: (selected || focused) ? primary : textSecondary,
           );
         }),
       ),

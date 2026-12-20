@@ -522,61 +522,63 @@ class _LibraryScreenState extends State<LibraryScreen>
               final update = _viewModel.updatesBySlug[title.slug];
               final hasNew = update?.hasNewEpisode ?? false;
 
-              return Stack(
-                children: [
-                  TitleCard(
-                    title: title,
-                    width: double.infinity,
-                    onTap: () async {
-                      await context.push(buildTitleRoute(title.slug));
-                      if (mounted) _viewModel.load();
-                    },
-                  ),
-                  if (hasNew)
-                    Positioned(
-                      top: 38,
-                      left: 8,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: AppTheme.primary,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
+              return FocusTraversalGroup(
+                child: Stack(
+                  children: [
+                    TitleCard(
+                      title: title,
+                      width: double.infinity,
+                      onTap: () async {
+                        await context.push(buildTitleRoute(title.slug));
+                        if (mounted) _viewModel.load();
+                      },
+                    ),
+                    if (hasNew)
+                      Positioned(
+                        top: 38,
+                        left: 8,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: AppTheme.primary,
+                            borderRadius: BorderRadius.circular(999),
                           ),
-                          child: Text(
-                            'Tập mới',
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w800,
-                              color: AppTheme.onPrimary,
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            child: Text(
+                              'Tập mới',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                color: AppTheme.onPrimary,
+                              ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  Positioned(
-                    bottom: 42,
-                    right: 4,
-                    child: Material(
-                      color: Colors.black.withValues(alpha: 0.72),
-                      shape: const CircleBorder(),
-                      child: IconButton(
-                        tooltip: 'Bỏ lưu',
-                        visualDensity: VisualDensity.compact,
-                        iconSize: 16,
-                        onPressed: () =>
-                            _viewModel.removeFromWatchlist(title.id),
-                        icon: const Icon(
-                          Icons.bookmark_remove_outlined,
-                          color: AppTheme.textPrimary,
+                    Positioned(
+                      bottom: 42,
+                      right: 4,
+                      child: Material(
+                        color: Colors.black.withValues(alpha: 0.72),
+                        shape: const CircleBorder(),
+                        child: IconButton(
+                          tooltip: 'Bỏ lưu',
+                          visualDensity: VisualDensity.compact,
+                          iconSize: 16,
+                          onPressed: () =>
+                              _viewModel.removeFromWatchlist(title.id),
+                          icon: const Icon(
+                            Icons.bookmark_remove_outlined,
+                            color: AppTheme.textPrimary,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               );
             },
           ),

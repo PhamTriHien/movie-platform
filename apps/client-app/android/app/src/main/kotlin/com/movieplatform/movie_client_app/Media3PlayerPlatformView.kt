@@ -8,6 +8,7 @@ import android.os.Looper
 import android.util.Base64
 import android.util.TypedValue
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -46,15 +47,25 @@ class Media3PlayerPlatformView(
     private val eventSinkProvider: () -> EventChannel.EventSink?,
 ) : PlatformView {
 
-    private val rootContainer: FrameLayout = FrameLayout(context)
+    private val rootContainer: FrameLayout = FrameLayout(context).apply {
+        isFocusable = false
+        isFocusableInTouchMode = false
+        isClickable = false
+        descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+    }
     private val playerView: PlayerView = PlayerView(context).apply {
         useController = false
+        isFocusable = false
+        isFocusableInTouchMode = false
+        isClickable = false
+        descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
     }
     private val customSubtitleView: SubtitleView = SubtitleView(context).apply {
         setApplyEmbeddedStyles(false)
         setApplyEmbeddedFontSizes(false)
         isClickable = false
         isFocusable = false
+        isFocusableInTouchMode = false
     }
 
     private var exoPlayer: ExoPlayer? = null

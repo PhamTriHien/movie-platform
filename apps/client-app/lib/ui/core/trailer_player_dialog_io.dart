@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_win_floating/webview_win_floating.dart';
 
 import '../../player/app_player_engine.dart';
 import 'trailer_url_helper.dart';
+import 'tv_focus_utils.dart';
 
 Future<void> showInlineTrailerDialog(
   BuildContext context, {
@@ -58,96 +60,116 @@ class _InlineTrailerDialog extends StatelessWidget {
   final ResolvedTrailerSource source;
   final Uri? embedPageUri;
 
+  KeyEventResult _handleDialogKeyEvent(
+    BuildContext context,
+    FocusNode node,
+    KeyEvent event,
+  ) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.goBack ||
+        key == LogicalKeyboardKey.browserBack) {
+      Navigator.of(context).pop();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   @override
   Widget build(BuildContext context) {
     final displayTitle =
         title.trim().isNotEmpty ? 'Trailer: ${title.trim()}' : 'Trailer';
 
-    return Dialog(
-      backgroundColor: const Color(0xFF131724),
-      surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
-      ),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 900),
-        child: ClipRRect(
+    return Focus(
+      canRequestFocus: false,
+      onKeyEvent: (node, event) => _handleDialogKeyEvent(context, node, event),
+      child: Dialog(
+        backgroundColor: const Color(0xFF131724),
+        surfaceTintColor: Colors.transparent,
+        insetPadding: const EdgeInsets.all(24),
+        shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  border: Border(
-                    bottom: BorderSide(
-                      color: Colors.white.withValues(alpha: 0.08),
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 900),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(
+                        color: Colors.white.withValues(alpha: 0.08),
+                      ),
                     ),
                   ),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 24,
-                      height: 20,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(5),
-                        border: Border.all(
-                          color: const Color(0xFFEAB308),
-                          width: 1.5,
-                        ),
-                      ),
-                      child: const Icon(
-                        Icons.play_arrow_rounded,
-                        size: 14,
-                        color: Color(0xFFEAB308),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        displayTitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Color(0xFFF8FAFC),
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      onPressed: () => Navigator.of(context).pop(),
-                      icon: const Icon(
-                        Icons.close_rounded,
-                        color: Color(0xFFF8FAFC),
-                      ),
-                      tooltip: 'Đóng',
-                    ),
-                  ],
-                ),
-              ),
-              Flexible(
-                child: AspectRatio(
-                  aspectRatio: 16 / 9,
-                  child: ColoredBox(
-                    color: Colors.black,
-                    child: source.kind == TrailerMediaKind.directVideo
-                        ? _DirectTrailerPlayerView(source: source)
-                        : _EmbeddedTrailerPlayerView(
-                            source: source,
-                            embedPageUri: embedPageUri,
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 24,
+                        height: 20,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(
+                            color: const Color(0xFFEAB308),
+                            width: 1.5,
                           ),
+                        ),
+                        child: const Icon(
+                          Icons.play_arrow_rounded,
+                          size: 14,
+                          color: Color(0xFFEAB308),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          displayTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Color(0xFFF8FAFC),
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: const Icon(
+                          Icons.close_rounded,
+                          color: Color(0xFFF8FAFC),
+                        ),
+                        tooltip: 'Đóng',
+                      ),
+                    ],
                   ),
                 ),
-              ),
-            ],
+                Flexible(
+                  child: AspectRatio(
+                    aspectRatio: 16 / 9,
+                    child: ColoredBox(
+                      color: Colors.black,
+                      child: source.kind == TrailerMediaKind.directVideo
+                          ? _DirectTrailerPlayerView(source: source)
+                          : _EmbeddedTrailerPlayerView(
+                              source: source,
+                              embedPageUri: embedPageUri,
+                            ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -268,6 +290,40 @@ class _DirectTrailerPlayerViewState extends State<_DirectTrailerPlayerView> {
     super.dispose();
   }
 
+  KeyEventResult _handleMediaKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final isRepeat = event is KeyRepeatEvent;
+    final key = event.logicalKey;
+    final engine = _engine;
+    if (engine == null || _snapshot.status == PlayerStatus.error) {
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.mediaPlayPause && !isRepeat) {
+      unawaited(_togglePlayPause());
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaFastForward) {
+      _seekBySeconds(10);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaRewind) {
+      _seekBySeconds(-10);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _seekBySeconds(int deltaSeconds) {
+    final engine = _engine;
+    final durationMs = _snapshot.duration.inMilliseconds;
+    if (engine == null || durationMs <= 0) return;
+    final targetMs = (_snapshot.position.inMilliseconds + deltaSeconds * 1000)
+        .clamp(0, durationMs);
+    unawaited(engine.seekTo(Duration(milliseconds: targetMs)));
+  }
+
   @override
   Widget build(BuildContext context) {
     final engine = _engine;
@@ -276,10 +332,16 @@ class _DirectTrailerPlayerViewState extends State<_DirectTrailerPlayerView> {
         ? _snapshot.position.inMilliseconds.clamp(0, durationMs)
         : 0;
 
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        if (engine != null) engine.buildVideoView(fit: BoxFit.contain),
+    return Focus(
+      canRequestFocus: false,
+      onKeyEvent: _handleMediaKeyEvent,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (engine != null)
+            ExcludeFocus(
+              child: engine.buildVideoView(fit: BoxFit.contain),
+            ),
         if (_snapshot.status == PlayerStatus.error)
           Center(
             child: Padding(
@@ -333,6 +395,7 @@ class _DirectTrailerPlayerViewState extends State<_DirectTrailerPlayerView> {
               child: Row(
                 children: [
                   IconButton(
+                    autofocus: true,
                     onPressed: _togglePlayPause,
                     icon: Icon(
                       _snapshot.isPlaying
@@ -343,16 +406,19 @@ class _DirectTrailerPlayerViewState extends State<_DirectTrailerPlayerView> {
                     tooltip: _snapshot.isPlaying ? 'Tạm dừng' : 'Phát',
                   ),
                   Expanded(
-                    child: Slider(
-                      value: positionMs.toDouble(),
-                      max: durationMs > 0 ? durationMs.toDouble() : 1.0,
-                      onChanged: durationMs > 0
-                          ? (value) {
-                              engine?.seekTo(
-                                Duration(milliseconds: value.round()),
-                              );
-                            }
-                          : null,
+                    child: TvFriendlySlider(
+                      builder: (context, focusNode) => Slider(
+                        focusNode: focusNode,
+                        value: positionMs.toDouble(),
+                        max: durationMs > 0 ? durationMs.toDouble() : 1.0,
+                        onChanged: durationMs > 0
+                            ? (value) {
+                                engine?.seekTo(
+                                  Duration(milliseconds: value.round()),
+                                );
+                              }
+                            : null,
+                      ),
                     ),
                   ),
                   Text(
@@ -377,7 +443,8 @@ class _DirectTrailerPlayerViewState extends State<_DirectTrailerPlayerView> {
               ),
             ),
           ),
-      ],
+        ],
+      ),
     );
   }
 }

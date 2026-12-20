@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'core/app_dependencies.dart';
 import 'core/bootstrap/platform_bootstrap.dart';
@@ -27,6 +28,7 @@ Future<void> main() async {
   PaintingBinding.instance.imageCache.maximumSize = 500;
   PaintingBinding.instance.imageCache.maximumSizeBytes = 200 << 20;
   initializePlatformBindings();
+  await detectAndroidTvEnvironment();
 
   final deps = AppDependencies.create();
   await Future.wait([
@@ -191,7 +193,11 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
 
     final normalized = normalizeDeepLinkUri(uri);
     if (normalized != null && mounted) {
-      _router.go(normalized);
+      if (isShellBranchPath(normalized)) {
+        _router.go(normalized);
+      } else {
+        _router.push(normalized);
+      }
     }
   }
 
@@ -213,6 +219,16 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
       debugShowCheckedModeBanner: false,
       scaffoldMessengerKey: _scaffoldMessengerKey,
       scrollBehavior: const AppScrollBehavior(),
+      shortcuts: <ShortcutActivator, Intent>{
+        ...WidgetsApp.defaultShortcuts,
+        const SingleActivator(LogicalKeyboardKey.select):
+            const ActivateIntent(),
+        const SingleActivator(LogicalKeyboardKey.gameButtonA):
+            const ActivateIntent(),
+        const SingleActivator(LogicalKeyboardKey.goBack): const DismissIntent(),
+        const SingleActivator(LogicalKeyboardKey.browserBack):
+            const DismissIntent(),
+      },
       theme: AppTheme.dark(),
       routerConfig: _router,
     );

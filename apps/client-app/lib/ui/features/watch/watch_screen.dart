@@ -33,6 +33,7 @@ import '../../core/fade_in_network_image.dart';
 import '../../core/inline_embed_player.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
+import '../../core/tv_focus_utils.dart';
 import '../../core/vi_text_matcher.dart';
 import 'watch_community_section.dart';
 import 'watch_view_model.dart';
@@ -117,7 +118,14 @@ class _WatchScreenState extends State<WatchScreen> {
   Timer? _centerFlashTimer;
   Offset? _doubleTapPosition;
   bool _allowImmediatePop = false;
+  bool _hasPopped = false;
+  bool _didFlushOnExit = false;
   bool _isFlushingOnExit = false;
+  bool _isScrubbingViaArrows = false;
+  final FocusNode _playerFocusNode = FocusNode(debugLabel: 'watch-player-root');
+  final FocusScopeNode _panelFocusScopeNode =
+      FocusScopeNode(debugLabel: 'watch-side-panel');
+  final FocusNode _scrubberFocusNode = FocusNode(debugLabel: 'watch-scrubber');
   int _openModalDialogCount = 0;
   bool get _isModalDialogOpen => _openModalDialogCount > 0;
   bool _dragIsLeftHalf = true;
@@ -173,6 +181,8 @@ class _WatchScreenState extends State<WatchScreen> {
       _episodesHubExpanded = false;
       _synopsisExpanded = false;
       _allowImmediatePop = false;
+      _hasPopped = false;
+      _didFlushOnExit = false;
       _isFlushingOnExit = false;
       _openModalDialogCount = 0;
       _viewModel = _createViewModel()..initialize();
@@ -182,6 +192,9 @@ class _WatchScreenState extends State<WatchScreen> {
   @override
   void dispose() {
     _centerFlashTimer?.cancel();
+    _playerFocusNode.dispose();
+    _panelFocusScopeNode.dispose();
+    _scrubberFocusNode.dispose();
     _hubScrollController.dispose();
     _partyCodeController.dispose();
     _partyChatController.dispose();
@@ -224,24 +237,33 @@ class _WatchScreenState extends State<WatchScreen> {
     return genericLabel;
   }
 
-  Future<void> _handleBack() async {
-    if (_activePanel != _WatchOverlayPanel.none) {
-      setState(() => _activePanel = _WatchOverlayPanel.none);
-      return;
-    }
-    if (_viewModel.isFullscreen) {
-      _viewModel.toggleFullscreen();
-      return;
-    }
-    if (_isFlushingOnExit) return;
+  Future<void> _flushOnceBeforeExit() async {
+    if (_didFlushOnExit || _isFlushingOnExit) return;
+    _didFlushOnExit = true;
     _isFlushingOnExit = true;
     try {
       await _viewModel.flushProgressBeforeExit();
     } finally {
       _isFlushingOnExit = false;
     }
-    if (!mounted) return;
-    _allowImmediatePop = true;
+  }
+
+  Future<void> _handleBack() async {
+    if (_activePanel != _WatchOverlayPanel.none) {
+      _closePanel();
+      return;
+    }
+    if (_viewModel.isFullscreen && !PlatformInfo.isAndroidTv) {
+      _viewModel.toggleFullscreen();
+      return;
+    }
+    if (_isFlushingOnExit || _hasPopped) return;
+    await _flushOnceBeforeExit();
+    if (!mounted || _hasPopped || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    _hasPopped = true;
+    setState(() => _allowImmediatePop = true);
     if (context.canPop()) {
       context.pop();
     } else {
@@ -251,28 +273,28 @@ class _WatchScreenState extends State<WatchScreen> {
 
   Future<void> _handleSystemPopInvoked(bool didPop, Object? _) async {
     if (didPop) {
-      unawaited(_viewModel.flushProgressBeforeExit());
+      if (!_didFlushOnExit) {
+        unawaited(_flushOnceBeforeExit());
+      }
       return;
     }
     if (_activePanel != _WatchOverlayPanel.none) {
-      setState(() => _activePanel = _WatchOverlayPanel.none);
+      _closePanel();
       return;
     }
-    if (_viewModel.isFullscreen) {
+    if (_viewModel.isFullscreen && !PlatformInfo.isAndroidTv) {
       _viewModel.toggleFullscreen();
       return;
     }
-    if (_isFlushingOnExit) return;
-    _isFlushingOnExit = true;
-    try {
-      await _viewModel.flushProgressBeforeExit();
-    } finally {
-      _isFlushingOnExit = false;
+    if (_isFlushingOnExit || _hasPopped) return;
+    await _flushOnceBeforeExit();
+    if (!mounted || _hasPopped || ModalRoute.of(context)?.isCurrent != true) {
+      return;
     }
-    if (!mounted) return;
+    _hasPopped = true;
     setState(() => _allowImmediatePop = true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       if (context.canPop()) {
         context.pop();
       } else {
@@ -326,8 +348,17 @@ class _WatchScreenState extends State<WatchScreen> {
   void _togglePanel(_WatchOverlayPanel panel) {
     if (!_isPanelAllowed(panel, _viewModel.capabilities)) return;
     _viewModel.onUserInteraction();
+    final opening = _activePanel != panel;
     setState(() {
-      _activePanel = _activePanel == panel ? _WatchOverlayPanel.none : panel;
+      _activePanel = opening ? panel : _WatchOverlayPanel.none;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (opening && _activePanel != _WatchOverlayPanel.none) {
+        _panelFocusScopeNode.requestFocus();
+      } else {
+        _playerFocusNode.requestFocus();
+      }
     });
   }
 
@@ -335,21 +366,26 @@ class _WatchScreenState extends State<WatchScreen> {
     if (_activePanel == _WatchOverlayPanel.none) return;
     _viewModel.onUserInteraction();
     setState(() => _activePanel = _WatchOverlayPanel.none);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _playerFocusNode.requestFocus();
+    });
+  }
+
+  void _showCenterFlash(IconData icon) {
+    if (!mounted) return;
+    _centerFlashTimer?.cancel();
+    setState(() => _centerFlashIcon = icon);
+    _centerFlashTimer = Timer(const Duration(milliseconds: 450), () {
+      if (!mounted) return;
+      setState(() => _centerFlashIcon = null);
+    });
   }
 
   Future<void> _onDesktopCanvasTap() async {
     final willPlay = !_viewModel.playerSnapshot.isPlaying;
     await _viewModel.togglePlayPause();
-    if (!mounted) return;
-    _centerFlashTimer?.cancel();
-    setState(() {
-      _centerFlashIcon =
-          willPlay ? Icons.play_arrow_rounded : Icons.pause_rounded;
-    });
-    _centerFlashTimer = Timer(const Duration(milliseconds: 450), () {
-      if (!mounted) return;
-      setState(() => _centerFlashIcon = null);
-    });
+    _showCenterFlash(willPlay ? Icons.play_arrow_rounded : Icons.pause_rounded);
   }
 
   Future<void> _showShortcutsDialog() async {
@@ -1089,13 +1125,13 @@ class _WatchScreenState extends State<WatchScreen> {
                   ),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: InkWell(
+                    child: TvFocusable(
                       borderRadius: BorderRadius.circular(8),
                       onTap: _viewModel.selectedSubtitle == null ||
                               _viewModel.subtitleDelaySeconds.abs() < 0.01
                           ? null
                           : _viewModel.resetSubtitleDelay,
-                      child: Container(
+                      builder: (context, isFocused, isHovered) => Container(
                         padding: const EdgeInsets.symmetric(vertical: 8),
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
@@ -1137,20 +1173,23 @@ class _WatchScreenState extends State<WatchScreen> {
                   color: AppTheme.textSecondary,
                 ),
               ),
-              Slider(
-                value: style.fontSize.clamp(14.0, 36.0),
-                min: 14,
-                max: 36,
-                divisions: 11,
-                onChanged: (value) {
-                  _viewModel.updateSubtitleStyle(
-                    SubtitleStyleConfig(
-                      fontSize: value,
-                      colorHex: style.colorHex,
-                      backgroundOpacity: style.backgroundOpacity,
-                    ),
-                  );
-                },
+              TvFriendlySlider(
+                builder: (context, focusNode) => Slider(
+                  focusNode: focusNode,
+                  value: style.fontSize.clamp(14.0, 36.0),
+                  min: 14,
+                  max: 36,
+                  divisions: 11,
+                  onChanged: (value) {
+                    _viewModel.updateSubtitleStyle(
+                      SubtitleStyleConfig(
+                        fontSize: value,
+                        colorHex: style.colorHex,
+                        backgroundOpacity: style.backgroundOpacity,
+                      ),
+                    );
+                  },
+                ),
               ),
               Text(
                 'Độ mờ nền: ${(style.backgroundOpacity * 100).round()}%',
@@ -1159,20 +1198,23 @@ class _WatchScreenState extends State<WatchScreen> {
                   color: AppTheme.textSecondary,
                 ),
               ),
-              Slider(
-                value: style.backgroundOpacity.clamp(0.0, 1.0),
-                min: 0,
-                max: 1,
-                divisions: 10,
-                onChanged: (value) {
-                  _viewModel.updateSubtitleStyle(
-                    SubtitleStyleConfig(
-                      fontSize: style.fontSize,
-                      colorHex: style.colorHex,
-                      backgroundOpacity: value,
-                    ),
-                  );
-                },
+              TvFriendlySlider(
+                builder: (context, focusNode) => Slider(
+                  focusNode: focusNode,
+                  value: style.backgroundOpacity.clamp(0.0, 1.0),
+                  min: 0,
+                  max: 1,
+                  divisions: 10,
+                  onChanged: (value) {
+                    _viewModel.updateSubtitleStyle(
+                      SubtitleStyleConfig(
+                        fontSize: style.fontSize,
+                        colorHex: style.colorHex,
+                        backgroundOpacity: value,
+                      ),
+                    );
+                  },
+                ),
               ),
               const SizedBox(height: 6),
               Wrap(
@@ -1396,12 +1438,15 @@ class _WatchScreenState extends State<WatchScreen> {
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              Slider(
-                min: 0.2,
-                max: 1.0,
-                divisions: 8,
-                value: _viewModel.aiDubVolume.clamp(0.2, 1.0),
-                onChanged: _viewModel.setAiDubVolume,
+              TvFriendlySlider(
+                builder: (context, focusNode) => Slider(
+                  focusNode: focusNode,
+                  min: 0.2,
+                  max: 1.0,
+                  divisions: 8,
+                  value: _viewModel.aiDubVolume.clamp(0.2, 1.0),
+                  onChanged: _viewModel.setAiDubVolume,
+                ),
               ),
               const SizedBox(height: 8),
               Text(
@@ -1412,12 +1457,15 @@ class _WatchScreenState extends State<WatchScreen> {
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              Slider(
-                min: 0.0,
-                max: 0.6,
-                divisions: 6,
-                value: _viewModel.aiDubOriginalDuckRatio.clamp(0.0, 0.6),
-                onChanged: _viewModel.setAiDubOriginalDuckRatio,
+              TvFriendlySlider(
+                builder: (context, focusNode) => Slider(
+                  focusNode: focusNode,
+                  min: 0.0,
+                  max: 0.6,
+                  divisions: 6,
+                  value: _viewModel.aiDubOriginalDuckRatio.clamp(0.0, 0.6),
+                  onChanged: _viewModel.setAiDubOriginalDuckRatio,
+                ),
               ),
             ],
           ),
@@ -1815,41 +1863,47 @@ class _WatchScreenState extends State<WatchScreen> {
         right: 0,
         child: IgnorePointer(
           ignoring: !hasPanelOpen,
-          child: AnimatedSwitcher(
-            duration: MediaQuery.disableAnimationsOf(context)
-                ? Duration.zero
-                : const Duration(milliseconds: 180),
-            reverseDuration: MediaQuery.disableAnimationsOf(context)
-                ? Duration.zero
-                : const Duration(milliseconds: 160),
-            switchInCurve: Curves.easeOutCubic,
-            switchOutCurve: Curves.easeInCubic,
-            layoutBuilder: (currentChild, previousChildren) {
-              return Stack(
-                alignment: Alignment.centerRight,
-                children: [
-                  ...previousChildren,
-                  ?currentChild,
-                ],
-              );
-            },
-            transitionBuilder: (child, animation) {
-              return SlideTransition(
-                position: Tween<Offset>(
-                  begin: const Offset(1.0, 0.0),
-                  end: Offset.zero,
-                ).animate(animation),
-                child: FadeTransition(
-                  opacity: animation,
-                  child: child,
-                ),
-              );
-            },
-            child: hasPanelOpen
-                ? _buildSideOverlayPanel(context, screenSize, effectivePanel)
-                : const SizedBox.shrink(
-                    key: ValueKey('watch-panel-closed'),
-                  ),
+          child: ExcludeFocus(
+            excluding: !hasPanelOpen,
+            child: FocusScope(
+              node: _panelFocusScopeNode,
+              child: AnimatedSwitcher(
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 180),
+                reverseDuration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 160),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                layoutBuilder: (currentChild, previousChildren) {
+                  return Stack(
+                    alignment: Alignment.centerRight,
+                    children: [
+                      ...previousChildren,
+                      ?currentChild,
+                    ],
+                  );
+                },
+                transitionBuilder: (child, animation) {
+                  return SlideTransition(
+                    position: Tween<Offset>(
+                      begin: const Offset(1.0, 0.0),
+                      end: Offset.zero,
+                    ).animate(animation),
+                    child: FadeTransition(
+                      opacity: animation,
+                      child: child,
+                    ),
+                  );
+                },
+                child: hasPanelOpen
+                    ? _buildSideOverlayPanel(context, screenSize, effectivePanel)
+                    : const SizedBox.shrink(
+                        key: ValueKey('watch-panel-closed'),
+                      ),
+              ),
+            ),
           ),
         ),
       ),
@@ -1972,10 +2026,16 @@ class _WatchScreenState extends State<WatchScreen> {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                _viewModel.playerEngine.buildVideoView(
-                  fit: _viewModel.fitMode.boxFit,
-                  subtitleStyle: _viewModel.subtitleStyle,
-                ),
+                Positioned.fill(
+                  child: ExcludeFocus(
+                    excluding: hasPanelOpen,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        _viewModel.playerEngine.buildVideoView(
+                          fit: _viewModel.fitMode.boxFit,
+                          subtitleStyle: _viewModel.subtitleStyle,
+                        ),
                 if (capabilities.supportsNativeControls)
                   Positioned.fill(
                     child: GestureDetector(
@@ -2236,23 +2296,26 @@ class _WatchScreenState extends State<WatchScreen> {
                   right: 0,
                   child: IgnorePointer(
                     ignoring: !showHud,
-                    child: AnimatedOpacity(
-                      opacity: showHud ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 200),
-                      child: _TopCinemaBar(
-                        title: _primaryTitle(),
-                        subtitle: _secondarySubtitle(),
-                        sleepTimerRemaining: _viewModel.sleepTimerRemaining,
-                        isDesktop: !isTouch && !PlatformInfo.isWeb,
-                        isWeb: PlatformInfo.isWeb,
-                        isTouch: isTouch,
-                        showPip: (isTouch || PlatformInfo.isWeb) &&
-                            capabilities.supportsNativeControls,
-                        isAlwaysOnTop: _viewModel.isAlwaysOnTop,
-                        onBack: _handleBack,
-                        onToggleAlwaysOnTop: _viewModel.toggleAlwaysOnTop,
-                        onEnterPip: _viewModel.enterPictureInPicture,
-                        onLockTouch: () => _viewModel.setTouchLocked(true),
+                    child: ExcludeFocus(
+                      excluding: !showHud,
+                      child: AnimatedOpacity(
+                        opacity: showHud ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 200),
+                        child: _TopCinemaBar(
+                          title: _primaryTitle(),
+                          subtitle: _secondarySubtitle(),
+                          sleepTimerRemaining: _viewModel.sleepTimerRemaining,
+                          isDesktop: !isTouch && !PlatformInfo.isWeb,
+                          isWeb: PlatformInfo.isWeb,
+                          isTouch: isTouch,
+                          showPip: (isTouch || PlatformInfo.isWeb) &&
+                              capabilities.supportsNativeControls,
+                          isAlwaysOnTop: _viewModel.isAlwaysOnTop,
+                          onBack: _handleBack,
+                          onToggleAlwaysOnTop: _viewModel.toggleAlwaysOnTop,
+                          onEnterPip: _viewModel.enterPictureInPicture,
+                          onLockTouch: () => _viewModel.setTouchLocked(true),
+                        ),
                       ),
                     ),
                   ),
@@ -2263,69 +2326,77 @@ class _WatchScreenState extends State<WatchScreen> {
                   right: 0,
                   child: IgnorePointer(
                     ignoring: !showHud,
-                    child: AnimatedOpacity(
-                      opacity: showHud ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 200),
-                      child: _BottomCinemaBar(
-                        snapshot: snapshot,
-                        sources: _viewModel.availableSources,
-                        selectedSourceId: _viewModel.selectedSourceId,
-                        hasEpisodes: hasMultipleEpisodes,
-                        currentEpisodeNumber:
-                            _viewModel.currentEpisode?.episodeNumber,
-                        totalEpisodes: episodeCount,
-                        isEpisodesOpen:
-                            effectivePanel == _WatchOverlayPanel.episodes,
-                        hasCommunity: _viewModel.offlineRecord == null,
-                        isCommunityOpen:
-                            effectivePanel == _WatchOverlayPanel.community,
-                        communityCount:
-                            _viewModel.episodeCommentsResponse?.total ?? 0,
-                        hasWatchParty: _viewModel.offlineRecord == null &&
-                            widget.watchPartyRepository != null &&
-                            capabilities.supportsWatchParty,
-                        isWatchPartyOpen:
-                            effectivePanel == _WatchOverlayPanel.watchParty,
-                        watchPartyCount:
-                            _viewModel.watchPartyParticipants.length,
-                        hasSubtitles: capabilities.supportsSubtitles,
-                        isSubtitlesOpen:
-                            effectivePanel == _WatchOverlayPanel.subtitles,
-                        isSubtitleActive: _viewModel.selectedSubtitle != null,
-                        hasAiDub: capabilities.supportsAiDubbing,
-                        isAiDubOpen:
-                            effectivePanel == _WatchOverlayPanel.aiDub,
-                        isAiDubActive: _viewModel.isAiDubbingEnabled,
-                        isSettingsOpen:
-                            effectivePanel == _WatchOverlayPanel.settings,
-                        isMuted: _viewModel.isMuted,
-                        volume: _viewModel.volume,
-                        isFullscreen: isFullscreen,
-                        hasNextEpisode: _viewModel.hasNextEpisode,
-                        isDesktop: !isTouch,
-                        onTogglePlayPause: _viewModel.togglePlayPause,
-                        onSeek: _viewModel.seekTo,
-                        onSeekBackward: () => _viewModel.seekBySeconds(-10),
-                        onSeekForward: () => _viewModel.seekBySeconds(10),
-                        onToggleMute: _viewModel.toggleMute,
-                        onVolumeChanged: _viewModel.setVolume,
-                        onSourceChanged: _viewModel.switchServer,
-                        onToggleEpisodes: () =>
-                            _togglePanel(_WatchOverlayPanel.episodes),
-                        onToggleCommunity: () =>
-                            _togglePanel(_WatchOverlayPanel.community),
-                        onToggleWatchParty: () =>
-                            _togglePanel(_WatchOverlayPanel.watchParty),
-                        onToggleSubtitles: () =>
-                            _togglePanel(_WatchOverlayPanel.subtitles),
-                        onToggleAiDub: () =>
-                            _togglePanel(_WatchOverlayPanel.aiDub),
-                        onToggleSettings: () =>
-                            _togglePanel(_WatchOverlayPanel.settings),
-                        onToggleFullscreen: _viewModel.toggleFullscreen,
-                        onNextEpisode: _viewModel.playNextEpisode,
-                        onInteract: _viewModel.onUserInteraction,
+                    child: ExcludeFocus(
+                      excluding: !showHud,
+                      child: AnimatedOpacity(
+                        opacity: showHud ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 200),
+                        child: _BottomCinemaBar(
+                          snapshot: snapshot,
+                          scrubberFocusNode: _scrubberFocusNode,
+                          sources: _viewModel.availableSources,
+                          selectedSourceId: _viewModel.selectedSourceId,
+                          hasEpisodes: hasMultipleEpisodes,
+                          currentEpisodeNumber:
+                              _viewModel.currentEpisode?.episodeNumber,
+                          totalEpisodes: episodeCount,
+                          isEpisodesOpen:
+                              effectivePanel == _WatchOverlayPanel.episodes,
+                          hasCommunity: _viewModel.offlineRecord == null,
+                          isCommunityOpen:
+                              effectivePanel == _WatchOverlayPanel.community,
+                          communityCount:
+                              _viewModel.episodeCommentsResponse?.total ?? 0,
+                          hasWatchParty: _viewModel.offlineRecord == null &&
+                              widget.watchPartyRepository != null &&
+                              capabilities.supportsWatchParty,
+                          isWatchPartyOpen:
+                              effectivePanel == _WatchOverlayPanel.watchParty,
+                          watchPartyCount:
+                              _viewModel.watchPartyParticipants.length,
+                          hasSubtitles: capabilities.supportsSubtitles,
+                          isSubtitlesOpen:
+                              effectivePanel == _WatchOverlayPanel.subtitles,
+                          isSubtitleActive: _viewModel.selectedSubtitle != null,
+                          hasAiDub: capabilities.supportsAiDubbing,
+                          isAiDubOpen:
+                              effectivePanel == _WatchOverlayPanel.aiDub,
+                          isAiDubActive: _viewModel.isAiDubbingEnabled,
+                          isSettingsOpen:
+                              effectivePanel == _WatchOverlayPanel.settings,
+                          isMuted: _viewModel.isMuted,
+                          volume: _viewModel.volume,
+                          isFullscreen: isFullscreen,
+                          hasNextEpisode: _viewModel.hasNextEpisode,
+                          isDesktop: !isTouch,
+                          onTogglePlayPause: _viewModel.togglePlayPause,
+                          onSeek: _viewModel.seekTo,
+                          onSeekBackward: () => _viewModel.seekBySeconds(-10),
+                          onSeekForward: () => _viewModel.seekBySeconds(10),
+                          onToggleMute: _viewModel.toggleMute,
+                          onVolumeChanged: _viewModel.setVolume,
+                          onSourceChanged: _viewModel.switchServer,
+                          onToggleEpisodes: () =>
+                              _togglePanel(_WatchOverlayPanel.episodes),
+                          onToggleCommunity: () =>
+                              _togglePanel(_WatchOverlayPanel.community),
+                          onToggleWatchParty: () =>
+                              _togglePanel(_WatchOverlayPanel.watchParty),
+                          onToggleSubtitles: () =>
+                              _togglePanel(_WatchOverlayPanel.subtitles),
+                          onToggleAiDub: () =>
+                              _togglePanel(_WatchOverlayPanel.aiDub),
+                          onToggleSettings: () =>
+                              _togglePanel(_WatchOverlayPanel.settings),
+                          onToggleFullscreen: _viewModel.toggleFullscreen,
+                          onNextEpisode: _viewModel.playNextEpisode,
+                          onInteract: _viewModel.onUserInteraction,
+                        ),
                       ),
+                    ),
+                  ),
+                ),
+                      ],
                     ),
                   ),
                 ),
@@ -2344,22 +2415,25 @@ class _WatchScreenState extends State<WatchScreen> {
                     child: Center(
                       child: IgnorePointer(
                         ignoring: !showUnlock,
-                        child: AnimatedOpacity(
-                          opacity: showUnlock ? 1.0 : 0.0,
-                          duration: const Duration(milliseconds: 200),
-                          child: ActionChip(
-                            avatar: const Icon(
-                              Icons.lock_open,
-                              size: 18,
-                              color: AppTheme.primary,
+                        child: ExcludeFocus(
+                          excluding: !showUnlock || hasPanelOpen,
+                          child: AnimatedOpacity(
+                            opacity: showUnlock ? 1.0 : 0.0,
+                            duration: const Duration(milliseconds: 200),
+                            child: ActionChip(
+                              avatar: const Icon(
+                                Icons.lock_open,
+                                size: 18,
+                                color: AppTheme.primary,
+                              ),
+                              label: const Text('Mở khóa cảm ứng'),
+                              backgroundColor:
+                                  Colors.black.withValues(alpha: 0.78),
+                              side: BorderSide(
+                                color: AppTheme.primary.withValues(alpha: 0.6),
+                              ),
+                              onPressed: () => _viewModel.setTouchLocked(false),
                             ),
-                            label: const Text('Mở khóa cảm ứng'),
-                            backgroundColor:
-                                Colors.black.withValues(alpha: 0.78),
-                            side: BorderSide(
-                              color: AppTheme.primary.withValues(alpha: 0.6),
-                            ),
-                            onPressed: () => _viewModel.setTouchLocked(false),
                           ),
                         ),
                       ),
@@ -2381,14 +2455,39 @@ class _WatchScreenState extends State<WatchScreen> {
   }
 
   KeyEventResult _handleWatchKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (event is KeyUpEvent) {
+      if (key == LogicalKeyboardKey.arrowLeft ||
+          key == LogicalKeyboardKey.arrowRight) {
+        _isScrubbingViaArrows = false;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final isRepeat = event is KeyRepeatEvent;
 
-    if (event.logicalKey == LogicalKeyboardKey.escape) {
+    if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.goBack ||
+        key == LogicalKeyboardKey.browserBack) {
+      if (isRepeat) return KeyEventResult.handled;
+      if (_viewModel.isTouchLocked) {
+        _viewModel.setTouchLocked(false);
+        return KeyEventResult.handled;
+      }
       if (_activePanel != _WatchOverlayPanel.none) {
         _closePanel();
         return KeyEventResult.handled;
       }
-      if (_viewModel.isFullscreen) {
+      if (_viewModel.isFullscreen &&
+          _viewModel.showControls &&
+          !_viewModel.isHudPinned) {
+        _viewModel.hideControls();
+        _playerFocusNode.requestFocus();
+        return KeyEventResult.handled;
+      }
+      if (_viewModel.isFullscreen && !PlatformInfo.isAndroidTv) {
         _viewModel.toggleFullscreen();
         return KeyEventResult.handled;
       }
@@ -2399,7 +2498,136 @@ class _WatchScreenState extends State<WatchScreen> {
       return KeyEventResult.ignored;
     }
 
-    final key = event.logicalKey;
+    if (_viewModel.areControlsVisible) {
+      _viewModel.onUserInteraction();
+    }
+
+    final canControlPlayback = _viewModel.capabilities.supportsNativeControls &&
+        _viewModel.activeAdSlot == null &&
+        _viewModel.lockedEpisodeDetails == null;
+
+    if (canControlPlayback) {
+      if (key == LogicalKeyboardKey.mediaPlayPause && !isRepeat) {
+        final willPlay = !_viewModel.playerSnapshot.isPlaying;
+        unawaited(_viewModel.togglePlayPause());
+        _showCenterFlash(
+          willPlay ? Icons.play_arrow_rounded : Icons.pause_rounded,
+        );
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.mediaPlay && !isRepeat) {
+        if (!_viewModel.playerSnapshot.isPlaying) {
+          unawaited(_viewModel.togglePlayPause());
+          _showCenterFlash(Icons.play_arrow_rounded);
+        }
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.mediaPause && !isRepeat) {
+        if (_viewModel.playerSnapshot.isPlaying) {
+          unawaited(_viewModel.togglePlayPause());
+          _showCenterFlash(Icons.pause_rounded);
+        }
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.mediaFastForward) {
+        unawaited(_viewModel.seekBySeconds(10));
+        _showCenterFlash(Icons.forward_10);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.mediaRewind) {
+        unawaited(_viewModel.seekBySeconds(-10));
+        _showCenterFlash(Icons.replay_10);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.mediaTrackNext && !isRepeat) {
+        if (_viewModel.hasNextEpisode) {
+          unawaited(_viewModel.playNextEpisode());
+        }
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.mediaStop && !isRepeat) {
+        unawaited(_handleBack());
+        return KeyEventResult.handled;
+      }
+    }
+
+    final isUiNavActive = _activePanel != _WatchOverlayPanel.none ||
+        !_viewModel.isFullscreen ||
+        _viewModel.areControlsVisible ||
+        _viewModel.activeAdSlot != null ||
+        _viewModel.lockedEpisodeDetails != null ||
+        _isModalDialogOpen;
+
+    if (canControlPlayback &&
+        isRepeat &&
+        _isScrubbingViaArrows &&
+        _activePanel == _WatchOverlayPanel.none &&
+        !_isModalDialogOpen) {
+      if (key == LogicalKeyboardKey.arrowLeft) {
+        unawaited(_viewModel.seekBySeconds(-10));
+        _showCenterFlash(Icons.replay_10);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowRight) {
+        unawaited(_viewModel.seekBySeconds(10));
+        _showCenterFlash(Icons.forward_10);
+        return KeyEventResult.handled;
+      }
+    }
+
+    if (!isUiNavActive && _viewModel.capabilities.supportsNativeControls) {
+      if ((key == LogicalKeyboardKey.select ||
+              key == LogicalKeyboardKey.enter ||
+              key == LogicalKeyboardKey.numpadEnter ||
+              key == LogicalKeyboardKey.space) &&
+          !isRepeat) {
+        _viewModel.onUserInteraction();
+        final willPlay = !_viewModel.playerSnapshot.isPlaying;
+        unawaited(_viewModel.togglePlayPause());
+        _showCenterFlash(
+          willPlay ? Icons.play_arrow_rounded : Icons.pause_rounded,
+        );
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowLeft) {
+        _isScrubbingViaArrows = true;
+        unawaited(_viewModel.seekBySeconds(-10));
+        _showCenterFlash(Icons.replay_10);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowRight) {
+        _isScrubbingViaArrows = true;
+        unawaited(_viewModel.seekBySeconds(10));
+        _showCenterFlash(Icons.forward_10);
+        return KeyEventResult.handled;
+      }
+      if ((key == LogicalKeyboardKey.arrowUp ||
+              key == LogicalKeyboardKey.arrowDown) &&
+          !isRepeat) {
+        _viewModel.onUserInteraction();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _scrubberFocusNode.canRequestFocus) {
+            _scrubberFocusNode.requestFocus();
+          }
+        });
+        return KeyEventResult.handled;
+      }
+    } else if (isUiNavActive &&
+        (key == LogicalKeyboardKey.arrowLeft ||
+            key == LogicalKeyboardKey.arrowRight ||
+            key == LogicalKeyboardKey.arrowUp ||
+            key == LogicalKeyboardKey.arrowDown ||
+            key == LogicalKeyboardKey.select ||
+            key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter ||
+            key == LogicalKeyboardKey.space)) {
+      return KeyEventResult.ignored;
+    }
+
+    if (isRepeat || _activePanel != _WatchOverlayPanel.none) {
+      return KeyEventResult.ignored;
+    }
+
     if (key == LogicalKeyboardKey.keyF) {
       _viewModel.toggleFullscreen();
       return KeyEventResult.handled;
@@ -2430,24 +2658,16 @@ class _WatchScreenState extends State<WatchScreen> {
       return KeyEventResult.ignored;
     }
 
-    if (key == LogicalKeyboardKey.space || key == LogicalKeyboardKey.keyK) {
+    if (key == LogicalKeyboardKey.keyK) {
       _viewModel.togglePlayPause();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.keyJ) {
+    if (key == LogicalKeyboardKey.keyJ) {
       _viewModel.seekBySeconds(-10);
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.keyL) {
+    if (key == LogicalKeyboardKey.keyL) {
       _viewModel.seekBySeconds(10);
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowUp) {
-      _viewModel.setVolume(_viewModel.volume + 0.1);
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowDown) {
-      _viewModel.setVolume(_viewModel.volume - 0.1);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.keyM) {
@@ -3096,10 +3316,10 @@ class _WatchScreenState extends State<WatchScreen> {
           ),
           const SizedBox(height: 12),
           for (final item in detail.relatedTitles.take(6))
-            InkWell(
+            TvFocusable(
               borderRadius: BorderRadius.circular(10),
               onTap: () => context.push(buildTitleRoute(item.slug)),
-              child: Padding(
+              builder: (context, isFocused, isHovered) => Padding(
                 padding: const EdgeInsets.symmetric(vertical: 6),
                 child: Row(
                   children: [
@@ -3335,6 +3555,7 @@ class _WatchScreenState extends State<WatchScreen> {
           canPop: _allowImmediatePop,
           onPopInvokedWithResult: _handleSystemPopInvoked,
           child: Focus(
+            focusNode: _playerFocusNode,
             autofocus: true,
             onKeyEvent: _handleWatchKeyEvent,
             child: Scaffold(
@@ -4169,11 +4390,13 @@ class _PlayerPillButton extends StatelessWidget {
     this.label,
     this.icon,
     this.highlighted = false,
+    this.focused = false,
   });
 
   final String? label;
   final IconData? icon;
   final bool highlighted;
+  final bool focused;
 
   @override
   Widget build(BuildContext context) {
@@ -4188,9 +4411,12 @@ class _PlayerPillButton extends StatelessWidget {
             : Colors.white.withValues(alpha: 0.08),
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
-          color: highlighted
-              ? AppTheme.primary.withValues(alpha: 0.65)
-              : Colors.white.withValues(alpha: 0.14),
+          color: focused
+              ? AppTheme.primary
+              : highlighted
+                  ? AppTheme.primary.withValues(alpha: 0.65)
+                  : Colors.white.withValues(alpha: 0.14),
+          width: focused ? 2.0 : 1.0,
         ),
       ),
       child: Row(
@@ -4223,8 +4449,66 @@ class _PlayerPillButton extends StatelessWidget {
   }
 }
 
+class _PlayerSourceMenuButton extends StatefulWidget {
+  const _PlayerSourceMenuButton({
+    required this.sources,
+    required this.selectedSourceId,
+    required this.activeLabel,
+    required this.onOpened,
+    required this.onSelected,
+  });
+
+  final List<PlaybackSource> sources;
+  final String? selectedSourceId;
+  final String activeLabel;
+  final VoidCallback onOpened;
+  final ValueChanged<String> onSelected;
+
+  @override
+  State<_PlayerSourceMenuButton> createState() =>
+      _PlayerSourceMenuButtonState();
+}
+
+class _PlayerSourceMenuButtonState extends State<_PlayerSourceMenuButton> {
+  bool _isFocused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onFocusChange: (focused) {
+        if (_isFocused != focused) {
+          setState(() => _isFocused = focused);
+        }
+      },
+      child: PopupMenuButton<String>(
+        tooltip: 'Máy chủ phát',
+        initialValue: widget.selectedSourceId,
+        onOpened: widget.onOpened,
+        onSelected: widget.onSelected,
+        itemBuilder: (context) => [
+          for (var i = 0; i < widget.sources.length; i++)
+            PopupMenuItem(
+              value: widget.sources[i].id,
+              child: Text(
+                formatPlaybackServerDisplayLabel(widget.sources[i], i),
+              ),
+            ),
+        ],
+        child: _PlayerPillButton(
+          icon: Icons.dns_outlined,
+          label: widget.activeLabel,
+          focused: _isFocused,
+        ),
+      ),
+    );
+  }
+}
+
 class _CinemaScrubber extends StatefulWidget {
   const _CinemaScrubber({
+    this.focusNode,
     required this.position,
     required this.buffered,
     required this.duration,
@@ -4233,6 +4517,7 @@ class _CinemaScrubber extends StatefulWidget {
     required this.onInteract,
   });
 
+  final FocusNode? focusNode;
   final Duration position;
   final Duration buffered;
   final Duration duration;
@@ -4247,6 +4532,7 @@ class _CinemaScrubber extends StatefulWidget {
 class _CinemaScrubberState extends State<_CinemaScrubber> {
   bool _isHovering = false;
   bool _isDragging = false;
+  bool _isFocused = false;
   double? _hoverFraction;
   double? _dragFraction;
 
@@ -4262,6 +4548,31 @@ class _CinemaScrubberState extends State<_CinemaScrubber> {
     widget.onSeek(Duration(milliseconds: targetMs));
   }
 
+  void _seekByDeltaSeconds(int deltaSeconds) {
+    final totalMs = widget.duration.inMilliseconds;
+    if (totalMs <= 0) return;
+    widget.onInteract();
+    final targetMs =
+        (widget.position.inMilliseconds + deltaSeconds * 1000).clamp(0, totalMs);
+    widget.onSeek(Duration(milliseconds: targetMs));
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      _seekByDeltaSeconds(-10);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowRight) {
+      _seekByDeltaSeconds(10);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   @override
   Widget build(BuildContext context) {
     final totalMs = widget.duration.inMilliseconds;
@@ -4273,180 +4584,203 @@ class _CinemaScrubberState extends State<_CinemaScrubber> {
         : 0.0;
     final effectiveFraction =
         _isDragging ? (_dragFraction ?? currentFraction) : currentFraction;
-    final isExpanded = _isHovering || _isDragging;
+    final isExpanded = _isHovering || _isDragging || _isFocused;
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth;
-        final previewFraction =
-            _isDragging ? _dragFraction : (widget.isDesktop ? _hoverFraction : null);
-        final previewSeconds = totalMs > 0 && previewFraction != null
-            ? ((totalMs * previewFraction) / 1000).round()
-            : null;
-        final previewX = previewFraction != null
-            ? (previewFraction * width).clamp(24.0, math.max(24.0, width - 24.0))
-            : 0.0;
+    return Focus(
+      focusNode: widget.focusNode,
+      onFocusChange: (focused) {
+        if (_isFocused != focused) {
+          setState(() => _isFocused = focused);
+        }
+        if (focused) {
+          widget.onInteract();
+        }
+      },
+      onKeyEvent: _handleKeyEvent,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final width = constraints.maxWidth;
+          final previewFraction = _isDragging
+              ? _dragFraction
+              : (_isFocused
+                  ? effectiveFraction
+                  : (widget.isDesktop ? _hoverFraction : null));
+          final previewSeconds = totalMs > 0 && previewFraction != null
+              ? ((totalMs * previewFraction) / 1000).round()
+              : null;
+          final previewX = previewFraction != null
+              ? (previewFraction * width).clamp(24.0, math.max(24.0, width - 24.0))
+              : 0.0;
 
-        return MouseRegion(
-          cursor: totalMs > 0
-              ? SystemMouseCursors.click
-              : MouseCursor.defer,
-          onEnter: (_) => setState(() => _isHovering = true),
-          onExit: (_) => setState(() {
-            _isHovering = false;
-            _hoverFraction = null;
-          }),
-          onHover: (event) {
-            widget.onInteract();
-            setState(() {
-              _hoverFraction = _fractionForDx(event.localPosition.dx, width);
-            });
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapDown: totalMs > 0
-                ? (details) {
-                    widget.onInteract();
-                    _seekFromFraction(
-                      _fractionForDx(details.localPosition.dx, width),
-                    );
-                  }
-                : null,
-            onHorizontalDragStart: totalMs > 0
-                ? (details) {
-                    widget.onInteract();
-                    setState(() {
-                      _isDragging = true;
-                      _dragFraction = _fractionForDx(
-                        details.localPosition.dx,
-                        width,
-                      );
-                    });
-                  }
-                : null,
-            onHorizontalDragUpdate: totalMs > 0
-                ? (details) {
-                    widget.onInteract();
-                    setState(() {
-                      _dragFraction = _fractionForDx(
-                        details.localPosition.dx,
-                        width,
-                      );
-                    });
-                  }
-                : null,
-            onHorizontalDragEnd: totalMs > 0
-                ? (_) {
-                    final target = _dragFraction;
-                    setState(() {
-                      _isDragging = false;
-                      _dragFraction = null;
-                    });
-                    if (target != null) {
-                      _seekFromFraction(target);
-                    }
-                  }
-                : null,
-            onHorizontalDragCancel: () {
+          return MouseRegion(
+            cursor: totalMs > 0
+                ? SystemMouseCursors.click
+                : MouseCursor.defer,
+            onEnter: (_) => setState(() => _isHovering = true),
+            onExit: (_) => setState(() {
+              _isHovering = false;
+              _hoverFraction = null;
+            }),
+            onHover: (event) {
+              widget.onInteract();
               setState(() {
-                _isDragging = false;
-                _dragFraction = null;
+                _hoverFraction = _fractionForDx(event.localPosition.dx, width);
               });
             },
-            child: SizedBox(
-              height: 26,
-              child: Stack(
-                clipBehavior: Clip.none,
-                alignment: Alignment.centerLeft,
-                children: [
-                  if (previewSeconds != null && isExpanded)
-                    Positioned(
-                      left: previewX - 24,
-                      bottom: 24,
-                      child: IgnorePointer(
-                        child: Container(
-                          width: 48,
-                          padding: const EdgeInsets.symmetric(vertical: 3),
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: const Color(0xE60B0D14),
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: Colors.white24),
-                          ),
-                          child: Text(
-                            formatDurationShort(previewSeconds),
-                            style: const TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: AppTheme.textPrimary,
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  AnimatedContainer(
-                    duration: const Duration(milliseconds: 120),
-                    height: isExpanded ? 5.0 : 3.0,
-                    width: width,
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.2),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Stack(
-                      children: [
-                        FractionallySizedBox(
-                          widthFactor: bufferedFraction,
-                          alignment: Alignment.centerLeft,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: totalMs > 0
+                  ? (details) {
+                      widget.onInteract();
+                      _seekFromFraction(
+                        _fractionForDx(details.localPosition.dx, width),
+                      );
+                    }
+                  : null,
+              onHorizontalDragStart: totalMs > 0
+                  ? (details) {
+                      widget.onInteract();
+                      setState(() {
+                        _isDragging = true;
+                        _dragFraction = _fractionForDx(
+                          details.localPosition.dx,
+                          width,
+                        );
+                      });
+                    }
+                  : null,
+              onHorizontalDragUpdate: totalMs > 0
+                  ? (details) {
+                      widget.onInteract();
+                      setState(() {
+                        _dragFraction = _fractionForDx(
+                          details.localPosition.dx,
+                          width,
+                        );
+                      });
+                    }
+                  : null,
+              onHorizontalDragEnd: totalMs > 0
+                  ? (_) {
+                      final target = _dragFraction;
+                      setState(() {
+                        _isDragging = false;
+                        _dragFraction = null;
+                      });
+                      if (target != null) {
+                        _seekFromFraction(target);
+                      }
+                    }
+                  : null,
+              onHorizontalDragCancel: () {
+                setState(() {
+                  _isDragging = false;
+                  _dragFraction = null;
+                });
+              },
+              child: SizedBox(
+                height: 26,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  alignment: Alignment.centerLeft,
+                  children: [
+                    if (previewSeconds != null && isExpanded)
+                      Positioned(
+                        left: previewX - 24,
+                        bottom: 24,
+                        child: IgnorePointer(
                           child: Container(
+                            width: 48,
+                            padding: const EdgeInsets.symmetric(vertical: 3),
+                            alignment: Alignment.center,
                             decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.38),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                          ),
-                        ),
-                        FractionallySizedBox(
-                          widthFactor: effectiveFraction,
-                          alignment: Alignment.centerLeft,
-                          child: Container(
-                            decoration: BoxDecoration(
-                              color: AppTheme.primary,
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (totalMs > 0)
-                    Positioned(
-                      left: (effectiveFraction * width - (isExpanded ? 6.5 : 0))
-                          .clamp(0.0, math.max(0.0, width - 13.0)),
-                      child: AnimatedScale(
-                        scale: isExpanded ? 1.0 : 0.0,
-                        duration: const Duration(milliseconds: 120),
-                        child: Container(
-                          width: 13,
-                          height: 13,
-                          decoration: const BoxDecoration(
-                            color: AppTheme.primary,
-                            shape: BoxShape.circle,
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black54,
-                                blurRadius: 4,
+                              color: const Color(0xE60B0D14),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: _isFocused
+                                    ? AppTheme.primary
+                                    : Colors.white24,
+                                width: _isFocused ? 1.5 : 1.0,
                               ),
-                            ],
+                            ),
+                            child: Text(
+                              formatDurationShort(previewSeconds),
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: AppTheme.textPrimary,
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
+                            ),
                           ),
                         ),
                       ),
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 120),
+                      height: isExpanded ? 7.0 : 3.0,
+                      width: width,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.2),
+                        borderRadius: BorderRadius.circular(999),
+                        border: _isFocused
+                            ? Border.all(color: AppTheme.primary, width: 1.5)
+                            : null,
+                      ),
+                      child: Stack(
+                        children: [
+                          FractionallySizedBox(
+                            widthFactor: bufferedFraction,
+                            alignment: Alignment.centerLeft,
+                            child: Container(
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.38),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                            ),
+                          ),
+                          FractionallySizedBox(
+                            widthFactor: effectiveFraction,
+                            alignment: Alignment.centerLeft,
+                            child: Container(
+                              decoration: BoxDecoration(
+                                color: AppTheme.primary,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                ],
+                    if (totalMs > 0)
+                      Positioned(
+                        left: (effectiveFraction * width - (isExpanded ? 6.5 : 0))
+                            .clamp(0.0, math.max(0.0, width - 13.0)),
+                        child: AnimatedScale(
+                          scale: isExpanded ? 1.0 : 0.0,
+                          duration: const Duration(milliseconds: 120),
+                          child: Container(
+                            width: 13,
+                            height: 13,
+                            decoration: const BoxDecoration(
+                              color: AppTheme.primary,
+                              shape: BoxShape.circle,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black54,
+                                  blurRadius: 4,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }
@@ -4539,6 +4873,7 @@ class _PreRollAdOverlay extends StatelessWidget {
 class _BottomCinemaBar extends StatelessWidget {
   const _BottomCinemaBar({
     required this.snapshot,
+    this.scrubberFocusNode,
     required this.sources,
     required this.selectedSourceId,
     required this.hasEpisodes,
@@ -4582,6 +4917,7 @@ class _BottomCinemaBar extends StatelessWidget {
   });
 
   final PlayerSnapshot snapshot;
+  final FocusNode? scrubberFocusNode;
   final List<PlaybackSource> sources;
   final String? selectedSourceId;
   final bool hasEpisodes;
@@ -4655,6 +4991,7 @@ class _BottomCinemaBar extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               _CinemaScrubber(
+                focusNode: scrubberFocusNode,
                 position: snapshot.position,
                 buffered: snapshot.bufferedPosition,
                 duration: snapshot.duration,
@@ -4728,9 +5065,12 @@ class _BottomCinemaBar extends StatelessWidget {
                                         overlayRadius: 10,
                                       ),
                                     ),
-                                child: Slider(
-                                  value: volume.clamp(0.0, 1.0),
-                                  onChanged: onVolumeChanged,
+                                child: TvFriendlySlider(
+                                  builder: (context, focusNode) => Slider(
+                                    focusNode: focusNode,
+                                    value: volume.clamp(0.0, 1.0),
+                                    onChanged: onVolumeChanged,
+                                  ),
                                 ),
                               ),
                             ),
@@ -4770,15 +5110,18 @@ class _BottomCinemaBar extends StatelessWidget {
                   if (hasEpisodes) ...[
                     Tooltip(
                       message: 'Danh sách tập',
-                      child: InkWell(
+                      child: TvFocusable(
                         borderRadius: BorderRadius.circular(8),
                         onTap: onToggleEpisodes,
-                        child: _PlayerPillButton(
+                        showFocusRing: false,
+                        builder: (context, isFocused, isHovered) =>
+                            _PlayerPillButton(
                           icon: Icons.view_list_rounded,
                           label: currentEpisodeNumber != null
                               ? 'Tập $currentEpisodeNumber/$totalEpisodes'
                               : '$totalEpisodes tập',
                           highlighted: isEpisodesOpen,
+                          focused: isFocused,
                         ),
                       ),
                     ),
@@ -4787,13 +5130,16 @@ class _BottomCinemaBar extends StatelessWidget {
                   if (hasCommunity) ...[
                     Tooltip(
                       message: 'Bình luận & Đánh giá',
-                      child: InkWell(
+                      child: TvFocusable(
                         borderRadius: BorderRadius.circular(8),
                         onTap: onToggleCommunity,
-                        child: _PlayerPillButton(
+                        showFocusRing: false,
+                        builder: (context, isFocused, isHovered) =>
+                            _PlayerPillButton(
                           icon: Icons.forum_outlined,
                           label: communityCount > 0 ? '$communityCount' : null,
                           highlighted: isCommunityOpen,
+                          focused: isFocused,
                         ),
                       ),
                     ),
@@ -4802,49 +5148,43 @@ class _BottomCinemaBar extends StatelessWidget {
                   if (hasWatchParty && onToggleWatchParty != null) ...[
                     Tooltip(
                       message: 'Xem chung',
-                      child: InkWell(
+                      child: TvFocusable(
                         borderRadius: BorderRadius.circular(8),
                         onTap: onToggleWatchParty,
-                        child: _PlayerPillButton(
+                        showFocusRing: false,
+                        builder: (context, isFocused, isHovered) =>
+                            _PlayerPillButton(
                           icon: Icons.groups_outlined,
                           label: watchPartyCount > 0 ? '$watchPartyCount' : null,
                           highlighted: isWatchPartyOpen,
+                          focused: isFocused,
                         ),
                       ),
                     ),
                     const SizedBox(width: 6),
                   ],
                   if (sources.length > 1) ...[
-                    PopupMenuButton<String>(
-                      tooltip: 'Máy chủ phát',
-                      initialValue: selectedSourceId,
+                    _PlayerSourceMenuButton(
+                      sources: sources,
+                      selectedSourceId: selectedSourceId,
+                      activeLabel: _activeSourceLabel(),
                       onOpened: onInteract,
                       onSelected: onSourceChanged,
-                      itemBuilder: (context) => [
-                        for (var i = 0; i < sources.length; i++)
-                          PopupMenuItem(
-                            value: sources[i].id,
-                            child: Text(
-                              formatPlaybackServerDisplayLabel(sources[i], i),
-                            ),
-                          ),
-                      ],
-                      child: _PlayerPillButton(
-                        icon: Icons.dns_outlined,
-                        label: _activeSourceLabel(),
-                      ),
                     ),
                     const SizedBox(width: 6),
                   ],
                   if (hasSubtitles) ...[
                     Tooltip(
                       message: 'Phụ đề',
-                      child: InkWell(
+                      child: TvFocusable(
                         borderRadius: BorderRadius.circular(8),
                         onTap: onToggleSubtitles,
-                        child: _PlayerPillButton(
+                        showFocusRing: false,
+                        builder: (context, isFocused, isHovered) =>
+                            _PlayerPillButton(
                           icon: Icons.subtitles_outlined,
                           highlighted: isSubtitlesOpen || isSubtitleActive,
+                          focused: isFocused,
                         ),
                       ),
                     ),
@@ -4853,12 +5193,15 @@ class _BottomCinemaBar extends StatelessWidget {
                   if (hasAiDub) ...[
                     Tooltip(
                       message: 'Lồng tiếng AI',
-                      child: InkWell(
+                      child: TvFocusable(
                         borderRadius: BorderRadius.circular(8),
                         onTap: onToggleAiDub,
-                        child: _PlayerPillButton(
+                        showFocusRing: false,
+                        builder: (context, isFocused, isHovered) =>
+                            _PlayerPillButton(
                           icon: Icons.record_voice_over_outlined,
                           highlighted: isAiDubOpen || isAiDubActive,
+                          focused: isFocused,
                         ),
                       ),
                     ),
@@ -4866,12 +5209,15 @@ class _BottomCinemaBar extends StatelessWidget {
                   ],
                   Tooltip(
                     message: 'Cài đặt phát',
-                    child: InkWell(
+                    child: TvFocusable(
                       borderRadius: BorderRadius.circular(8),
                       onTap: onToggleSettings,
-                      child: _PlayerPillButton(
+                      showFocusRing: false,
+                      builder: (context, isFocused, isHovered) =>
+                          _PlayerPillButton(
                         icon: Icons.settings_rounded,
                         highlighted: isSettingsOpen,
+                        focused: isFocused,
                       ),
                     ),
                   ),

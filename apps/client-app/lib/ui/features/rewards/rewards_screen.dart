@@ -161,7 +161,7 @@ class _RewardsScreenState extends State<RewardsScreen> {
             FilledButton(
               onPressed: () {
                 Navigator.of(dialogContext).pop();
-                context.go('/plans');
+                context.push('/plans');
               },
               child: const Text('Dùng ở Gói cước'),
             ),
@@ -201,7 +201,7 @@ class _RewardsScreenState extends State<RewardsScreen> {
         title: const Text('Nhiệm vụ & Đổi Xu'),
         actions: [
           TextButton.icon(
-            onPressed: () => context.go('/plans'),
+            onPressed: () => context.push('/plans'),
             icon: const Icon(Icons.workspace_premium_outlined, size: 18),
             label: const Text('Gói cước'),
           ),
@@ -291,7 +291,7 @@ class _RewardsScreenState extends State<RewardsScreen> {
                             SnackBar(content: Text('Đã sao chép mã $code.')),
                           );
                         },
-                        onGoPlans: () => context.go('/plans'),
+                        onGoPlans: () => context.push('/plans'),
                       ),
                     ],
                     const SizedBox(height: 16),

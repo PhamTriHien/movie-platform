@@ -17,6 +17,7 @@ import '../../core/app_brand_logo.dart';
 import '../../core/app_theme.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
+import '../../core/tv_focus_utils.dart';
 import 'account_view_model.dart';
 
 class AccountScreen extends StatefulWidget {
@@ -301,11 +302,14 @@ class _AccountScreenState extends State<AccountScreen> {
                         spacing: 10,
                         children: [
                           for (final colorHex in palette)
-                            GestureDetector(
+                            TvFocusable(
+                              borderRadius: BorderRadius.circular(999),
+                              focusBorderWidth: 2.5,
+                              ensureVisible: false,
                               onTap: () => setDialogState(
                                 () => selectedColor = colorHex,
                               ),
-                              child: CircleAvatar(
+                              builder: (_, _, _) => CircleAvatar(
                                 radius: 15,
                                 backgroundColor: Color(colorHex),
                                 child: selectedColor == colorHex
@@ -415,11 +419,14 @@ class _AccountScreenState extends State<AccountScreen> {
                         spacing: 10,
                         children: [
                           for (final colorHex in palette)
-                            GestureDetector(
+                            TvFocusable(
+                              borderRadius: BorderRadius.circular(999),
+                              focusBorderWidth: 2.5,
+                              ensureVisible: false,
                               onTap: () => setDialogState(
                                 () => selectedColor = colorHex,
                               ),
-                              child: CircleAvatar(
+                              builder: (_, _, _) => CircleAvatar(
                                 radius: 15,
                                 backgroundColor: Color(colorHex),
                                 child: selectedColor == colorHex
@@ -1254,7 +1261,7 @@ class _AccountScreenState extends State<AccountScreen> {
           style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
         ),
         trailing: const Icon(Icons.chevron_right),
-        onTap: () => context.go('/plans'),
+        onTap: () => context.push('/plans'),
       ),
     );
   }
@@ -1557,94 +1564,119 @@ class _AccountScreenState extends State<AccountScreen> {
                                         CrossAxisAlignment.stretch,
                                     children: [
                                       if (_isRegisterMode) ...[
-                                        TextField(
+                                        TvTextFieldEscape(
                                           controller: _nameController,
-                                          autofillHints: const [
-                                            AutofillHints.name,
-                                          ],
-                                          textInputAction: TextInputAction.next,
-                                          decoration: const InputDecoration(
-                                            labelText: 'Tên hiển thị',
+                                          builder: (context, focusNode) =>
+                                              TextField(
+                                            focusNode: focusNode,
+                                            controller: _nameController,
+                                            autofillHints: const [
+                                              AutofillHints.name,
+                                            ],
+                                            textInputAction:
+                                                TextInputAction.next,
+                                            decoration: const InputDecoration(
+                                              labelText: 'Tên hiển thị',
+                                            ),
                                           ),
                                         ),
                                         const SizedBox(height: 12),
                                       ],
-                                      TextField(
+                                      TvTextFieldEscape(
                                         controller: _emailController,
-                                        keyboardType:
-                                            TextInputType.emailAddress,
-                                        autofillHints: const [
-                                          AutofillHints.email,
-                                        ],
-                                        textInputAction: TextInputAction.next,
-                                        decoration: const InputDecoration(
-                                          labelText: 'Email',
+                                        builder: (context, focusNode) =>
+                                            TextField(
+                                          focusNode: focusNode,
+                                          controller: _emailController,
+                                          keyboardType:
+                                              TextInputType.emailAddress,
+                                          autofillHints: const [
+                                            AutofillHints.email,
+                                          ],
+                                          textInputAction: TextInputAction.next,
+                                          decoration: const InputDecoration(
+                                            labelText: 'Email',
+                                          ),
                                         ),
                                       ),
                                       const SizedBox(height: 12),
-                                      TextField(
+                                      TvTextFieldEscape(
                                         controller: _passwordController,
-                                        obscureText: _obscurePassword,
-                                        autofillHints: [
-                                          _isRegisterMode
-                                              ? AutofillHints.newPassword
-                                              : AutofillHints.password,
-                                        ],
-                                        textInputAction: _isRegisterMode
-                                            ? TextInputAction.next
-                                            : TextInputAction.done,
-                                        onSubmitted: _isRegisterMode
-                                            ? null
-                                            : (_) => _submitAuth(),
-                                        decoration: InputDecoration(
-                                          labelText: 'Mật khẩu',
-                                          suffixIcon: IconButton(
-                                            tooltip: _obscurePassword
-                                                ? 'Hiện mật khẩu'
-                                                : 'Ẩn mật khẩu',
-                                            onPressed: () {
-                                              setState(() {
-                                                _obscurePassword =
-                                                    !_obscurePassword;
-                                              });
-                                            },
-                                            icon: Icon(
-                                              _obscurePassword
-                                                  ? Icons.visibility_outlined
-                                                  : Icons
-                                                      .visibility_off_outlined,
+                                        builder: (context, focusNode) =>
+                                            TextField(
+                                          focusNode: focusNode,
+                                          controller: _passwordController,
+                                          obscureText: _obscurePassword,
+                                          autofillHints: [
+                                            _isRegisterMode
+                                                ? AutofillHints.newPassword
+                                                : AutofillHints.password,
+                                          ],
+                                          textInputAction: _isRegisterMode
+                                              ? TextInputAction.next
+                                              : TextInputAction.done,
+                                          onSubmitted: _isRegisterMode
+                                              ? null
+                                              : (_) => _submitAuth(),
+                                          decoration: InputDecoration(
+                                            labelText: 'Mật khẩu',
+                                            suffixIcon: IconButton(
+                                              tooltip: _obscurePassword
+                                                  ? 'Hiện mật khẩu'
+                                                  : 'Ẩn mật khẩu',
+                                              onPressed: () {
+                                                setState(() {
+                                                  _obscurePassword =
+                                                      !_obscurePassword;
+                                                });
+                                              },
+                                              icon: Icon(
+                                                _obscurePassword
+                                                    ? Icons.visibility_outlined
+                                                    : Icons
+                                                        .visibility_off_outlined,
+                                              ),
                                             ),
                                           ),
                                         ),
                                       ),
                                       if (_isRegisterMode) ...[
                                         const SizedBox(height: 12),
-                                        TextField(
+                                        TvTextFieldEscape(
                                           controller:
                                               _confirmPasswordController,
-                                          obscureText: _obscureConfirmPassword,
-                                          autofillHints: const [
-                                            AutofillHints.newPassword,
-                                          ],
-                                          textInputAction: TextInputAction.done,
-                                          onSubmitted: (_) => _submitAuth(),
-                                          decoration: InputDecoration(
-                                            labelText: 'Xác nhận mật khẩu',
-                                            suffixIcon: IconButton(
-                                              tooltip: _obscureConfirmPassword
-                                                  ? 'Hiện mật khẩu'
-                                                  : 'Ẩn mật khẩu',
-                                              onPressed: () {
-                                                setState(() {
-                                                  _obscureConfirmPassword =
-                                                      !_obscureConfirmPassword;
-                                                });
-                                              },
-                                              icon: Icon(
-                                                _obscureConfirmPassword
-                                                    ? Icons.visibility_outlined
-                                                    : Icons
-                                                        .visibility_off_outlined,
+                                          builder: (context, focusNode) =>
+                                              TextField(
+                                            focusNode: focusNode,
+                                            controller:
+                                                _confirmPasswordController,
+                                            obscureText:
+                                                _obscureConfirmPassword,
+                                            autofillHints: const [
+                                              AutofillHints.newPassword,
+                                            ],
+                                            textInputAction:
+                                                TextInputAction.done,
+                                            onSubmitted: (_) => _submitAuth(),
+                                            decoration: InputDecoration(
+                                              labelText: 'Xác nhận mật khẩu',
+                                              suffixIcon: IconButton(
+                                                tooltip: _obscureConfirmPassword
+                                                    ? 'Hiện mật khẩu'
+                                                    : 'Ẩn mật khẩu',
+                                                onPressed: () {
+                                                  setState(() {
+                                                    _obscureConfirmPassword =
+                                                        !_obscureConfirmPassword;
+                                                  });
+                                                },
+                                                icon: Icon(
+                                                  _obscureConfirmPassword
+                                                      ? Icons
+                                                          .visibility_outlined
+                                                      : Icons
+                                                          .visibility_off_outlined,
+                                                ),
                                               ),
                                             ),
                                           ),

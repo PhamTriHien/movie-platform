@@ -1,8 +1,11 @@
 package com.movieplatform.movie_client_app
 
 import android.app.PictureInPictureParams
+import android.app.UiModeManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.util.Rational
 import android.view.WindowManager
@@ -83,6 +86,15 @@ class MainActivity : FlutterActivity() {
                             window.attributes = attrs
                         }
                         result.success(null)
+                    }
+                    "isAndroidTv" -> {
+                        val uiModeManager =
+                            getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+                        val isTv =
+                            uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+                                packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+                                !packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+                        result.success(isTv)
                     }
                     "setAlwaysOnTop", "setFullscreen" -> result.success(null)
                     else -> result.notImplemented()

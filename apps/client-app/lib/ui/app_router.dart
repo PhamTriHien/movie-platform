@@ -3,6 +3,7 @@ import 'package:go_router/go_router.dart';
 
 import '../core/app_dependencies.dart';
 import 'core/app_shell.dart';
+import 'core/app_theme.dart';
 import 'core/app_transitions.dart';
 import 'features/account/account_screen.dart';
 import 'features/admin/admin_screen.dart';
@@ -18,6 +19,25 @@ import 'features/title_detail/title_detail_screen.dart';
 import 'features/watch/watch_screen.dart';
 
 String buildTitleRoute(String slug) => '/title/${Uri.encodeComponent(slug)}';
+
+bool isShellBranchPath(String route) {
+  final rawPath = Uri.tryParse(route)?.path ?? route;
+  final cleanPath =
+      rawPath.length > 1 ? rawPath.replaceFirst(RegExp(r'/+$'), '') : rawPath;
+  return cleanPath == '' ||
+      cleanPath == '/' ||
+      cleanPath == '/search' ||
+      cleanPath == '/library' ||
+      cleanPath == '/account';
+}
+
+void navigateAppRoute(BuildContext context, String route) {
+  if (isShellBranchPath(route)) {
+    context.go(route);
+  } else {
+    context.push(route);
+  }
+}
 
 String buildWatchRoute(
   String slug, {
@@ -134,8 +154,7 @@ GoRouter createAppRouter(
   GoRouter.optionURLReflectsImperativeAPIs = true;
   final rootNavigatorKey = GlobalKey<NavigatorState>();
   final homeRetapSignal = ValueNotifier<int>(0);
-  String? lastObservedPath;
-  String? lastObservedUri;
+  String? lastTriggeredSearchUri;
   var searchRouteEpoch = 0;
 
   return GoRouter(
@@ -148,17 +167,59 @@ GoRouter createAppRouter(
 
       final currentPath = state.uri.path;
       final currentUri = state.uri.toString();
-      if (currentPath == '/search' &&
-          state.uri.queryParameters.isNotEmpty &&
-          (lastObservedPath != '/search' || lastObservedUri != currentUri)) {
-        searchRouteEpoch += 1;
+      if (currentPath == '/search') {
+        if (state.uri.queryParameters.isEmpty) {
+          lastTriggeredSearchUri = null;
+        } else if (currentUri != lastTriggeredSearchUri) {
+          searchRouteEpoch += 1;
+          lastTriggeredSearchUri = currentUri;
+        }
       }
-      lastObservedPath = currentPath;
-      lastObservedUri = currentUri;
       return null;
     },
+    errorBuilder: (context, state) => Scaffold(
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.explore_off_outlined,
+                size: 56,
+                color: AppTheme.textSecondary,
+              ),
+              const SizedBox(height: 16),
+              Text(
+                'Không tìm thấy trang',
+                style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                state.uri.path,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: AppTheme.textSecondary),
+              ),
+              const SizedBox(height: 20),
+              FilledButton(
+                onPressed: () => context.go('/'),
+                child: const Text('Về Trang chủ'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
     routes: [
-      StatefulShellRoute.indexedStack(
+      StatefulShellRoute(
+        navigatorContainerBuilder: (context, navigationShell, children) {
+          return _FocusSafeBranchContainer(
+            currentIndex: navigationShell.currentIndex,
+            children: children,
+          );
+        },
         builder: (context, state, navigationShell) {
           return AppShell(
             navigationShell: navigationShell,
@@ -394,4 +455,31 @@ GoRouter createAppRouter(
       ),
     ],
   );
+}
+
+class _FocusSafeBranchContainer extends StatelessWidget {
+  const _FocusSafeBranchContainer({
+    required this.currentIndex,
+    required this.children,
+  });
+
+  final int currentIndex;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return IndexedStack(
+      index: currentIndex,
+      children: [
+        for (var i = 0; i < children.length; i++)
+          ExcludeFocus(
+            excluding: i != currentIndex,
+            child: TickerMode(
+              enabled: i == currentIndex,
+              child: children[i],
+            ),
+          ),
+      ],
+    );
+  }
 }

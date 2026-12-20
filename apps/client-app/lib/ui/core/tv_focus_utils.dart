@@ -1,0 +1,421 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'app_theme.dart';
+
+typedef TvFocusableBuilder = Widget Function(
+  BuildContext context,
+  bool isFocused,
+  bool isHovered,
+);
+
+class TvFocusable extends StatefulWidget {
+  const TvFocusable({
+    super.key,
+    required this.onTap,
+    required this.builder,
+    this.focusNode,
+    this.autofocus = false,
+    this.borderRadius,
+    this.focusBorderWidth = 2.5,
+    this.focusBorderColor = AppTheme.primary,
+    this.scaleOnFocus = 1.0,
+    this.ensureVisible = true,
+    this.ensureVisibleAlignment = 0.4,
+    this.semanticLabel,
+    this.showFocusRing = true,
+    this.cursor = SystemMouseCursors.click,
+  });
+
+  final VoidCallback? onTap;
+  final TvFocusableBuilder builder;
+  final FocusNode? focusNode;
+  final bool autofocus;
+  final BorderRadius? borderRadius;
+  final double focusBorderWidth;
+  final Color focusBorderColor;
+  final double scaleOnFocus;
+  final bool ensureVisible;
+  final double ensureVisibleAlignment;
+  final String? semanticLabel;
+  final bool showFocusRing;
+  final MouseCursor cursor;
+
+  @override
+  State<TvFocusable> createState() => _TvFocusableState();
+}
+
+class _TvFocusableState extends State<TvFocusable> {
+  FocusNode? _ownedFocusNode;
+  bool _isFocused = false;
+  bool _isHovered = false;
+
+  FocusNode get _effectiveFocusNode =>
+      widget.focusNode ?? (_ownedFocusNode ??= FocusNode());
+
+  @override
+  void dispose() {
+    _ownedFocusNode?.dispose();
+    super.dispose();
+  }
+
+  void _handleFocusChange(bool focused) {
+    if (_isFocused != focused) {
+      setState(() => _isFocused = focused);
+    }
+    if (focused && widget.ensureVisible) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_isFocused) return;
+        if (Scrollable.maybeOf(context) == null) return;
+        Scrollable.ensureVisible(
+          context,
+          alignment: widget.ensureVisibleAlignment,
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+        );
+      });
+    }
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (widget.onTap == null || event is! KeyDownEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.gameButtonA) {
+      widget.onTap?.call();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = widget.onTap != null;
+    final radius = widget.borderRadius ?? BorderRadius.circular(10);
+    Widget content = widget.builder(context, _isFocused, _isHovered);
+
+    if (widget.showFocusRing && _isFocused && enabled) {
+      content = DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: BoxDecoration(
+          borderRadius: radius,
+          border: Border.all(
+            color: widget.focusBorderColor,
+            width: widget.focusBorderWidth,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: widget.focusBorderColor.withValues(alpha: 0.28),
+              blurRadius: 10,
+              spreadRadius: 0.5,
+            ),
+          ],
+        ),
+        child: content,
+      );
+    }
+
+    if (widget.scaleOnFocus != 1.0) {
+      content = AnimatedScale(
+        scale: (_isFocused && enabled) ? widget.scaleOnFocus : 1.0,
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 140),
+        curve: Curves.easeOutCubic,
+        child: content,
+      );
+    }
+
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: widget.semanticLabel,
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: _handleKeyEvent,
+        child: FocusableActionDetector(
+          focusNode: _effectiveFocusNode,
+          autofocus: widget.autofocus,
+          enabled: enabled,
+          mouseCursor: enabled ? widget.cursor : MouseCursor.defer,
+          onFocusChange: _handleFocusChange,
+          actions: enabled
+              ? <Type, Action<Intent>>{
+                  ActivateIntent: CallbackAction<ActivateIntent>(
+                    onInvoke: (_) {
+                      widget.onTap?.call();
+                      return null;
+                    },
+                  ),
+                }
+              : null,
+          child: MouseRegion(
+            cursor: enabled ? widget.cursor : MouseCursor.defer,
+            onEnter: (_) {
+              if (!_isHovered) {
+                setState(() => _isHovered = true);
+              }
+            },
+            onExit: (_) {
+              if (_isHovered) {
+                setState(() => _isHovered = false);
+              }
+            },
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onTap,
+              child: content,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class TvFriendlySlider extends StatefulWidget {
+  const TvFriendlySlider({
+    super.key,
+    required this.builder,
+    this.focusNode,
+    this.borderRadius,
+  });
+
+  final Widget Function(BuildContext context, FocusNode focusNode) builder;
+  final FocusNode? focusNode;
+  final BorderRadius? borderRadius;
+
+  @override
+  State<TvFriendlySlider> createState() => _TvFriendlySliderState();
+}
+
+class _TvFriendlySliderState extends State<TvFriendlySlider> {
+  FocusNode? _ownedFocusNode;
+  FocusNode? _attachedNode;
+  FocusOnKeyEventCallback? _previousOnKeyEvent;
+  bool _hasFocus = false;
+
+  FocusNode get _effectiveFocusNode =>
+      widget.focusNode ?? (_ownedFocusNode ??= FocusNode());
+
+  @override
+  void initState() {
+    super.initState();
+    _attach(_effectiveFocusNode);
+  }
+
+  @override
+  void didUpdateWidget(covariant TvFriendlySlider oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final next = _effectiveFocusNode;
+    if (!identical(next, _attachedNode)) {
+      _detach();
+      _attach(next);
+    }
+  }
+
+  void _attach(FocusNode node) {
+    _attachedNode = node;
+    _previousOnKeyEvent = node.onKeyEvent;
+    node.onKeyEvent = _handleKeyEvent;
+    node.addListener(_handleFocusChanged);
+    _hasFocus = node.hasFocus;
+  }
+
+  void _detach() {
+    final node = _attachedNode;
+    if (node != null) {
+      node.removeListener(_handleFocusChanged);
+      if (identical(node.onKeyEvent, _handleKeyEvent)) {
+        node.onKeyEvent = _previousOnKeyEvent;
+      }
+    }
+    _attachedNode = null;
+    _previousOnKeyEvent = null;
+  }
+
+  void _handleFocusChanged() {
+    final focused = _attachedNode?.hasFocus ?? false;
+    if (mounted && _hasFocus != focused) {
+      setState(() => _hasFocus = focused);
+    }
+  }
+
+  @override
+  void dispose() {
+    _detach();
+    _ownedFocusNode?.dispose();
+    super.dispose();
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is KeyDownEvent) {
+      final TraversalDirection? direction;
+      if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+        direction = TraversalDirection.up;
+      } else if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+        direction = TraversalDirection.down;
+      } else {
+        direction = null;
+      }
+      if (direction != null) {
+        _moveFocusInDirection(context, direction);
+        return KeyEventResult.handled;
+      }
+    }
+    final previous = _previousOnKeyEvent;
+    if (previous != null) {
+      return previous(node, event);
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = widget.borderRadius ?? BorderRadius.circular(8);
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: _hasFocus
+          ? BoxDecoration(
+              borderRadius: radius,
+              border: Border.all(
+                color: AppTheme.primary,
+                width: 2,
+              ),
+            )
+          : const BoxDecoration(),
+      child: widget.builder(context, _effectiveFocusNode),
+    );
+  }
+}
+
+class TvTextFieldEscape extends StatefulWidget {
+  const TvTextFieldEscape({
+    super.key,
+    required this.controller,
+    required this.builder,
+    this.focusNode,
+    this.multiline = false,
+  });
+
+  final TextEditingController controller;
+  final FocusNode? focusNode;
+  final bool multiline;
+  final Widget Function(BuildContext context, FocusNode focusNode) builder;
+
+  @override
+  State<TvTextFieldEscape> createState() => _TvTextFieldEscapeState();
+}
+
+class _TvTextFieldEscapeState extends State<TvTextFieldEscape> {
+  FocusNode? _ownedFocusNode;
+  FocusNode? _attachedNode;
+  FocusOnKeyEventCallback? _previousOnKeyEvent;
+
+  FocusNode get _effectiveFocusNode =>
+      widget.focusNode ?? (_ownedFocusNode ??= FocusNode());
+
+  @override
+  void initState() {
+    super.initState();
+    _attach(_effectiveFocusNode);
+  }
+
+  @override
+  void didUpdateWidget(covariant TvTextFieldEscape oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final next = _effectiveFocusNode;
+    if (!identical(next, _attachedNode)) {
+      _detach();
+      _attach(next);
+    }
+  }
+
+  void _attach(FocusNode node) {
+    _attachedNode = node;
+    _previousOnKeyEvent = node.onKeyEvent;
+    node.onKeyEvent = _handleKeyEvent;
+  }
+
+  void _detach() {
+    final node = _attachedNode;
+    if (node != null && identical(node.onKeyEvent, _handleKeyEvent)) {
+      node.onKeyEvent = _previousOnKeyEvent;
+    }
+    _attachedNode = null;
+    _previousOnKeyEvent = null;
+  }
+
+  @override
+  void dispose() {
+    _detach();
+    _ownedFocusNode?.dispose();
+    super.dispose();
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is KeyDownEvent) {
+      final key = event.logicalKey;
+      if (key == LogicalKeyboardKey.escape ||
+          key == LogicalKeyboardKey.goBack ||
+          key == LogicalKeyboardKey.browserBack) {
+        node.unfocus();
+        return KeyEventResult.handled;
+      }
+
+      if (!widget.multiline &&
+          (key == LogicalKeyboardKey.arrowUp ||
+              key == LogicalKeyboardKey.arrowDown)) {
+        final dir = key == LogicalKeyboardKey.arrowUp
+            ? TraversalDirection.up
+            : TraversalDirection.down;
+        _moveFocusInDirection(context, dir);
+        return KeyEventResult.handled;
+      }
+
+      final selection = widget.controller.selection;
+      final atStart =
+          !selection.isValid || (selection.isCollapsed && selection.baseOffset <= 0);
+      final atEnd = !selection.isValid ||
+          (selection.isCollapsed &&
+              selection.baseOffset >= widget.controller.text.length);
+
+      if (key == LogicalKeyboardKey.arrowLeft && atStart) {
+        _moveFocusInDirection(context, TraversalDirection.left);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowRight && atEnd) {
+        _moveFocusInDirection(context, TraversalDirection.right);
+        return KeyEventResult.handled;
+      }
+    }
+
+    final previous = _previousOnKeyEvent;
+    if (previous != null) {
+      return previous(node, event);
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return widget.builder(context, _effectiveFocusNode);
+  }
+}
+
+bool _moveFocusInDirection(BuildContext context, TraversalDirection direction) {
+  final intent = DirectionalFocusIntent(direction, ignoreTextFields: false);
+  final action = Actions.maybeFind<DirectionalFocusIntent>(context);
+  if (action != null && action.isEnabled(intent)) {
+    final result = Actions.maybeInvoke<DirectionalFocusIntent>(context, intent);
+    return result is bool ? result : true;
+  }
+  return FocusScope.of(context).focusInDirection(direction);
+}

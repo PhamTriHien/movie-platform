@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../domain/models/review_models.dart';
 import '../../core/app_theme.dart';
+import '../../core/tv_focus_utils.dart';
 import 'watch_view_model.dart';
 
 class WatchCommunitySection extends StatefulWidget {
@@ -1038,10 +1039,10 @@ class _EpisodeCommentCard extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           if (hideContent)
-            InkWell(
+            TvFocusable(
               borderRadius: BorderRadius.circular(8),
               onTap: () => onRevealSpoiler(item.id),
-              child: Container(
+              builder: (context, isFocused, isHovered) => Container(
                 width: double.infinity,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 10,

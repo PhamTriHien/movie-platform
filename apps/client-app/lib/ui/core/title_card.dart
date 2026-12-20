@@ -7,6 +7,7 @@ import '../../domain/models/title_models.dart';
 import 'app_theme.dart';
 import 'fade_in_network_image.dart';
 import 'proxied_image_url.dart';
+import 'tv_focus_utils.dart';
 
 class FramedBackdropImage extends StatelessWidget {
   const FramedBackdropImage({
@@ -75,14 +76,6 @@ class TitleCard extends StatefulWidget {
 }
 
 class _TitleCardState extends State<TitleCard> {
-  final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
-
-  @override
-  void dispose() {
-    _hovered.dispose();
-    super.dispose();
-  }
-
   String? _bottomBadgeText(TitleSummary title) {
     final ep = title.episodeCurrent?.trim();
     final quality = title.quality?.trim();
@@ -297,13 +290,23 @@ class _TitleCardState extends State<TitleCard> {
               ],
             ),
           ),
-        IgnorePointer(
-          child: Center(
-            child: ValueListenableBuilder<bool>(
-              valueListenable: _hovered,
-              builder: (context, isHovered, _) {
-                if (!isHovered) return const SizedBox.shrink();
-                return Container(
+    ];
+
+    Widget buildPosterFrame(
+      double resolvedWidth, {
+      required bool isFocused,
+      required bool isHovered,
+    }) {
+      final isActive = isFocused || isHovered;
+      final posterStack = Stack(
+        fit: StackFit.expand,
+        children: [
+          buildPosterImage(resolvedWidth),
+          ...posterOverlays,
+          if (isActive)
+            IgnorePointer(
+              child: Center(
+                child: Container(
                   width: 44,
                   height: 44,
                   decoration: BoxDecoration(
@@ -319,19 +322,9 @@ class _TitleCardState extends State<TitleCard> {
                     color: AppTheme.primary,
                     size: 28,
                   ),
-                );
-              },
+                ),
+              ),
             ),
-          ),
-        ),
-    ];
-
-    Widget buildPosterFrame(double resolvedWidth) {
-      final posterStack = Stack(
-        fit: StackFit.expand,
-        children: [
-          buildPosterImage(resolvedWidth),
-          ...posterOverlays,
         ],
       );
 
@@ -346,21 +339,24 @@ class _TitleCardState extends State<TitleCard> {
             ),
             Positioned.fill(
               child: IgnorePointer(
-                child: ValueListenableBuilder<bool>(
-                  valueListenable: _hovered,
-                  builder: (context, isHovered, _) {
-                    return DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: isHovered
-                              ? AppTheme.primary
-                              : AppTheme.borderSubtle,
-                          width: 1.5,
-                        ),
-                      ),
-                    );
-                  },
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color:
+                          isActive ? AppTheme.primary : AppTheme.borderSubtle,
+                      width: isFocused ? 2.5 : 1.5,
+                    ),
+                    boxShadow: isFocused
+                        ? [
+                            BoxShadow(
+                              color: AppTheme.primary.withValues(alpha: 0.28),
+                              blurRadius: 10,
+                              spreadRadius: 0.5,
+                            ),
+                          ]
+                        : null,
+                  ),
                 ),
               ),
             ),
@@ -369,68 +365,63 @@ class _TitleCardState extends State<TitleCard> {
       );
     }
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) {
-        if (!Scrollable.recommendDeferredLoadingForContext(context)) {
-          _hovered.value = true;
-        }
-      },
-      onExit: (_) {
-        if (_hovered.value) {
-          _hovered.value = false;
-        }
-      },
-      child: SizedBox(
-        width: widget.width,
-        child: Semantics(
-          button: true,
-          label: title.title,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: widget.onTap,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (hasExplicitWidth)
-                  buildPosterFrame(widget.width)
-                else
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final resolvedWidth =
-                          constraints.maxWidth.isFinite &&
-                                  constraints.maxWidth > 0
-                              ? constraints.maxWidth
-                              : 220.0;
-                      return buildPosterFrame(resolvedWidth);
-                    },
-                  ),
-                const SizedBox(height: 8),
+    return SizedBox(
+      width: widget.width,
+      child: TvFocusable(
+        borderRadius: BorderRadius.circular(10),
+        scaleOnFocus: 1.03,
+        semanticLabel: title.title,
+        showFocusRing: false,
+        onTap: widget.onTap,
+        builder: (context, isFocused, isHovered) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (hasExplicitWidth)
+                buildPosterFrame(
+                  widget.width,
+                  isFocused: isFocused,
+                  isHovered: isHovered,
+                )
+              else
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final resolvedWidth = constraints.maxWidth.isFinite &&
+                            constraints.maxWidth > 0
+                        ? constraints.maxWidth
+                        : 220.0;
+                    return buildPosterFrame(
+                      resolvedWidth,
+                      isFocused: isFocused,
+                      isHovered: isHovered,
+                    );
+                  },
+                ),
+              const SizedBox(height: 8),
+              Text(
+                title.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.textPrimary,
+                      height: 1.25,
+                    ),
+              ),
+              if (subtitleText.isNotEmpty) ...[
+                const SizedBox(height: 2),
                 Text(
-                  title.title,
-                  maxLines: 2,
+                  subtitleText,
+                  maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.textPrimary,
-                        height: 1.25,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: AppTheme.textSecondary,
                       ),
                 ),
-                if (subtitleText.isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitleText,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: AppTheme.textSecondary,
-                        ),
-                  ),
-                ],
               ],
-            ),
-          ),
-        ),
+            ],
+          );
+        },
       ),
     );
   }

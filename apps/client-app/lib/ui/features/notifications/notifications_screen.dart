@@ -137,7 +137,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     if (!mounted) return;
     final route = _resolveAppRoute(item.actionUrl);
     if (route != null) {
-      context.push(route);
+      navigateAppRoute(context, route);
     }
   }
 

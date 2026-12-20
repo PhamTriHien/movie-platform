@@ -12,6 +12,7 @@ import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
+import '../../core/tv_focus_utils.dart';
 import '../../core/vi_text_matcher.dart';
 import 'admin_view_model.dart';
 
@@ -397,23 +398,27 @@ class _AdminScreenState extends State<AdminScreen> {
             ),
             const SizedBox(height: 10),
             if (_viewModel.sources.isNotEmpty) ...[
-              TextField(
+              TvTextFieldEscape(
                 controller: _sourceSearchController,
-                onChanged: (value) =>
-                    setState(() => _sourceFilterQuery = value),
-                decoration: InputDecoration(
-                  isDense: true,
-                  prefixIcon: const Icon(Icons.search, size: 18),
-                  hintText: 'Tìm nguồn phim...',
-                  suffixIcon: _sourceFilterQuery.isNotEmpty
-                      ? IconButton(
-                          icon: const Icon(Icons.close, size: 16),
-                          onPressed: () {
-                            _sourceSearchController.clear();
-                            setState(() => _sourceFilterQuery = '');
-                          },
-                        )
-                      : null,
+                builder: (context, focusNode) => TextField(
+                  focusNode: focusNode,
+                  controller: _sourceSearchController,
+                  onChanged: (value) =>
+                      setState(() => _sourceFilterQuery = value),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    prefixIcon: const Icon(Icons.search, size: 18),
+                    hintText: 'Tìm nguồn phim...',
+                    suffixIcon: _sourceFilterQuery.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(Icons.close, size: 16),
+                            onPressed: () {
+                              _sourceSearchController.clear();
+                              setState(() => _sourceFilterQuery = '');
+                            },
+                          )
+                        : null,
+                  ),
                 ),
               ),
               const SizedBox(height: 10),

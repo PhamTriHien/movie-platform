@@ -22,6 +22,7 @@ import '../../core/fade_in_network_image.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
+import '../../core/tv_focus_utils.dart';
 import '../../core/vi_text_matcher.dart';
 import 'home_view_model.dart';
 
@@ -195,7 +196,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   onRefresh: () => _viewModel.load(forceRefresh: true),
                   child: CustomScrollView(
                     controller: _scrollController,
-                    scrollCacheExtent: const ScrollCacheExtent.pixels(360),
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(720),
                     slivers: [
                       if (heroItems.isNotEmpty)
                         SliverToBoxAdapter(
@@ -349,7 +350,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                     _viewModel.refreshContinueWatching();
                                   }
                                 },
-                                onSeeAll: () => context.go(
+                                onSeeAll: () => navigateAppRoute(
+                                  context,
                                   _resolveRailSeeAllRoute(rail.key),
                                 ),
                               ),
@@ -487,32 +489,31 @@ class _FloatingHomeHeader extends StatelessWidget {
               child: Row(
                 children: [
                   Expanded(
-                    child: MouseRegion(
-                      cursor: SystemMouseCursors.click,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: onTapBrand,
-                        child: Row(
-                          children: [
-                            const AppBrandLogo(size: 26, borderRadius: 7),
-                            SizedBox(width: compact ? 6 : 8),
-                            Expanded(
-                              child: Text(
-                                'Khám phá',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .titleLarge
-                                    ?.copyWith(
-                                      fontWeight: FontWeight.w800,
-                                      color: AppTheme.textPrimary,
-                                      fontSize: compact ? 17 : null,
-                                    ),
-                              ),
+                    child: TvFocusable(
+                      borderRadius: BorderRadius.circular(10),
+                      ensureVisible: false,
+                      semanticLabel: 'Khám phá',
+                      onTap: onTapBrand,
+                      builder: (_, _, _) => Row(
+                        children: [
+                          const AppBrandLogo(size: 26, borderRadius: 7),
+                          SizedBox(width: compact ? 6 : 8),
+                          Expanded(
+                            child: Text(
+                              'Khám phá',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleLarge
+                                  ?.copyWith(
+                                    fontWeight: FontWeight.w800,
+                                    color: AppTheme.textPrimary,
+                                    fontSize: compact ? 17 : null,
+                                  ),
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -837,6 +838,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
   final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
   Timer? _autoTimer;
   int _currentIndex = 0;
+  bool _hasFocus = false;
 
   @override
   void initState() {
@@ -878,6 +880,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
       if (!mounted ||
           !widget.isVisible.value ||
           _hovered.value ||
+          _hasFocus ||
           widget.items.length <= 1) {
         return;
       }
@@ -917,13 +920,17 @@ class _HeroCarouselState extends State<_HeroCarousel> {
     final heroHeight = _resolveHeroHeight(width);
     final showArrows = width >= 720 && widget.items.length > 1;
 
-    return MouseRegion(
-      onEnter: (_) => _hovered.value = true,
-      onExit: (_) => _hovered.value = false,
-      child: SizedBox(
-        height: heroHeight,
-        width: double.infinity,
-        child: Stack(
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onFocusChange: (focused) => _hasFocus = focused,
+      child: MouseRegion(
+        onEnter: (_) => _hovered.value = true,
+        onExit: (_) => _hovered.value = false,
+        child: SizedBox(
+          height: heroHeight,
+          width: double.infinity,
+          child: Stack(
           children: [
             PageView.builder(
               controller: _pageController,
@@ -1020,18 +1027,27 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     for (var i = 0; i < widget.items.length; i++)
-                      GestureDetector(
+                      TvFocusable(
+                        borderRadius: BorderRadius.circular(999),
+                        focusBorderWidth: 2.0,
+                        ensureVisible: false,
+                        semanticLabel: 'Slide ${i + 1}',
                         onTap: () => _goToPage(i),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 200),
-                          margin: const EdgeInsets.symmetric(horizontal: 3),
-                          width: i == _currentIndex ? 22 : 8,
-                          height: 6,
-                          decoration: BoxDecoration(
-                            color: i == _currentIndex
-                                ? AppTheme.primary
-                                : Colors.white.withValues(alpha: 0.35),
-                            borderRadius: BorderRadius.circular(999),
+                        builder: (_, _, _) => Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 6,
+                          ),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 200),
+                            width: i == _currentIndex ? 22 : 8,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: i == _currentIndex
+                                  ? AppTheme.primary
+                                  : Colors.white.withValues(alpha: 0.35),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
                           ),
                         ),
                       ),
@@ -1040,6 +1056,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
               ),
           ],
         ),
+      ),
       ),
     );
   }
@@ -1352,7 +1369,7 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             scrollDirection: Axis.horizontal,
             itemExtent: 252,
-            scrollCacheExtent: const ScrollCacheExtent.pixels(180),
+            scrollCacheExtent: const ScrollCacheExtent.pixels(560),
             addAutomaticKeepAlives: false,
             addRepaintBoundaries: false,
             itemCount: widget.items.length,
@@ -1383,135 +1400,146 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
                 padding: const EdgeInsets.only(right: 12),
                 child: SizedBox(
                   width: 240,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: AppTheme.surface,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: AppTheme.borderSubtle),
-                      ),
-                      child: Material(
-                        type: MaterialType.transparency,
-                        child: InkWell(
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: TvFocusable(
+                          borderRadius: BorderRadius.circular(12),
+                          scaleOnFocus: 1.02,
+                          ensureVisibleAlignment: 0.4,
+                          semanticLabel: item.displayTitle,
                           onTap: () => widget.onTapItem(item),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              AspectRatio(
-                                aspectRatio: 16 / 9,
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    if (itemImageUrl != null && useCoverFit)
-                                      FadeInNetworkImage(
-                                        url: itemImageUrl,
-                                        fit: BoxFit.cover,
-                                        cacheWidth: cacheWidth,
-                                        filterQuality: kIsWeb
-                                            ? FilterQuality.low
-                                            : FilterQuality.medium,
-                                        errorBuilder: (_, _, _) =>
-                                            const ColoredBox(
-                                          color: AppTheme.surfaceElevated,
-                                        ),
-                                      )
-                                    else if (itemImageUrl != null)
-                                      FramedBackdropImage(
-                                        url: itemImageUrl,
-                                        cacheHeight: portraitCacheHeight,
-                                        filterQuality: kIsWeb
-                                            ? FilterQuality.low
-                                            : FilterQuality.medium,
-                                        errorBuilder: (_, _, _) =>
-                                            const ColoredBox(
-                                          color: AppTheme.surfaceElevated,
-                                        ),
-                                      )
-                                    else
-                                      const ColoredBox(
-                                        color: AppTheme.surfaceElevated,
-                                      ),
-                                    ColoredBox(
-                                      color:
-                                          Colors.black.withValues(alpha: 0.25),
-                                    ),
-                                    Center(
-                                      child: CircleAvatar(
-                                        backgroundColor: Colors.black
-                                            .withValues(alpha: 0.68),
-                                        child: const Icon(
-                                          Icons.play_arrow_rounded,
-                                          color: AppTheme.primary,
-                                        ),
-                                      ),
-                                    ),
-                                    Positioned(
-                                      top: 6,
-                                      right: 6,
-                                      child: Tooltip(
-                                        message:
-                                            'Xóa khỏi danh sách tiếp tục xem',
-                                        child: Material(
+                          builder: (_, _, _) => ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: AppTheme.surface,
+                                borderRadius: BorderRadius.circular(12),
+                                border:
+                                    Border.all(color: AppTheme.borderSubtle),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  AspectRatio(
+                                    aspectRatio: 16 / 9,
+                                    child: Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        if (itemImageUrl != null && useCoverFit)
+                                          FadeInNetworkImage(
+                                            url: itemImageUrl,
+                                            fit: BoxFit.cover,
+                                            cacheWidth: cacheWidth,
+                                            filterQuality: kIsWeb
+                                                ? FilterQuality.low
+                                                : FilterQuality.medium,
+                                            errorBuilder: (_, _, _) =>
+                                                const ColoredBox(
+                                              color: AppTheme.surfaceElevated,
+                                            ),
+                                          )
+                                        else if (itemImageUrl != null)
+                                          FramedBackdropImage(
+                                            url: itemImageUrl,
+                                            cacheHeight: portraitCacheHeight,
+                                            filterQuality: kIsWeb
+                                                ? FilterQuality.low
+                                                : FilterQuality.medium,
+                                            errorBuilder: (_, _, _) =>
+                                                const ColoredBox(
+                                              color: AppTheme.surfaceElevated,
+                                            ),
+                                          )
+                                        else
+                                          const ColoredBox(
+                                            color: AppTheme.surfaceElevated,
+                                          ),
+                                        ColoredBox(
                                           color: Colors.black
-                                              .withValues(alpha: 0.68),
-                                          shape: const CircleBorder(),
-                                          child: InkWell(
-                                            customBorder: const CircleBorder(),
-                                            onTap: () =>
-                                                widget.onDismissItem(item),
-                                            child: const Padding(
-                                              padding: EdgeInsets.all(4),
-                                              child: Icon(
-                                                Icons.close,
-                                                size: 15,
-                                                color: AppTheme.textPrimary,
-                                              ),
+                                              .withValues(alpha: 0.25),
+                                        ),
+                                        Center(
+                                          child: CircleAvatar(
+                                            backgroundColor: Colors.black
+                                                .withValues(alpha: 0.68),
+                                            child: const Icon(
+                                              Icons.play_arrow_rounded,
+                                              color: AppTheme.primary,
                                             ),
                                           ),
                                         ),
-                                      ),
+                                      ],
                                     ),
-                                  ],
-                                ),
-                              ),
-                              LinearProgressIndicator(
-                                value: item.progressRatio,
-                                minHeight: 3,
-                              ),
-                              Padding(
-                                padding:
-                                    const EdgeInsets.fromLTRB(10, 8, 10, 8),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      item.displayTitle,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                        color: AppTheme.textPrimary,
-                                      ),
+                                  ),
+                                  LinearProgressIndicator(
+                                    value: item.progressRatio,
+                                    minHeight: 3,
+                                  ),
+                                  Padding(
+                                    padding:
+                                        const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          item.displayTitle,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w600,
+                                            color: AppTheme.textPrimary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          subtitleText,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            color: AppTheme.textSecondary,
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      subtitleText,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        color: AppTheme.textSecondary,
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                                  ),
+                                ],
                               ),
-                            ],
+                            ),
                           ),
                         ),
                       ),
-                    ),
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: Tooltip(
+                          message: 'Xóa khỏi danh sách tiếp tục xem',
+                          child: TvFocusable(
+                            borderRadius: BorderRadius.circular(999),
+                            focusBorderWidth: 2.0,
+                            ensureVisibleAlignment: 0.4,
+                            semanticLabel: 'Xóa khỏi danh sách tiếp tục xem',
+                            onTap: () => widget.onDismissItem(item),
+                            builder: (_, _, _) => DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.68),
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Padding(
+                                padding: EdgeInsets.all(4),
+                                child: Icon(
+                                  Icons.close,
+                                  size: 15,
+                                  color: AppTheme.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               );
@@ -1646,22 +1674,26 @@ class _CollapsibleChipSectionState<T> extends State<_CollapsibleChipSection<T>> 
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 360),
-              child: TextField(
+              child: TvTextFieldEscape(
                 controller: _filterController,
-                onChanged: (v) => setState(() => _filterQuery = v),
-                decoration: InputDecoration(
-                  isDense: true,
-                  prefixIcon: const Icon(Icons.search, size: 18),
-                  hintText: widget.searchHint,
-                  suffixIcon: _filterQuery.isNotEmpty
-                      ? IconButton(
-                          icon: const Icon(Icons.close, size: 16),
-                          onPressed: () {
-                            _filterController.clear();
-                            setState(() => _filterQuery = '');
-                          },
-                        )
-                      : null,
+                builder: (context, focusNode) => TextField(
+                  focusNode: focusNode,
+                  controller: _filterController,
+                  onChanged: (v) => setState(() => _filterQuery = v),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    prefixIcon: const Icon(Icons.search, size: 18),
+                    hintText: widget.searchHint,
+                    suffixIcon: _filterQuery.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(Icons.close, size: 16),
+                            onPressed: () {
+                              _filterController.clear();
+                              setState(() => _filterQuery = '');
+                            },
+                          )
+                        : null,
+                  ),
                 ),
               ),
             ),
@@ -1859,7 +1891,7 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
           padding: const EdgeInsets.symmetric(horizontal: 16),
           scrollDirection: Axis.horizontal,
           itemExtent: isLandscapeLoaded ? 252 : 160,
-          scrollCacheExtent: const ScrollCacheExtent.pixels(180),
+          scrollCacheExtent: const ScrollCacheExtent.pixels(560),
           addAutomaticKeepAlives: false,
           addRepaintBoundaries: false,
           itemCount: widget.items.length,
@@ -1988,7 +2020,7 @@ class _TitleListRailSectionState extends State<_TitleListRailSection> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             scrollDirection: Axis.horizontal,
             itemExtent: itemExtent,
-            scrollCacheExtent: const ScrollCacheExtent.pixels(180),
+            scrollCacheExtent: const ScrollCacheExtent.pixels(560),
             addAutomaticKeepAlives: false,
             addRepaintBoundaries: false,
             itemCount: widget.items.length,
@@ -2030,6 +2062,20 @@ class _RailHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final railArrowStyle = IconButton.styleFrom(
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      minimumSize: const Size(36, 36),
+      padding: EdgeInsets.zero,
+      foregroundColor: AppTheme.textPrimary,
+    ).copyWith(
+      side: WidgetStateProperty.resolveWith<BorderSide?>((states) {
+        if (states.contains(WidgetState.focused)) {
+          return const BorderSide(color: AppTheme.primary, width: 2);
+        }
+        return const BorderSide(color: AppTheme.borderSubtle);
+      }),
+    );
+
     return SizedBox(
       height: 56,
       child: Padding(
@@ -2076,13 +2122,7 @@ class _RailHeader extends StatelessWidget {
                 tooltip: 'Cuộn sang trái',
                 onPressed: onPrevious,
                 visualDensity: VisualDensity.compact,
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  minimumSize: const Size(36, 36),
-                  padding: EdgeInsets.zero,
-                  side: const BorderSide(color: AppTheme.borderSubtle),
-                  foregroundColor: AppTheme.textPrimary,
-                ),
+                style: railArrowStyle,
                 icon: const Icon(Icons.chevron_left, size: 20),
               ),
               const SizedBox(width: 6),
@@ -2090,13 +2130,7 @@ class _RailHeader extends StatelessWidget {
                 tooltip: 'Cuộn sang phải',
                 onPressed: onNext,
                 visualDensity: VisualDensity.compact,
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  minimumSize: const Size(36, 36),
-                  padding: EdgeInsets.zero,
-                  side: const BorderSide(color: AppTheme.borderSubtle),
-                  foregroundColor: AppTheme.textPrimary,
-                ),
+                style: railArrowStyle,
                 icon: const Icon(Icons.chevron_right, size: 20),
               ),
             ],

@@ -24,6 +24,7 @@ import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
 import '../../core/trailer_player_dialog.dart';
+import '../../core/tv_focus_utils.dart';
 import 'title_detail_view_model.dart';
 
 class TitleDetailScreen extends StatefulWidget {
@@ -58,6 +59,8 @@ class TitleDetailScreen extends StatefulWidget {
 
 class _TitleDetailScreenState extends State<TitleDetailScreen> {
   late TitleDetailViewModel _viewModel;
+  final TextEditingController _episodeFilterController =
+      TextEditingController();
   String _episodeFilter = '';
   int _selectedEpisodeRangeIndex = 0;
   static const int _episodeRangeSize = 24;
@@ -88,6 +91,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.slug != widget.slug) {
       _viewModel.dispose();
+      _episodeFilterController.clear();
       _episodeFilter = '';
       _selectedEpisodeRangeIndex = 0;
       _viewModel = _createViewModel()..load();
@@ -96,6 +100,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
 
   @override
   void dispose() {
+    _episodeFilterController.dispose();
     _viewModel.dispose();
     super.dispose();
   }
@@ -564,7 +569,16 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
               _viewModel.detail == null) {
             body = Scaffold(
               key: const ValueKey('detail-error'),
-              appBar: AppBar(title: const Text('Chi tiết phim')),
+              appBar: AppBar(
+                leading: !Navigator.of(context).canPop()
+                    ? IconButton(
+                        tooltip: 'Trang chủ',
+                        onPressed: () => context.go('/'),
+                        icon: const Icon(Icons.arrow_back),
+                      )
+                    : null,
+                title: const Text('Chi tiết phim'),
+              ),
               body: Center(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
@@ -760,6 +774,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                   rangeSize: _episodeRangeSize,
                   selectedRangeIndex: _selectedEpisodeRangeIndex,
                   filterQuery: _episodeFilter,
+                  filterController: _episodeFilterController,
                   onSelectRange: (idx) {
                     setState(() => _selectedEpisodeRangeIndex = idx);
                   },
@@ -767,6 +782,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                     setState(() => _episodeFilter = value);
                   },
                   onSelectSeason: (index) {
+                    _episodeFilterController.clear();
                     setState(() {
                       _selectedEpisodeRangeIndex = 0;
                       _episodeFilter = '';
@@ -1804,6 +1820,7 @@ class _EpisodesBlock extends StatelessWidget {
     required this.rangeSize,
     required this.selectedRangeIndex,
     required this.filterQuery,
+    required this.filterController,
     required this.onSelectRange,
     required this.onFilterChanged,
     required this.onSelectSeason,
@@ -1833,6 +1850,7 @@ class _EpisodesBlock extends StatelessWidget {
   final int rangeSize;
   final int selectedRangeIndex;
   final String filterQuery;
+  final TextEditingController filterController;
   final ValueChanged<int> onSelectRange;
   final ValueChanged<String> onFilterChanged;
   final ValueChanged<int> onSelectSeason;
@@ -1914,15 +1932,20 @@ class _EpisodesBlock extends StatelessWidget {
                   const SizedBox(width: 8),
                   SizedBox(
                     width: 170,
-                    child: TextField(
-                      onChanged: onFilterChanged,
-                      decoration: const InputDecoration(
-                        hintText: 'Tìm tập...',
-                        isDense: true,
-                        prefixIcon: Icon(Icons.search, size: 18),
-                        contentPadding: EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 8,
+                    child: TvTextFieldEscape(
+                      controller: filterController,
+                      builder: (context, focusNode) => TextField(
+                        focusNode: focusNode,
+                        controller: filterController,
+                        onChanged: onFilterChanged,
+                        decoration: const InputDecoration(
+                          hintText: 'Tìm tập...',
+                          isDense: true,
+                          prefixIcon: Icon(Icons.search, size: 18),
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
                         ),
                       ),
                     ),
@@ -2866,23 +2889,32 @@ class _ReviewComposerCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 10),
-            TextField(
+            TvTextFieldEscape(
               controller: authorController,
-              enabled: !isSubmitting,
-              decoration: const InputDecoration(
-                labelText: 'Tên hiển thị',
-                hintText: 'Khán giả',
+              builder: (context, focusNode) => TextField(
+                focusNode: focusNode,
+                controller: authorController,
+                enabled: !isSubmitting,
+                decoration: const InputDecoration(
+                  labelText: 'Tên hiển thị',
+                  hintText: 'Khán giả',
+                ),
               ),
             ),
             const SizedBox(height: 10),
-            TextField(
+            TvTextFieldEscape(
               controller: commentController,
-              enabled: !isSubmitting,
-              minLines: 2,
-              maxLines: 4,
-              decoration: const InputDecoration(
-                labelText: 'Nhận xét',
-                hintText: 'Chia sẻ cảm nhận của bạn về bộ phim...',
+              multiline: true,
+              builder: (context, focusNode) => TextField(
+                focusNode: focusNode,
+                controller: commentController,
+                enabled: !isSubmitting,
+                minLines: 2,
+                maxLines: 4,
+                decoration: const InputDecoration(
+                  labelText: 'Nhận xét',
+                  hintText: 'Chia sẻ cảm nhận của bạn về bộ phim...',
+                ),
               ),
             ),
             if (errorMessage != null) ...[

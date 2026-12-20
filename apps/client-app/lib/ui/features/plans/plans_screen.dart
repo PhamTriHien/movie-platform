@@ -14,6 +14,7 @@ import '../../app_router.dart';
 import '../../core/app_theme.dart';
 import '../../core/payos_checkout_dialog.dart';
 import '../../core/skeleton_box.dart';
+import '../../core/tv_focus_utils.dart';
 import 'plans_view_model.dart';
 
 class PlansScreen extends StatefulWidget {
@@ -658,12 +659,16 @@ class _VoucherBoxCard extends StatelessWidget {
                   ),
                 SizedBox(
                   width: 220,
-                  child: TextField(
+                  child: TvTextFieldEscape(
                     controller: controller,
-                    textCapitalization: TextCapitalization.characters,
-                    decoration: const InputDecoration(
-                      labelText: 'Nhập mã giảm giá',
-                      isDense: true,
+                    builder: (context, focusNode) => TextField(
+                      focusNode: focusNode,
+                      controller: controller,
+                      textCapitalization: TextCapitalization.characters,
+                      decoration: const InputDecoration(
+                        labelText: 'Nhập mã giảm giá',
+                        isDense: true,
+                      ),
                     ),
                   ),
                 ),
@@ -785,12 +790,16 @@ class _ReferralCard extends StatelessWidget {
               children: [
                 SizedBox(
                   width: 240,
-                  child: TextField(
+                  child: TvTextFieldEscape(
                     controller: codeController,
-                    textCapitalization: TextCapitalization.characters,
-                    decoration: const InputDecoration(
-                      labelText: 'Nhập mã từ bạn bè',
-                      isDense: true,
+                    builder: (context, focusNode) => TextField(
+                      focusNode: focusNode,
+                      controller: codeController,
+                      textCapitalization: TextCapitalization.characters,
+                      decoration: const InputDecoration(
+                        labelText: 'Nhập mã từ bạn bè',
+                        isDense: true,
+                      ),
                     ),
                   ),
                 ),
