@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
@@ -6,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { env } from '../../config/env.js';
 import {
@@ -50,11 +52,17 @@ import {
   serveSignedSubtitleVtt,
   srtToWebVtt,
   translateTextsToVietnamese,
+  translateTextsWithMeta,
 } from './subtitle.service.js';
 import {
+  applyConsistentTermsFromBible,
+  createEpisodeStoryBible,
   detectFilmRegister,
+  isLlmTranslationConfigured,
   localizeVietnameseFilmLines,
+  mergeStoryBibleGlossary,
   preprocessSourceLinesForTranslation,
+  translateBatchWithLlmResult,
 } from './subtitle-context-translator.js';
 
 function jsonResponse(body, status = 200) {
@@ -2095,4 +2103,370 @@ test('synthesizeVietnameseSpeech auto-translates pure CJK text for vi before cal
     env.titleTranslateBaseUrl = originalTranslateBase;
     env.translationLlmApiKey = originalLlmKey;
   }
+});
+
+test('fantasy_xianxia_cn register detects donghua and fixes artifacts and pronouns', () => {
+  assert.equal(
+    detectFilmRegister({ title: '龙族觉醒', sourceLanguage: 'zh' }, ['蓝星灵气复苏']),
+    'fantasy_xianxia_cn'
+  );
+  assert.equal(
+    detectFilmRegister({ title: 'Đỉnh Cao Mạt Thế', genres: ['Huyền huyễn'] }, ['你好']),
+    'fantasy_xianxia_cn'
+  );
+  assert.equal(
+    detectFilmRegister({ title: '我靠种田养公主', sourceLanguage: 'zh' }, ['穿越到大唐']),
+    'historical_cn'
+  );
+
+  assert.deepEqual(
+    preprocessSourceLinesForTranslation(['五文给我'], {
+      register: 'fantasy_xianxia_cn',
+      sourceLanguage: 'zh',
+    }),
+    ['五文钱给我']
+  );
+
+  const localized = localizeVietnameseFilmLines(
+    [
+      'Người từ Blue Star tới đây',
+      'Lũ trụ đất này dám cười sao',
+      'Điều đó trí tuệ cảm xúc số 4',
+      'Qua hệ thống khe nứt không gian',
+      'Cậu chủ trẻ muốn làm việc cùng nhau',
+      'Anh ấy và cô ấy đều bị thương, tôi không sợ bạn và bạn bè đâu',
+      'Cảm ơn bạn, xin lỗi bạn',
+    ],
+    [
+      '来自蓝星的人',
+      '这些土柱敢笑吗',
+      '那是四号情商',
+      '穿过空间裂缝',
+      '少爷想要合作',
+      '区区长老，他和她都受伤了，我不怕你和朋友们',
+      '谢谢你，对不起你',
+    ],
+    { register: 'fantasy_xianxia_cn' }
+  );
+
+  assert.equal(localized[0], 'Người từ Lam Tinh tới đây');
+  assert.equal(localized[1], 'Lũ thổ dân này dám cười sao');
+  assert.equal(localized[2], 'Điều đó không ảnh hưởng chút nào');
+  assert.equal(localized[3], 'Qua khe nứt không gian');
+  assert.equal(localized[4], 'Thiếu gia muốn hợp tác');
+  assert.equal(
+    localized[5],
+    'Hắn và nàng đều bị thương, ta không sợ trưởng lão và bạn bè đâu'
+  );
+  assert.equal(localized[6], 'Cảm ơn, xin lỗi');
+});
+
+test('story bible persists glossary across LLM batches, fallback, and avoids poisoned LLM cache', async () => {
+  const originalFetch = globalThis.fetch;
+  const origProvider = env.translationLlmProvider;
+  const origKey = env.translationLlmApiKey;
+  const origBase = env.translationLlmBaseUrl;
+  const origModel = env.translationLlmModel;
+
+  clearSubtitleCaches();
+  const storyBible = createEpisodeStoryBible();
+  const llmPrompts = [];
+  let llmMode = 'batch1';
+
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'bible-llm.test') {
+      const payload = JSON.parse(String(init?.body || '{}'));
+      llmPrompts.push(payload.messages?.[0]?.content || '');
+      if (llmMode === 'fail429') {
+        return new Response('rate limit', { status: 429 });
+      }
+      if (llmMode === 'batch1') {
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  lines: ['Lục Phóng đến rồi'],
+                  glossary: { 陆放: 'Lục Phóng', ignored: 'ignored' },
+                }),
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                lines: ['Lục Phóng mau tránh ra'],
+                glossary: { 陆放: 'Lục Phương' },
+              }),
+            },
+          },
+        ],
+      });
+    }
+    if (
+      parsed.hostname === 'translate.googleapis.com' &&
+      parsed.pathname === '/translate_a/single'
+    ) {
+      return jsonResponse([[['陆放 đã rời đi', 'q']]]);
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    env.translationLlmProvider = 'openai';
+    env.translationLlmApiKey = 'bible-test-key';
+    env.translationLlmBaseUrl = 'https://bible-llm.test/v1';
+    env.translationLlmModel = 'gpt-4o-mini';
+
+    const ctx = {
+      title: '龙族觉醒',
+      sourceLanguage: 'zh',
+      storyBible,
+    };
+
+    const batch1 = await translateTextsWithMeta(['陆放来了'], ctx);
+    assert.equal(batch1.engine, 'llm');
+    assert.deepEqual(batch1.lines, ['Lục Phóng đến rồi']);
+    assert.equal(storyBible.glossary['陆放'], 'Lục Phóng');
+    assert.equal(storyBible.glossary.ignored, undefined);
+    assert.equal(storyBible.recentPairs.length, 1);
+
+    llmMode = 'batch2';
+    const batch2 = await translateTextsWithMeta(['陆放快闪开'], ctx);
+    assert.equal(batch2.engine, 'llm');
+    assert.match(llmPrompts[1], /陆放 => Lục Phóng/);
+    assert.match(llmPrompts[1], /Lục Phóng đến rồi/);
+    assert.equal(storyBible.glossary['陆放'], 'Lục Phóng');
+
+    llmMode = 'fail429';
+    const batch3 = await translateTextsWithMeta(['陆放走了'], ctx);
+    assert.equal(batch3.engine, 'google-fallback');
+    assert.deepEqual(batch3.lines, ['Lục Phóng đã rời đi']);
+
+    mergeStoryBibleGlossary(storyBible, { 'Blue Star': 'Lam Tinh' });
+    assert.deepEqual(
+      applyConsistentTermsFromBible(['Người từ Blue Star tới và lục phóng cười'], ['Blue Star 陆放'], storyBible),
+      ['Người từ Lam Tinh tới và Lục Phóng cười']
+    );
+
+    clearSubtitleCaches();
+    llmMode = 'batch2';
+    const recovered = await translateTextsWithMeta(['陆放快闪开'], ctx);
+    assert.equal(recovered.engine, 'llm');
+    assert.equal(llmPrompts.length, 4);
+  } finally {
+    clearSubtitleCaches();
+    globalThis.fetch = originalFetch;
+    env.translationLlmProvider = origProvider;
+    env.translationLlmApiKey = origKey;
+    env.translationLlmBaseUrl = origBase;
+    env.translationLlmModel = origModel;
+  }
+});
+
+test('local OpenAI-compatible provider works without API key or Authorization header', async () => {
+  const originalFetch = globalThis.fetch;
+  const origProvider = env.translationLlmProvider;
+  const origKey = env.translationLlmApiKey;
+  const origBase = env.translationLlmBaseUrl;
+  const origModel = env.translationLlmModel;
+
+  let seenHeaders = null;
+  let seenUrl = '';
+  globalThis.fetch = async (url, init) => {
+    seenUrl = String(url);
+    seenHeaders = init?.headers || {};
+    return jsonResponse({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              lines: ['Xin chào thế giới'],
+              glossary: { 龙域: 'Long Vực' },
+            }),
+          },
+        },
+      ],
+    });
+  };
+
+  try {
+    clearSubtitleCaches();
+    env.translationLlmProvider = 'local';
+    env.translationLlmApiKey = '';
+    env.translationLlmBaseUrl = 'http://127.0.0.1:8080/v1';
+    env.translationLlmModel = 'qwen2.5-7b-instruct';
+
+    assert.equal(isLlmTranslationConfigured(), true);
+    const result = await translateBatchWithLlmResult(['你好世界'], {
+      register: 'modern_cn',
+    });
+    assert.equal(seenUrl, 'http://127.0.0.1:8080/v1/chat/completions');
+    const headerKeys = Object.keys(seenHeaders).map((k) => k.toLowerCase());
+    assert.equal(headerKeys.includes('authorization'), false);
+    assert.deepEqual(result, {
+      lines: ['Xin chào thế giới'],
+      glossary: { 龙域: 'Long Vực' },
+    });
+  } finally {
+    clearSubtitleCaches();
+    globalThis.fetch = originalFetch;
+    env.translationLlmProvider = origProvider;
+    env.translationLlmApiKey = origKey;
+    env.translationLlmBaseUrl = origBase;
+    env.translationLlmModel = origModel;
+  }
+});
+
+test('multi-user ASR jobs deduplicate across volatile stream token query params and pass config defaults', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const origModel = env.asrWhisperModel;
+  const origBeam = env.asrBeamSize;
+  const savedMacCmsEnv = Object.fromEntries(
+    MACCMS_PROVIDER_ENV_KEYS.map((key) => [key, env[key]])
+  );
+
+  for (const key of MACCMS_PROVIDER_ENV_KEYS) {
+    env[key] = '';
+  }
+  env.ffzyBaseUrl = 'https://ffzy-dedup.test/api.php/provide/vod';
+  env.asrWhisperModel = 'auto';
+  env.asrBeamSize = 0;
+  clearSubtitleCaches();
+  clearMacCmsCache();
+  clearAggregatorCache();
+  clearAsrSubtitleJobs();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let currentToken = 'aaa';
+  let currentExp = '100';
+  let spawnCount = 0;
+  let capturedCfg = null;
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'ffzy-dedup.test') {
+      return jsonResponse({
+        list: [
+          {
+            vod_id: 99123,
+            type_id: 13,
+            type_name: '国产剧',
+            vod_name: 'Dedup Test',
+            vod_year: '2026',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.ffzy-dedup.test/poster.jpg',
+            vod_play_from: 'ffm3u8',
+            vod_play_url: `Tập 1$https://cdn.ffzy-dedup.test/video.m3u8?token=${currentToken}&exp=${currentExp}`,
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  _setAsrWorkerFactoryForTests((cfg) => {
+    spawnCount += 1;
+    capturedCfg = cfg;
+    const proc = new EventEmitter();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.stdin = new PassThrough();
+    proc.killed = false;
+    proc.kill = () => {
+      proc.killed = true;
+    };
+    return proc;
+  });
+
+  try {
+    const detail1 = await getMacCmsTitleBySlug('ff:99123');
+    const job1 = await startAutoSubtitleJob({
+      episodeId: detail1.episodes[0].id,
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(spawnCount, 1);
+    assert.equal(capturedCfg.model, 'auto');
+    assert.equal(capturedCfg.beamSize, 0);
+    assert.deepEqual(capturedCfg.glossaryTerms, []);
+
+    currentToken = 'bbb';
+    currentExp = '200';
+    clearMacCmsCache();
+    clearAggregatorCache();
+
+    const detail2 = await getMacCmsTitleBySlug('ff:99123');
+    const job2 = await startAutoSubtitleJob({
+      episodeId: detail2.episodes[0].id,
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(job2.jobId, job1.jobId);
+    assert.equal(spawnCount, 1);
+  } finally {
+    _setAsrWorkerFactoryForTests(null);
+    clearAsrSubtitleJobs();
+    clearSubtitleCaches();
+    clearMacCmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.asrWhisperModel = origModel;
+    env.asrBeamSize = origBeam;
+    for (const [key, value] of Object.entries(savedMacCmsEnv)) {
+      env[key] = value;
+    }
+  }
+});
+
+test('Python asr_transcribe helpers resolve model/beam, word-level splits, and window time mapping', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptDir = path.resolve(testDir, '../../../scripts');
+  const pythonBin = env.asrPythonBin || 'python';
+  const pyCode = [
+    'import json, sys',
+    `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+    'import asr_transcribe as mod',
+    'assert mod.resolve_model_and_beam("auto", 0, "cuda") == ("small", 2)',
+    'assert mod.resolve_model_and_beam("auto", 0, "cpu") == ("base", 1)',
+    'assert mod.resolve_model_and_beam("medium", 3, "cuda") == ("medium", 3)',
+    'fallback_map = mod.make_window_time_map(12.0, [])',
+    'assert abs(fallback_map(2.5) - 14.5) < 1e-6',
+    'tmap = mod.make_window_time_map(0.0, [(0.0, 2.0, 10.0, 12.0), (2.5, 4.5, 15.0, 17.0)])',
+    'assert abs(tmap(1.0) - 11.0) < 1e-6',
+    'assert abs(tmap(2.25) - 13.5) < 1e-6',
+    'assert abs(tmap(3.5) - 16.0) < 1e-6',
+    'assert abs(tmap(9.0) - 17.0) < 1e-6',
+    'words = [',
+    '  {"word": "你好", "start": 0.0, "end": 0.3},',
+    '  {"word": "世界", "start": 0.3, "end": 0.6},',
+    '  {"word": "朋友", "start": 0.6, "end": 0.8},',
+    '  {"word": "。", "start": 0.8, "end": 0.9},',
+    '  {"word": "我们", "start": 0.9, "end": 1.3},',
+    '  {"word": "走", "start": 1.3, "end": 1.6},',
+    '  {"word": "吧", "start": 1.6, "end": 1.9},',
+    '  {"word": "快", "start": 2.6, "end": 2.9},',
+    '  {"word": "点", "start": 2.9, "end": 3.2},',
+    ']',
+    'cues = mod.split_segment_by_words(words, tmap)',
+    'print(json.dumps(cues, ensure_ascii=False))',
+  ].join('\n');
+
+  const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
+  const cues = JSON.parse(rawOut.trim());
+  assert.equal(cues.length, 3);
+  assert.equal(cues[0].text, '你好世界朋友。');
+  assert.equal(cues[0].start, 10);
+  assert.equal(cues[1].text, '我们走吧');
+  assert.equal(cues[2].text, '快点');
+  assert.equal(cues[2].start, 15.1);
 });

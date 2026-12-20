@@ -324,12 +324,12 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       if (_isPaused) {
         return;
       }
-      onPlaybackStarted?.call();
       await el.play().toDart;
       if (!_disposed && token == _playToken) {
         if (_isPaused) {
           el.pause();
         } else {
+          onPlaybackStarted?.call();
           el.playbackRate = _effectiveClientRate();
           el.preservesPitchFlag = preservePitch;
         }

@@ -24,19 +24,26 @@ const supabaseUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
 const supabasePublishableKey = (process.env.SUPABASE_PUBLISHABLE_KEY || '').trim();
 const explicitApiPublicUrl = (process.env.API_PUBLIC_URL || '').trim();
 const explicitLlmProvider = (process.env.TRANSLATION_LLM_PROVIDER || '').trim().toLowerCase();
+const translationLlmBaseUrl = (process.env.TRANSLATION_LLM_BASE_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
 const translationLlmProvider =
   explicitLlmProvider || (process.env.GEMINI_API_KEY ? 'gemini' : 'openai');
+const isLocalLlmProvider =
+  translationLlmProvider === 'local' || translationLlmProvider === 'openai-compatible';
 const translationLlmApiKey = (
   process.env.TRANSLATION_LLM_API_KEY ||
   (explicitLlmProvider === 'openai'
     ? process.env.OPENAI_API_KEY || ''
     : explicitLlmProvider === 'gemini'
       ? process.env.GEMINI_API_KEY || ''
-      : process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || '')
+      : isLocalLlmProvider
+        ? ''
+        : process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || '')
 ).trim();
 const translationLlmModel = (
   process.env.TRANSLATION_LLM_MODEL ||
-  (translationLlmProvider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini')
+  (translationLlmProvider === 'gemini' ? 'gemini-2.5-flash-lite' : 'gpt-4o-mini')
 ).trim();
 
 export const env = {
@@ -243,18 +250,16 @@ export const env = {
   apiPublicUrl: (explicitApiPublicUrl || 'http://localhost:4000').replace(/\/+$/, ''),
   hasExplicitApiPublicUrl: Boolean(explicitApiPublicUrl),
   asrPythonBin: (process.env.ASR_PYTHON_BIN || 'python').trim(),
-  asrWhisperModel: (process.env.ASR_WHISPER_MODEL || 'base').trim(),
+  asrWhisperModel: (process.env.ASR_WHISPER_MODEL || 'auto').trim(),
   asrDevice: (process.env.ASR_DEVICE || 'auto').trim(),
   asrComputeType: (process.env.ASR_COMPUTE_TYPE || 'int8').trim(),
-  asrBeamSize: Number(process.env.ASR_BEAM_SIZE || 1),
+  asrBeamSize: Number(process.env.ASR_BEAM_SIZE || 0),
   asrMaxDurationSeconds: Number(process.env.ASR_MAX_DURATION_SECONDS || 5400),
   ttsNeuralEnabled: (process.env.TTS_NEURAL_ENABLED || 'true').trim().toLowerCase() !== 'false',
   ttsNeuralTimeoutMs: Number(process.env.TTS_NEURAL_TIMEOUT_MS || 18000),
   translationLlmProvider,
   translationLlmApiKey,
-  translationLlmBaseUrl: (process.env.TRANSLATION_LLM_BASE_URL || '')
-    .trim()
-    .replace(/\/+$/, ''),
+  translationLlmBaseUrl,
   translationLlmModel,
   vastTagUrl: (process.env.VAST_TAG_URL || '').trim(),
   payos: {

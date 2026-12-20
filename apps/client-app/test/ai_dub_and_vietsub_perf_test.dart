@@ -127,6 +127,25 @@ class _PerfAiDubbingEngine implements AiDubbingEngine {
   int cancelPrefetchCalls = 0;
   int stopCalls = 0;
 
+  VoidCallback? _activeCompleted;
+  Completer<void>? _pendingFetchGate;
+  bool holdNextFetch = false;
+  int droppedByGateCount = 0;
+
+  void releasePendingFetch() {
+    final gate = _pendingFetchGate;
+    _pendingFetchGate = null;
+    if (gate != null && !gate.isCompleted) {
+      gate.complete();
+    }
+  }
+
+  void triggerCompleted() {
+    final cb = _activeCompleted;
+    _activeCompleted = null;
+    cb?.call();
+  }
+
   @override
   Future<void> prime() async {}
 
@@ -142,11 +161,18 @@ class _PerfAiDubbingEngine implements AiDubbingEngine {
     VoidCallback? onPlaybackStarted,
     bool Function()? shouldStartPlayback,
   }) async {
+    if (holdNextFetch) {
+      final gate = Completer<void>();
+      _pendingFetchGate = gate;
+      await gate.future;
+    }
     if (shouldStartPlayback != null && !shouldStartPlayback()) {
+      droppedByGateCount += 1;
       onCompleted?.call();
       return;
     }
     playedUrls.add(url);
+    _activeCompleted = onCompleted;
     onPlaybackStarted?.call();
   }
 
@@ -793,6 +819,235 @@ void main() {
         expect(url, contains('voice=male_action'));
         expect(url, contains('rate=1.65'));
       }
+
+      vm.dispose();
+    });
+
+    MockClient buildSingleCueClient(List<Map<String, dynamic>> cues) {
+      return MockClient((request) async {
+        final path = request.url.path;
+        if (path == '/v1/catalog/titles/perf-series') {
+          return _json(_titleJson());
+        }
+        if (path == '/v1/playback/session' && request.method == 'POST') {
+          return _json(
+            _sessionJson(
+              episodeId: 'ep-1',
+              subtitles: [
+                {
+                  'id': 'sub-vi',
+                  'languageCode': 'vi',
+                  'label': 'Tiếng Việt',
+                  'format': 'vtt',
+                  'url': 'https://cdn.example.com/sub.vtt',
+                  'isDefault': true,
+                },
+              ],
+            ),
+          );
+        }
+        if (path == '/v1/playback/ai-dub/cues' && request.method == 'POST') {
+          return _json({'cues': cues, 'totalCues': cues.length});
+        }
+        if (path.startsWith('/v1/playback/session/') &&
+            request.method == 'DELETE') {
+          return _json({'ok': true});
+        }
+        return _json({'message': 'Not found'}, 404);
+      });
+    }
+
+    test('Cue starting at 5.0s does not trigger at 4.85s and triggers at 4.97s', () async {
+      final client = buildSingleCueClient([
+        {
+          'index': 0,
+          'startSeconds': 5.0,
+          'endSeconds': 7.0,
+          'text': 'Bắt đầu đúng nhịp',
+        },
+      ]);
+      final engine = _PerfPlayerEngine();
+      final dubEngine = _PerfAiDubbingEngine();
+      final vm = buildVm(client: client, engine: engine, dubEngine: dubEngine);
+
+      await vm.initialize();
+      await vm.toggleAiDubbing(true);
+
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.playing,
+          position: const Duration(milliseconds: 4850),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(dubEngine.playedUrls, isEmpty);
+      expect(vm.aiDubActiveCueText, isNull);
+
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.playing,
+          position: const Duration(milliseconds: 4970),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(dubEngine.playedUrls.length, 1);
+      expect(vm.aiDubActiveCueText, 'Bắt đầu đúng nhịp');
+
+      vm.dispose();
+    });
+
+    test('Cue delayed past endSeconds + 1.25s during TTS fetch is dropped even in a silent gap', () async {
+      final client = buildSingleCueClient([
+        {
+          'index': 0,
+          'startSeconds': 5.0,
+          'endSeconds': 7.0,
+          'text': 'Câu duy nhất trước khoảng lặng',
+        },
+      ]);
+      final engine = _PerfPlayerEngine();
+      final dubEngine = _PerfAiDubbingEngine()..holdNextFetch = true;
+      final vm = buildVm(client: client, engine: engine, dubEngine: dubEngine);
+
+      await vm.initialize();
+      await vm.setVolume(1.0);
+      await vm.toggleAiDubbing(true);
+
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.playing,
+          position: const Duration(milliseconds: 5000),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(dubEngine.playedUrls, isEmpty);
+
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.playing,
+          position: const Duration(milliseconds: 8250),
+        ),
+      );
+      dubEngine.releasePendingFetch();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(dubEngine.droppedByGateCount, 1);
+      expect(dubEngine.playedUrls, isEmpty);
+      expect(vm.aiDubActiveCueText, isNull);
+      expect(engine.currentSnapshot.volume, closeTo(1.0, 0.001));
+
+      vm.dispose();
+    });
+
+    test('Pausing during TTS fetch does not permanently drop the cue when playback resumes', () async {
+      final client = buildSingleCueClient([
+        {
+          'index': 0,
+          'startSeconds': 5.0,
+          'endSeconds': 7.0,
+          'text': 'Tạm dừng khi đang tải',
+        },
+      ]);
+      final engine = _PerfPlayerEngine();
+      final dubEngine = _PerfAiDubbingEngine()..holdNextFetch = true;
+      final vm = buildVm(client: client, engine: engine, dubEngine: dubEngine);
+
+      await vm.initialize();
+      await vm.toggleAiDubbing(true);
+
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.playing,
+          position: const Duration(milliseconds: 5000),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.paused,
+          position: const Duration(milliseconds: 5100),
+        ),
+      );
+      dubEngine.releasePendingFetch();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(dubEngine.droppedByGateCount, 1);
+      expect(dubEngine.playedUrls, isEmpty);
+
+      dubEngine.holdNextFetch = false;
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.playing,
+          position: const Duration(milliseconds: 5200),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(dubEngine.playedUrls.length, 1);
+      expect(vm.aiDubActiveCueText, 'Tạm dừng khi đang tải');
+
+      vm.dispose();
+    });
+
+    test('Adjusting subtitleDelaySeconds backward resets spoken cursor when idle', () async {
+      final client = buildSingleCueClient([
+        {
+          'index': 0,
+          'startSeconds': 5.0,
+          'endSeconds': 7.0,
+          'text': 'Câu lặp sau chỉnh độ trễ',
+        },
+      ]);
+      final engine = _PerfPlayerEngine();
+      final dubEngine = _PerfAiDubbingEngine();
+      final vm = buildVm(client: client, engine: engine, dubEngine: dubEngine);
+
+      await vm.initialize();
+      await vm.toggleAiDubbing(true);
+
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.playing,
+          position: const Duration(milliseconds: 5000),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(dubEngine.playedUrls.length, 1);
+
+      dubEngine.triggerCompleted();
+      await Future<void>.delayed(Duration.zero);
+
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.playing,
+          position: const Duration(milliseconds: 5500),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(dubEngine.playedUrls.length, 1);
+
+      await vm.adjustSubtitleDelay(-1.0);
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.playing,
+          position: const Duration(milliseconds: 5500),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(dubEngine.playedUrls.length, 2);
+
+      dubEngine.triggerCompleted();
+      await Future<void>.delayed(Duration.zero);
+      await vm.resetSubtitleDelay();
+      engine.emitSnapshot(
+        engine.currentSnapshot.copyWith(
+          status: PlayerStatus.playing,
+          position: const Duration(milliseconds: 5500),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(dubEngine.playedUrls.length, 3);
 
       vm.dispose();
     });

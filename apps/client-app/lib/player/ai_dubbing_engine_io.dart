@@ -80,6 +80,14 @@ class IoAiDubbingEngine implements AiDubbingEngine {
           title: 'AI Dubbing',
         ),
       );
+      try {
+        final platform = player.platform;
+        if (platform is mk.NativePlayer) {
+          unawaited(
+            platform.setProperty('audio-buffer', '0.05').catchError((_) {}),
+          );
+        }
+      } catch (_) {}
       _completedSub = player.stream.completed.listen((completed) {
         if (completed) {
           _handlePlaybackCompleted();
@@ -347,11 +355,17 @@ class IoAiDubbingEngine implements AiDubbingEngine {
       await player.setVolume(volume.clamp(0.0, 1.0) * 100.0);
       await player.setRate(_effectiveClientRate());
       _applyPitchCorrection(player, preservePitch);
-      if (_disposed || token != _playToken || _isPaused) return;
+      if (_disposed || token != _playToken) return;
+      if (_isPaused) {
+        _handlePlaybackCompleted();
+        return;
+      }
       _activePlayingFilePath = cached.filePath;
       _flushPendingDeletes(keepPath: cached.filePath);
-      onPlaybackStarted?.call();
       await player.open(mk.Media(mediaTarget), play: !_isPaused);
+      if (!_disposed && token == _playToken && !_isPaused) {
+        onPlaybackStarted?.call();
+      }
     } catch (_) {
       if (_disposed || token != _playToken) return;
       final errorCb = _onError;

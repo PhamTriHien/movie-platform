@@ -3,6 +3,7 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -675,7 +676,39 @@ def decode_segment_bytes(raw_bytes):
                 arr = resampled.to_ndarray()
                 if arr.size > 0:
                     parts.append(arr[0].astype(np.float32, copy=False))
+        for resampled in resampler.resample(None):
+            arr = resampled.to_ndarray()
+            if arr.size > 0:
+                parts.append(arr[0].astype(np.float32, copy=False))
     return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+
+
+def make_window_time_map(win_start, seg_map):
+    if not seg_map:
+        return lambda t: win_start + float(t)
+
+    def map_time(t):
+        tf = float(t)
+        if tf <= seg_map[0][0]:
+            return seg_map[0][2]
+        if tf >= seg_map[-1][1]:
+            return seg_map[-1][3]
+        for i, (buf_start, buf_end, seg_start, seg_end) in enumerate(seg_map):
+            if buf_start <= tf <= buf_end:
+                span = buf_end - buf_start
+                if span <= 0.0:
+                    return seg_start
+                ratio = (tf - buf_start) / span
+                return seg_start + ratio * (seg_end - seg_start)
+            if i + 1 < len(seg_map):
+                next_buf_start, _, next_seg_start, _ = seg_map[i + 1]
+                if buf_end < tf < next_buf_start:
+                    gap = next_buf_start - buf_end
+                    ratio = (tf - buf_end) / gap if gap > 0.0 else 0.0
+                    return seg_end + ratio * (next_seg_start - seg_end)
+        return seg_map[-1][3]
+
+    return map_time
 
 
 CJK_CHAR_RE = re.compile(r'[\u4e00-\u9fff]')
@@ -846,6 +879,112 @@ def split_long_segment(start_ts, end_ts, text, max_dur=7.5, max_chars=90):
     return cues
 
 
+_SENTENCE_END_CHARS = set('。！？；.!?;')
+_CLAUSE_END_CHARS = set('，,、：:')
+
+
+def _extract_valid_words(words):
+    valid = []
+    if not words:
+        return valid
+    for item in words:
+        if isinstance(item, dict):
+            raw_text = item.get('word')
+            raw_start = item.get('start')
+            raw_end = item.get('end')
+        else:
+            raw_text = getattr(item, 'word', None)
+            raw_start = getattr(item, 'start', None)
+            raw_end = getattr(item, 'end', None)
+        if raw_text is None:
+            continue
+        token = str(raw_text)
+        if not token.strip():
+            continue
+        try:
+            start_f = float(raw_start)
+            end_f = float(raw_end)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(start_f) and math.isfinite(end_f)):
+            continue
+        if end_f < start_f:
+            end_f = start_f
+        valid.append((start_f, end_f, token))
+    return valid
+
+
+def _join_word_tokens(tokens):
+    return re.sub(r'\s+', ' ', ''.join(tokens)).strip()
+
+
+def split_segment_by_words(
+    words,
+    time_map_fn,
+    max_dur=5.5,
+    max_chars_cjk=42,
+    max_chars_latin=85,
+    pause_gap=0.45,
+):
+    valid = _extract_valid_words(words)
+    if not valid:
+        return []
+
+    cues = []
+
+    def flush_chunk(chunk):
+        if not chunk:
+            return
+        text = _join_word_tokens(t for _, _, t in chunk)
+        if not text or PUNCT_ONLY_RE.match(text):
+            return
+        s = round(float(time_map_fn(chunk[0][0])), 3)
+        e = round(max(float(time_map_fn(chunk[-1][1])), s + 0.35), 3)
+        cues.append({'start': s, 'end': e, 'text': text})
+
+    cur_words = []
+    for next_w in valid:
+        if not cur_words:
+            cur_words.append(next_w)
+            continue
+
+        cur_text = _join_word_tokens(t for _, _, t in cur_words)
+        cur_is_cjk = bool(CJK_CHAR_RE.search(cur_text))
+        min_sent_len = 6 if cur_is_cjk else 16
+        if cur_text and cur_text[-1] in _SENTENCE_END_CHARS and len(cur_text) >= min_sent_len:
+            flush_chunk(cur_words)
+            cur_words = [next_w]
+            continue
+
+        prev_end = cur_words[-1][1]
+        cur_start = cur_words[0][0]
+        n_start, n_end, _ = next_w
+        if (n_start - prev_end) >= pause_gap and (prev_end - cur_start) >= 0.8:
+            flush_chunk(cur_words)
+            cur_words = [next_w]
+            continue
+
+        cand_words = cur_words + [next_w]
+        cand_text = _join_word_tokens(t for _, _, t in cand_words)
+        char_cap = max_chars_cjk if CJK_CHAR_RE.search(cand_text) else max_chars_latin
+        if (n_end - cur_start) >= max_dur or len(cand_text) > char_cap:
+            split_idx = len(cur_words)
+            half_start = len(cur_words) // 2
+            for i in range(len(cur_words) - 1, half_start - 1, -1):
+                stripped_tok = cur_words[i][2].strip()
+                if stripped_tok and stripped_tok[-1] in _CLAUSE_END_CHARS:
+                    split_idx = i + 1
+                    break
+            flush_chunk(cur_words[:split_idx])
+            cur_words = cur_words[split_idx:] + [next_w]
+            continue
+
+        cur_words.append(next_w)
+
+    flush_chunk(cur_words)
+    return cues
+
+
 def transcribe_audio_chunk(
     model,
     audio,
@@ -855,6 +994,8 @@ def transcribe_audio_chunk(
     beam_size=1,
     consecutive_mid_lang=None,
     source_lang_hint='',
+    glossary_terms=None,
+    time_map_fn=None,
 ):
     if audio.size < 1600:
         return [], locked_lang, locked_lang or 'und'
@@ -862,26 +1003,48 @@ def transcribe_audio_chunk(
     if consecutive_mid_lang is None:
         consecutive_mid_lang = {'lang': None, 'count': 0}
 
+    map_fn = time_map_fn if time_map_fn is not None else (lambda t: window_start + float(t))
+
+    clean_terms = []
+    if isinstance(glossary_terms, (list, tuple)):
+        seen_terms = set()
+        for raw_term in glossary_terms:
+            term = str(raw_term or '').strip()
+            term_key = term.lower()
+            if not term or term_key in seen_terms:
+                continue
+            seen_terms.add(term_key)
+            clean_terms.append(term)
+            if len(clean_terms) >= 12:
+                break
+
     prompt = None
     clean_hint = str(title_hint or '').strip()
     clean_lang_hint = str(source_lang_hint or '').strip().lower()
     if (
-        clean_hint
-        and (CJK_CHAR_RE.search(clean_hint) or clean_lang_hint.startswith('zh'))
+        (clean_hint or clean_terms)
+        and (CJK_CHAR_RE.search(clean_hint) or clean_lang_hint.startswith('zh') or clean_terms)
         and locked_lang in (None, 'zh')
     ):
-        prompt = f'以下是简体中文影视字幕：{clean_hint[:80]}。'
+        prompt = f'以下是简体中文影视字幕：{clean_hint[:80]}。' if clean_hint else '以下是简体中文影视字幕：'
+        if clean_terms:
+            prompt += f'专有名词：{", ".join(clean_terms)}。'
+        prompt = prompt[:160]
 
     transcribe_kwargs = {
         'language': locked_lang,
         'vad_filter': True,
         'vad_parameters': {
-            'min_silence_duration_ms': 350,
-            'speech_pad_ms': 200,
-            'threshold': 0.45,
+            'min_silence_duration_ms': 300,
+            'speech_pad_ms': 60,
+            'threshold': 0.48,
         },
         'beam_size': max(1, int(beam_size or 1)),
-        'condition_on_previous_text': False,
+        'word_timestamps': True,
+        'hallucination_silence_threshold': 1.5,
+        'compression_ratio_threshold': 2.2,
+        'condition_on_previous_text': True,
+        'prompt_reset_on_temperature': 0.5,
     }
     if prompt:
         transcribe_kwargs['initial_prompt'] = prompt
@@ -906,9 +1069,13 @@ def transcribe_audio_chunk(
         if SILENCE_BOILERPLATE_RE.match(text):
             continue
 
-        start_ts = round(window_start + float(seg.start), 3)
-        end_ts = round(window_start + max(float(seg.end), float(seg.start) + 0.4), 3)
-        out_segments.extend(split_long_segment(start_ts, end_ts, text))
+        raw_words = getattr(seg, 'words', None)
+        if _extract_valid_words(raw_words):
+            out_segments.extend(split_segment_by_words(raw_words, map_fn))
+        else:
+            start_ts = round(map_fn(float(seg.start)), 3)
+            end_ts = round(max(map_fn(float(seg.end)), start_ts + 0.4), 3)
+            out_segments.extend(split_long_segment(start_ts, end_ts, text))
 
     next_lang = locked_lang
     detected_lang = getattr(info, 'language', None)
@@ -951,6 +1118,8 @@ def _transcribe_with_fallback(
     beam_size=1,
     consecutive_mid_lang=None,
     source_lang_hint='',
+    glossary_terms=None,
+    time_map_fn=None,
 ):
     try:
         return transcribe_audio_chunk(
@@ -962,6 +1131,8 @@ def _transcribe_with_fallback(
             beam_size=beam_size,
             consecutive_mid_lang=consecutive_mid_lang,
             source_lang_hint=source_lang_hint,
+            glossary_terms=glossary_terms,
+            time_map_fn=time_map_fn,
         )
     except Exception:
         if state.get('device') != 'cuda':
@@ -990,14 +1161,23 @@ def _transcribe_with_fallback(
             beam_size=beam_size,
             consecutive_mid_lang=consecutive_mid_lang,
             source_lang_hint=source_lang_hint,
+            glossary_terms=glossary_terms,
+            time_map_fn=time_map_fn,
         )
 
 
-def run_hls_pipeline(cfg, state, prefetched_hls=None):
+def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_terms=None):
     headers = sanitize_headers(cfg.get('headers'))
     title_hint = str(cfg.get('titleHint') or '').strip()
     source_lang_hint = str(cfg.get('sourceLanguageHint') or '').strip()
-    beam_size = max(1, int(cfg.get('beamSize') or 1))
+    if beam_size is None:
+        _, beam_size = resolve_model_and_beam(
+            state.get('model_name'), cfg.get('beamSize'), state.get('device')
+        )
+    else:
+        beam_size = max(1, int(beam_size))
+    if glossary_terms is None:
+        glossary_terms = cfg.get('glossaryTerms')
     emit({'type': 'status', 'stage': 'fetching_audio'})
     if prefetched_hls is not None:
         segments, total_duration = prefetched_hls.result()
@@ -1086,13 +1266,26 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None):
                 decoded_results = list(seg_pool.map(fetch_and_decode, group))
                 ok_count = sum(1 for _, ok in decoded_results if ok)
                 all_failed = len(decoded_results) > 0 and ok_count == 0
-                non_empty = [arr for arr, _ in decoded_results if arr.size > 0]
+                non_empty = []
+                seg_map = []
+                buf_cursor = 0.0
+                for seg, (arr, _) in zip(group, decoded_results):
+                    if arr.size > 0:
+                        dur_actual = arr.size / 16000.0
+                        seg_map.append((
+                            buf_cursor,
+                            buf_cursor + dur_actual,
+                            float(seg['start']),
+                            float(seg['end']),
+                        ))
+                        buf_cursor += dur_actual
+                        non_empty.append(arr)
                 audio = np.concatenate(non_empty) if non_empty else np.zeros(0, dtype=np.float32)
-                return audio, all_failed
+                return audio, all_failed, seg_map
 
             next_future = prefetch_pool.submit(load_window, windows[0])
             for idx, group in enumerate(windows):
-                audio, all_failed = next_future.result()
+                audio, all_failed, seg_map = next_future.result()
                 if idx + 1 < len(windows):
                     next_future = prefetch_pool.submit(load_window, windows[idx + 1])
 
@@ -1120,6 +1313,7 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None):
                 if not emitted_transcribing:
                     emitted_transcribing = True
                     emit({'type': 'status', 'stage': 'transcribing'})
+                time_map_fn = make_window_time_map(win_start, seg_map)
                 cues, locked_lang, batch_lang = _transcribe_with_fallback(
                     state,
                     audio,
@@ -1129,6 +1323,8 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None):
                     beam_size=beam_size,
                     consecutive_mid_lang=consecutive_mid_lang,
                     source_lang_hint=source_lang_hint,
+                    glossary_terms=glossary_terms,
+                    time_map_fn=time_map_fn,
                 )
                 processed_sec = min(effective_total, processed_sec + win_dur)
 
@@ -1150,11 +1346,18 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None):
     })
 
 
-def run_direct_media_pipeline(cfg, state):
+def run_direct_media_pipeline(cfg, state, beam_size=None, glossary_terms=None):
     headers = sanitize_headers(cfg.get('headers'))
     title_hint = str(cfg.get('titleHint') or '').strip()
     source_lang_hint = str(cfg.get('sourceLanguageHint') or '').strip()
-    beam_size = max(1, int(cfg.get('beamSize') or 1))
+    if beam_size is None:
+        _, beam_size = resolve_model_and_beam(
+            state.get('model_name'), cfg.get('beamSize'), state.get('device')
+        )
+    else:
+        beam_size = max(1, int(beam_size))
+    if glossary_terms is None:
+        glossary_terms = cfg.get('glossaryTerms')
     validated_url = assert_safe_url(cfg['streamUrl'])
     header_blob = ''.join(f'{k}: {v}\r\n' for k, v in headers.items())
     first_win = float(cfg.get('firstWindowSeconds', 16))
@@ -1321,6 +1524,8 @@ def run_direct_media_pipeline(cfg, state):
                 beam_size=beam_size,
                 consecutive_mid_lang=consecutive_mid_lang,
                 source_lang_hint=source_lang_hint,
+                glossary_terms=glossary_terms,
+                time_map_fn=None,
             )
             processed_sec += chunk_sec
             total_duration = meta['duration']
@@ -1367,6 +1572,19 @@ def resolve_device_and_compute(raw_device, raw_compute):
     if dev == 'cpu' and comp in ('float16', 'bfloat16'):
         comp = 'int8'
     return dev, comp
+
+
+def resolve_model_and_beam(raw_model, raw_beam, active_device):
+    dev = str(active_device or 'cpu').strip().lower()
+    model = str(raw_model or '').strip()
+    if not model or model.lower() == 'auto':
+        model = 'small' if dev == 'cuda' else 'base'
+
+    if raw_beam is None or raw_beam == 0 or (isinstance(raw_beam, str) and raw_beam.strip().lower() in ('', '0', 'auto')):
+        beam = 2 if dev == 'cuda' else 1
+    else:
+        beam = max(1, int(raw_beam))
+    return model, beam
 
 
 def _probe_cuda_model(model):
@@ -1434,8 +1652,9 @@ def main():
         sys.exit(1)
 
     cfg = json.loads(raw_input)
-    model_name = str(cfg.get('model') or 'base').strip() or 'base'
     device, compute_type = resolve_device_and_compute(cfg.get('device'), cfg.get('computeType'))
+    model_name, beam_size = resolve_model_and_beam(cfg.get('model'), cfg.get('beamSize'), device)
+    glossary_terms = cfg.get('glossaryTerms')
     threads = min(6, max(2, (os.cpu_count() or 4) // 2))
 
     stream_url = str(cfg.get('streamUrl') or '').strip()
@@ -1475,9 +1694,20 @@ def main():
         }
 
         if is_hls:
-            run_hls_pipeline(cfg, state, prefetched_hls=prefetched_hls)
+            run_hls_pipeline(
+                cfg,
+                state,
+                prefetched_hls=prefetched_hls,
+                beam_size=beam_size,
+                glossary_terms=glossary_terms,
+            )
         else:
-            run_direct_media_pipeline(cfg, state)
+            run_direct_media_pipeline(
+                cfg,
+                state,
+                beam_size=beam_size,
+                glossary_terms=glossary_terms,
+            )
     finally:
         if hls_executor is not None:
             if prefetched_hls is not None:

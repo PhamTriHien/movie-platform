@@ -19,12 +19,16 @@ import {
   verifySubtitleProxyToken,
 } from './playback-token.service.js';
 import {
+  applyConsistentTermsFromBible,
   detectFilmRegister,
+  isLlmCircuitOpen,
+  isLlmTranslationConfigured,
   localizeVietnameseFilmLines,
+  mergeStoryBibleGlossary,
   preprocessSourceLinesForTranslation,
   resetLlmCircuitBreaker,
   resolveGoogleSourceLang,
-  translateBatchWithLlm,
+  translateBatchWithLlmResult,
 } from './subtitle-context-translator.js';
 
 const DISCOVERY_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -746,9 +750,9 @@ async function translateLineGroup(lines, sourceLang = 'auto', depth = 0) {
   return [...left, ...right];
 }
 
-async function translateTextsWithMeta(texts, context = {}) {
+export async function translateTextsWithMeta(texts, context = {}) {
   if (!Array.isArray(texts) || texts.length === 0) {
-    return { lines: [], partialFailure: false };
+    return { lines: [], partialFailure: false, engine: 'none' };
   }
 
   await ensureLineDiskLoaded();
@@ -761,16 +765,25 @@ async function translateTextsWithMeta(texts, context = {}) {
     sourceLanguage: context.sourceLanguage,
   });
 
+  const engineTag = isLlmTranslationConfigured() && !isLlmCircuitOpen() ? 'llm' : 'mt';
   const output = [...cleanList];
   const uniqueUncachedByKey = new Map();
+  let usedLlmCount = 0;
+  let usedMtCount = 0;
 
   for (let idx = 0; idx < cleanList.length; idx += 1) {
     const rawText = cleanList[idx];
     if (!rawText) continue;
-    const lineKey = `${sourceLang}:${register}:${rawText}`;
+    const baseSuffix = `${sourceLang}:${register}:${rawText}`;
+    const lineKey = `v2:${engineTag}:${baseSuffix}`;
     const cachedLine = lineTranslateCache.get(lineKey);
     if (typeof cachedLine === 'string' && cachedLine.trim()) {
       output[idx] = cachedLine;
+      if (engineTag === 'llm') {
+        usedLlmCount += 1;
+      } else {
+        usedMtCount += 1;
+      }
       continue;
     }
     const existing = uniqueUncachedByKey.get(lineKey);
@@ -779,7 +792,8 @@ async function translateTextsWithMeta(texts, context = {}) {
       continue;
     }
     uniqueUncachedByKey.set(lineKey, {
-      key: lineKey,
+      llmKey: `v2:llm:${baseSuffix}`,
+      mtKey: `v2:mt:${baseSuffix}`,
       rawText,
       prepText: preparedList[idx] || rawText,
       indices: [idx],
@@ -787,7 +801,9 @@ async function translateTextsWithMeta(texts, context = {}) {
   }
 
   if (uniqueUncachedByKey.size === 0) {
-    return { lines: output, partialFailure: false };
+    const cachedEngine =
+      usedLlmCount > 0 ? (usedMtCount > 0 ? 'mixed' : 'llm') : 'google-fallback';
+    return { lines: output, partialFailure: false, engine: cachedEngine };
   }
 
   const batches = [];
@@ -826,15 +842,33 @@ async function translateTextsWithMeta(texts, context = {}) {
             ? initialPrev
             : batches[batchIdx - 1].map((entry) => entry.rawText).slice(-4);
         try {
-          const llmLines = await translateBatchWithLlm(rawBatchTexts, {
+          const llmResult = await translateBatchWithLlmResult(rawBatchTexts, {
             ...context,
             register,
             previousLines,
           });
           let finalBatchLines;
-          if (llmLines) {
-            finalBatchLines = llmLines;
+          let batchUsedLlm = false;
+          if (llmResult) {
+            finalBatchLines = llmResult.lines;
+            batchUsedLlm = true;
+            usedLlmCount += 1;
+            if (context.storyBible && typeof context.storyBible === 'object') {
+              if (llmResult.glossary && Object.keys(llmResult.glossary).length > 0) {
+                mergeStoryBibleGlossary(context.storyBible, llmResult.glossary);
+              }
+              const nextPairs = rawBatchTexts
+                .map((raw, i) => ({ raw, vi: String(finalBatchLines[i] || '').trim() }))
+                .filter((pair) => pair.raw && pair.vi);
+              if (nextPairs.length > 0) {
+                const existingPairs = Array.isArray(context.storyBible.recentPairs)
+                  ? context.storyBible.recentPairs
+                  : [];
+                context.storyBible.recentPairs = [...existingPairs, ...nextPairs].slice(-4);
+              }
+            }
           } else {
+            usedMtCount += 1;
             const translatedLines = await translateLineGroup(
               batch.map((entry) => entry.prepText),
               sourceLang
@@ -842,6 +876,13 @@ async function translateTextsWithMeta(texts, context = {}) {
             finalBatchLines = localizeVietnameseFilmLines(translatedLines, rawBatchTexts, {
               register,
             });
+            if (context.storyBible && typeof context.storyBible === 'object') {
+              finalBatchLines = applyConsistentTermsFromBible(
+                finalBatchLines,
+                rawBatchTexts,
+                context.storyBible
+              );
+            }
           }
           for (let i = 0; i < batch.length; i += 1) {
             const entry = batch[i];
@@ -851,7 +892,7 @@ async function translateTextsWithMeta(texts, context = {}) {
               output[targetIdx] = resolved;
             }
             if (translated) {
-              setLineCacheEntry(entry.key, translated);
+              setLineCacheEntry(batchUsedLlm ? entry.llmKey : entry.mtKey, translated);
             }
           }
           succeededBatches += 1;
@@ -863,6 +904,8 @@ async function translateTextsWithMeta(texts, context = {}) {
     })
   );
 
+  const engine = usedLlmCount > 0 ? (usedMtCount > 0 ? 'mixed' : 'llm') : 'google-fallback';
+
   if (failedBatches > 0) {
     const partialOk =
       batches.length >= 2 && succeededBatches >= Math.ceil(batches.length * 0.5);
@@ -871,10 +914,10 @@ async function translateTextsWithMeta(texts, context = {}) {
         ? lastBatchError
         : new HttpError(502, lastBatchError?.message || 'Translation service unavailable', 'Bad Gateway');
     }
-    return { lines: output, partialFailure: true };
+    return { lines: output, partialFailure: true, engine };
   }
 
-  return { lines: output, partialFailure: false };
+  return { lines: output, partialFailure: false, engine };
 }
 
 export async function translateTextsToVietnamese(texts, context = {}) {

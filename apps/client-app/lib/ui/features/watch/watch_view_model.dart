@@ -838,6 +838,12 @@ class WatchViewModel extends ChangeNotifier {
   Future<void> adjustSubtitleDelay(double deltaSeconds) async {
     final next = ((subtitleDelaySeconds + deltaSeconds) * 10).round() / 10.0;
     subtitleDelaySeconds = next.clamp(-10.0, 10.0).toDouble();
+    if (isAiDubbingEnabled && !_isAiDubSpeaking) {
+      _spokenCueKeys.clear();
+      _lastSpokenCueStartSeconds = -1.0;
+      _lastSpokenCueEndSeconds = -1.0;
+      _lastSpokenNormalizedText = null;
+    }
     onUserInteraction();
     await _playerEngine.setSubtitleDelay(subtitleDelaySeconds);
     if (!_disposed) {
@@ -847,6 +853,12 @@ class WatchViewModel extends ChangeNotifier {
 
   Future<void> resetSubtitleDelay() async {
     subtitleDelaySeconds = 0.0;
+    if (isAiDubbingEnabled && !_isAiDubSpeaking) {
+      _spokenCueKeys.clear();
+      _lastSpokenCueStartSeconds = -1.0;
+      _lastSpokenCueEndSeconds = -1.0;
+      _lastSpokenNormalizedText = null;
+    }
     onUserInteraction();
     await _playerEngine.setSubtitleDelay(0.0);
     if (!_disposed) {
@@ -1510,11 +1522,11 @@ class WatchViewModel extends ChangeNotifier {
     final cue = _aiDubCues[cueIndex];
     final cueDur = cue.endSeconds - cue.startSeconds;
     if (cueDur <= 0.1) return null;
-    var available = cueDur + 0.55;
+    var available = cueDur + 0.25;
     if (cueIndex + 1 < _aiDubCues.length) {
       final gapUntilNext = _aiDubCues[cueIndex + 1].startSeconds - cue.startSeconds;
       available = gapUntilNext > 0.2
-          ? math.min(cueDur + 0.55, gapUntilNext - 0.08)
+          ? math.min(cueDur + 0.15, gapUntilNext - 0.10)
           : cueDur;
     }
     final clamped = available.clamp(0.45, 30.0);
@@ -1957,20 +1969,15 @@ class WatchViewModel extends ChangeNotifier {
     final effectiveSec =
         (snapshot.position.inMilliseconds / 1000.0) - subtitleDelaySeconds;
 
-    AiDubCue? onScreenCandidate;
-    var onScreenPos = -1;
-    String? onScreenKey;
-    String? onScreenNormText;
-
-    AiDubCue? justEndedCandidate;
-    var justEndedPos = -1;
-    String? justEndedKey;
-    String? justEndedNormText;
+    AiDubCue? nextToSpeak;
+    var nextPos = -1;
+    String? nextKey;
+    String? nextNormText;
 
     final startIdx = _lowerBoundCueIndex(effectiveSec);
     for (var i = startIdx; i < _aiDubCues.length; i += 1) {
       final cue = _aiDubCues[i];
-      if (cue.startSeconds > effectiveSec + 0.20) {
+      if (cue.startSeconds > effectiveSec + 0.04) {
         break;
       }
       final normText = _aiDubNormalizedTexts[i];
@@ -1990,27 +1997,14 @@ class WatchViewModel extends ChangeNotifier {
         _spokenCueKeys.add(key);
         continue;
       }
-      if (effectiveSec <= cue.endSeconds + 0.25) {
-        onScreenCandidate = cue;
-        onScreenPos = i;
-        onScreenKey = key;
-        onScreenNormText = normText;
+      if (effectiveSec <= cue.endSeconds + 0.15) {
+        nextToSpeak = cue;
+        nextPos = i;
+        nextKey = key;
+        nextNormText = normText;
         break;
       }
-      if (_lastSpokenCueStartSeconds >= 0 &&
-          effectiveSec - cue.endSeconds <= 0.25) {
-        justEndedCandidate = cue;
-        justEndedPos = i;
-        justEndedKey = key;
-        justEndedNormText = normText;
-      }
     }
-
-    final nextToSpeak = onScreenCandidate ?? justEndedCandidate;
-    final nextPos = onScreenCandidate != null ? onScreenPos : justEndedPos;
-    final nextKey = onScreenCandidate != null ? onScreenKey : justEndedKey;
-    final nextNormText =
-        onScreenCandidate != null ? onScreenNormText : justEndedNormText;
 
     if (nextToSpeak == null || nextKey == null) {
       if (_isOriginalAudioDucked) {
@@ -2019,17 +2013,22 @@ class WatchViewModel extends ChangeNotifier {
       return;
     }
 
+    final selectedCue = nextToSpeak;
     final key = nextKey;
     final epoch = _aiDubPlaybackEpoch;
+    final prevStart = _lastSpokenCueStartSeconds;
+    final prevEnd = _lastSpokenCueEndSeconds;
+    final prevNormText = _lastSpokenNormalizedText;
+    var droppedDueToPause = false;
     var cueFailed = false;
     _spokenCueKeys.add(key);
     _activeSpokenCueKey = key;
-    _lastSpokenCueStartSeconds = nextToSpeak.startSeconds;
-    _lastSpokenCueEndSeconds = nextToSpeak.endSeconds;
+    _lastSpokenCueStartSeconds = selectedCue.startSeconds;
+    _lastSpokenCueEndSeconds = selectedCue.endSeconds;
     _lastSpokenNormalizedText = nextNormText;
     _isAiDubSpeaking = true;
     _isAiDubEnginePaused = false;
-    aiDubActiveCueText = nextToSpeak.text;
+    aiDubActiveCueText = selectedCue.text;
     aiDubAutoplayBlocked = false;
 
     _prefetchUpcomingAiDubCues(fromIndex: nextPos);
@@ -2039,7 +2038,7 @@ class WatchViewModel extends ChangeNotifier {
     unawaited(
       _aiDubbingEngine.playUrl(
         _playbackRepository.buildAiDubTtsUrl(
-          nextToSpeak.text,
+          selectedCue.text,
           voice: aiDubVoice.id,
           rate: serverRate,
           maxDuration: _computeCueMaxDuration(nextPos),
@@ -2059,21 +2058,27 @@ class WatchViewModel extends ChangeNotifier {
           if (_disposed ||
               epoch != _aiDubPlaybackEpoch ||
               _activeSpokenCueKey != key ||
-              !isAiDubbingEnabled ||
-              !playerSnapshot.isPlaying) {
+              !isAiDubbingEnabled) {
+            return false;
+          }
+          if (!playerSnapshot.isPlaying) {
+            droppedDueToPause = true;
             return false;
           }
           final currentEffectiveSec =
               (playerSnapshot.position.inMilliseconds / 1000.0) -
                   subtitleDelaySeconds;
-          if (currentEffectiveSec > nextToSpeak.endSeconds + 1.5) {
+          if (currentEffectiveSec > selectedCue.endSeconds + 1.20) {
+            return false;
+          }
+          if (currentEffectiveSec > selectedCue.endSeconds + 0.50) {
             final startCheck = _lowerBoundCueIndex(currentEffectiveSec);
             for (var j = startCheck; j < _aiDubCues.length; j += 1) {
               final later = _aiDubCues[j];
-              if (later.startSeconds > currentEffectiveSec + 0.20) break;
-              if (later.startSeconds > nextToSpeak.startSeconds &&
+              if (later.startSeconds > currentEffectiveSec + 0.04) break;
+              if (later.startSeconds > selectedCue.startSeconds &&
                   _aiDubNormalizedTexts[j].isNotEmpty &&
-                  currentEffectiveSec <= later.endSeconds + 0.25) {
+                  currentEffectiveSec <= later.endSeconds + 0.15) {
                 return false;
               }
             }
@@ -2109,6 +2114,12 @@ class WatchViewModel extends ChangeNotifier {
             if (aiDubState == AiDubState.active && aiDubError != null) {
               aiDubError = null;
             }
+          }
+          if (droppedDueToPause) {
+            _spokenCueKeys.remove(key);
+            _lastSpokenCueStartSeconds = prevStart;
+            _lastSpokenCueEndSeconds = prevEnd;
+            _lastSpokenNormalizedText = prevNormText;
           }
           _isAiDubSpeaking = false;
           _activeSpokenCueKey = null;

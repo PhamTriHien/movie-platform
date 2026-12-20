@@ -3,6 +3,14 @@ import { env } from '../../config/env.js';
 const HISTORICAL_CN_RE =
   /公主|皇上|皇帝|王爷|穿越|种田|修仙|仙界|武侠|江湖|大唐|大明|大宋|大清|三国|将军|侯爷|郡主|太后|太子|陛下|殿下|娘子|夫君|相公|公子|姑娘|客官|掌柜|小二|衙门|官府|银子|文钱|镖局|古装|朝堂|微臣|本王|本宫|奴才|属下|草民|师父|师兄|师妹|师姐|师弟|在下|阁下|cổ trang|kiếm hiệp|tiên hiệp|xuyên không|cung đấu|võ hiệp/iu;
 
+const FANTASY_XIANXIA_CN_RE =
+  /龙族|蓝星|灵气|境界|突破|秘境|宗门|长老|元神|空间裂缝|觉醒|系统|妖兽|神通|修为|炼丹|飞升|秒杀|星舰|商会|少爷|二弟|老祖|仙尊|魔尊|武魂|魂环|斗气|法宝|丹药|huyền huyễn|tu tiên|dị giới|trọng sinh|mạt thế|hệ thống|donghua|hoạt hình trung quốc/iu;
+
+const FANTASY_COMBAT_SECT_RE =
+  /区区|找死|本尊|老夫|尔等|大人|长老|宗门|少爷|秘境|灵气|妖兽|神通|突破|修为|秒杀|法宝|老祖|仙尊|魔尊/;
+const FANTASY_FORMAL_PRONOUN_RE = /区区|找死|本尊|老夫|尔等|大人|长老|宗门|少爷/;
+const SCRIPT_NO_BOUNDARY_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+
 const HISTORICAL_KR_JP_RE = /전하|폐하|나리|대감|마님|殿|拙者|将軍|姫|samurai|joseon|sageuk|jidaigeki/iu;
 const KR_JP_HISTORICAL_GENRE_RE = /cổ trang|lịch sử|kiếm hiệp|võ hiệp|historical|period/iu;
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
@@ -14,6 +22,20 @@ const LLM_CONSECUTIVE_FAILURE_LIMIT = 2;
 const LLM_TIMEOUT_MS = 22000;
 let llmCircuitOpenUntilMs = 0;
 let consecutiveLlmFailures = 0;
+let lastLlmWarnAtMs = 0;
+
+function warnLlmFallbackOnce({ provider, model, status = null, reason }) {
+  if (process.env.NODE_ENV === 'test') return;
+  const now = Date.now();
+  if (now - lastLlmWarnAtMs < LLM_CIRCUIT_COOLDOWN_MS) return;
+  lastLlmWarnAtMs = now;
+  console.warn('[subtitle-llm] fallback to google-translate:', {
+    provider,
+    model,
+    status,
+    reason,
+  });
+}
 
 function recordLlmTransientFailure() {
   consecutiveLlmFailures += 1;
@@ -109,6 +131,41 @@ const HISTORICAL_CN_ARTIFACTS = [
   },
 ];
 
+const FANTASY_XIANXIA_CN_ARTIFACTS = [
+  {
+    pattern: /(?<![\p{L}\p{N}_])Blue Star(?![\p{L}\p{N}_])/giu,
+    replacement: 'Lam Tinh',
+    preserveExactCase: true,
+  },
+  {
+    pattern: /(?<![\p{L}\p{N}_])trụ đất(?![\p{L}\p{N}_])/giu,
+    replacement: 'thổ dân',
+    requiresRaw: (raw) => /土柱|土著/.test(raw),
+  },
+  {
+    pattern: /(?<![\p{L}\p{N}_])trí tuệ cảm xúc số 4(?![\p{L}\p{N}_])/giu,
+    replacement: 'không ảnh hưởng chút nào',
+    requiresRaw: (raw) => /四号情商/.test(raw),
+  },
+  {
+    pattern: /(?<![\p{L}\p{N}_])hệ thống khe nứt không gian(?![\p{L}\p{N}_])/giu,
+    replacement: 'khe nứt không gian',
+  },
+  {
+    pattern: /(?<![\p{L}\p{N}_])cậu chủ trẻ(?![\p{L}\p{N}_])/giu,
+    replacement: 'thiếu gia',
+  },
+  {
+    pattern: /(?<![\p{L}\p{N}_])làm việc cùng nhau(?![\p{L}\p{N}_])/giu,
+    replacement: 'hợp tác',
+    requiresRaw: (raw) => /合作/.test(raw),
+  },
+];
+
+function escapeRegExp(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function applyMatchedCase(sample, replacement) {
   if (!sample) return replacement;
   if (sample === sample.toUpperCase() && sample !== sample.toLowerCase()) {
@@ -122,6 +179,117 @@ function applyMatchedCase(sample, replacement) {
 
 function replaceWithCase(text, regex, replacement) {
   return text.replace(regex, (match) => applyMatchedCase(match, replacement));
+}
+
+function resolveFantasyXianxiaCnPronouns(rawLine, prevRawLine) {
+  let self = null;
+  let other = null;
+
+  const applyFrom = (src) => {
+    if (!src) return false;
+    let matched = false;
+    if (/师父|师傅/.test(src)) {
+      self = 'đệ tử';
+      other = 'sư phụ';
+      matched = true;
+    } else if (/爸|爸爸|妈|妈妈/.test(src)) {
+      self = 'con';
+      matched = true;
+    } else if (/二弟/.test(src)) {
+      self = 'ta';
+      other = 'nhị đệ';
+      matched = true;
+    } else if (/大哥|师兄/.test(src)) {
+      self = 'đệ';
+      other = 'huynh';
+      matched = true;
+    }
+
+    if (/大人/.test(src)) {
+      other = 'đại nhân';
+      matched = true;
+    } else if (/长老/.test(src)) {
+      other = 'trưởng lão';
+      matched = true;
+    } else if (/老祖/.test(src)) {
+      other = 'lão tổ';
+      matched = true;
+    } else if (/仙尊/.test(src)) {
+      other = 'Tiên tôn';
+      matched = true;
+    } else if (/魔尊/.test(src)) {
+      other = 'Ma tôn';
+      matched = true;
+    } else if (/少爷/.test(src)) {
+      other = 'thiếu gia';
+      matched = true;
+    }
+    return matched;
+  };
+
+  const hadDirectCue = applyFrom(rawLine);
+  const canInheritPrev = prevRawLine && !/(?:(?<!\.\.)\.|[。！？?!])\s*$/.test(prevRawLine);
+  if (!hadDirectCue && canInheritPrev) {
+    applyFrom(prevRawLine);
+  }
+
+  const isCombatOrSect =
+    FANTASY_COMBAT_SECT_RE.test(rawLine) ||
+    (canInheritPrev && FANTASY_COMBAT_SECT_RE.test(prevRawLine));
+  const isFormalPronoun =
+    FANTASY_FORMAL_PRONOUN_RE.test(rawLine) ||
+    (canInheritPrev && FANTASY_FORMAL_PRONOUN_RE.test(prevRawLine));
+
+  if (isFormalPronoun) {
+    if (!self) self = 'ta';
+    if (!other) other = 'ngươi';
+  }
+  return { self, other, isCombatOrSect, isFormalPronoun };
+}
+
+function localizeSingleFantasyXianxiaCnLine(line, rawLine, prevRawLine) {
+  let out = String(line || '').trim();
+  if (!out) return '';
+
+  for (const rule of FANTASY_XIANXIA_CN_ARTIFACTS) {
+    if (rule.requiresRaw && !rule.requiresRaw(rawLine)) continue;
+    if (rule.preserveExactCase) {
+      out = out.replace(rule.pattern, (match) =>
+        match === match.toUpperCase() && match !== match.toLowerCase()
+          ? rule.replacement.toUpperCase()
+          : rule.replacement
+      );
+    } else {
+      out = replaceWithCase(out, rule.pattern, rule.replacement);
+    }
+  }
+
+  const { self, other, isCombatOrSect, isFormalPronoun } = resolveFantasyXianxiaCnPronouns(
+    rawLine,
+    prevRawLine
+  );
+  const { masked, saved } = protectCompounds(out);
+  let next = masked;
+
+  next = replaceWithCase(next, /(?<![\p{L}\p{N}_])cảm ơn bạn(?![\p{L}\p{N}_])/giu, 'cảm ơn');
+  next = replaceWithCase(next, /(?<![\p{L}\p{N}_])xin lỗi bạn(?![\p{L}\p{N}_])/giu, 'xin lỗi');
+
+  if (isFormalPronoun) {
+    next = replaceWithCase(next, /(?<![\p{L}\p{N}_])chúng tôi(?![\p{L}\p{N}_])/giu, 'chúng ta');
+    next = replaceWithCase(next, /(?<![\p{L}\p{N}_])các bạn(?![\p{L}\p{N}_])/giu, 'các ngươi');
+  }
+  if (isCombatOrSect) {
+    next = replaceWithCase(next, /(?<![\p{L}\p{N}_])cô\s+(?:ấy|ta)(?![\p{L}\p{N}_])/giu, 'nàng');
+    next = replaceWithCase(next, /(?<![\p{L}\p{N}_])anh\s+(?:ấy|ta)(?![\p{L}\p{N}_])/giu, 'hắn');
+  }
+  if (self) {
+    next = replaceWithCase(next, /(?<![\p{L}\p{N}_])tôi(?![\p{L}\p{N}_])/giu, self);
+  }
+  if (other) {
+    next = replaceWithCase(next, /(?<![\p{L}\p{N}_])bạn(?![\p{L}\p{N}_])/giu, other);
+  }
+
+  return restoreCompounds(next, saved).replace(/\s{2,}/g, ' ').trim();
 }
 
 function protectCompounds(text) {
@@ -433,6 +601,9 @@ export function detectFilmRegister(context = {}, sourceLines = []) {
   if (!isKrJpContext && HISTORICAL_CN_RE.test(sampleText)) {
     return 'historical_cn';
   }
+  if (!isKrJpContext && FANTASY_XIANXIA_CN_RE.test(sampleText)) {
+    return 'fantasy_xianxia_cn';
+  }
   if (isKrJpContext) {
     return 'modern_general';
   }
@@ -470,6 +641,7 @@ export function preprocessSourceLinesForTranslation(
   if (!Array.isArray(rawLines)) return [];
   const isCjkContext =
     register === 'historical_cn' ||
+    register === 'fantasy_xianxia_cn' ||
     register === 'modern_cn' ||
     String(sourceLanguage || '').trim().toLowerCase().startsWith('zh');
 
@@ -495,6 +667,9 @@ export function localizeVietnameseFilmLines(
     if (register === 'historical_cn') {
       return localizeSingleHistoricalCnLine(line, rawLine, prevRawLine);
     }
+    if (register === 'fantasy_xianxia_cn') {
+      return localizeSingleFantasyXianxiaCnLine(line, rawLine, prevRawLine);
+    }
     if (register === 'historical_kr_jp') {
       return localizeSingleHistoricalKrJpLine(line, rawLine, prevRawLine);
     }
@@ -502,13 +677,122 @@ export function localizeVietnameseFilmLines(
   });
 }
 
+function isInvalidGlossaryPair(key, value) {
+  return (
+    !key ||
+    !value ||
+    key === value ||
+    key.toLowerCase() === value.toLowerCase() ||
+    key.length > 40 ||
+    value.length > 40 ||
+    key === '__proto__' ||
+    key === 'constructor' ||
+    key === 'prototype'
+  );
+}
+
+export function createEpisodeStoryBible() {
+  return { glossary: {}, recentPairs: [] };
+}
+
+export function mergeStoryBibleGlossary(storyBible, incomingGlossary, maxEntries = 40) {
+  if (!storyBible || typeof storyBible !== 'object') {
+    return {};
+  }
+  if (!storyBible.glossary || typeof storyBible.glossary !== 'object' || Array.isArray(storyBible.glossary)) {
+    storyBible.glossary = {};
+  }
+  if (!incomingGlossary || typeof incomingGlossary !== 'object' || Array.isArray(incomingGlossary)) {
+    return storyBible.glossary;
+  }
+  let count = Object.keys(storyBible.glossary).length;
+  for (const [rawKey, rawVal] of Object.entries(incomingGlossary)) {
+    if (count >= maxEntries) break;
+    const key = String(rawKey || '').replace(/[\r\n]+/g, ' ').trim();
+    const value = String(rawVal || '').replace(/[\r\n]+/g, ' ').trim();
+    if (isInvalidGlossaryPair(key, value)) continue;
+    if (!Object.prototype.hasOwnProperty.call(storyBible.glossary, key)) {
+      storyBible.glossary[key] = value;
+      count += 1;
+    }
+  }
+  return storyBible.glossary;
+}
+
+function buildTermRegex(term) {
+  const escaped = escapeRegExp(term);
+  if (SCRIPT_NO_BOUNDARY_RE.test(term)) {
+    return new RegExp(escaped, 'gu');
+  }
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
+}
+
+export function applyConsistentTermsFromBible(lines, rawLines = [], storyBible = null) {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    return Array.isArray(lines) ? lines : [];
+  }
+  const glossary = storyBible?.glossary;
+  if (!glossary || typeof glossary !== 'object') {
+    return lines;
+  }
+  const entries = Object.entries(glossary)
+    .filter(([k, v]) => !isInvalidGlossaryPair(k, v))
+    .map(([sourceTerm, targetTerm]) => ({
+      sourceTerm,
+      sourceLower: sourceTerm.toLowerCase(),
+      sourceRe: buildTermRegex(sourceTerm),
+      targetTerm,
+      targetRe: buildTermRegex(targetTerm),
+    }));
+  if (entries.length === 0) {
+    return lines;
+  }
+
+  return lines.map((line, idx) => {
+    let out = String(line || '');
+    if (!out) return out;
+    const rawLine = String(rawLines[idx] || '');
+    const rawLower = rawLine.toLowerCase();
+    for (const entry of entries) {
+      if (rawLower.includes(entry.sourceLower)) {
+        out = out.replace(entry.sourceRe, entry.targetTerm);
+      }
+      out = out.replace(entry.targetRe, entry.targetTerm);
+    }
+    return out;
+  });
+}
+
+export function isLlmTranslationConfigured() {
+  const provider = String(env.translationLlmProvider || '').trim().toLowerCase();
+  const apiKey = String(env.translationLlmApiKey || '').trim();
+  const baseUrl = String(env.translationLlmBaseUrl || '').trim();
+  return Boolean(
+    apiKey || ((provider === 'local' || provider === 'openai-compatible') && baseUrl)
+  );
+}
+
+export function isLlmCircuitOpen() {
+  return Date.now() < llmCircuitOpenUntilMs;
+}
+
 function buildLlmPrompt(lines, context) {
   const registerDesc =
     context.register === 'historical_cn'
       ? 'Cổ trang / Xuyên không / Kiếm hiệp Trung Quốc (xưng hô ta/ngươi, ta/nàng, phu quân/nương tử, huynh/muội, đa tạ, tiểu ca, chưởng quầy, văn tiền, lượng bạc, tuyệt đối tránh tôi/bạn hiện đại)'
-      : context.register === 'historical_kr_jp'
-        ? 'Cổ trang Hàn/Nhật (xưng hô phù hợp vai vế, lịch sự trang trọng)'
-        : 'Hiện đại tự nhiên, văn nói phim ảnh gần gũi theo đúng vai vế';
+      : context.register === 'fantasy_xianxia_cn'
+        ? 'Huyền huyễn / Tu tiên / Mạt thế / Hệ thống / Donghua Trung Quốc (xưng hô tự nhiên phù hợp vai vế: ta/ngươi trong chiến đấu/tông môn, đệ tử/sư phụ, thiếu gia, đại nhân, trưởng lão, hắn/nàng; giữ Hán-Việt nhất quán cho tên riêng, địa danh, cảnh giới và thuật ngữ)'
+        : context.register === 'historical_kr_jp'
+          ? 'Cổ trang Hàn/Nhật (xưng hô phù hợp vai vế, lịch sự trang trọng)'
+          : 'Hiện đại tự nhiên, văn nói phim ảnh gần gũi theo đúng vai vế';
+
+  const glossaryEntries =
+    context.storyBible?.glossary && typeof context.storyBible.glossary === 'object'
+      ? Object.entries(context.storyBible.glossary).slice(0, 40)
+      : [];
+  const recentPairs = Array.isArray(context.storyBible?.recentPairs)
+    ? context.storyBible.recentPairs.slice(-4)
+    : [];
 
   const parts = [
     'Bạn là biên dịch viên phụ đề & lồng tiếng phim chuyên nghiệp sang tiếng Việt.',
@@ -516,18 +800,40 @@ function buildLlmPrompt(lines, context) {
     Array.isArray(context.genres) && context.genres.length > 0 ? `Thể loại: ${context.genres.join(', ')}` : null,
     context.synopsis ? `Tóm tắt: ${String(context.synopsis).slice(0, 220)}` : null,
     `Phong cách & xưng hô bắt buộc: ${registerDesc}.`,
-    Array.isArray(context.previousLines) && context.previousLines.length > 0
-      ? `Các câu liền trước để giữ mạch xưng hô: ${JSON.stringify(context.previousLines.slice(-4))}`
+    glossaryEntries.length > 0
+      ? `Bảng tên riêng & thuật ngữ bắt buộc giữ nhất quán: ${glossaryEntries.map(([k, v]) => `${k} => ${v}`).join('; ')}`
       : null,
-    'Dịch ngắn gọn để đọc lồng tiếng khớp nhịp phim, sửa lỗi đồng âm ASR theo ngữ cảnh nhưng không bịa thêm ý.',
-    `Trả về DUY NHẤT JSON object dạng {"lines":[...]} có ĐÚNG ${lines.length} phần tử theo đúng thứ tự.`,
+    recentPairs.length > 0
+      ? `Các cặp thoại liền trước để giữ mạch xưng hô: ${JSON.stringify(recentPairs)}`
+      : Array.isArray(context.previousLines) && context.previousLines.length > 0
+        ? `Các câu liền trước để giữ mạch xưng hô: ${JSON.stringify(context.previousLines.slice(-4))}`
+        : null,
+    'Chủ động sửa lỗi đồng âm ASR tiếng Trung/Nhật/Hàn dựa trên tên phim, tóm tắt, bảng thuật ngữ và mạch hội thoại trước khi xuất câu tiếng Việt ngắn gọn, tự nhiên, khớp nhịp lồng tiếng và không bịa thêm ý.',
+    `Trả về DUY NHẤT JSON object dạng {"lines":[...],"glossary":{"sourceTerm":"VietnameseTerm"}} có ĐÚNG ${lines.length} phần tử trong "lines" theo đúng thứ tự ("glossary" tùy chọn, tối đa 12 tên riêng/thuật ngữ mới).`,
     `Đầu vào JSON: ${JSON.stringify(lines)}`,
   ].filter(Boolean);
 
   return parts.join('\n');
 }
 
-function parseLlmLinesResponse(rawText, expectedLength) {
+function sanitizeIncomingGlossary(rawGlossary, maxEntries = 12) {
+  const clean = {};
+  if (!rawGlossary || typeof rawGlossary !== 'object' || Array.isArray(rawGlossary)) {
+    return clean;
+  }
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(rawGlossary)) {
+    if (count >= maxEntries) break;
+    const key = String(rawKey || '').replace(/[\r\n]+/g, ' ').trim();
+    const value = String(rawVal || '').replace(/[\r\n]+/g, ' ').trim();
+    if (isInvalidGlossaryPair(key, value)) continue;
+    clean[key] = value;
+    count += 1;
+  }
+  return clean;
+}
+
+function parseLlmTranslationResponse(rawText, expectedLength) {
   if (typeof rawText !== 'string' || !rawText.trim()) return null;
   let candidate = rawText.trim();
   const fenced = candidate.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -543,7 +849,10 @@ function parseLlmLinesResponse(rawText, expectedLength) {
     if (!Array.isArray(parsed?.lines) || parsed.lines.length !== expectedLength) {
       return null;
     }
-    return parsed.lines.map((item) => String(item || '').replace(/[\r\n]+/g, ' ').trim());
+    return {
+      lines: parsed.lines.map((item) => String(item || '').replace(/[\r\n]+/g, ' ').trim()),
+      glossary: sanitizeIncomingGlossary(parsed.glossary, 12),
+    };
   } catch {
     return null;
   }
@@ -552,23 +861,29 @@ function parseLlmLinesResponse(rawText, expectedLength) {
 export function resetLlmCircuitBreaker() {
   llmCircuitOpenUntilMs = 0;
   consecutiveLlmFailures = 0;
+  lastLlmWarnAtMs = 0;
 }
 
-export async function translateBatchWithLlm(lines, context = {}) {
-  const apiKey = String(env.translationLlmApiKey || '').trim();
-  if (!apiKey || !Array.isArray(lines) || lines.length === 0) {
+export async function translateBatchWithLlmResult(lines, context = {}) {
+  if (!isLlmTranslationConfigured() || !Array.isArray(lines) || lines.length === 0) {
     return null;
   }
-  if (Date.now() < llmCircuitOpenUntilMs) {
+  if (isLlmCircuitOpen()) {
     return null;
   }
 
-  const prompt = buildLlmPrompt(lines, context);
+  const apiKey = String(env.translationLlmApiKey || '').trim();
   const provider = String(env.translationLlmProvider || 'openai').trim().toLowerCase();
-  const model = String(env.translationLlmModel || 'gemini-2.5-flash').trim();
+  const model = String(
+    env.translationLlmModel || (provider === 'gemini' ? 'gemini-2.5-flash-lite' : 'gpt-4o-mini')
+  ).trim();
+  const prompt = buildLlmPrompt(lines, context);
 
   try {
     if (provider === 'gemini') {
+      if (!apiKey) {
+        return null;
+      }
       const base = env.translationLlmBaseUrl || 'https://generativelanguage.googleapis.com/v1beta';
       const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       const generationConfig = {
@@ -586,6 +901,7 @@ export async function translateBatchWithLlm(lines, context = {}) {
         signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
       });
       if (!response.ok) {
+        warnLlmFallbackOnce({ provider, model, status: response.status, reason: 'http_error' });
         if (response.status === 401 || response.status === 403 || response.status === 429) {
           llmCircuitOpenUntilMs = Date.now() + LLM_CIRCUIT_COOLDOWN_MS;
           consecutiveLlmFailures = 0;
@@ -596,22 +912,29 @@ export async function translateBatchWithLlm(lines, context = {}) {
       }
       const payload = await response.json();
       const text = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
-      const parsed = parseLlmLinesResponse(text, lines.length);
+      const parsed = parseLlmTranslationResponse(text, lines.length);
       if (parsed) {
         consecutiveLlmFailures = 0;
         return parsed;
       }
+      warnLlmFallbackOnce({
+        provider,
+        model,
+        status: response.status,
+        reason: 'invalid_response',
+      });
       recordLlmTransientFailure();
       return null;
     }
 
     const base = env.translationLlmBaseUrl || 'https://api.openai.com/v1';
+    const headers = { 'content-type': 'application/json' };
+    if (apiKey) {
+      headers.authorization = `Bearer ${apiKey}`;
+    }
     const response = await fetch(`${base}/chat/completions`, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${apiKey}`,
-      },
+      headers,
       body: JSON.stringify({
         model,
         temperature: 0.2,
@@ -621,6 +944,7 @@ export async function translateBatchWithLlm(lines, context = {}) {
       signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
     });
     if (!response.ok) {
+      warnLlmFallbackOnce({ provider, model, status: response.status, reason: 'http_error' });
       if (response.status === 401 || response.status === 403 || response.status === 429) {
         llmCircuitOpenUntilMs = Date.now() + LLM_CIRCUIT_COOLDOWN_MS;
         consecutiveLlmFailures = 0;
@@ -631,15 +955,32 @@ export async function translateBatchWithLlm(lines, context = {}) {
     }
     const payload = await response.json();
     const text = payload?.choices?.[0]?.message?.content;
-    const parsed = parseLlmLinesResponse(text, lines.length);
+    const parsed = parseLlmTranslationResponse(text, lines.length);
     if (parsed) {
       consecutiveLlmFailures = 0;
       return parsed;
     }
+    warnLlmFallbackOnce({
+      provider,
+      model,
+      status: response.status,
+      reason: 'invalid_response',
+    });
     recordLlmTransientFailure();
     return null;
-  } catch {
+  } catch (err) {
+    warnLlmFallbackOnce({
+      provider,
+      model,
+      status: null,
+      reason: err?.name === 'TimeoutError' ? 'timeout' : 'network_error',
+    });
     recordLlmTransientFailure();
     return null;
   }
+}
+
+export async function translateBatchWithLlm(lines, context = {}) {
+  const result = await translateBatchWithLlmResult(lines, context);
+  return result ? result.lines : null;
 }

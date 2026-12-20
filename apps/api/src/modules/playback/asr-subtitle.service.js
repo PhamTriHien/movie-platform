@@ -23,11 +23,17 @@ import {
   serializeWebVttCues,
   storeCustomVtt,
   translateTextsToVietnamese,
+  translateTextsWithMeta,
 } from './subtitle.service.js';
+import {
+  createEpisodeStoryBible,
+  mergeStoryBibleGlossary,
+} from './subtitle-context-translator.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ASR_SCRIPT_PATH = path.resolve(__dirname, '../../../scripts/asr_transcribe.py');
 
+const ASR_CACHE_VERSION = 2;
 const MAX_CONCURRENT_WORKERS = 2;
 const MAX_STORED_JOBS = 120;
 const IDLE_POLL_TIMEOUT_MS = 120 * 1000;
@@ -111,7 +117,12 @@ async function readAsrDiskCache(episodeId, streamUrl) {
     const filePath = getAsrCacheFilePath(episodeId, streamUrl);
     const raw = await fsp.readFile(filePath, 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || !Array.isArray(parsed.cues) || parsed.cues.length === 0) {
+    if (
+      !parsed ||
+      parsed.version !== ASR_CACHE_VERSION ||
+      !Array.isArray(parsed.cues) ||
+      parsed.cues.length === 0
+    ) {
       return null;
     }
     return parsed;
@@ -146,18 +157,31 @@ function collectPendingCueIndices(cues, limit = MAX_PENDING_RETRY_PER_BATCH) {
   return indices;
 }
 
+function updateJobTranslationEngine(job, batchEngine) {
+  if (!batchEngine || batchEngine === 'unknown' || batchEngine === 'none') return;
+  if (!job.translationEngine || job.translationEngine === 'unknown') {
+    job.translationEngine = batchEngine;
+  } else if (job.translationEngine !== batchEngine) {
+    job.translationEngine = 'mixed';
+  }
+}
+
 async function translateWithRetry(texts, translationContext) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const translated = await translateTextsToVietnamese(texts, translationContext);
-      return { texts: translated, succeeded: true };
+      const result = await translateTextsWithMeta(texts, translationContext);
+      return {
+        texts: result.lines,
+        succeeded: true,
+        engine: result.engine || 'unknown',
+      };
     } catch {
       if (attempt === 0) {
         await new Promise((resolve) => setTimeout(resolve, 400));
       }
     }
   }
-  return { texts, succeeded: false };
+  return { texts, succeeded: false, engine: 'unknown' };
 }
 
 async function writeAsrDiskCache(job) {
@@ -178,7 +202,10 @@ async function writeAsrDiskCache(job) {
     await fsp.mkdir(path.dirname(filePath), { recursive: true });
     const tempPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`;
     const payload = {
-      version: 1,
+      version: ASR_CACHE_VERSION,
+      model: job.asrModel || env.asrWhisperModel || 'auto',
+      translationEngine: job.translationEngine || 'unknown',
+      glossary: job.storyBible?.glossary || {},
       language: job.language || 'und',
       durationSeconds: job.durationSeconds || 0,
       processedSeconds: job.processedSeconds || 0,
@@ -733,6 +760,13 @@ function wireJobWorker(job, configPayload) {
           if (typeof event.stage === 'string' && event.stage.trim()) {
             job.stage = event.stage.trim();
           }
+          if (
+            (job.stage === 'model_ready' || job.stage === 'loading_model') &&
+            typeof event.model === 'string' &&
+            event.model.trim()
+          ) {
+            job.asrModel = event.model.trim();
+          }
           return;
         }
 
@@ -799,9 +833,13 @@ function wireJobWorker(job, configPayload) {
                 ...(job.filmContext || {}),
                 sourceLanguage: job.language,
                 previousLines: job.previousTranslatedLines || [],
+                storyBible: job.storyBible,
               };
               const translatedResult = await translateWithRetry(combinedInputs, translationContext);
               translationSucceeded = translatedResult.succeeded;
+              if (translationSucceeded) {
+                updateJobTranslationEngine(job, translatedResult.engine);
+              }
 
               for (let pos = 0; pos < pendingIndices.length; pos += 1) {
                 const cueIdx = pendingIndices[pos];
@@ -883,6 +921,7 @@ function wireJobWorker(job, configPayload) {
                 ...(job.filmContext || {}),
                 sourceLanguage: job.language,
                 previousLines: job.previousTranslatedLines || [],
+                storyBible: job.storyBible,
               };
               const nextCues = [...job.cues];
               let flushedAny = false;
@@ -893,6 +932,9 @@ function wireJobWorker(job, configPayload) {
                 const chunkIndices = remainingIndices.slice(offset, offset + MAX_PENDING_RETRY_PER_BATCH);
                 const chunkTexts = chunkIndices.map((idx) => nextCues[idx].text);
                 const chunkResult = await translateWithRetry(chunkTexts, translationContext);
+                if (chunkResult.succeeded) {
+                  updateJobTranslationEngine(job, chunkResult.engine);
+                }
                 for (let pos = 0; pos < chunkIndices.length; pos += 1) {
                   const cueIdx = chunkIndices[pos];
                   const existingCue = nextCues[cueIdx];
@@ -1006,10 +1048,11 @@ function buildWorkerConfig({ resolved, job, safeStart, skipRanges }) {
     skipRanges,
     titleHint: job.filmContext?.originalTitle || job.filmContext?.title || '',
     sourceLanguageHint: job.filmContext?.sourceLanguage || '',
-    model: env.asrWhisperModel || 'base',
+    model: env.asrWhisperModel || 'auto',
     device: env.asrDevice || 'auto',
     computeType: env.asrComputeType || 'int8',
-    beamSize: Math.max(1, Number(env.asrBeamSize || 1) || 1),
+    beamSize: Math.max(0, Number(env.asrBeamSize || 0) || 0),
+    glossaryTerms: Object.keys(job.storyBible?.glossary || {}).slice(0, 12),
     lockedLanguage: job.language && job.language !== 'und' ? job.language : null,
     firstWindowSeconds: FIRST_WINDOW_SECONDS,
     windowSeconds: SUBSEQUENT_WINDOW_SECONDS,
@@ -1038,7 +1081,7 @@ export async function startAutoSubtitleJob({
   await assertSafeExternalUrl(resolved.streamUrl);
 
   const safeStart = Math.max(0, Number(startSeconds) || 0);
-  const jobKey = `${episodeId.trim()}::${resolved.streamUrl}`;
+  const jobKey = `${episodeId.trim()}::${normalizeStreamUrlForCache(resolved.streamUrl)}`;
   const existing = jobsByKey.get(jobKey);
 
   if (existing && existing.status !== 'error') {
@@ -1102,6 +1145,10 @@ export async function startAutoSubtitleJob({
       text: String(cue.text || ''),
     }));
     storeCustomVtt(cacheId, serializeWebVttCues(hydratedCues));
+    const hydratedStoryBible = createEpisodeStoryBible();
+    if (diskHit.glossary && typeof diskHit.glossary === 'object') {
+      mergeStoryBibleGlossary(hydratedStoryBible, diskHit.glossary);
+    }
     const hydratedJob = {
       jobId,
       jobKey,
@@ -1119,6 +1166,9 @@ export async function startAutoSubtitleJob({
       durationSeconds: Number(diskHit.durationSeconds || resolved.durationSeconds || 0),
       filmContext: resolved.filmContext || {},
       previousTranslatedLines: [],
+      storyBible: hydratedStoryBible,
+      translationEngine: diskHit.translationEngine || 'unknown',
+      asrModel: diskHit.model || env.asrWhisperModel || 'auto',
       activeCursorSeconds: safeStart,
       coveredRanges: Array.isArray(diskHit.coveredRanges) ? diskHit.coveredRanges : [],
       error: null,
@@ -1159,6 +1209,9 @@ export async function startAutoSubtitleJob({
     durationSeconds: resolved.durationSeconds,
     filmContext: resolved.filmContext || {},
     previousTranslatedLines: [],
+    storyBible: createEpisodeStoryBible(),
+    translationEngine: 'unknown',
+    asrModel: env.asrWhisperModel || 'auto',
     activeCursorSeconds: safeStart,
     coveredRanges: [],
     error: null,

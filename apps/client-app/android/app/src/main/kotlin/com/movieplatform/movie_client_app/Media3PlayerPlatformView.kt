@@ -121,7 +121,7 @@ class Media3PlayerPlatformView(
             if (isDisposed) return
             emitCurrentState()
             if (exoPlayer?.isPlaying == true) {
-                mainHandler.postDelayed(this, 250L)
+                mainHandler.postDelayed(this, 80L)
             }
         }
     }
@@ -131,7 +131,7 @@ class Media3PlayerPlatformView(
             if (isDisposed) return
             updateOverlaySubtitleCues()
             if (exoPlayer?.isPlaying == true && activeOverlayCues.isNotEmpty()) {
-                mainHandler.postDelayed(this, 120L)
+                mainHandler.postDelayed(this, 80L)
             }
         }
     }
