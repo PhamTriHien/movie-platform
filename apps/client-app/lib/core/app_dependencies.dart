@@ -24,6 +24,7 @@ import '../domain/ports/window_control_port.dart';
 import '../offline/desktop_offline_vault.dart';
 import '../player/android_media3_offline_bridge.dart';
 import '../player/app_player_engine.dart';
+import 'bootstrap/platform_bootstrap.dart';
 import 'user_activity_bus.dart';
 
 class AppDependencies {
@@ -57,6 +58,8 @@ class AppDependencies {
     final apiClient = ApiClient(
       baseUrlProvider: () => authRepository.apiBaseUrl,
       tokenProvider: authRepository.getValidAccessToken,
+      onLocalConnectionRefused: (baseUrl) =>
+          ensureLocalApiServerRunning(apiBaseUrl: baseUrl),
     );
     final localOfflineDb = LocalOfflineDb();
     final profileRepository = ProfileRepository(

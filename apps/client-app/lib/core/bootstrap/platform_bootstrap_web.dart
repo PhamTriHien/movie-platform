@@ -7,3 +7,6 @@ void initializePlatformBindings() {
 }
 
 Future<void> detectAndroidTvEnvironment() async {}
+
+Future<bool> ensureLocalApiServerRunning({required String apiBaseUrl}) async =>
+    false;

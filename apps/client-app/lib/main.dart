@@ -36,6 +36,9 @@ Future<void> main() async {
     deps.profileRepository.load(),
     deps.settingsRepository.load(),
   ]);
+  await ensureLocalApiServerRunning(
+    apiBaseUrl: deps.authRepository.apiBaseUrl,
+  );
   var handledWebAuthCallback = false;
   if (PlatformInfo.isWeb) {
     final currentUri = PlatformInfo.webCurrentUri;

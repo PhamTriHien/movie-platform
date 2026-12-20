@@ -44,6 +44,7 @@ class ApiClient {
     this._baseUrlProvider,
     http.Client? httpClient,
     this._tokenProvider,
+    this._onLocalConnectionRefused,
     this._timeout = const Duration(seconds: 20),
   })  : _staticBaseUrl = baseUrl != null ? _normalizeBaseUrl(baseUrl) : null,
         _httpClient = httpClient ?? http.Client();
@@ -52,6 +53,7 @@ class ApiClient {
   final String Function()? _baseUrlProvider;
   final http.Client _httpClient;
   final AccessTokenProvider? _tokenProvider;
+  final Future<bool> Function(String apiBaseUrl)? _onLocalConnectionRefused;
   final Duration _timeout;
 
   String get currentBaseUrl {
@@ -208,6 +210,18 @@ class ApiClient {
     );
   }
 
+  Future<bool> _tryRecoverLocalConnection(bool allowRecovery) async {
+    final handler = _onLocalConnectionRefused;
+    if (!allowRecovery || handler == null) {
+      return false;
+    }
+    try {
+      return await handler(currentBaseUrl);
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<dynamic> _sendJson({
     required String method,
     required String path,
@@ -216,6 +230,7 @@ class ApiClient {
     Object? body,
     required bool authenticated,
     Duration? timeout,
+    bool allowRecovery = true,
   }) async {
     final effectiveTimeout = timeout ?? _timeout;
     final uri = buildUri(path, queryParameters);
@@ -268,12 +283,36 @@ class ApiClient {
         message: 'Hết thời gian kết nối tới máy chủ.',
       );
     } on http.ClientException catch (e) {
+      if (await _tryRecoverLocalConnection(allowRecovery)) {
+        return _sendJson(
+          method: method,
+          path: path,
+          queryParameters: queryParameters,
+          headers: headers,
+          body: body,
+          authenticated: authenticated,
+          timeout: timeout,
+          allowRecovery: false,
+        );
+      }
       throw ApiException(
         statusCode: 0,
         message: 'Lỗi kết nối mạng (${e.message}).',
       );
     } catch (e) {
       if (PlatformInfo.isNetworkSocketError(e)) {
+        if (await _tryRecoverLocalConnection(allowRecovery)) {
+          return _sendJson(
+            method: method,
+            path: path,
+            queryParameters: queryParameters,
+            headers: headers,
+            body: body,
+            authenticated: authenticated,
+            timeout: timeout,
+            allowRecovery: false,
+          );
+        }
         throw ApiException(
           statusCode: 0,
           message: 'Không thể kết nối tới máy chủ ($e).',
