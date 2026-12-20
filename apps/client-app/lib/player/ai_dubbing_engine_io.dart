@@ -14,7 +14,8 @@ class _IoCachedAudio {
 }
 
 class IoAiDubbingEngine implements AiDubbingEngine {
-  static const int _maxCachedFiles = 24;
+  static const int _maxCachedFiles = 120;
+  static const int _maxConcurrentPrefetches = 3;
 
   mk.Player? _player;
   StreamSubscription<bool>? _completedSub;
@@ -23,9 +24,18 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   VoidCallback? _onError;
   io.HttpClient? _httpClient;
   io.Directory? _cacheDir;
+  Future<io.Directory>? _cacheDirFuture;
   final Map<String, _IoCachedAudio> _fileCache = <String, _IoCachedAudio>{};
   final Map<String, Future<_IoCachedAudio?>> _inFlightPrefetch =
       <String, Future<_IoCachedAudio?>>{};
+  final List<String> _prefetchQueue = <String>[];
+  final Set<String> _queuedPrefetchUrls = <String>{};
+  final Set<String> _activePrefetchUrls = <String>{};
+  final Map<String, io.HttpClientRequest> _activePrefetchRequests =
+      <String, io.HttpClientRequest>{};
+  final Set<String> _pendingDeleteFilePaths = <String>{};
+  String? _activePlayingFilePath;
+  int _prefetchCancelEpoch = 0;
   int _fileSeq = 0;
   double _baseRate = 1.0;
   double _activeAppliedRate = 1.0;
@@ -49,10 +59,22 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     cb?.call();
   }
 
+  void _applyPitchCorrection(mk.Player player, bool preservePitch) {
+    try {
+      (player.platform as dynamic).setProperty(
+        'audio-pitch-correction',
+        preservePitch ? 'yes' : 'no',
+      );
+    } catch (_) {}
+  }
+
   mk.Player? _ensurePlayer() {
     if (_disposed || _unavailable) return null;
     if (_player != null) return _player;
     try {
+      try {
+        mk.MediaKit.ensureInitialized();
+      } catch (_) {}
       final player = mk.Player(
         configuration: const mk.PlayerConfiguration(
           title: 'AI Dubbing',
@@ -82,22 +104,128 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     }
   }
 
-  Future<_IoCachedAudio?> _fetchAudioEntry(String url) {
-    final existing = _fileCache[url];
-    if (existing != null && io.File(existing.filePath).existsSync()) {
-      return Future<_IoCachedAudio?>.value(existing);
+  String _withPrefetchPriority(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || !uri.hasScheme) return url;
+    if (uri.queryParameters.containsKey('priority')) return url;
+    return uri.replace(
+      queryParameters: <String, String>{
+        ...uri.queryParameters,
+        'priority': 'prefetch',
+      },
+    ).toString();
+  }
+
+  _IoCachedAudio? _touchCacheEntry(String url) {
+    final existing = _fileCache.remove(url);
+    if (existing != null) {
+      _fileCache[url] = existing;
     }
+    return existing;
+  }
+
+  Future<io.Directory> _ensureCacheDir() {
+    final existing = _cacheDir;
+    if (existing != null) return Future<io.Directory>.value(existing);
+    final pending = _cacheDirFuture;
+    if (pending != null) return pending;
+    final created = io.Directory.systemTemp.createTemp('movie_ai_dub_').then((dir) {
+      _cacheDir = dir;
+      return dir;
+    });
+    _cacheDirFuture = created;
+    return created;
+  }
+
+  Future<void> _deleteFileQuietly(String path) async {
+    try {
+      final f = io.File(path);
+      if (await f.exists()) {
+        await f.delete();
+      }
+    } catch (_) {}
+  }
+
+  void _flushPendingDeletes({String? keepPath}) {
+    if (_pendingDeleteFilePaths.isEmpty) return;
+    final targets = _pendingDeleteFilePaths
+        .where((path) => path != keepPath)
+        .toList(growable: false);
+    for (final path in targets) {
+      _pendingDeleteFilePaths.remove(path);
+      unawaited(_deleteFileQuietly(path));
+    }
+  }
+
+  void _promoteInFlightFetch(String url) {
+    if (_queuedPrefetchUrls.remove(url)) {
+      _prefetchQueue.remove(url);
+    }
+    _activePrefetchUrls.remove(url);
+    _activePrefetchRequests.remove(url);
+  }
+
+  void _pumpPrefetchQueue() {
+    while (!_disposed &&
+        _activePrefetchUrls.length < _maxConcurrentPrefetches &&
+        _prefetchQueue.isNotEmpty) {
+      final nextUrl = _prefetchQueue.removeAt(0);
+      _queuedPrefetchUrls.remove(nextUrl);
+      if (_fileCache.containsKey(nextUrl) ||
+          _inFlightPrefetch.containsKey(nextUrl)) {
+        continue;
+      }
+      unawaited(_fetchAudioEntry(nextUrl, isPrefetch: true));
+    }
+  }
+
+  Future<_IoCachedAudio?> _fetchAudioEntry(
+    String url, {
+    required bool isPrefetch,
+  }) {
     final inFlight = _inFlightPrefetch[url];
     if (inFlight != null) {
+      if (!isPrefetch) {
+        _promoteInFlightFetch(url);
+      }
       return inFlight;
     }
-    final task = () async {
+    if (!isPrefetch) {
+      _promoteInFlightFetch(url);
+    }
+    final myCancelEpoch = _prefetchCancelEpoch;
+    if (isPrefetch) {
+      _activePrefetchUrls.add(url);
+    }
+    late final Future<_IoCachedAudio?> task;
+    task = () async {
+      io.HttpClientRequest? activeReq;
       try {
-        final uri = Uri.tryParse(url);
+        final existing = _fileCache[url];
+        if (existing != null) {
+          if (await io.File(existing.filePath).exists()) {
+            return _touchCacheEntry(url) ?? existing;
+          }
+          _fileCache.remove(url);
+        }
+        final fetchUrl = isPrefetch ? _withPrefetchPriority(url) : url;
+        final uri = Uri.tryParse(fetchUrl);
         if (uri == null || !uri.hasScheme) return null;
         final client = _httpClient ??= (io.HttpClient()
           ..connectionTimeout = const Duration(seconds: 6));
         final req = await client.getUrl(uri).timeout(const Duration(seconds: 18));
+        activeReq = req;
+        final stillTrackedPrefetch = isPrefetch && _activePrefetchUrls.contains(url);
+        if (_disposed ||
+            (stillTrackedPrefetch && myCancelEpoch != _prefetchCancelEpoch)) {
+          try {
+            req.abort();
+          } catch (_) {}
+          return null;
+        }
+        if (stillTrackedPrefetch) {
+          _activePrefetchRequests[url] = req;
+        }
         final res = await req.close().timeout(const Duration(seconds: 18));
         if (res.statusCode < 200 || res.statusCode >= 300) {
           await res.drain<void>();
@@ -111,22 +239,31 @@ class IoAiDubbingEngine implements AiDubbingEngine {
 
         final bytes = await consolidateHttpClientResponseBytes(res)
             .timeout(const Duration(seconds: 18));
-        if (_disposed || bytes.isEmpty) return null;
+        if (_disposed ||
+            bytes.isEmpty ||
+            (isPrefetch &&
+                _activePrefetchUrls.contains(url) &&
+                myCancelEpoch != _prefetchCancelEpoch)) {
+          return null;
+        }
 
-        final dir = _cacheDir ??= io.Directory.systemTemp.createTempSync('movie_ai_dub_');
+        final dir = await _ensureCacheDir();
+        if (_disposed) return null;
         _fileSeq += 1;
         final sep = io.Platform.pathSeparator;
         final outFile = io.File('${dir.path}${sep}cue_$_fileSeq.mp3');
-        await outFile.writeAsBytes(bytes, flush: true);
+        await outFile.writeAsBytes(bytes, flush: false);
 
+        _fileCache.remove(url);
         if (_fileCache.length >= _maxCachedFiles) {
           final oldestKey = _fileCache.keys.first;
           final oldest = _fileCache.remove(oldestKey);
           if (oldest != null) {
-            try {
-              final f = io.File(oldest.filePath);
-              if (f.existsSync()) f.deleteSync();
-            } catch (_) {}
+            if (oldest.filePath == _activePlayingFilePath) {
+              _pendingDeleteFilePaths.add(oldest.filePath);
+            } else {
+              unawaited(_deleteFileQuietly(oldest.filePath));
+            }
           }
         }
         final entry = _IoCachedAudio(outFile.path, appliedRate);
@@ -135,7 +272,19 @@ class IoAiDubbingEngine implements AiDubbingEngine {
       } catch (_) {
         return null;
       } finally {
-        _inFlightPrefetch.remove(url);
+        if (activeReq != null &&
+            identical(_activePrefetchRequests[url], activeReq)) {
+          _activePrefetchRequests.remove(url);
+        }
+        if (isPrefetch && myCancelEpoch == _prefetchCancelEpoch) {
+          _activePrefetchUrls.remove(url);
+        }
+        if (identical(_inFlightPrefetch[url], task)) {
+          _inFlightPrefetch.remove(url);
+        }
+        if (isPrefetch) {
+          _pumpPrefetchQueue();
+        }
       }
     }();
     _inFlightPrefetch[url] = task;
@@ -154,6 +303,8 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     VoidCallback? onCompleted,
     VoidCallback? onAutoplayBlocked,
     VoidCallback? onError,
+    VoidCallback? onPlaybackStarted,
+    bool Function()? shouldStartPlayback,
   }) async {
     if (_disposed || url.trim().isEmpty) {
       if (!_disposed) {
@@ -174,10 +325,14 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     _isPaused = false;
     _baseRate = rate.clamp(0.5, 2.5);
 
-    final cached = await _fetchAudioEntry(url);
+    final cached = await _fetchAudioEntry(url, isPrefetch: false);
     if (_disposed || token != _playToken) return;
     if (cached == null) {
       onError?.call();
+      onCompleted?.call();
+      return;
+    }
+    if (shouldStartPlayback != null && !shouldStartPlayback()) {
       onCompleted?.call();
       return;
     }
@@ -191,7 +346,11 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     try {
       await player.setVolume(volume.clamp(0.0, 1.0) * 100.0);
       await player.setRate(_effectiveClientRate());
-      if (_disposed || token != _playToken) return;
+      _applyPitchCorrection(player, preservePitch);
+      if (_disposed || token != _playToken || _isPaused) return;
+      _activePlayingFilePath = cached.filePath;
+      _flushPendingDeletes(keepPath: cached.filePath);
+      onPlaybackStarted?.call();
       await player.open(mk.Media(mediaTarget), play: !_isPaused);
     } catch (_) {
       if (_disposed || token != _playToken) return;
@@ -205,10 +364,36 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   @override
   void prefetchUrl(String url) {
     if (_disposed || url.trim().isEmpty) return;
-    if (_fileCache.containsKey(url) || _inFlightPrefetch.containsKey(url)) {
+    if (_fileCache.containsKey(url)) {
+      _touchCacheEntry(url);
       return;
     }
-    unawaited(_fetchAudioEntry(url));
+    if (_inFlightPrefetch.containsKey(url) ||
+        _queuedPrefetchUrls.contains(url)) {
+      return;
+    }
+    _queuedPrefetchUrls.add(url);
+    _prefetchQueue.add(url);
+    _pumpPrefetchQueue();
+  }
+
+  @override
+  void cancelPrefetches() {
+    _prefetchCancelEpoch += 1;
+    _prefetchQueue.clear();
+    _queuedPrefetchUrls.clear();
+    final urls = _activePrefetchUrls.toList(growable: false);
+    _activePrefetchUrls.clear();
+    final requests = _activePrefetchRequests.entries.toList(growable: false);
+    _activePrefetchRequests.clear();
+    for (final url in urls) {
+      _inFlightPrefetch.remove(url);
+    }
+    for (final entry in requests) {
+      try {
+        entry.value.abort();
+      } catch (_) {}
+    }
   }
 
   @override
@@ -219,7 +404,11 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   @override
   Future<void> setRate(double rate, {required bool preservePitch}) async {
     _baseRate = rate.clamp(0.5, 2.5);
-    await _player?.setRate(_effectiveClientRate());
+    final player = _player;
+    if (player != null) {
+      await player.setRate(_effectiveClientRate());
+      _applyPitchCorrection(player, preservePitch);
+    }
   }
 
   @override
@@ -236,21 +425,26 @@ class IoAiDubbingEngine implements AiDubbingEngine {
 
   @override
   Future<void> stop() async {
+    cancelPrefetches();
     _isPaused = false;
     _playToken += 1;
     _activeToken = 0;
     _onCompleted = null;
     _onError = null;
+    _activePlayingFilePath = null;
     await _player?.stop();
+    _flushPendingDeletes();
   }
 
   @override
   Future<void> dispose() async {
     _disposed = true;
+    cancelPrefetches();
     _isPaused = false;
     _activeToken = 0;
     _onCompleted = null;
     _onError = null;
+    _activePlayingFilePath = null;
     await _completedSub?.cancel();
     _completedSub = null;
     await _errorSub?.cancel();
@@ -261,12 +455,20 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     _httpClient = null;
     _fileCache.clear();
     _inFlightPrefetch.clear();
-    final dir = _cacheDir;
+    _pendingDeleteFilePaths.clear();
+    io.Directory? dir = _cacheDir;
     _cacheDir = null;
+    final pendingDir = _cacheDirFuture;
+    _cacheDirFuture = null;
+    if (dir == null && pendingDir != null) {
+      try {
+        dir = await pendingDir;
+      } catch (_) {}
+    }
     if (dir != null) {
       try {
-        if (dir.existsSync()) {
-          dir.deleteSync(recursive: true);
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
         }
       } catch (_) {}
     }

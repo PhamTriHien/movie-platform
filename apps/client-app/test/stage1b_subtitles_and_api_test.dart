@@ -148,14 +148,24 @@ class _TestAiDubbingEngine implements AiDubbingEngine {
     VoidCallback? onCompleted,
     VoidCallback? onAutoplayBlocked,
     VoidCallback? onError,
+    VoidCallback? onPlaybackStarted,
+    bool Function()? shouldStartPlayback,
   }) async {
+    if (shouldStartPlayback != null && !shouldStartPlayback()) {
+      onCompleted?.call();
+      return;
+    }
     playedUrls.add(url);
     _onCompleted = onCompleted;
     _onError = onError;
+    onPlaybackStarted?.call();
   }
 
   @override
   void prefetchUrl(String url) {}
+
+  @override
+  void cancelPrefetches() {}
 
   @override
   Future<void> setVolume(double volume) async {}
@@ -875,6 +885,7 @@ void main() {
       final extCallsBefore = engine.externalSubtitles.length;
       await vm.toggleAiDubbing(true);
       await vm.switchServer('src-2');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(vm.selectedSubtitle?.id, 'sub-local-vi');
       expect(engine.externalSubtitles.length, greaterThan(extCallsBefore));
       expect(vm.aiDubState, AiDubState.active);

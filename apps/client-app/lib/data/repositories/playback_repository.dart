@@ -58,6 +58,7 @@ class PlaybackRepository {
       sources: session.sources,
       skipMarkers: session.skipMarkers,
       entitlement: session.entitlement,
+      capabilities: session.capabilities,
     );
   }
 
@@ -78,6 +79,7 @@ class PlaybackRepository {
       error: snapshot.error,
       track: resolvedTrack,
       cues: snapshot.cues,
+      cuesUnchanged: snapshot.cuesUnchanged,
     );
   }
 
@@ -220,13 +222,42 @@ class PlaybackRepository {
   Future<List<SubtitleTrack>> fetchEpisodeSubtitles(
     String episodeId, {
     String? titleSlug,
+    Map<String, dynamic>? context,
   }) async {
+    final params = <String, String>{};
     final normalizedSlug = titleSlug?.trim();
+    if (normalizedSlug != null && normalizedSlug.isNotEmpty) {
+      params['titleSlug'] = normalizedSlug;
+    }
+    if (context != null) {
+      final title = context['title']?.toString().trim();
+      if (title != null && title.isNotEmpty) {
+        params['title'] = title;
+      }
+      final originalTitle = context['originalTitle']?.toString().trim();
+      if (originalTitle != null && originalTitle.isNotEmpty) {
+        params['originalTitle'] = originalTitle;
+      }
+      final countryName = context['countryName']?.toString().trim();
+      if (countryName != null && countryName.isNotEmpty) {
+        params['countryName'] = countryName;
+      }
+      final rawGenres = context['genres'];
+      if (rawGenres is List && rawGenres.isNotEmpty) {
+        final joined = rawGenres
+            .map((e) => e?.toString().trim() ?? '')
+            .where((e) => e.isNotEmpty)
+            .join(',');
+        if (joined.isNotEmpty) {
+          params['genres'] = joined;
+        }
+      } else if (rawGenres is String && rawGenres.trim().isNotEmpty) {
+        params['genres'] = rawGenres.trim();
+      }
+    }
     final json = await _apiClient.getJson(
       '/v1/playback/subtitles/episode/${Uri.encodeComponent(episodeId)}',
-      queryParameters: (normalizedSlug != null && normalizedSlug.isNotEmpty)
-          ? {'titleSlug': normalizedSlug}
-          : null,
+      queryParameters: params.isNotEmpty ? params : null,
       timeout: const Duration(seconds: 15),
     );
     final map = json as Map<String, dynamic>;
@@ -240,12 +271,15 @@ class PlaybackRepository {
         .toList(growable: false);
   }
 
-  Future<SubtitleTrack> createVietsubTrack({
+  Future<({SubtitleTrack track, AiSubtitleJobSnapshot? progressiveJob})>
+      createVietsubTrackWithProgress({
     String? url,
     String? content,
     String? label,
     bool translateToVi = true,
     Map<String, dynamic>? context,
+    bool progressive = false,
+    int? startSeconds,
   }) async {
     final json = await _apiClient.postJson(
       '/v1/playback/subtitles/vietsub',
@@ -255,12 +289,80 @@ class PlaybackRepository {
         if (label != null && label.trim().isNotEmpty) 'label': label.trim(),
         'translateToVi': translateToVi,
         if (context != null && context.isNotEmpty) 'context': context,
+        if (progressive) 'progressive': true,
+        if (startSeconds != null && startSeconds > 0)
+          'startSeconds': startSeconds,
       },
       timeout: const Duration(seconds: 90),
     );
     final map = json as Map<String, dynamic>;
-    return _resolveSubtitleTrack(
+    final track = _resolveSubtitleTrack(
       SubtitleTrack.fromJson(map['track'] as Map<String, dynamic>),
+    );
+    final rawJob = map['progressiveJob'];
+    final progressiveJob = rawJob is Map<String, dynamic>
+        ? _resolveJobSnapshot(AiSubtitleJobSnapshot.fromJson(rawJob))
+        : null;
+    return (track: track, progressiveJob: progressiveJob);
+  }
+
+  Future<SubtitleTrack> createVietsubTrack({
+    String? url,
+    String? content,
+    String? label,
+    bool translateToVi = true,
+    Map<String, dynamic>? context,
+    bool progressive = false,
+    int? startSeconds,
+  }) async {
+    final result = await createVietsubTrackWithProgress(
+      url: url,
+      content: content,
+      label: label,
+      translateToVi: translateToVi,
+      context: context,
+      progressive: progressive,
+      startSeconds: startSeconds,
+    );
+    return result.track;
+  }
+
+  Future<AiDubCuesResult> fetchAiDubCuesProgressive({
+    String? vttUrl,
+    String? vttText,
+    bool translateToVi = false,
+    Map<String, dynamic>? context,
+    int? startSeconds,
+  }) async {
+    final json = await _apiClient.postJson(
+      '/v1/playback/ai-dub/cues',
+      body: {
+        if (vttUrl != null && vttUrl.trim().isNotEmpty) 'vttUrl': vttUrl.trim(),
+        if (vttText != null && vttText.trim().isNotEmpty) 'vttText': vttText,
+        'translateToVi': translateToVi,
+        if (context != null && context.isNotEmpty) 'context': context,
+        'progressive': true,
+        if (startSeconds != null && startSeconds > 0)
+          'startSeconds': startSeconds,
+      },
+      timeout: translateToVi
+          ? const Duration(seconds: 90)
+          : const Duration(seconds: 30),
+    );
+    final map = json as Map<String, dynamic>;
+    final raw = (map['cues'] as List<dynamic>?) ?? const [];
+    final rawTrack = map['track'];
+    final rawJob = map['progressiveJob'];
+    return AiDubCuesResult(
+      cues: raw
+          .map((item) => AiDubCue.fromJson(item as Map<String, dynamic>))
+          .toList(growable: false),
+      track: rawTrack is Map<String, dynamic>
+          ? _resolveSubtitleTrack(SubtitleTrack.fromJson(rawTrack))
+          : null,
+      progressiveJob: rawJob is Map<String, dynamic>
+          ? _resolveJobSnapshot(AiSubtitleJobSnapshot.fromJson(rawJob))
+          : null,
     );
   }
 
@@ -294,6 +396,7 @@ class PlaybackRepository {
     String? sourceId,
     String? titleSlug,
     int startSeconds = 0,
+    Map<String, dynamic>? context,
   }) async {
     final normalizedSlug = titleSlug?.trim();
     final json = await _apiClient.postJson(
@@ -305,6 +408,7 @@ class PlaybackRepository {
         if (normalizedSlug != null && normalizedSlug.isNotEmpty)
           'titleSlug': normalizedSlug,
         if (startSeconds > 0) 'startSeconds': startSeconds,
+        if (context != null && context.isNotEmpty) 'context': context,
       },
       timeout: const Duration(seconds: 30),
     );
@@ -314,10 +418,14 @@ class PlaybackRepository {
   }
 
   Future<AiSubtitleJobSnapshot> fetchAutoGenerateVietsubStatus(
-    String jobId,
-  ) async {
+    String jobId, {
+    int? sinceRevision,
+  }) async {
     final json = await _apiClient.getJson(
       '/v1/playback/subtitles/auto-generate/${Uri.encodeComponent(jobId)}',
+      queryParameters: (sinceRevision != null && sinceRevision > 0)
+          ? {'sinceRevision': '$sinceRevision'}
+          : null,
       timeout: const Duration(seconds: 15),
     );
     return _resolveJobSnapshot(

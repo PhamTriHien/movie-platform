@@ -156,13 +156,24 @@ class WatchViewModel extends ChangeNotifier {
   bool isGeneratingAiSubtitles = false;
   String? aiSubtitleStatusMessage;
   double? aiSubtitleProgress;
+  static final RegExp _wsRegex = RegExp(r'\s+');
+
   String? _activeAiSubtitleJobId;
+  int _aiSubtitleJobEpoch = 0;
   int _lastAppliedAiSubRevision = 0;
+  int _lastAiSubCueCount = 0;
+  int _lastAiSubProcessedSeconds = 0;
   int _consecutiveAiSubPollErrors = 0;
   bool _isPollingAiSubtitles = false;
   Timer? _aiSubtitlePollTimer;
   List<List<double>> _coveredAiSubtitleRanges = const [];
   DateTime? _lastAutoRetargetAt;
+  int? _pendingRetargetSeconds;
+  Timer? _retargetCooldownTimer;
+  Timer? _aiDubPrefetchDebounceTimer;
+  Future<List<SubtitleTrack>>? _inFlightSubtitleSearchFuture;
+  String? _inFlightSubtitleSearchEpisodeId;
+  int _inFlightSubtitleSearchToken = 0;
   bool isAiDubbingEnabled = false;
   AiDubVoiceProfile aiDubVoice = AiDubVoiceProfile.female;
   double aiDubSpeechRate = kDefaultAiDubSpeechRate;
@@ -178,6 +189,9 @@ class WatchViewModel extends ChangeNotifier {
   final Set<String> _spokenCueKeys = <String>{};
   int _aiDubPlaybackEpoch = 0;
   List<AiDubCue> _aiDubCues = const [];
+  List<String> _aiDubNormalizedTexts = const [];
+  List<String> _aiDubCueKeys = const [];
+  double _maxAiDubCueDurationSeconds = 0.0;
   String? aiDubActiveCueText;
   double aiDubVolume = 1.0;
   double aiDubOriginalDuckRatio = 0.2;
@@ -869,13 +883,36 @@ class WatchViewModel extends ChangeNotifier {
     return merged;
   }
 
+  Future<List<SubtitleTrack>> _fetchEpisodeSubtitlesShared(String episodeId) {
+    final inFlight = _inFlightSubtitleSearchFuture;
+    if (inFlight != null && _inFlightSubtitleSearchEpisodeId == episodeId) {
+      return inFlight;
+    }
+    final context = _buildSubtitleContext();
+    final token = ++_inFlightSubtitleSearchToken;
+    final future = () async {
+      try {
+        return await _playbackRepository.fetchEpisodeSubtitles(
+          episodeId,
+          titleSlug: slug,
+          context: context,
+        );
+      } finally {
+        if (_inFlightSubtitleSearchToken == token) {
+          _inFlightSubtitleSearchFuture = null;
+          _inFlightSubtitleSearchEpisodeId = null;
+        }
+      }
+    }();
+    _inFlightSubtitleSearchEpisodeId = episodeId;
+    _inFlightSubtitleSearchFuture = future;
+    return future;
+  }
+
   Future<void> _discoverSubtitlesInBackground(String episodeId) async {
     if (!capabilities.supportsSubtitles) return;
     try {
-      final fetched = await _playbackRepository.fetchEpisodeSubtitles(
-        episodeId,
-        titleSlug: slug,
-      );
+      final fetched = await _fetchEpisodeSubtitlesShared(episodeId);
       if (_disposed ||
           !capabilities.supportsSubtitles ||
           currentEpisode?.id != episodeId ||
@@ -898,10 +935,7 @@ class WatchViewModel extends ChangeNotifier {
     isSearchingSubtitles = true;
     notifyListeners();
     try {
-      final fetched = await _playbackRepository.fetchEpisodeSubtitles(
-        ep.id,
-        titleSlug: slug,
-      );
+      final fetched = await _fetchEpisodeSubtitlesShared(ep.id);
       if (_disposed ||
           epoch != _subtitleSearchEpoch ||
           currentEpisode?.id != ep.id) {
@@ -971,13 +1005,16 @@ class WatchViewModel extends ChangeNotifier {
         resolvedUrl = null;
       }
 
-      final track = await _playbackRepository.createVietsubTrack(
+      final result = await _playbackRepository.createVietsubTrackWithProgress(
         url: resolvedUrl,
         content: resolvedContent,
         label: label,
         translateToVi: translateToVi,
         context: _buildSubtitleContext(),
+        progressive: true,
+        startSeconds: playerSnapshot.position.inSeconds,
       );
+      final track = result.track;
       if (_disposed ||
           epoch != _subtitleImportEpoch ||
           currentEpisode?.id != targetEpisodeId) {
@@ -1001,8 +1038,21 @@ class WatchViewModel extends ChangeNotifier {
           currentEpisode?.id != targetEpisodeId) {
         return track;
       }
+      final progJob = result.progressiveJob;
+      if (progJob != null && !progJob.isTerminal) {
+        _attachAiSubtitleJobPoller(progJob);
+      }
       if (isAiDubbingEnabled) {
-        await _loadCuesForSelectedSubtitle();
+        if (progJob != null && progJob.cues.isNotEmpty) {
+          _setAiDubCues(progJob.cues);
+          _loadedDubCueUrl = track.url;
+          aiDubState = AiDubState.active;
+          aiDubError = null;
+          _prefetchUpcomingAiDubCues();
+          _syncAiDubWithSnapshot(playerSnapshot);
+        } else {
+          await _loadCuesForSelectedSubtitle();
+        }
       }
       return track;
     } finally {
@@ -1014,18 +1064,181 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   void _cancelAiSubtitleGeneration({bool clearStatus = true}) {
+    _aiSubtitleJobEpoch += 1;
     _aiSubtitlePollTimer?.cancel();
     _aiSubtitlePollTimer = null;
     _activeAiSubtitleJobId = null;
     _lastAppliedAiSubRevision = 0;
+    _lastAiSubCueCount = 0;
+    _lastAiSubProcessedSeconds = 0;
     _consecutiveAiSubPollErrors = 0;
     _isPollingAiSubtitles = false;
     isGeneratingAiSubtitles = false;
     if (clearStatus) {
+      _retargetCooldownTimer?.cancel();
+      _retargetCooldownTimer = null;
+      _pendingRetargetSeconds = null;
       aiSubtitleStatusMessage = null;
       aiSubtitleProgress = null;
       _coveredAiSubtitleRanges = const [];
       _lastAutoRetargetAt = null;
+    }
+  }
+
+  void _cancelBackendAiSubtitleJob() {
+    final jobId = _activeAiSubtitleJobId;
+    final shouldCancel =
+        jobId != null && jobId.isNotEmpty && isGeneratingAiSubtitles;
+    _cancelAiSubtitleGeneration(clearStatus: true);
+    if (shouldCancel) {
+      unawaited(
+        _playbackRepository.cancelAutoGenerateVietsub(jobId).catchError((_) {}),
+      );
+    }
+  }
+
+  void _scheduleNextAiSubtitlePoll(
+    String jobId,
+    int jobEpoch,
+    int cueCount,
+    int processedSeconds,
+  ) {
+    _aiSubtitlePollTimer?.cancel();
+    final int delayMs;
+    if (cueCount <= 0) {
+      delayMs = 1200;
+    } else {
+      final posSec = playerSnapshot.position.inMilliseconds / 1000.0;
+      final aheadSec = processedSeconds - posSec;
+      delayMs = aheadSec > 120.0 ? 4000 : 2500;
+    }
+    _aiSubtitlePollTimer = Timer(
+      Duration(milliseconds: delayMs),
+      () => unawaited(_pollAiSubtitleJob(jobId, jobEpoch)),
+    );
+  }
+
+  void _attachAiSubtitleJobPoller(AiSubtitleJobSnapshot snapshot) {
+    if (_disposed || snapshot.jobId.isEmpty || snapshot.isTerminal) return;
+    _cancelAiSubtitleGeneration(clearStatus: false);
+    final jobEpoch = _aiSubtitleJobEpoch;
+    _activeAiSubtitleJobId = snapshot.jobId;
+    _lastAppliedAiSubRevision = snapshot.revision;
+    _lastAiSubCueCount = snapshot.cueCount;
+    _lastAiSubProcessedSeconds = snapshot.processedSeconds;
+    if (snapshot.coveredRanges.isNotEmpty) {
+      _coveredAiSubtitleRanges = snapshot.coveredRanges;
+    }
+    isGeneratingAiSubtitles = true;
+    aiSubtitleProgress = snapshot.progress;
+    _consecutiveAiSubPollErrors = 0;
+    _scheduleNextAiSubtitlePoll(
+      snapshot.jobId,
+      jobEpoch,
+      snapshot.cueCount,
+      snapshot.processedSeconds,
+    );
+  }
+
+  Future<void> _pollAiSubtitleJob(String jobId, int jobEpoch) async {
+    if (_disposed ||
+        _activeAiSubtitleJobId != jobId ||
+        jobEpoch != _aiSubtitleJobEpoch ||
+        _isPollingAiSubtitles) {
+      return;
+    }
+    _isPollingAiSubtitles = true;
+    try {
+      final next = await _playbackRepository.fetchAutoGenerateVietsubStatus(
+        jobId,
+        sinceRevision:
+            _lastAppliedAiSubRevision > 0 ? _lastAppliedAiSubRevision : null,
+      );
+      if (_disposed ||
+          _activeAiSubtitleJobId != jobId ||
+          jobEpoch != _aiSubtitleJobEpoch) {
+        return;
+      }
+      _consecutiveAiSubPollErrors = 0;
+      await _applyAiSubtitleSnapshot(next);
+      if (!next.isTerminal &&
+          !_disposed &&
+          _activeAiSubtitleJobId == jobId &&
+          jobEpoch == _aiSubtitleJobEpoch) {
+        _scheduleNextAiSubtitlePoll(
+          jobId,
+          jobEpoch,
+          next.cueCount,
+          next.processedSeconds,
+        );
+      }
+    } catch (e) {
+      if (_disposed ||
+          _activeAiSubtitleJobId != jobId ||
+          jobEpoch != _aiSubtitleJobEpoch) {
+        return;
+      }
+      _consecutiveAiSubPollErrors += 1;
+      if (_isTransientAiSubPollError(e) && _consecutiveAiSubPollErrors <= 5) {
+        _scheduleNextAiSubtitlePoll(
+          jobId,
+          jobEpoch,
+          _lastAiSubCueCount,
+          _lastAiSubProcessedSeconds,
+        );
+        return;
+      }
+      _cancelAiSubtitleGeneration(clearStatus: false);
+      aiSubtitleStatusMessage = e.toString();
+      if (isAiDubbingEnabled && selectedSubtitle == null) {
+        aiDubState = AiDubState.error;
+        aiDubError = aiSubtitleStatusMessage;
+      }
+      notifyListeners();
+    } finally {
+      _isPollingAiSubtitles = false;
+    }
+  }
+
+  void _requestAutoRetarget(int targetSeconds) {
+    final now = DateTime.now();
+    final last = _lastAutoRetargetAt;
+    if (last == null || now.difference(last).inSeconds >= 6) {
+      _pendingRetargetSeconds = null;
+      _retargetCooldownTimer?.cancel();
+      _retargetCooldownTimer = null;
+      unawaited(
+        generateAutoVietsubFromAudio(
+          autoEnableDub: isAiDubbingEnabled,
+          forceStartSeconds: targetSeconds,
+        ),
+      );
+      return;
+    }
+    _pendingRetargetSeconds = targetSeconds;
+    if (_retargetCooldownTimer == null) {
+      final elapsedMs = now.difference(last).inMilliseconds;
+      final waitMs = math.max(50, 6000 - elapsedMs);
+      _retargetCooldownTimer = Timer(Duration(milliseconds: waitMs), () {
+        _retargetCooldownTimer = null;
+        final pending = _pendingRetargetSeconds;
+        _pendingRetargetSeconds = null;
+        if (_disposed || pending == null) return;
+        if (!capabilities.supportsSubtitles ||
+            !capabilities.supportsAiDubbing ||
+            offlineRecord != null ||
+            _activeAiSubtitleJobId == null) {
+          return;
+        }
+        if (!_isPositionCoveredByAiSubtitles(pending.toDouble())) {
+          unawaited(
+            generateAutoVietsubFromAudio(
+              autoEnableDub: isAiDubbingEnabled,
+              forceStartSeconds: pending,
+            ),
+          );
+        }
+      });
     }
   }
 
@@ -1076,6 +1289,8 @@ class WatchViewModel extends ChangeNotifier {
   ) async {
     if (_disposed) return;
     aiSubtitleProgress = snapshot.progress;
+    _lastAiSubCueCount = snapshot.cueCount;
+    _lastAiSubProcessedSeconds = snapshot.processedSeconds;
     if (snapshot.coveredRanges.isNotEmpty) {
       _coveredAiSubtitleRanges = snapshot.coveredRanges;
     }
@@ -1117,10 +1332,13 @@ class WatchViewModel extends ChangeNotifier {
     }
 
     final track = snapshot.track;
-    if (track != null &&
+    if (!snapshot.cuesUnchanged &&
+        track != null &&
         snapshot.cueCount > 0 &&
         snapshot.revision > _lastAppliedAiSubRevision) {
       _lastAppliedAiSubRevision = snapshot.revision;
+      final isSameTrack = selectedSubtitle?.id == track.id;
+      final preservedDelay = isSameTrack ? subtitleDelaySeconds : 0.0;
       externalSubtitles = [
         ...externalSubtitles.where(
           (s) => s.id != track.id && s.label != track.label,
@@ -1128,12 +1346,12 @@ class WatchViewModel extends ChangeNotifier {
         track,
       ];
       selectedSubtitle = track;
-      subtitleDelaySeconds = 0.0;
+      subtitleDelaySeconds = preservedDelay;
       await _playerEngine.addExternalSubtitle(track);
-      await _playerEngine.setSubtitleDelay(0.0);
+      await _playerEngine.setSubtitleDelay(preservedDelay);
 
-      if (!_disposed && isAiDubbingEnabled) {
-        _aiDubCues = snapshot.cues;
+      if (!_disposed && isAiDubbingEnabled && snapshot.cues.isNotEmpty) {
+        _setAiDubCues(snapshot.cues);
         _loadedDubCueUrl = track.url;
         aiDubState = AiDubState.active;
         aiDubError = null;
@@ -1178,12 +1396,20 @@ class WatchViewModel extends ChangeNotifier {
 
     if (forceStartSeconds != null) {
       _lastAutoRetargetAt = DateTime.now();
+      _pendingRetargetSeconds = null;
+      _retargetCooldownTimer?.cancel();
+      _retargetCooldownTimer = null;
     }
     final priorRevision = _lastAppliedAiSubRevision;
     final priorRanges = _coveredAiSubtitleRanges;
+    final priorCueCount = _lastAiSubCueCount;
+    final priorProcessedSeconds = _lastAiSubProcessedSeconds;
     _cancelAiSubtitleGeneration(clearStatus: false);
+    final jobEpoch = _aiSubtitleJobEpoch;
     _lastAppliedAiSubRevision = priorRevision;
     _coveredAiSubtitleRanges = priorRanges;
+    _lastAiSubCueCount = priorCueCount;
+    _lastAiSubProcessedSeconds = priorProcessedSeconds;
     isGeneratingAiSubtitles = true;
     aiSubtitleProgress = null;
     aiSubtitleStatusMessage = 'Đang kết nối bộ nhận diện lời thoại...';
@@ -1200,53 +1426,30 @@ class WatchViewModel extends ChangeNotifier {
         sourceId: selectedSourceId,
         titleSlug: slug,
         startSeconds: forceStartSeconds ?? playerSnapshot.position.inSeconds,
+        context: _buildSubtitleContext(),
       );
-      if (_disposed || currentEpisode?.id != ep.id) return false;
+      if (_disposed ||
+          currentEpisode?.id != ep.id ||
+          jobEpoch != _aiSubtitleJobEpoch) {
+        return false;
+      }
       _activeAiSubtitleJobId = snapshot.jobId;
       _consecutiveAiSubPollErrors = 0;
       await _applyAiSubtitleSnapshot(snapshot);
 
-      if (!snapshot.isTerminal && _activeAiSubtitleJobId == snapshot.jobId) {
-        final jobId = snapshot.jobId;
-        _aiSubtitlePollTimer?.cancel();
-        _aiSubtitlePollTimer = Timer.periodic(
-          const Duration(milliseconds: 2500),
-          (_) async {
-            if (_disposed ||
-                _activeAiSubtitleJobId != jobId ||
-                _isPollingAiSubtitles) {
-              return;
-            }
-            _isPollingAiSubtitles = true;
-            try {
-              final next = await _playbackRepository
-                  .fetchAutoGenerateVietsubStatus(jobId);
-              if (_disposed || _activeAiSubtitleJobId != jobId) return;
-              _consecutiveAiSubPollErrors = 0;
-              await _applyAiSubtitleSnapshot(next);
-            } catch (e) {
-              if (_disposed || _activeAiSubtitleJobId != jobId) return;
-              _consecutiveAiSubPollErrors += 1;
-              if (_isTransientAiSubPollError(e) &&
-                  _consecutiveAiSubPollErrors <= 5) {
-                return;
-              }
-              _cancelAiSubtitleGeneration(clearStatus: false);
-              aiSubtitleStatusMessage = e.toString();
-              if (isAiDubbingEnabled && selectedSubtitle == null) {
-                aiDubState = AiDubState.error;
-                aiDubError = aiSubtitleStatusMessage;
-              }
-              notifyListeners();
-            } finally {
-              _isPollingAiSubtitles = false;
-            }
-          },
+      if (!snapshot.isTerminal &&
+          _activeAiSubtitleJobId == snapshot.jobId &&
+          jobEpoch == _aiSubtitleJobEpoch) {
+        _scheduleNextAiSubtitlePoll(
+          snapshot.jobId,
+          jobEpoch,
+          snapshot.cueCount,
+          snapshot.processedSeconds,
         );
       }
       return true;
     } catch (e) {
-      if (_disposed) return false;
+      if (_disposed || jobEpoch != _aiSubtitleJobEpoch) return false;
       _cancelAiSubtitleGeneration(clearStatus: false);
       aiSubtitleStatusMessage = e.toString();
       if (isAiDubbingEnabled && selectedSubtitle == null) {
@@ -1283,19 +1486,73 @@ class WatchViewModel extends ChangeNotifier {
     return ((clamped * 20).round() / 20.0).toDouble();
   }
 
-  void _prefetchUpcomingAiDubCues({int? fromIndex}) {
+  void _setAiDubCues(List<AiDubCue> cues) {
+    _aiDubCues = cues;
+    if (cues.isEmpty) {
+      _aiDubNormalizedTexts = const [];
+      _aiDubCueKeys = const [];
+      _maxAiDubCueDurationSeconds = 0.0;
+      return;
+    }
+    final normalized = List<String>.filled(cues.length, '', growable: false);
+    final keys = List<String>.filled(cues.length, '', growable: false);
+    var maxDur = 0.0;
+    for (var i = 0; i < cues.length; i += 1) {
+      final cue = cues[i];
+      final norm = _normalizeDubText(cue.text);
+      normalized[i] = norm;
+      keys[i] = '${(cue.startSeconds * 10).round()}|$norm';
+      final dur = cue.endSeconds - cue.startSeconds;
+      if (dur > maxDur) {
+        maxDur = dur;
+      }
+    }
+    _aiDubNormalizedTexts = normalized;
+    _aiDubCueKeys = keys;
+    _maxAiDubCueDurationSeconds = maxDur;
+  }
+
+  int _lowerBoundCueIndex(double targetSeconds) {
+    final cues = _aiDubCues;
+    if (cues.isEmpty) return 0;
+    final threshold = targetSeconds - _maxAiDubCueDurationSeconds - 0.5;
+    var low = 0;
+    var high = cues.length;
+    while (low < high) {
+      final mid = (low + high) >> 1;
+      if (cues[mid].startSeconds < threshold) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return low;
+  }
+
+  void _prefetchUpcomingAiDubCues({
+    int? fromIndex,
+    double? overridePositionSeconds,
+  }) {
     if (_aiDubCues.isEmpty) return;
     var startIdx = fromIndex;
     if (startIdx == null) {
-      final sec = (playerSnapshot.position.inMilliseconds / 1000.0) -
-          subtitleDelaySeconds;
-      final found = _aiDubCues.indexWhere((c) => c.endSeconds >= sec);
-      startIdx = found >= 0 ? found : 0;
+      final baseSec = overridePositionSeconds ??
+          (playerSnapshot.position.inMilliseconds / 1000.0);
+      final sec = baseSec - subtitleDelaySeconds;
+      final candidate = _lowerBoundCueIndex(sec);
+      var found = -1;
+      for (var i = candidate; i < _aiDubCues.length; i += 1) {
+        if (_aiDubCues[i].endSeconds >= sec) {
+          found = i;
+          break;
+        }
+      }
+      startIdx = found >= 0 ? found : (candidate < _aiDubCues.length ? candidate : 0);
     } else {
       startIdx += 1;
     }
     final serverRate = _computeNeuralServerRate();
-    for (var offset = 0; offset < 6; offset += 1) {
+    for (var offset = 0; offset < 4; offset += 1) {
       final idx = startIdx + offset;
       if (idx >= 0 && idx < _aiDubCues.length) {
         _aiDubbingEngine.prefetchUrl(
@@ -1310,11 +1567,17 @@ class WatchViewModel extends ChangeNotifier {
     }
   }
 
-  String _normalizeDubText(String text) =>
-      text.replaceAll(RegExp(r'\s+'), ' ').trim().toLowerCase();
+  void _scheduleDebouncedAiDubPrefetch() {
+    _aiDubPrefetchDebounceTimer?.cancel();
+    _aiDubPrefetchDebounceTimer = Timer(const Duration(milliseconds: 220), () {
+      _aiDubPrefetchDebounceTimer = null;
+      if (_disposed || !isAiDubbingEnabled || _aiDubCues.isEmpty) return;
+      _prefetchUpcomingAiDubCues();
+    });
+  }
 
-  String _cueKey(AiDubCue cue) =>
-      '${(cue.startSeconds * 10).round()}|${_normalizeDubText(cue.text)}';
+  String _normalizeDubText(String text) =>
+      text.replaceAll(_wsRegex, ' ').trim().toLowerCase();
 
   void _resetAiDubCursorForSeek() {
     _aiDubPlaybackEpoch += 1;
@@ -1326,6 +1589,7 @@ class WatchViewModel extends ChangeNotifier {
     _spokenCueKeys.clear();
     _isAiDubEnginePaused = false;
     aiDubActiveCueText = null;
+    _aiDubbingEngine.cancelPrefetches();
     unawaited(_aiDubbingEngine.stop());
     unawaited(_setOriginalAudioDucked(false));
   }
@@ -1351,11 +1615,11 @@ class WatchViewModel extends ChangeNotifier {
   Future<void> toggleAiDubbing(bool enabled) async {
     onUserInteraction();
     if (!enabled) {
-      await _resetAiDubState(disable: true);
+      await _resetAiDubState(disable: true, clearCueCache: false);
       return;
     }
     if (!capabilities.supportsAiDubbing) {
-      await _resetAiDubState(disable: true);
+      await _resetAiDubState(disable: true, clearCueCache: false);
       aiDubError = 'Nguồn phát hiện tại không hỗ trợ lồng tiếng AI.';
       if (!_disposed) notifyListeners();
       return;
@@ -1377,10 +1641,12 @@ class WatchViewModel extends ChangeNotifier {
     }
     notifyListeners();
 
+    var triedLoadDuringRefresh = false;
     if (selectedSubtitle == null) {
       if (allSubtitles.isEmpty) {
         try {
           await refreshAutoVietsub();
+          triedLoadDuringRefresh = selectedSubtitle != null;
         } catch (_) {}
       } else {
         final viFirst = allSubtitles.cast<SubtitleTrack?>().firstWhere(
@@ -1420,6 +1686,15 @@ class WatchViewModel extends ChangeNotifier {
       }
     }
 
+    if (triedLoadDuringRefresh) {
+      if (aiDubState == AiDubState.active &&
+          playerSnapshot.isPlaying &&
+          !_disposed) {
+        _syncAiDubWithSnapshot(playerSnapshot);
+      }
+      return;
+    }
+
     final loaded = await _loadCuesForSelectedSubtitle();
     if (loaded && playerSnapshot.isPlaying && !_disposed) {
       _syncAiDubWithSnapshot(playerSnapshot);
@@ -1430,7 +1705,7 @@ class WatchViewModel extends ChangeNotifier {
     final epoch = ++_aiDubCueLoadEpoch;
     final track = selectedSubtitle;
     if (track == null) {
-      _aiDubCues = const [];
+      _setAiDubCues(const []);
       _loadedDubCueUrl = null;
       aiDubState = AiDubState.noSubtitles;
       aiDubError =
@@ -1451,8 +1726,13 @@ class WatchViewModel extends ChangeNotifier {
     if (!_disposed) notifyListeners();
 
     try {
-      final isViTrack = track.languageCode.toLowerCase().startsWith('vi') ||
-          track.label.toLowerCase().contains('việt');
+      final lowerLang = track.languageCode.toLowerCase();
+      final lowerLabel = track.label.toLowerCase();
+      final lowerUrl = track.url.toLowerCase();
+      final isViTrack = lowerLang.startsWith('vi') ||
+          lowerLabel.contains('việt') ||
+          lowerLabel.contains('vietsub') ||
+          lowerUrl.contains('/subtitles/cached/');
       final trimmedUrl = track.url.trim();
       final isRemoteHttp = trimmedUrl.startsWith('http://') ||
           trimmedUrl.startsWith('https://');
@@ -1469,17 +1749,35 @@ class WatchViewModel extends ChangeNotifier {
           return false;
         }
       }
-      final cues = await _playbackRepository.fetchAiDubCues(
+      final result = await _playbackRepository.fetchAiDubCuesProgressive(
         vttUrl: localText != null ? null : trimmedUrl,
         vttText: localText,
         translateToVi: !isViTrack,
         context: _buildSubtitleContext(),
+        startSeconds: playerSnapshot.position.inSeconds,
       );
       if (_disposed || epoch != _aiDubCueLoadEpoch || !isAiDubbingEnabled) {
         return false;
       }
-      _aiDubCues = cues;
-      _loadedDubCueUrl = track.url;
+      final cues = result.cues;
+      _setAiDubCues(cues);
+      if (result.track != null && result.track!.url.isNotEmpty) {
+        final resolvedTrack = result.track!;
+        externalSubtitles = [
+          ...externalSubtitles.where(
+            (s) => s.id != resolvedTrack.id && s.url != resolvedTrack.url,
+          ),
+          resolvedTrack,
+        ];
+        selectedSubtitle = resolvedTrack;
+        _loadedDubCueUrl = resolvedTrack.url;
+      } else {
+        _loadedDubCueUrl = track.url;
+      }
+      final progJob = result.progressiveJob;
+      if (progJob != null && !progJob.isTerminal) {
+        _attachAiSubtitleJobPoller(progJob);
+      }
       _aiDubPlaybackEpoch += 1;
       _consecutiveAiDubTtsErrors = 0;
       _activeSpokenCueKey = null;
@@ -1512,22 +1810,24 @@ class WatchViewModel extends ChangeNotifier {
   Future<void> setAiDubVoice(AiDubVoiceProfile voice) async {
     aiDubVoice = voice;
     onUserInteraction();
+    _aiDubbingEngine.cancelPrefetches();
     await _aiDubbingEngine.setRate(
       _computeStableAiDubRate(playerSnapshot.playbackSpeed),
       preservePitch: voice.preservePitch,
     );
-    _prefetchUpcomingAiDubCues();
+    _scheduleDebouncedAiDubPrefetch();
     if (!_disposed) notifyListeners();
   }
 
   Future<void> setAiDubSpeechRate(double nextRate) async {
     aiDubSpeechRate = nextRate.clamp(0.75, 2.25).toDouble();
     onUserInteraction();
+    _aiDubbingEngine.cancelPrefetches();
     await _aiDubbingEngine.setRate(
       _computeStableAiDubRate(playerSnapshot.playbackSpeed),
       preservePitch: aiDubVoice.preservePitch,
     );
-    _prefetchUpcomingAiDubCues();
+    _scheduleDebouncedAiDubPrefetch();
     if (!_disposed) notifyListeners();
   }
 
@@ -1569,21 +1869,18 @@ class WatchViewModel extends ChangeNotifier {
 
   void _syncAiDubWithSnapshot(PlayerSnapshot snapshot) {
     final posSec = snapshot.position.inMilliseconds / 1000.0;
+    final durSec = snapshot.duration.inSeconds;
+    final lookaheadSec = durSec > 0
+        ? math.min(posSec + 25.0, durSec.toDouble())
+        : (posSec + 25.0);
     if (!isGeneratingAiSubtitles &&
         _activeAiSubtitleJobId != null &&
         _coveredAiSubtitleRanges.isNotEmpty &&
-        !_isPositionCoveredByAiSubtitles(posSec) &&
+        !_isPositionCoveredByAiSubtitles(lookaheadSec) &&
         capabilities.supportsSubtitles &&
         capabilities.supportsAiDubbing &&
-        offlineRecord == null &&
-        (_lastAutoRetargetAt == null ||
-            DateTime.now().difference(_lastAutoRetargetAt!).inSeconds >= 6)) {
-      unawaited(
-        generateAutoVietsubFromAudio(
-          autoEnableDub: isAiDubbingEnabled,
-          forceStartSeconds: snapshot.position.inSeconds,
-        ),
-      );
+        offlineRecord == null) {
+      _requestAutoRetarget(snapshot.position.inSeconds);
     }
 
     if (!capabilities.supportsAiDubbing ||
@@ -1635,16 +1932,17 @@ class WatchViewModel extends ChangeNotifier {
     String? justEndedKey;
     String? justEndedNormText;
 
-    for (var i = 0; i < _aiDubCues.length; i += 1) {
+    final startIdx = _lowerBoundCueIndex(effectiveSec);
+    for (var i = startIdx; i < _aiDubCues.length; i += 1) {
       final cue = _aiDubCues[i];
       if (cue.startSeconds > effectiveSec + 0.20) {
         break;
       }
-      final normText = _normalizeDubText(cue.text);
+      final normText = _aiDubNormalizedTexts[i];
       if (normText.isEmpty) {
         continue;
       }
-      final key = _cueKey(cue);
+      final key = _aiDubCueKeys[i];
       if (_spokenCueKeys.contains(key)) {
         continue;
       }
@@ -1701,7 +1999,6 @@ class WatchViewModel extends ChangeNotifier {
 
     _prefetchUpcomingAiDubCues(fromIndex: nextPos);
 
-    unawaited(_setOriginalAudioDucked(true));
     final rate = _computeStableAiDubRate(safeSpeed);
     final serverRate = _computeNeuralServerRate();
     unawaited(
@@ -1715,6 +2012,39 @@ class WatchViewModel extends ChangeNotifier {
         rate: rate,
         preservePitch: aiDubVoice.preservePitch,
         volume: aiDubVolume,
+        onPlaybackStarted: () {
+          if (_disposed ||
+              epoch != _aiDubPlaybackEpoch ||
+              _activeSpokenCueKey != key) {
+            return;
+          }
+          unawaited(_setOriginalAudioDucked(true));
+        },
+        shouldStartPlayback: () {
+          if (_disposed ||
+              epoch != _aiDubPlaybackEpoch ||
+              _activeSpokenCueKey != key ||
+              !isAiDubbingEnabled ||
+              !playerSnapshot.isPlaying) {
+            return false;
+          }
+          final currentEffectiveSec =
+              (playerSnapshot.position.inMilliseconds / 1000.0) -
+                  subtitleDelaySeconds;
+          if (currentEffectiveSec > nextToSpeak.endSeconds + 1.5) {
+            final startCheck = _lowerBoundCueIndex(currentEffectiveSec);
+            for (var j = startCheck; j < _aiDubCues.length; j += 1) {
+              final later = _aiDubCues[j];
+              if (later.startSeconds > currentEffectiveSec + 0.20) break;
+              if (later.startSeconds > nextToSpeak.startSeconds &&
+                  _aiDubNormalizedTexts[j].isNotEmpty &&
+                  currentEffectiveSec <= later.endSeconds + 0.25) {
+                return false;
+              }
+            }
+          }
+          return true;
+        },
         onError: () {
           if (_disposed ||
               epoch != _aiDubPlaybackEpoch ||
@@ -1772,7 +2102,10 @@ class WatchViewModel extends ChangeNotifier {
     );
   }
 
-  Future<void> _resetAiDubState({bool disable = false}) async {
+  Future<void> _resetAiDubState({
+    bool disable = false,
+    bool clearCueCache = true,
+  }) async {
     _aiDubPlaybackEpoch += 1;
     _consecutiveAiDubTtsErrors = 0;
     _isAiDubSpeaking = false;
@@ -1784,8 +2117,14 @@ class WatchViewModel extends ChangeNotifier {
     _isAiDubEnginePaused = false;
     aiDubAutoplayBlocked = false;
     aiDubActiveCueText = null;
-    _aiDubCues = const [];
-    _loadedDubCueUrl = null;
+    if (disable || clearCueCache) {
+      _aiDubPrefetchDebounceTimer?.cancel();
+      _aiDubPrefetchDebounceTimer = null;
+    }
+    if (clearCueCache) {
+      _setAiDubCues(const []);
+      _loadedDubCueUrl = null;
+    }
     if (disable) {
       isAiDubbingEnabled = false;
       aiDubState = AiDubState.idle;
@@ -2061,11 +2400,11 @@ class WatchViewModel extends ChangeNotifier {
     if (_disposed || epoch != _playbackEpoch) return;
     currentEpisode = episode;
     selectedSourceId = null;
-    _cancelAiSubtitleGeneration(clearStatus: true);
+    _cancelBackendAiSubtitleJob();
     _discoveredSubtitles = [];
     externalSubtitles = [];
     subtitleDelaySeconds = 0.0;
-    await _resetAiDubState(disable: false);
+    await _resetAiDubState(disable: false, clearCueCache: true);
     if (_disposed || epoch != _playbackEpoch) return;
     errorMessage = null;
     lockedEpisodeDetails = null;
@@ -2152,7 +2491,19 @@ class WatchViewModel extends ChangeNotifier {
       );
       if (_disposed || epoch != _playbackEpoch) return;
       _loadedMediaEpisodeId = episode.id;
-      await _syncSubtitlesAndDubAfterMediaLoad(episodeId: episode.id);
+      if (!capabilities.supportsSubtitles) {
+        await _syncSubtitlesAndDubAfterMediaLoad(
+          episodeId: episode.id,
+          expectedEpoch: epoch,
+        );
+      } else {
+        unawaited(
+          _syncSubtitlesAndDubAfterMediaLoad(
+            episodeId: episode.id,
+            expectedEpoch: epoch,
+          ),
+        );
+      }
       if (_disposed || epoch != _playbackEpoch) return;
       if (capabilities.supportsWatchParty) {
         _broadcastWatchPartySyncIfHost(overrideEpisodeId: episode.id);
@@ -2359,18 +2710,30 @@ class WatchViewModel extends ChangeNotifier {
 
   Future<void> _syncSubtitlesAndDubAfterMediaLoad({
     required String episodeId,
+    int? expectedEpoch,
   }) async {
+    if (_disposed ||
+        (expectedEpoch != null && expectedEpoch != _playbackEpoch) ||
+        currentEpisode?.id != episodeId) {
+      return;
+    }
     if (!capabilities.supportsSubtitles) {
       _discoveredSubtitles = [];
       externalSubtitles = [];
       selectedSubtitle = null;
-      _cancelAiSubtitleGeneration(clearStatus: true);
-      await _resetAiDubState(disable: true);
+      _cancelBackendAiSubtitleJob();
+      await _resetAiDubState(disable: true, clearCueCache: true);
       return;
     }
 
     if (!capabilities.supportsAiDubbing && isAiDubbingEnabled) {
-      await _resetAiDubState(disable: true);
+      await _resetAiDubState(disable: true, clearCueCache: false);
+    }
+
+    if (_disposed ||
+        (expectedEpoch != null && expectedEpoch != _playbackEpoch) ||
+        currentEpisode?.id != episodeId) {
+      return;
     }
 
     if (capabilities.supportsAiDubbing && isAiDubbingEnabled) {
@@ -2378,6 +2741,11 @@ class WatchViewModel extends ChangeNotifier {
         try {
           await refreshAutoVietsub();
         } catch (_) {}
+      }
+      if (_disposed ||
+          (expectedEpoch != null && expectedEpoch != _playbackEpoch) ||
+          currentEpisode?.id != episodeId) {
+        return;
       }
       if (selectedSubtitle == null) {
         if (offlineRecord == null) {
@@ -2414,8 +2782,8 @@ class WatchViewModel extends ChangeNotifier {
         ? selectedSubtitle
         : null;
     final preservedDelay = subtitleDelaySeconds;
-    _cancelAiSubtitleGeneration(clearStatus: true);
-    await _resetAiDubState(disable: false);
+    _cancelBackendAiSubtitleJob();
+    await _resetAiDubState(disable: false, clearCueCache: true);
     if (_disposed || epoch != _playbackEpoch) return;
     await _releaseActiveResources();
     if (_disposed || epoch != _playbackEpoch) return;
@@ -2461,7 +2829,19 @@ class WatchViewModel extends ChangeNotifier {
           if (_disposed || epoch != _playbackEpoch) return;
         }
       }
-      await _syncSubtitlesAndDubAfterMediaLoad(episodeId: episode.id);
+      if (!capabilities.supportsSubtitles) {
+        await _syncSubtitlesAndDubAfterMediaLoad(
+          episodeId: episode.id,
+          expectedEpoch: epoch,
+        );
+      } else {
+        unawaited(
+          _syncSubtitlesAndDubAfterMediaLoad(
+            episodeId: episode.id,
+            expectedEpoch: epoch,
+          ),
+        );
+      }
       if (_disposed || epoch != _playbackEpoch) return;
       if (capabilities.supportsProgressTracking) {
         _startHeartbeat();
@@ -2757,21 +3137,19 @@ class WatchViewModel extends ChangeNotifier {
       _lastObservedPosition = position;
     }
     await _playerEngine.seekTo(position);
+    if (isAiDubbingEnabled && _aiDubCues.isNotEmpty) {
+      _prefetchUpcomingAiDubCues(
+        overridePositionSeconds: position.inMilliseconds / 1000.0,
+      );
+    }
     if ((isAiDubbingEnabled || _activeAiSubtitleJobId != null) &&
         capabilities.supportsSubtitles &&
         capabilities.supportsAiDubbing &&
         offlineRecord == null &&
         _coveredAiSubtitleRanges.isNotEmpty) {
       final targetSec = position.inMilliseconds / 1000.0;
-      if (!_isPositionCoveredByAiSubtitles(targetSec) &&
-          (_lastAutoRetargetAt == null ||
-              DateTime.now().difference(_lastAutoRetargetAt!).inSeconds >= 6)) {
-        unawaited(
-          generateAutoVietsubFromAudio(
-            autoEnableDub: isAiDubbingEnabled,
-            forceStartSeconds: position.inSeconds,
-          ),
-        );
+      if (!_isPositionCoveredByAiSubtitles(targetSec)) {
+        _requestAutoRetarget(position.inSeconds);
       }
     }
     _broadcastWatchPartySyncIfHost();
@@ -4005,7 +4383,9 @@ class WatchViewModel extends ChangeNotifier {
     _sleepTimer?.cancel();
     _adTimer?.cancel();
     _unlockAdTimer?.cancel();
-    _aiSubtitlePollTimer?.cancel();
+    _retargetCooldownTimer?.cancel();
+    _aiDubPrefetchDebounceTimer?.cancel();
+    _cancelBackendAiSubtitleJob();
     _watchPartySub?.cancel();
     _watchPartyHostToken = null;
     _syncingWatchPartyEpisodeId = null;

@@ -274,10 +274,15 @@ class _NoopAiDubbingEngine implements AiDubbingEngine {
     VoidCallback? onCompleted,
     VoidCallback? onAutoplayBlocked,
     VoidCallback? onError,
+    VoidCallback? onPlaybackStarted,
+    bool Function()? shouldStartPlayback,
   }) async {}
 
   @override
   void prefetchUrl(String url) {}
+
+  @override
+  void cancelPrefetches() {}
 
   @override
   Future<void> prime() async {}

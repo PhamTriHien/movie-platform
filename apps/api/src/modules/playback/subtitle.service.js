@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { HttpError } from '../../common/errors.js';
-import { assertSafeExternalUrl } from '../../common/ssrf.js';
+import { createJsonStore } from '../../common/json-store.js';
+import { assertSafeExternalUrl, clearSsrfDnsCache } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
 import {
   isSquashedPinyin,
@@ -26,25 +28,205 @@ import {
 } from './subtitle-context-translator.js';
 
 const DISCOVERY_CACHE_TTL_MS = 30 * 60 * 1000;
+const NEGATIVE_DISCOVERY_CACHE_TTL_MS = 3 * 60 * 1000;
 const VTT_CACHE_TTL_MS = 60 * 60 * 1000;
 const CUSTOM_VTT_TTL_MS = 6 * 60 * 60 * 1000;
+const PARTIAL_CUSTOM_VTT_TTL_MS = 5 * 60 * 1000;
 const TRANSLATE_CACHE_TTL_MS = 60 * 60 * 1000;
+const LINE_TRANSLATE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_LINE_CACHE_ENTRIES = 15000;
+const DISK_FLUSH_DEBOUNCE_MS = 1500;
 const UPSTREAM_TIMEOUT_MS = 7000;
 const DISCOVERY_TIMEOUT_MS = 6000;
 const MAX_SUBTITLE_BYTES = 2 * 1024 * 1024;
-const MAX_TRANSLATE_CUES = 6000;
-const TRANSLATE_BATCH_CHARS = 1100;
-const TRANSLATE_CONCURRENCY = 3;
+export const MAX_TRANSLATE_CUES = 6000;
+const TRANSLATE_BATCH_CHARS = 3600;
+const TRANSLATE_CONCURRENCY = 2;
+const HLS_SEGMENT_CONCURRENCY = 6;
+const DEFAULT_TRANSLATE_BASE_URL = 'https://translate.googleapis.com/translate_a/single';
+const CLIENTS5_TRANSLATE_BASE_URL = 'https://clients5.google.com/translate_a/t';
+const FALLBACK_TRANSLATE_BASE_URL = 'https://translate.google.com/translate_a/single';
+const NEGATIVE_CACHE_SENTINEL = { __negative: true };
 
 const HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const IMDB_ID_RE = /^tt\d{4,12}$/i;
 
 const discoveryCache = createTtlCache(250);
-const vttCache = createTtlCache(200);
-const customVttCache = createTtlCache(250);
-const translateCache = createTtlCache(400);
+const vttCache = createTtlCache(400);
+const customVttCache = createTtlCache(400);
+const translateCache = createTtlCache(2000);
+const lineTranslateCache = createTtlCache(MAX_LINE_CACHE_ENTRIES);
 const inFlightVtt = new Map();
+const inFlightTranslate = new Map();
+const inFlightDiscovery = new Map();
+let google429CooldownUntilMs = 0;
+let google429Streak = 0;
+let gtxCooldownUntilMs = 0;
+let clients5CooldownUntilMs = 0;
+
+const lineDiskStore = createJsonStore(
+  () => path.join(env.dataDir, 'subtitle-translations.v1.json'),
+  () => ({ version: 1, entries: {} })
+);
+const lineDiskMap = new Map();
+let lineDiskLoaded = false;
+let lineDiskLoadedDir = null;
+let lineDiskLoadPromise = null;
+let lineDiskFlushTimer = null;
+let lineDiskFlushPromise = null;
+let lineDiskDirty = false;
+
+function isDefaultTranslateBaseUrl() {
+  const raw = String(env.titleTranslateBaseUrl || DEFAULT_TRANSLATE_BASE_URL).trim();
+  if (!raw) return true;
+  try {
+    return new URL(raw).hostname.toLowerCase() === 'translate.googleapis.com';
+  } catch {
+    return false;
+  }
+}
+
+function shouldUseLineDiskCache() {
+  return process.env.NODE_ENV !== 'test' && isDefaultTranslateBaseUrl();
+}
+
+function pruneLineDiskMap() {
+  if (lineDiskMap.size <= MAX_LINE_CACHE_ENTRIES) {
+    return;
+  }
+  const sorted = Array.from(lineDiskMap.entries()).sort(
+    (a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0)
+  );
+  lineDiskMap.clear();
+  for (const [key, val] of sorted.slice(0, MAX_LINE_CACHE_ENTRIES)) {
+    lineDiskMap.set(key, val);
+  }
+}
+
+function resetLineDiskState() {
+  if (lineDiskFlushTimer) {
+    clearTimeout(lineDiskFlushTimer);
+    lineDiskFlushTimer = null;
+  }
+  lineDiskMap.clear();
+  lineDiskDirty = false;
+  lineDiskLoaded = false;
+  lineDiskLoadedDir = null;
+  lineDiskLoadPromise = null;
+}
+
+async function ensureLineDiskLoaded() {
+  if (!shouldUseLineDiskCache()) {
+    return;
+  }
+  const targetDir = env.dataDir;
+  if (lineDiskLoaded && lineDiskLoadedDir === targetDir) {
+    return;
+  }
+  if (lineDiskLoadedDir !== null && lineDiskLoadedDir !== targetDir) {
+    resetLineDiskState();
+  }
+  if (!lineDiskLoadPromise) {
+    const readDir = targetDir;
+    lineDiskLoadPromise = (async () => {
+      try {
+        const data = await lineDiskStore.read();
+        if (env.dataDir !== readDir) {
+          return;
+        }
+        const entries =
+          data && typeof data.entries === 'object' && data.entries !== null ? data.entries : {};
+        for (const [key, entry] of Object.entries(entries)) {
+          if (entry && typeof entry.vi === 'string' && entry.vi.trim()) {
+            const updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0;
+            lineDiskMap.set(key, { vi: entry.vi, updatedAt });
+            lineTranslateCache.set(key, entry.vi, LINE_TRANSLATE_CACHE_TTL_MS);
+          }
+        }
+        pruneLineDiskMap();
+        lineDiskLoaded = true;
+        lineDiskLoadedDir = readDir;
+      } finally {
+        lineDiskLoadPromise = null;
+      }
+    })();
+  }
+  await lineDiskLoadPromise;
+}
+
+async function flushLineDiskCache() {
+  if (lineDiskFlushTimer) {
+    clearTimeout(lineDiskFlushTimer);
+    lineDiskFlushTimer = null;
+  }
+  if (lineDiskFlushPromise) {
+    await lineDiskFlushPromise;
+  }
+  if (!lineDiskDirty || !shouldUseLineDiskCache()) {
+    return;
+  }
+  const run = (async () => {
+    while (lineDiskDirty) {
+      lineDiskDirty = false;
+      pruneLineDiskMap();
+      const snapshot = Array.from(lineDiskMap.entries());
+      await lineDiskStore.mutate((state) => {
+        state.version = 1;
+        const merged =
+          state.entries && typeof state.entries === 'object' && state.entries !== null
+            ? { ...state.entries }
+            : {};
+        for (const [key, entry] of snapshot) {
+          const existing = merged[key];
+          if (!existing || (entry.updatedAt || 0) >= (existing.updatedAt || 0)) {
+            merged[key] = { vi: entry.vi, updatedAt: entry.updatedAt || 0 };
+          }
+        }
+        const keys = Object.keys(merged);
+        if (keys.length > MAX_LINE_CACHE_ENTRIES) {
+          const sorted = Object.entries(merged)
+            .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+            .slice(0, MAX_LINE_CACHE_ENTRIES);
+          state.entries = Object.fromEntries(sorted);
+        } else {
+          state.entries = merged;
+        }
+      });
+    }
+  })();
+  lineDiskFlushPromise = run;
+  try {
+    await run;
+  } finally {
+    if (lineDiskFlushPromise === run) {
+      lineDiskFlushPromise = null;
+    }
+  }
+}
+
+function scheduleLineDiskFlush() {
+  if (lineDiskFlushTimer) {
+    return;
+  }
+  lineDiskFlushTimer = setTimeout(() => {
+    lineDiskFlushTimer = null;
+    void flushLineDiskCache().catch(() => {});
+  }, DISK_FLUSH_DEBOUNCE_MS);
+  lineDiskFlushTimer.unref?.();
+}
+
+function setLineCacheEntry(key, value) {
+  if (!key || typeof value !== 'string' || !value.trim()) {
+    return;
+  }
+  lineTranslateCache.set(key, value, LINE_TRANSLATE_CACHE_TTL_MS);
+  if (shouldUseLineDiskCache()) {
+    lineDiskMap.set(key, { vi: value, updatedAt: Date.now() });
+    lineDiskDirty = true;
+    scheduleLineDiskFlush();
+  }
+}
 
 const SUBTITLE_HEADERS = {
   'user-agent':
@@ -352,6 +534,35 @@ function parseRetryAfterMs(headerVal, attempt) {
   return backoff;
 }
 
+async function sleepUnref(ms) {
+  if (ms <= 0) return;
+  await new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
+function parseGoogleTranslatePayload(payload, isDictEndpoint) {
+  if (isDictEndpoint) {
+    if (!Array.isArray(payload)) {
+      return '';
+    }
+    return payload
+      .map((item) => (Array.isArray(item) ? String(item[0] || '') : typeof item === 'string' ? item : ''))
+      .join('');
+  }
+  return Array.isArray(payload?.[0])
+    ? payload[0].map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : '')).join('')
+    : '';
+}
+
+function isTranslateCandidateCooled(candidate, now) {
+  if (!candidate) return true;
+  if (candidate.kind === 'gtx') return now < gtxCooldownUntilMs;
+  if (candidate.kind === 'clients5') return now < clients5CooldownUntilMs;
+  return false;
+}
+
 async function fetchGoogleTranslateBatch(joinedText, sourceLang = 'auto') {
   const safeSl = String(sourceLang || 'auto').trim() || 'auto';
   const cacheKey = crypto.createHash('sha1').update(`${safeSl}:${joinedText}`).digest('hex');
@@ -359,88 +570,151 @@ async function fetchGoogleTranslateBatch(joinedText, sourceLang = 'auto') {
   if (cached) {
     return cached;
   }
+  if (inFlightTranslate.has(cacheKey)) {
+    return inFlightTranslate.get(cacheKey);
+  }
 
-  const baseUrl =
-    String(env.titleTranslateBaseUrl || 'https://translate.googleapis.com/translate_a/single')
+  const configuredBaseUrl =
+    String(env.titleTranslateBaseUrl || DEFAULT_TRANSLATE_BASE_URL)
       .trim()
-      .replace(/\/+$/, '') || 'https://translate.googleapis.com/translate_a/single';
-  const endpointUrl = new URL(baseUrl);
-  endpointUrl.searchParams.set('client', 'gtx');
-  endpointUrl.searchParams.set('sl', safeSl);
-  endpointUrl.searchParams.set('tl', 'vi');
-  endpointUrl.searchParams.set('dt', 't');
+      .replace(/\/+$/, '') || DEFAULT_TRANSLATE_BASE_URL;
+  const defaultMode = isDefaultTranslateBaseUrl();
+  const candidates = defaultMode
+    ? (() => {
+        const defaultGtx = { url: DEFAULT_TRANSLATE_BASE_URL, isDict: false, kind: 'gtx' };
+        const clients5 = { url: CLIENTS5_TRANSLATE_BASE_URL, isDict: true, kind: 'clients5' };
+        const fallbackGoogleGtx = { url: FALLBACK_TRANSLATE_BASE_URL, isDict: false, kind: 'gtx' };
+        return Date.now() < gtxCooldownUntilMs
+          ? [clients5, defaultGtx, fallbackGoogleGtx]
+          : [defaultGtx, clients5, fallbackGoogleGtx];
+      })()
+    : [{ url: configuredBaseUrl, isDict: false, kind: 'custom' }];
   const body = new URLSearchParams({ q: joinedText }).toString();
 
-  let lastError = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const response = await fetch(endpointUrl.toString(), {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          'user-agent': SUBTITLE_HEADERS['user-agent'],
-        },
-        body,
-        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-      });
+  const task = (async () => {
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const nowBeforeAttempt = Date.now();
+      const bothDefaultCooled =
+        nowBeforeAttempt < gtxCooldownUntilMs && nowBeforeAttempt < clients5CooldownUntilMs;
+      if (!defaultMode || bothDefaultCooled) {
+        const remainingCooldown = google429CooldownUntilMs - Date.now();
+        if (remainingCooldown > 0) {
+          await sleepUnref(remainingCooldown);
+        }
+      }
 
-      if (response.status === 429 || response.status >= 500) {
-        lastError = new HttpError(
-          502,
-          `Translation service returned HTTP ${response.status}`,
-          'Bad Gateway'
-        );
-        if (attempt < 2) {
-          const waitMs = parseRetryAfterMs(response.headers.get('retry-after'), attempt);
-          await new Promise((resolve) => {
-            const t = setTimeout(resolve, waitMs);
-            t.unref?.();
-          });
+      const candidate = candidates[attempt % candidates.length];
+      const endpointUrl = new URL(candidate.url);
+      if (candidate.isDict) {
+        endpointUrl.searchParams.set('client', 'dict-chrome-ex');
+        endpointUrl.searchParams.set('sl', safeSl);
+        endpointUrl.searchParams.set('tl', 'vi');
+      } else {
+        endpointUrl.searchParams.set('client', 'gtx');
+        endpointUrl.searchParams.set('sl', safeSl);
+        endpointUrl.searchParams.set('tl', 'vi');
+        endpointUrl.searchParams.set('dt', 't');
+      }
+
+      try {
+        const response = await fetch(endpointUrl.toString(), {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+            'user-agent': SUBTITLE_HEADERS['user-agent'],
+          },
+          body,
+          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        });
+
+        if (response.status === 429 || response.status >= 500) {
+          lastError = new HttpError(
+            502,
+            `Translation service returned HTTP ${response.status}`,
+            'Bad Gateway'
+          );
+          const retryAfterRaw = response.headers.get('retry-after');
+          const isExplicitZeroRetry =
+            retryAfterRaw !== null && String(retryAfterRaw).trim() === '0';
+          const now = Date.now();
+
+          if (defaultMode) {
+            if (response.status === 429 && !isExplicitZeroRetry) {
+              if (candidate.kind === 'gtx') {
+                gtxCooldownUntilMs = Math.max(gtxCooldownUntilMs, now + 60_000);
+              } else if (candidate.kind === 'clients5') {
+                clients5CooldownUntilMs = Math.max(clients5CooldownUntilMs, now + 60_000);
+              }
+            }
+            const nextCandidate = attempt < 2 ? candidates[(attempt + 1) % candidates.length] : null;
+            if (nextCandidate && !isTranslateCandidateCooled(nextCandidate, now)) {
+              continue;
+            }
+          }
+
+          if (response.status === 429 && !isExplicitZeroRetry) {
+            const cooldownMs = Math.min(5000, 600 * 2 ** Math.min(google429Streak, 3));
+            google429CooldownUntilMs = Math.max(
+              google429CooldownUntilMs,
+              now + cooldownMs
+            );
+            google429Streak += 1;
+          }
+          if (attempt < 2) {
+            const waitMs = parseRetryAfterMs(retryAfterRaw, attempt);
+            await sleepUnref(waitMs);
+            continue;
+          }
+          throw lastError;
+        }
+
+        if (!response.ok) {
+          throw new HttpError(
+            502,
+            `Translation service returned HTTP ${response.status}`,
+            'Bad Gateway'
+          );
+        }
+
+        google429Streak = 0;
+        if (candidate.kind === 'gtx') {
+          gtxCooldownUntilMs = 0;
+        } else if (candidate.kind === 'clients5') {
+          clients5CooldownUntilMs = 0;
+        }
+        const payload = await response.json();
+        const translated = parseGoogleTranslatePayload(payload, candidate.isDict);
+
+        translateCache.set(cacheKey, translated, TRANSLATE_CACHE_TTL_MS);
+        return translated;
+      } catch (err) {
+        if (err instanceof HttpError && err.statusCode !== 502) {
+          throw err;
+        }
+        lastError =
+          err instanceof HttpError
+            ? err
+            : new HttpError(502, err?.message || 'Translation request failed', 'Bad Gateway');
+        if (attempt < 2 && !(err instanceof HttpError && err.message.includes('HTTP 4'))) {
+          const waitMs = Math.min(5000, 300 * 2 ** attempt);
+          await sleepUnref(waitMs);
           continue;
         }
         throw lastError;
       }
-
-      if (!response.ok) {
-        throw new HttpError(
-          502,
-          `Translation service returned HTTP ${response.status}`,
-          'Bad Gateway'
-        );
-      }
-
-      const payload = await response.json();
-      const segments = Array.isArray(payload?.[0]) ? payload[0] : [];
-      const translated = segments
-        .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
-        .join('');
-
-      translateCache.set(cacheKey, translated, TRANSLATE_CACHE_TTL_MS);
-      return translated;
-    } catch (err) {
-      if (err instanceof HttpError && err.statusCode !== 502) {
-        throw err;
-      }
-      lastError =
-        err instanceof HttpError
-          ? err
-          : new HttpError(502, err?.message || 'Translation request failed', 'Bad Gateway');
-      if (attempt < 2 && !(err instanceof HttpError && err.message.includes('HTTP 4'))) {
-        const waitMs = Math.min(5000, 300 * 2 ** attempt);
-        await new Promise((resolve) => {
-          const t = setTimeout(resolve, waitMs);
-          t.unref?.();
-        });
-        continue;
-      }
-      throw lastError;
     }
-  }
 
-  throw lastError || new HttpError(502, 'Translation service unavailable', 'Bad Gateway');
+    throw lastError || new HttpError(502, 'Translation service unavailable', 'Bad Gateway');
+  })().finally(() => {
+    inFlightTranslate.delete(cacheKey);
+  });
+
+  inFlightTranslate.set(cacheKey, task);
+  return task;
 }
 
-async function translateLineGroup(lines, sourceLang = 'auto') {
+async function translateLineGroup(lines, sourceLang = 'auto', depth = 0) {
   if (lines.length === 0) {
     return [];
   }
@@ -460,16 +734,24 @@ async function translateLineGroup(lines, sourceLang = 'auto') {
     return splitLines.map((line, idx) => line || singleLineTexts[idx]);
   }
 
+  if (depth >= 4) {
+    return singleLineTexts.map((src, idx) => splitLines[idx] || src);
+  }
+
   const mid = Math.ceil(singleLineTexts.length / 2);
-  const left = await translateLineGroup(singleLineTexts.slice(0, mid), sourceLang);
-  const right = await translateLineGroup(singleLineTexts.slice(mid), sourceLang);
+  const [left, right] = await Promise.all([
+    translateLineGroup(singleLineTexts.slice(0, mid), sourceLang, depth + 1),
+    translateLineGroup(singleLineTexts.slice(mid), sourceLang, depth + 1),
+  ]);
   return [...left, ...right];
 }
 
-export async function translateTextsToVietnamese(texts, context = {}) {
+async function translateTextsWithMeta(texts, context = {}) {
   if (!Array.isArray(texts) || texts.length === 0) {
-    return [];
+    return { lines: [], partialFailure: false };
   }
+
+  await ensureLineDiskLoaded();
 
   const cleanList = texts.map((item) => String(item || '').replace(/[\r\n]+/g, ' ').trim());
   const register = detectFilmRegister(context, cleanList);
@@ -479,30 +761,59 @@ export async function translateTextsToVietnamese(texts, context = {}) {
     sourceLanguage: context.sourceLanguage,
   });
 
-  const batches = [];
-  let currentBatch = [];
-  let currentLen = 0;
+  const output = [...cleanList];
+  const uniqueUncachedByKey = new Map();
 
   for (let idx = 0; idx < cleanList.length; idx += 1) {
     const rawText = cleanList[idx];
     if (!rawText) continue;
-    const prepText = preparedList[idx] || rawText;
-    const itemLen = prepText.length + 1;
+    const lineKey = `${sourceLang}:${register}:${rawText}`;
+    const cachedLine = lineTranslateCache.get(lineKey);
+    if (typeof cachedLine === 'string' && cachedLine.trim()) {
+      output[idx] = cachedLine;
+      continue;
+    }
+    const existing = uniqueUncachedByKey.get(lineKey);
+    if (existing) {
+      existing.indices.push(idx);
+      continue;
+    }
+    uniqueUncachedByKey.set(lineKey, {
+      key: lineKey,
+      rawText,
+      prepText: preparedList[idx] || rawText,
+      indices: [idx],
+    });
+  }
+
+  if (uniqueUncachedByKey.size === 0) {
+    return { lines: output, partialFailure: false };
+  }
+
+  const batches = [];
+  let currentBatch = [];
+  let currentLen = 0;
+
+  for (const entry of uniqueUncachedByKey.values()) {
+    const itemLen = entry.prepText.length + 1;
     if (currentBatch.length > 0 && currentLen + itemLen > TRANSLATE_BATCH_CHARS) {
       batches.push(currentBatch);
       currentBatch = [];
       currentLen = 0;
     }
-    currentBatch.push({ idx, rawText, prepText });
+    currentBatch.push(entry);
     currentLen += itemLen;
   }
   if (currentBatch.length > 0) {
     batches.push(currentBatch);
   }
 
-  const output = [...cleanList];
   let cursor = 0;
+  let succeededBatches = 0;
+  let failedBatches = 0;
+  let lastBatchError = null;
   const initialPrev = Array.isArray(context.previousLines) ? context.previousLines.slice(-4) : [];
+
   await Promise.all(
     Array.from({ length: Math.min(TRANSLATE_CONCURRENCY, batches.length) }, async () => {
       while (cursor < batches.length) {
@@ -514,31 +825,152 @@ export async function translateTextsToVietnamese(texts, context = {}) {
           batchIdx === 0
             ? initialPrev
             : batches[batchIdx - 1].map((entry) => entry.rawText).slice(-4);
-        const llmLines = await translateBatchWithLlm(rawBatchTexts, {
-          ...context,
-          register,
-          previousLines,
-        });
-        let finalBatchLines;
-        if (llmLines) {
-          finalBatchLines = llmLines;
-        } else {
-          const translatedLines = await translateLineGroup(
-            batch.map((entry) => entry.prepText),
-            sourceLang
-          );
-          finalBatchLines = localizeVietnameseFilmLines(translatedLines, rawBatchTexts, {
+        try {
+          const llmLines = await translateBatchWithLlm(rawBatchTexts, {
+            ...context,
             register,
+            previousLines,
           });
-        }
-        for (let i = 0; i < batch.length; i += 1) {
-          output[batch[i].idx] = finalBatchLines[i] || batch[i].rawText;
+          let finalBatchLines;
+          if (llmLines) {
+            finalBatchLines = llmLines;
+          } else {
+            const translatedLines = await translateLineGroup(
+              batch.map((entry) => entry.prepText),
+              sourceLang
+            );
+            finalBatchLines = localizeVietnameseFilmLines(translatedLines, rawBatchTexts, {
+              register,
+            });
+          }
+          for (let i = 0; i < batch.length; i += 1) {
+            const entry = batch[i];
+            const translated = String(finalBatchLines[i] || '').trim();
+            const resolved = translated || entry.rawText;
+            for (const targetIdx of entry.indices) {
+              output[targetIdx] = resolved;
+            }
+            if (translated) {
+              setLineCacheEntry(entry.key, translated);
+            }
+          }
+          succeededBatches += 1;
+        } catch (err) {
+          failedBatches += 1;
+          lastBatchError = err;
         }
       }
     })
   );
 
-  return output;
+  if (failedBatches > 0) {
+    const partialOk =
+      batches.length >= 2 && succeededBatches >= Math.ceil(batches.length * 0.5);
+    if (!partialOk) {
+      throw lastBatchError instanceof HttpError
+        ? lastBatchError
+        : new HttpError(502, lastBatchError?.message || 'Translation service unavailable', 'Bad Gateway');
+    }
+    return { lines: output, partialFailure: true };
+  }
+
+  return { lines: output, partialFailure: false };
+}
+
+export async function translateTextsToVietnamese(texts, context = {}) {
+  const result = await translateTextsWithMeta(texts, context);
+  return result.lines;
+}
+
+export function buildProgressiveWindowOrder(cues, startSeconds = 0, windowSize = 90) {
+  if (!Array.isArray(cues) || cues.length === 0) {
+    return [];
+  }
+  const total = cues.length;
+  const safeSize = Math.max(1, Math.min(windowSize, total));
+  if (total <= Math.min(40, safeSize)) {
+    return [Array.from({ length: total }, (_, idx) => idx)];
+  }
+
+  const playhead = Math.max(0, Number(startSeconds) || 0);
+  const windowStartSec = playhead - 10;
+  const windowEndSec = playhead + 180;
+
+  let firstInWindow = -1;
+  let lastInWindow = -1;
+  let closestIdx = 0;
+  let closestDist = Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < total; i += 1) {
+    const start = Number(cues[i]?.startSeconds || 0);
+    const end = Number(cues[i]?.endSeconds || start);
+    const dist =
+      playhead >= start && playhead <= end
+        ? 0
+        : Math.min(Math.abs(start - playhead), Math.abs(end - playhead));
+    if (dist < closestDist) {
+      closestDist = dist;
+      closestIdx = i;
+    }
+    if (end >= windowStartSec && start <= windowEndSec) {
+      if (firstInWindow === -1) firstInWindow = i;
+      lastInWindow = i;
+    }
+  }
+
+  let minP;
+  let maxP;
+  if (firstInWindow === -1) {
+    minP = closestIdx;
+    maxP = closestIdx;
+  } else {
+    minP = firstInWindow;
+    maxP = Math.min(lastInWindow, firstInWindow + safeSize - 1);
+  }
+
+  const minPriorityCount = Math.min(40, safeSize, total);
+  while (maxP - minP + 1 < minPriorityCount) {
+    if (maxP + 1 < total) {
+      maxP += 1;
+    } else if (minP - 1 >= 0) {
+      minP -= 1;
+    } else {
+      break;
+    }
+  }
+
+  const windows = [];
+  const priorityChunk = [];
+  for (let i = minP; i <= maxP; i += 1) {
+    priorityChunk.push(i);
+  }
+  windows.push(priorityChunk);
+
+  let leftCursor = minP - 1;
+  let rightCursor = maxP + 1;
+
+  while (leftCursor >= 0 || rightCursor < total) {
+    if (rightCursor < total) {
+      const end = Math.min(total - 1, rightCursor + safeSize - 1);
+      const chunk = [];
+      for (let i = rightCursor; i <= end; i += 1) {
+        chunk.push(i);
+      }
+      windows.push(chunk);
+      rightCursor = end + 1;
+    }
+    if (leftCursor >= 0) {
+      const start = Math.max(0, leftCursor - safeSize + 1);
+      const chunk = [];
+      for (let i = start; i <= leftCursor; i += 1) {
+        chunk.push(i);
+      }
+      windows.push(chunk);
+      leftCursor = start - 1;
+    }
+  }
+
+  return windows;
 }
 
 function decodeSubtitleBuffer(buf, contentType = '') {
@@ -643,7 +1075,7 @@ async function fetchSingleSubtitlePayload(rawUrl, extraHeaders = {}) {
   return { text, finalUrl };
 }
 
-async function fetchExternalSubtitleText(rawUrl, extraHeaders = {}) {
+export async function fetchExternalSubtitleText(rawUrl, extraHeaders = {}) {
   const { text, finalUrl } = await fetchSingleSubtitlePayload(rawUrl, extraHeaders);
   if (/^#EXTM3U\b/m.test(text) && /#EXTINF:/m.test(text) && !/#EXT-X-STREAM-INF/m.test(text)) {
     const segUrls = [];
@@ -653,14 +1085,38 @@ async function fetchExternalSubtitleText(rawUrl, extraHeaders = {}) {
       segUrls.push(new URL(trimmed, finalUrl).toString());
     }
     if (segUrls.length > 0) {
-      const cues = [];
+      const limitedSegUrls = segUrls.slice(0, 400);
+      const segResults = new Array(limitedSegUrls.length).fill(null);
+      let segCursor = 0;
       let totalBytes = 0;
-      for (const segUrl of segUrls.slice(0, 400)) {
-        const segPayload = await fetchSingleSubtitlePayload(segUrl, extraHeaders).catch(() => null);
-        if (!segPayload?.text) continue;
-        totalBytes += Buffer.byteLength(segPayload.text, 'utf8');
-        if (totalBytes > MAX_SUBTITLE_BYTES) break;
-        cues.push(...parseWebVttCues(segPayload.text));
+      let budgetExceeded = false;
+      await Promise.all(
+        Array.from(
+          { length: Math.min(HLS_SEGMENT_CONCURRENCY, limitedSegUrls.length) },
+          async () => {
+            while (!budgetExceeded && segCursor < limitedSegUrls.length) {
+              const i = segCursor;
+              segCursor += 1;
+              const segPayload = await fetchSingleSubtitlePayload(
+                limitedSegUrls[i],
+                extraHeaders
+              ).catch(() => null);
+              if (!segPayload?.text) continue;
+              const bytes = Buffer.byteLength(segPayload.text, 'utf8');
+              if (totalBytes + bytes > MAX_SUBTITLE_BYTES) {
+                budgetExceeded = true;
+                break;
+              }
+              totalBytes += bytes;
+              segResults[i] = segPayload.text;
+            }
+          }
+        )
+      );
+      const cues = [];
+      for (const segText of segResults) {
+        if (!segText) continue;
+        cues.push(...parseWebVttCues(segText));
       }
       if (cues.length > 0) {
         cues.sort((a, b) => a.startSeconds - b.startSeconds);
@@ -671,7 +1127,7 @@ async function fetchExternalSubtitleText(rawUrl, extraHeaders = {}) {
   return text;
 }
 
-function compactSubtitleContext(rawContext = {}) {
+export function compactSubtitleContext(rawContext = {}) {
   if (!rawContext || typeof rawContext !== 'object') return null;
   const compact = {};
   if (typeof rawContext.title === 'string' && rawContext.title.trim()) {
@@ -733,12 +1189,13 @@ async function convertAndMaybeTranslateToVtt(
       vtt: serializeWebVttCues(cues),
       cueCount: cues.length,
       translated: false,
+      partialFailure: false,
     };
   }
 
   const headCues = cues.slice(0, MAX_TRANSLATE_CUES);
   const tailCues = cues.slice(MAX_TRANSLATE_CUES);
-  const translatedTexts = await translateTextsToVietnamese(
+  const { lines: translatedTexts, partialFailure } = await translateTextsWithMeta(
     headCues.map((c) => c.text),
     context || {}
   );
@@ -754,7 +1211,31 @@ async function convertAndMaybeTranslateToVtt(
     vtt: serializeWebVttCues(mergedCues),
     cueCount: mergedCues.length,
     translated: true,
+    partialFailure,
   };
+}
+
+export async function loadSubtitleCuesFromInput({ url, content } = {}) {
+  const cleanUrl = typeof url === 'string' ? url.trim() : '';
+  const rawContent = typeof content === 'string' ? content : '';
+
+  let sourceText = '';
+  if (cleanUrl) {
+    sourceText = await fetchExternalSubtitleText(cleanUrl);
+  } else if (rawContent.trim()) {
+    if (Buffer.byteLength(rawContent, 'utf8') > MAX_SUBTITLE_BYTES) {
+      throw new HttpError(413, 'Subtitle content exceeds size limit');
+    }
+    sourceText = rawContent;
+  } else {
+    throw new HttpError(400, 'Subtitle url or content is required');
+  }
+
+  const cues = parseWebVttCues(srtToWebVtt(sourceText));
+  if (cues.length === 0) {
+    throw new HttpError(422, 'No valid subtitle cues found');
+  }
+  return { sourceText, cues };
 }
 
 export async function serveSignedSubtitleVtt(token) {
@@ -794,11 +1275,13 @@ export async function serveSignedSubtitleVtt(token) {
     for (const candidateUrl of candidateUrls) {
       try {
         const rawText = await fetchExternalSubtitleText(candidateUrl);
-        const { vtt } = await convertAndMaybeTranslateToVtt(rawText, {
+        const { vtt, partialFailure } = await convertAndMaybeTranslateToVtt(rawText, {
           translateToVi,
           context,
         });
-        vttCache.set(cacheKey, vtt, VTT_CACHE_TTL_MS);
+        if (!partialFailure) {
+          vttCache.set(cacheKey, vtt, VTT_CACHE_TTL_MS);
+        }
         return vtt;
       } catch (err) {
         if (err instanceof HttpError && err.statusCode === 403) {
@@ -825,33 +1308,27 @@ export async function createCustomVietsubTrack({
   titleSlug = null,
   context = null,
 }) {
-  const cleanUrl = typeof url === 'string' ? url.trim() : '';
-  const rawContent = typeof content === 'string' ? content : '';
-
-  let sourceText = '';
-  if (cleanUrl) {
-    sourceText = await fetchExternalSubtitleText(cleanUrl);
-  } else if (rawContent.trim()) {
-    if (Buffer.byteLength(rawContent, 'utf8') > MAX_SUBTITLE_BYTES) {
-      throw new HttpError(413, 'Subtitle content exceeds size limit');
-    }
-    sourceText = rawContent;
-  } else {
-    throw new HttpError(400, 'Subtitle url or content is required');
-  }
+  const { sourceText } = await loadSubtitleCuesFromInput({ url, content });
 
   const compactCtx =
     compactSubtitleContext({
       ...(titleSlug ? { titleSlug } : {}),
       ...(context && typeof context === 'object' ? context : {}),
     }) || {};
-  const { vtt, cueCount, translated } = await convertAndMaybeTranslateToVtt(sourceText, {
-    translateToVi: Boolean(translateToVi),
-    context: compactCtx,
-  });
+  const { vtt, cueCount, translated, partialFailure } = await convertAndMaybeTranslateToVtt(
+    sourceText,
+    {
+      translateToVi: Boolean(translateToVi),
+      context: compactCtx,
+    }
+  );
 
   const cacheId = crypto.randomUUID();
-  customVttCache.set(cacheId, vtt, CUSTOM_VTT_TTL_MS);
+  customVttCache.set(
+    cacheId,
+    vtt,
+    partialFailure ? PARTIAL_CUSTOM_VTT_TTL_MS : CUSTOM_VTT_TTL_MS
+  );
 
   const cleanLabel =
     typeof label === 'string' && label.trim()
@@ -894,25 +1371,54 @@ export function getCachedCustomVtt(cacheId) {
   return vtt;
 }
 
+function isEmptyDiscoveryPayload(payload) {
+  if (!payload) return true;
+  if (Array.isArray(payload)) return payload.length === 0;
+  if (typeof payload !== 'object') return false;
+  if (Array.isArray(payload.subtitles) && payload.subtitles.length === 0) return true;
+  if (Array.isArray(payload.metas) && payload.metas.length === 0) return true;
+  if (Array.isArray(payload.data) && payload.data.length === 0) return true;
+  if (Array.isArray(payload.files) && payload.files.length === 0) return true;
+  return false;
+}
+
 async function fetchJsonWithTimeout(url, timeoutMs = DISCOVERY_TIMEOUT_MS) {
   const cached = discoveryCache.get(url);
   if (cached) {
-    return cached;
+    return cached === NEGATIVE_CACHE_SENTINEL ? null : cached;
   }
-  const validated = await assertSafeExternalUrl(url);
-  const response = await fetch(validated.toString(), {
-    headers: {
-      'user-agent': SUBTITLE_HEADERS['user-agent'],
-      accept: 'application/json',
-    },
-    signal: AbortSignal.timeout(timeoutMs),
+  if (inFlightDiscovery.has(url)) {
+    return inFlightDiscovery.get(url);
+  }
+  const task = (async () => {
+    const validated = await assertSafeExternalUrl(url);
+    try {
+      const response = await fetch(validated.toString(), {
+        headers: {
+          'user-agent': SUBTITLE_HEADERS['user-agent'],
+          accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) {
+        discoveryCache.set(url, NEGATIVE_CACHE_SENTINEL, NEGATIVE_DISCOVERY_CACHE_TTL_MS);
+        return null;
+      }
+      const payload = await response.json();
+      const ttl = isEmptyDiscoveryPayload(payload)
+        ? NEGATIVE_DISCOVERY_CACHE_TTL_MS
+        : DISCOVERY_CACHE_TTL_MS;
+      discoveryCache.set(url, payload, ttl);
+      return payload;
+    } catch (err) {
+      discoveryCache.set(url, NEGATIVE_CACHE_SENTINEL, NEGATIVE_DISCOVERY_CACHE_TTL_MS);
+      throw err;
+    }
+  })().finally(() => {
+    inFlightDiscovery.delete(url);
   });
-  if (!response.ok) {
-    return null;
-  }
-  const payload = await response.json();
-  discoveryCache.set(url, payload, DISCOVERY_CACHE_TTL_MS);
-  return payload;
+  inFlightDiscovery.set(url, task);
+  return task;
 }
 
 function isUsableSubtitleCandidate(url) {
@@ -1045,6 +1551,11 @@ async function discoverOpenSubtitles({
       ? `https://opensubtitles-v3.strem.io/subtitles/series/${cleanImdb}:${sNum}:${epNum}.json`
       : `https://opensubtitles-v3.strem.io/subtitles/movie/${cleanImdb}.json`;
 
+  const negKey = `os-empty:${cleanImdb}:${sNum}:${epNum}`;
+  if (discoveryCache.get(negKey) === NEGATIVE_CACHE_SENTINEL) {
+    return [];
+  }
+
   const payload = await fetchJsonWithTimeout(endpoint).catch(() => null);
   const rawOsList = Array.isArray(payload?.subtitles) ? payload.subtitles : [];
   let candidates = rawOsList
@@ -1066,6 +1577,7 @@ async function discoverOpenSubtitles({
       episodeNumber: epNum,
     });
     if (candidates.length === 0) {
+      discoveryCache.set(negKey, NEGATIVE_CACHE_SENTINEL, NEGATIVE_DISCOVERY_CACHE_TTL_MS);
       return [];
     }
     sourceTag = 'wyzie';
@@ -1369,7 +1881,11 @@ async function discoverHlsManifestSubtitles({
         // Ignore malformed relative URI
       }
     }
-    discoveryCache.set(cacheKey, entries, DISCOVERY_CACHE_TTL_MS);
+    discoveryCache.set(
+      cacheKey,
+      entries,
+      entries.length > 0 ? DISCOVERY_CACHE_TTL_MS : NEGATIVE_DISCOVERY_CACHE_TTL_MS
+    );
   }
 
   if (entries.length === 0) {
@@ -1654,6 +2170,15 @@ export function clearSubtitleCaches() {
   vttCache.clear();
   customVttCache.clear();
   translateCache.clear();
+  lineTranslateCache.clear();
   inFlightVtt.clear();
+  inFlightTranslate.clear();
+  inFlightDiscovery.clear();
+  google429CooldownUntilMs = 0;
+  google429Streak = 0;
+  gtxCooldownUntilMs = 0;
+  clients5CooldownUntilMs = 0;
+  resetLineDiskState();
   resetLlmCircuitBreaker();
+  clearSsrfDnsCache();
 }

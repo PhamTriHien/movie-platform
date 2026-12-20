@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,7 @@ import { HttpError } from '../../common/errors.js';
 import { assertSafeExternalUrl } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
 import { query } from '../../database/db.js';
+import { VI_DIACRITIC_RE } from '../../integrations/metadata/title-translation.service.js';
 import { sanitizeUpstreamHeaders } from '../../integrations/video-provider/external-hls.provider.js';
 import {
   getCachedTitleMeta,
@@ -14,6 +16,10 @@ import {
 } from '../../integrations/video-provider/multi-source.aggregator.js';
 import { deterministicUuid } from '../../integrations/video-provider/provider-utils.js';
 import {
+  buildProgressiveWindowOrder,
+  compactSubtitleContext,
+  loadSubtitleCuesFromInput,
+  MAX_TRANSLATE_CUES,
   serializeWebVttCues,
   storeCustomVtt,
   translateTextsToVietnamese,
@@ -25,8 +31,167 @@ const ASR_SCRIPT_PATH = path.resolve(__dirname, '../../../scripts/asr_transcribe
 const MAX_CONCURRENT_WORKERS = 2;
 const MAX_STORED_JOBS = 120;
 const IDLE_POLL_TIMEOUT_MS = 120 * 1000;
-const FIRST_WINDOW_SECONDS = 16;
-const SUBSEQUENT_WINDOW_SECONDS = 45;
+const FIRST_WINDOW_SECONDS = 8;
+const SUBSEQUENT_WINDOW_SECONDS = 30;
+const PROGRESSIVE_SYNC_THRESHOLD = 80;
+const PROGRESSIVE_CHUNK_SIZE = 90;
+const MAX_PENDING_RETRY_PER_BATCH = 24;
+const FOREIGN_SCRIPT_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+const VOLATILE_STREAM_PARAMS = new Set([
+  'token',
+  'sign',
+  'exp',
+  'expires',
+  'sig',
+  'auth_key',
+  'wssecret',
+  'wstime',
+]);
+const TECHNICAL_ASR_ERROR_RE =
+  /cublas|cudnn|\.dll\b|runtimeerror|traceback|cuda\b|onnx|ctranslate|whisper|python|ffmpeg|averror|exit\s+\d+|enoent|spawn\b/i;
+const STREAM_ASR_ERROR_RE =
+  /timeout|timed\s*out|econnreset|enotfound|etimedout|403|404|429|5\d\d|http\s+\d+|invalid data|connection|network|stream|playlist|m3u8|unreachable/i;
+
+export function sanitizeAsrErrorMessage(raw) {
+  const rawStr = String(raw || '').trim();
+  if (!rawStr) {
+    return 'Không thể khởi chạy bộ nhận diện lời thoại tự động lúc này. Vui lòng thử lại sau.';
+  }
+  if (process.env.NODE_ENV !== 'test') {
+    console.error('[asr-worker]', rawStr);
+  }
+  if (!TECHNICAL_ASR_ERROR_RE.test(rawStr) && !STREAM_ASR_ERROR_RE.test(rawStr)) {
+    return rawStr.slice(0, 240);
+  }
+  if (
+    STREAM_ASR_ERROR_RE.test(rawStr) &&
+    !/cublas|cudnn|\.dll\b|traceback|runtimeerror|enoent|spawn\b/i.test(rawStr)
+  ) {
+    return 'Luồng video tạm thời không phản hồi khi trích xuất âm thanh.';
+  }
+  return 'Không thể khởi chạy bộ nhận diện lời thoại tự động lúc này. Vui lòng thử lại sau.';
+}
+
+function normalizeStreamUrlForCache(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    parsed.hash = '';
+    const kept = [];
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (!VOLATILE_STREAM_PARAMS.has(k.toLowerCase())) {
+        kept.push([k, v]);
+      }
+    }
+    kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+    parsed.search = '';
+    for (const [k, v] of kept) {
+      parsed.searchParams.append(k, v);
+    }
+    return parsed.toString();
+  } catch {
+    return String(rawUrl || '').trim();
+  }
+}
+
+function getAsrCacheFilePath(episodeId, streamUrl) {
+  const key = `${String(episodeId || '').trim()}::${normalizeStreamUrlForCache(streamUrl)}`;
+  const hash = crypto.createHash('sha1').update(key).digest('hex');
+  return path.join(env.dataDir, 'asr-cache', `${hash}.json`);
+}
+
+function shouldUseAsrDiskCache() {
+  return process.env.NODE_ENV !== 'test' && customWorkerFactory === null;
+}
+
+async function readAsrDiskCache(episodeId, streamUrl) {
+  if (!shouldUseAsrDiskCache()) {
+    return null;
+  }
+  try {
+    const filePath = getAsrCacheFilePath(episodeId, streamUrl);
+    const raw = await fsp.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.cues) || parsed.cues.length === 0) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function needsVietnameseTranslation(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  return FOREIGN_SCRIPT_RE.test(clean) && !VI_DIACRITIC_RE.test(clean);
+}
+
+function stripInternalCueFields(cues) {
+  return cues.map(({ index, startSeconds, endSeconds, text }) => ({
+    index,
+    startSeconds,
+    endSeconds,
+    text,
+  }));
+}
+
+function collectPendingCueIndices(cues, limit = MAX_PENDING_RETRY_PER_BATCH) {
+  const indices = [];
+  for (let i = 0; i < cues.length && indices.length < limit; i += 1) {
+    const cue = cues[i];
+    if (cue && (cue.pendingTranslation === true || needsVietnameseTranslation(cue.text))) {
+      indices.push(i);
+    }
+  }
+  return indices;
+}
+
+async function translateWithRetry(texts, translationContext) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const translated = await translateTextsToVietnamese(texts, translationContext);
+      return { texts: translated, succeeded: true };
+    } catch {
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
+  }
+  return { texts, succeeded: false };
+}
+
+async function writeAsrDiskCache(job) {
+  if (
+    !shouldUseAsrDiskCache() ||
+    !job ||
+    job.isExternalTranslation ||
+    !job.episodeId ||
+    !job.streamUrl ||
+    !Array.isArray(job.cues) ||
+    job.cues.length === 0 ||
+    job.cues.some((cue) => cue?.pendingTranslation === true)
+  ) {
+    return;
+  }
+  try {
+    const filePath = getAsrCacheFilePath(job.episodeId, job.streamUrl);
+    await fsp.mkdir(path.dirname(filePath), { recursive: true });
+    const tempPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`;
+    const payload = {
+      version: 1,
+      language: job.language || 'und',
+      durationSeconds: job.durationSeconds || 0,
+      processedSeconds: job.processedSeconds || 0,
+      coveredRanges: job.coveredRanges || [],
+      cues: stripInternalCueFields(job.cues),
+      updatedAt: Date.now(),
+    };
+    await fsp.writeFile(tempPath, JSON.stringify(payload), 'utf8');
+    await fsp.rename(tempPath, filePath);
+  } catch {
+    // Non-fatal cache write failure
+  }
+}
 
 const jobsById = new Map();
 const jobsByKey = new Map();
@@ -113,7 +278,12 @@ function resetJobIdleTimer(job) {
     clearTimeout(job.idleTimer);
     job.idleTimer = null;
   }
-  if (!job.process || job.status === 'completed' || job.status === 'error' || job.status === 'paused') {
+  if (
+    (!job.process && !job.isExternalTranslation) ||
+    job.status === 'completed' ||
+    job.status === 'error' ||
+    job.status === 'paused'
+  ) {
     return;
   }
   job.idleTimer = setTimeout(() => {
@@ -407,28 +577,52 @@ function mergeSortedCues(existingCues, incomingCues) {
   for (const cue of combined) {
     const cleanText = cue.text.replace(/\s+/g, ' ').trim();
     const normText = cleanText.toLowerCase();
+    const cueStart = Number(cue.startSeconds);
+    const cueEnd = Number(cue.endSeconds);
     const prev = deduped[deduped.length - 1];
     if (
       prev &&
+      prev.pendingTranslation &&
+      !cue.pendingTranslation &&
+      Math.abs(cueStart - prev.startSeconds) <= 0.1 &&
+      Math.abs(cueEnd - prev.endSeconds) <= 0.1
+    ) {
+      prev.startSeconds = cueStart;
+      prev.endSeconds = cueEnd;
+      prev.text = cleanText;
+      delete prev.pendingTranslation;
+      continue;
+    }
+    if (
+      prev &&
       prev.text.toLowerCase() === normText &&
-      Number(cue.startSeconds) <= prev.endSeconds + 1.0
+      cueStart <= prev.endSeconds + 1.0
     ) {
       const prevDur = prev.endSeconds - prev.startSeconds;
-      const cueDur = Number(cue.endSeconds) - Number(cue.startSeconds);
+      const cueDur = cueEnd - cueStart;
       if (prevDur > cueDur + 5.0 && cueDur >= 0.4) {
-        prev.startSeconds = Number(cue.startSeconds);
-        prev.endSeconds = Number(cue.endSeconds);
+        prev.startSeconds = cueStart;
+        prev.endSeconds = cueEnd;
       } else {
-        prev.endSeconds = Math.max(prev.endSeconds, Number(cue.endSeconds));
+        prev.endSeconds = Math.max(prev.endSeconds, cueEnd);
+      }
+      if (prev.pendingTranslation && cue.pendingTranslation) {
+        prev.pendingTranslation = true;
+      } else {
+        delete prev.pendingTranslation;
       }
       continue;
     }
-    deduped.push({
+    const nextCue = {
       index: deduped.length,
-      startSeconds: Number(cue.startSeconds),
-      endSeconds: Number(cue.endSeconds),
+      startSeconds: cueStart,
+      endSeconds: cueEnd,
       text: cleanText,
-    });
+    };
+    if (cue.pendingTranslation) {
+      nextCue.pendingTranslation = true;
+    }
+    deduped.push(nextCue);
   }
 
   return deduped;
@@ -458,7 +652,7 @@ function formatJobSnapshot(job, { sinceRevision = null } = {}) {
       ? {
           id: job.trackId,
           languageCode: 'vi',
-          label: 'Tiếng Việt (AI tự động)',
+          label: job.trackLabel || 'Tiếng Việt (AI tự động)',
           format: 'vtt',
           url: `${base}/v1/playback/subtitles/cached/${job.cacheId}.vtt?rev=${job.revision}`,
           isDefault: true,
@@ -469,7 +663,7 @@ function formatJobSnapshot(job, { sinceRevision = null } = {}) {
   if (cuesUnchanged) {
     snapshot.cuesUnchanged = true;
   } else {
-    snapshot.cues = job.cues;
+    snapshot.cues = stripInternalCueFields(job.cues);
   }
   return snapshot;
 }
@@ -507,7 +701,7 @@ function wireJobWorker(job, configPayload) {
       if (workerSeq !== job.workerSeq) return;
       if (job.status === 'processing' && job.cues.length === 0) {
         job.status = 'error';
-        job.error = err?.message || 'Lỗi xử lý phụ đề AI';
+        job.error = sanitizeAsrErrorMessage(err?.message);
       }
       terminateJobProcess(job);
     });
@@ -586,42 +780,88 @@ function wireJobWorker(job, configPayload) {
               })
             : [];
 
-          if (rawSegs.length > 0) {
+          const pendingIndices =
+            job.language !== 'vi'
+              ? collectPendingCueIndices(job.cues, MAX_PENDING_RETRY_PER_BATCH)
+              : [];
+
+          if (rawSegs.length > 0 || pendingIndices.length > 0) {
             const rawTexts = rawSegs.map((seg) => seg.text.trim());
-            let finalTexts = rawTexts;
+            let finalNewTexts = rawTexts;
+            let translationSucceeded = job.language === 'vi';
+            let pendingUpdated = false;
+            const nextCues = pendingIndices.length > 0 ? [...job.cues] : job.cues;
+
             if (job.language !== 'vi') {
+              const pendingTexts = pendingIndices.map((idx) => job.cues[idx].text);
+              const combinedInputs = [...pendingTexts, ...rawTexts];
               const translationContext = {
                 ...(job.filmContext || {}),
                 sourceLanguage: job.language,
                 previousLines: job.previousTranslatedLines || [],
               };
-              for (let attempt = 0; attempt < 2; attempt += 1) {
-                try {
-                  finalTexts = await translateTextsToVietnamese(rawTexts, translationContext);
-                  break;
-                } catch {
-                  if (attempt === 0) {
-                    await new Promise((resolve) => setTimeout(resolve, 400));
-                  } else {
-                    finalTexts = rawTexts;
-                  }
+              const translatedResult = await translateWithRetry(combinedInputs, translationContext);
+              translationSucceeded = translatedResult.succeeded;
+
+              for (let pos = 0; pos < pendingIndices.length; pos += 1) {
+                const cueIdx = pendingIndices[pos];
+                const existingCue = nextCues[cueIdx];
+                const resolved = String(translatedResult.texts[pos] || '').trim();
+                const stillNeeds = needsVietnameseTranslation(resolved || existingCue.text);
+                if (resolved && resolved !== existingCue.text && !stillNeeds) {
+                  nextCues[cueIdx] = {
+                    index: existingCue.index,
+                    startSeconds: existingCue.startSeconds,
+                    endSeconds: existingCue.endSeconds,
+                    text: resolved,
+                  };
+                  pendingUpdated = true;
+                } else if (translationSucceeded && !stillNeeds) {
+                  nextCues[cueIdx] = {
+                    index: existingCue.index,
+                    startSeconds: existingCue.startSeconds,
+                    endSeconds: existingCue.endSeconds,
+                    text: existingCue.text,
+                  };
                 }
               }
-              job.previousTranslatedLines = finalTexts.slice(-4);
+
+              if (rawTexts.length > 0) {
+                finalNewTexts = translatedResult.texts.slice(pendingIndices.length);
+                if (translationSucceeded) {
+                  job.previousTranslatedLines = finalNewTexts.slice(-4);
+                }
+              }
             }
 
-            const translatedCues = rawSegs.map((seg, idx) => ({
-              startSeconds: Number(seg.start),
-              endSeconds: Number(seg.end),
-              text: (finalTexts[idx] || seg.text).trim(),
-            }));
+            if (rawSegs.length > 0) {
+              const translatedCues = rawSegs.map((seg, idx) => {
+                const resolvedText = (finalNewTexts[idx] || seg.text).trim();
+                const pendingTranslation =
+                  job.language !== 'vi' &&
+                  (!translationSucceeded || needsVietnameseTranslation(resolvedText));
+                const cue = {
+                  startSeconds: Number(seg.start),
+                  endSeconds: Number(seg.end),
+                  text: resolvedText,
+                };
+                if (pendingTranslation) {
+                  cue.pendingTranslation = true;
+                }
+                return cue;
+              });
+              job.cues = mergeSortedCues(nextCues, translatedCues);
+            } else if (pendingUpdated) {
+              job.cues = nextCues;
+            }
 
-            job.cues = mergeSortedCues(job.cues, translatedCues);
-            const vtt = serializeWebVttCues(job.cues);
-            storeCustomVtt(job.cacheId, vtt);
-            job.revision += 1;
-            if (job.status === 'processing') {
-              job.status = 'ready';
+            if (rawSegs.length > 0 || pendingUpdated) {
+              const vtt = serializeWebVttCues(job.cues);
+              storeCustomVtt(job.cacheId, vtt);
+              job.revision += 1;
+              if (job.status === 'processing') {
+                job.status = 'ready';
+              }
             }
           }
         } else if (event.type === 'done') {
@@ -636,9 +876,60 @@ function wireJobWorker(job, configPayload) {
           } else if (Number(event.processedSeconds) >= 0) {
             job.processedSeconds = Number(event.processedSeconds);
           }
+          if (job.language !== 'vi' && job.cues.length > 0) {
+            const remainingIndices = collectPendingCueIndices(job.cues, job.cues.length);
+            if (remainingIndices.length > 0) {
+              const translationContext = {
+                ...(job.filmContext || {}),
+                sourceLanguage: job.language,
+                previousLines: job.previousTranslatedLines || [],
+              };
+              const nextCues = [...job.cues];
+              let flushedAny = false;
+              for (let offset = 0; offset < remainingIndices.length; offset += MAX_PENDING_RETRY_PER_BATCH) {
+                if (job.cancelledByCapacity || job.cancelledByIdle || job.cancelledByClient) {
+                  break;
+                }
+                const chunkIndices = remainingIndices.slice(offset, offset + MAX_PENDING_RETRY_PER_BATCH);
+                const chunkTexts = chunkIndices.map((idx) => nextCues[idx].text);
+                const chunkResult = await translateWithRetry(chunkTexts, translationContext);
+                for (let pos = 0; pos < chunkIndices.length; pos += 1) {
+                  const cueIdx = chunkIndices[pos];
+                  const existingCue = nextCues[cueIdx];
+                  const resolved = String(chunkResult.texts[pos] || '').trim();
+                  const stillNeeds = needsVietnameseTranslation(resolved || existingCue.text);
+                  if (resolved && resolved !== existingCue.text && !stillNeeds) {
+                    nextCues[cueIdx] = {
+                      index: existingCue.index,
+                      startSeconds: existingCue.startSeconds,
+                      endSeconds: existingCue.endSeconds,
+                      text: resolved,
+                    };
+                    flushedAny = true;
+                  } else if (chunkResult.succeeded && !stillNeeds) {
+                    nextCues[cueIdx] = {
+                      index: existingCue.index,
+                      startSeconds: existingCue.startSeconds,
+                      endSeconds: existingCue.endSeconds,
+                      text: existingCue.text,
+                    };
+                  }
+                }
+                if (!chunkResult.succeeded) {
+                  break;
+                }
+              }
+              if (flushedAny) {
+                job.cues = nextCues;
+                storeCustomVtt(job.cacheId, serializeWebVttCues(job.cues));
+                job.revision += 1;
+              }
+            }
+          }
           if (job.cues.length > 0) {
             job.status = 'completed';
             job.error = null;
+            void writeAsrDiskCache(job);
           } else {
             job.status = 'error';
             job.error = 'Không phát hiện được lời thoại rõ ràng trong luồng video.';
@@ -647,7 +938,7 @@ function wireJobWorker(job, configPayload) {
         } else if (event.type === 'error') {
           markJobInterruptedStatus(
             job,
-            String(event.message || 'Không thể nhận diện âm thanh video').slice(0, 240)
+            sanitizeAsrErrorMessage(event.message || 'Không thể nhận diện âm thanh video')
           );
           terminateJobProcess(job);
         }
@@ -658,10 +949,7 @@ function wireJobWorker(job, configPayload) {
   proc.on('error', (err) => {
     enqueue(async () => {
       if (workerSeq !== job.workerSeq) return;
-      markJobInterruptedStatus(
-        job,
-        `Không thể khởi chạy bộ nhận diện giọng nói: ${err?.message || 'spawn error'}`.slice(0, 240)
-      );
+      markJobInterruptedStatus(job, sanitizeAsrErrorMessage(err?.message || 'spawn error'));
       terminateJobProcess(job);
     });
   });
@@ -678,10 +966,10 @@ function wireJobWorker(job, configPayload) {
       }
       if (job.status === 'processing' || job.status === 'ready') {
         const detail = stderrLines.length > 0 ? stderrLines[stderrLines.length - 1] : `exit ${code}`;
-        markJobInterruptedStatus(
-          job,
-          `Không thể tạo phụ đề AI từ âm thanh (${detail})`.slice(0, 240)
-        );
+        markJobInterruptedStatus(job, sanitizeAsrErrorMessage(detail));
+        if (job.status === 'completed') {
+          void writeAsrDiskCache(job);
+        }
       }
     });
   });
@@ -802,6 +1090,53 @@ export async function startAutoSubtitleJob({
     return formatJobSnapshot(existing);
   }
 
+  const diskHit = await readAsrDiskCache(episodeId.trim(), resolved.streamUrl);
+  if (diskHit) {
+    evictOldestJobsIfNeeded();
+    const jobId = crypto.randomUUID();
+    const cacheId = crypto.randomUUID();
+    const hydratedCues = diskHit.cues.map((cue, idx) => ({
+      index: idx,
+      startSeconds: Number(cue.startSeconds || 0),
+      endSeconds: Number(cue.endSeconds || 0),
+      text: String(cue.text || ''),
+    }));
+    storeCustomVtt(cacheId, serializeWebVttCues(hydratedCues));
+    const hydratedJob = {
+      jobId,
+      jobKey,
+      episodeId: episodeId.trim(),
+      streamUrl: resolved.streamUrl,
+      cacheId,
+      trackId: deterministicUuid(`asr-sub:${cacheId}`),
+      trackLabel: 'Tiếng Việt (AI tự động)',
+      apiPublicUrl: apiPublicUrl || env.apiPublicUrl || 'http://localhost:4000',
+      status: 'completed',
+      stage: 'completed',
+      language: diskHit.language || 'und',
+      revision: 1,
+      processedSeconds: Number(diskHit.processedSeconds || 0),
+      durationSeconds: Number(diskHit.durationSeconds || resolved.durationSeconds || 0),
+      filmContext: resolved.filmContext || {},
+      previousTranslatedLines: [],
+      activeCursorSeconds: safeStart,
+      coveredRanges: Array.isArray(diskHit.coveredRanges) ? diskHit.coveredRanges : [],
+      error: null,
+      cues: hydratedCues,
+      lastPolledAtMs: Date.now(),
+      idleTimer: null,
+      process: null,
+      queue: Promise.resolve(),
+      cancelledByIdle: false,
+      cancelledByCapacity: false,
+      cancelledByClient: false,
+      isExternalTranslation: false,
+    };
+    jobsById.set(jobId, hydratedJob);
+    jobsByKey.set(jobKey, hydratedJob);
+    return formatJobSnapshot(hydratedJob);
+  }
+
   ensureWorkerSlot();
   evictOldestJobsIfNeeded();
 
@@ -811,10 +1146,13 @@ export async function startAutoSubtitleJob({
     jobId,
     jobKey,
     episodeId: episodeId.trim(),
+    streamUrl: resolved.streamUrl,
     cacheId,
     trackId: deterministicUuid(`asr-sub:${cacheId}`),
+    trackLabel: 'Tiếng Việt (AI tự động)',
     apiPublicUrl: apiPublicUrl || env.apiPublicUrl || 'http://localhost:4000',
     status: 'processing',
+    stage: 'initializing',
     language: 'und',
     revision: 0,
     processedSeconds: 0,
@@ -832,6 +1170,7 @@ export async function startAutoSubtitleJob({
     cancelledByIdle: false,
     cancelledByCapacity: false,
     cancelledByClient: false,
+    isExternalTranslation: false,
   };
 
   jobsById.set(jobId, job);
@@ -853,6 +1192,259 @@ export async function startAutoSubtitleJob({
   await settleBriefly(job.queue, 250);
 
   return formatJobSnapshot(job);
+}
+
+function mergeWindowCoverage(ranges, allCues, indices) {
+  if (!Array.isArray(indices) || indices.length === 0) {
+    return ranges;
+  }
+  let nextRanges = ranges;
+  let segStart = Number(allCues[indices[0]]?.startSeconds || 0);
+  let segEnd = Number(allCues[indices[0]]?.endSeconds || segStart);
+  for (let pos = 1; pos < indices.length; pos += 1) {
+    const cue = allCues[indices[pos]];
+    const cs = Number(cue?.startSeconds || 0);
+    const ce = Number(cue?.endSeconds || cs);
+    if (indices[pos] === indices[pos - 1] + 1 && cs <= segEnd + 30) {
+      segEnd = Math.max(segEnd, ce);
+    } else {
+      nextRanges = mergeRanges(nextRanges, segStart, segEnd);
+      segStart = cs;
+      segEnd = ce;
+    }
+  }
+  return mergeRanges(nextRanges, segStart, segEnd);
+}
+
+export async function startProgressiveTranslationJob({
+  cues,
+  context = {},
+  label = 'Tiếng Việt (AI Vietsub)',
+  apiPublicUrl = env.apiPublicUrl || 'http://localhost:4000',
+  startSeconds = 0,
+  sourceCacheKey = null,
+} = {}) {
+  if (!Array.isArray(cues) || cues.length === 0) {
+    throw new HttpError(422, 'No valid subtitle cues found');
+  }
+
+  const compactCtx = compactSubtitleContext(context) || {};
+  const cleanLabel =
+    typeof label === 'string' && label.trim()
+      ? label.trim().slice(0, 64)
+      : 'Tiếng Việt (AI Vietsub)';
+  const base = String(apiPublicUrl || env.apiPublicUrl || 'http://localhost:4000').replace(
+    /\/+$/,
+    ''
+  );
+
+  if (cues.length <= PROGRESSIVE_SYNC_THRESHOLD) {
+    const translatedTexts = await translateTextsToVietnamese(
+      cues.map((cue) => cue.text),
+      compactCtx
+    );
+    const translatedCues = cues.map((cue, idx) => ({
+      ...cue,
+      index: idx,
+      text: translatedTexts[idx] || cue.text,
+    }));
+    const cacheId = crypto.randomUUID();
+    storeCustomVtt(cacheId, serializeWebVttCues(translatedCues));
+    return {
+      track: {
+        id: deterministicUuid(`custom-sub:${cacheId}`),
+        languageCode: 'vi',
+        label: cleanLabel,
+        format: 'vtt',
+        url: `${base}/v1/playback/subtitles/cached/${cacheId}.vtt`,
+        isDefault: true,
+      },
+      cues: translatedCues,
+      cueCount: translatedCues.length,
+      translated: true,
+      progressiveJob: null,
+    };
+  }
+
+  const jobKey = sourceCacheKey ? `prog:${sourceCacheKey}` : null;
+  if (jobKey) {
+    const existing = jobsByKey.get(jobKey);
+    if (existing && (existing.status === 'ready' || existing.status === 'completed')) {
+      existing.lastPolledAtMs = Date.now();
+      existing.apiPublicUrl = base;
+      resetJobIdleTimer(existing);
+      const snapshot = formatJobSnapshot(existing);
+      return {
+        track: snapshot.track,
+        cues: existing.cues,
+        cueCount: existing.cues.length,
+        translated: true,
+        progressiveJob: snapshot,
+      };
+    }
+  }
+
+  const headCues = cues.slice(0, MAX_TRANSLATE_CUES).map((cue, idx) => ({
+    index: idx,
+    startSeconds: Number(cue.startSeconds || 0),
+    endSeconds: Number(cue.endSeconds || 0),
+    text: String(cue.text || ''),
+  }));
+  const tailCues = cues.slice(MAX_TRANSLATE_CUES).map((cue, idx) => ({
+    index: headCues.length + idx,
+    startSeconds: Number(cue.startSeconds || 0),
+    endSeconds: Number(cue.endSeconds || 0),
+    text: String(cue.text || ''),
+  }));
+
+  const windows = buildProgressiveWindowOrder(headCues, startSeconds, PROGRESSIVE_CHUNK_SIZE);
+  const priorityIndices = windows[0] || [];
+  const remainingWindows = windows.slice(1);
+
+  const priorityTexts = priorityIndices.map((idx) => headCues[idx].text);
+  const translatedPriority = await translateTextsToVietnamese(priorityTexts, compactCtx);
+
+  const workingCues = [...headCues.map((c) => ({ ...c })), ...tailCues];
+  for (let pos = 0; pos < priorityIndices.length; pos += 1) {
+    const cueIdx = priorityIndices[pos];
+    const nextText = String(translatedPriority[pos] || '').trim();
+    if (nextText) {
+      workingCues[cueIdx].text = nextText;
+    }
+  }
+
+  const initialCovered = mergeWindowCoverage([], headCues, priorityIndices);
+  evictOldestJobsIfNeeded();
+
+  const jobId = crypto.randomUUID();
+  const cacheId = crypto.randomUUID();
+  const resolvedJobKey = jobKey || `prog:${jobId}`;
+  storeCustomVtt(cacheId, serializeWebVttCues(workingCues));
+
+  const job = {
+    jobId,
+    jobKey: resolvedJobKey,
+    episodeId: null,
+    streamUrl: null,
+    cacheId,
+    trackId: deterministicUuid(`prog-sub:${cacheId}`),
+    trackLabel: cleanLabel,
+    apiPublicUrl: base,
+    status: remainingWindows.length > 0 ? 'ready' : 'completed',
+    stage: remainingWindows.length > 0 ? 'translating' : 'completed',
+    language: 'vi',
+    revision: 1,
+    processedSeconds: totalCoveredSeconds(initialCovered),
+    durationSeconds: workingCues[workingCues.length - 1]?.endSeconds || 0,
+    filmContext: compactCtx,
+    previousTranslatedLines: translatedPriority.slice(-4),
+    activeCursorSeconds: Math.max(0, Number(startSeconds) || 0),
+    coveredRanges: initialCovered,
+    error: null,
+    cues: workingCues,
+    lastPolledAtMs: Date.now(),
+    idleTimer: null,
+    process: null,
+    queue: Promise.resolve(),
+    cancelledByIdle: false,
+    cancelledByCapacity: false,
+    cancelledByClient: false,
+    isExternalTranslation: true,
+  };
+
+  jobsById.set(jobId, job);
+  jobsByKey.set(resolvedJobKey, job);
+
+  if (remainingWindows.length > 0) {
+    resetJobIdleTimer(job);
+    const runRemaining = async () => {
+      try {
+        let previousLines = translatedPriority.slice(-4);
+        for (const chunkIndices of remainingWindows) {
+          if (job.cancelledByClient || job.cancelledByIdle || job.cancelledByCapacity) {
+            break;
+          }
+          const chunkTexts = chunkIndices.map((idx) => headCues[idx].text);
+          let translatedChunk = chunkTexts;
+          try {
+            translatedChunk = await translateTextsToVietnamese(chunkTexts, {
+              ...compactCtx,
+              previousLines,
+            });
+            previousLines = translatedChunk.slice(-4);
+          } catch {
+            // Preserve source lines for failed chunk so remaining subtitle finishes
+          }
+          if (job.cancelledByClient || job.cancelledByIdle || job.cancelledByCapacity) {
+            break;
+          }
+          const nextCues = [...job.cues];
+          for (let pos = 0; pos < chunkIndices.length; pos += 1) {
+            const cueIdx = chunkIndices[pos];
+            const nextText = String(translatedChunk[pos] || '').trim();
+            nextCues[cueIdx] = {
+              ...nextCues[cueIdx],
+              text: nextText || headCues[cueIdx].text,
+            };
+          }
+          job.cues = nextCues;
+          job.coveredRanges = mergeWindowCoverage(job.coveredRanges, headCues, chunkIndices);
+          job.processedSeconds = totalCoveredSeconds(job.coveredRanges);
+          storeCustomVtt(job.cacheId, serializeWebVttCues(job.cues));
+          job.revision += 1;
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        if (!job.cancelledByClient && !job.cancelledByIdle && !job.cancelledByCapacity) {
+          job.status = 'completed';
+          job.stage = 'completed';
+          job.error = null;
+          if (job.idleTimer) {
+            clearTimeout(job.idleTimer);
+            job.idleTimer = null;
+          }
+        }
+      } catch (err) {
+        if (!job.cancelledByClient && !job.cancelledByIdle && !job.cancelledByCapacity) {
+          markJobInterruptedStatus(job, sanitizeAsrErrorMessage(err?.message));
+        }
+      }
+    };
+    setImmediate(() => {
+      job.queue = runRemaining();
+    });
+  }
+
+  const snapshot = formatJobSnapshot(job);
+  return {
+    track: snapshot.track,
+    cues: job.cues,
+    cueCount: job.cues.length,
+    translated: true,
+    progressiveJob: snapshot,
+  };
+}
+
+export async function startProgressiveVietsubFromInput({
+  url,
+  content,
+  label,
+  apiPublicUrl = env.apiPublicUrl || 'http://localhost:4000',
+  titleSlug = null,
+  context = null,
+  startSeconds = 0,
+} = {}) {
+  const { cues } = await loadSubtitleCuesFromInput({ url, content });
+  const mergedCtx = compactSubtitleContext({
+    ...(titleSlug ? { titleSlug } : {}),
+    ...(context && typeof context === 'object' ? context : {}),
+  });
+  return startProgressiveTranslationJob({
+    cues,
+    context: mergedCtx || {},
+    label,
+    apiPublicUrl,
+    startSeconds,
+  });
 }
 
 export async function getAutoSubtitleJobStatus(jobId, { sinceRevision = null } = {}) {

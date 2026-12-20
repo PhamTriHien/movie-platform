@@ -161,6 +161,7 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
   int pauseCalls = 0;
   int resumeCalls = 0;
   int stopCalls = 0;
+  int cancelPrefetchCalls = 0;
   bool disposed = false;
   VoidCallback? _onCompleted;
   VoidCallback? _onAutoplayBlocked;
@@ -200,7 +201,13 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
     VoidCallback? onCompleted,
     VoidCallback? onAutoplayBlocked,
     VoidCallback? onError,
+    VoidCallback? onPlaybackStarted,
+    bool Function()? shouldStartPlayback,
   }) async {
+    if (shouldStartPlayback != null && !shouldStartPlayback()) {
+      onCompleted?.call();
+      return;
+    }
     playedUrls.add(url);
     rates.add(rate);
     preservePitches.add(preservePitch);
@@ -208,11 +215,17 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
     _onCompleted = onCompleted;
     _onAutoplayBlocked = onAutoplayBlocked;
     _onError = onError;
+    onPlaybackStarted?.call();
   }
 
   @override
   void prefetchUrl(String url) {
     prefetchedUrls.add(url);
+  }
+
+  @override
+  void cancelPrefetches() {
+    cancelPrefetchCalls++;
   }
 
   @override
@@ -1995,10 +2008,11 @@ void main() {
       expect(fakeDubEngine.rates.last, closeTo(1.0, 0.001));
       expect(fakeEngine.currentSnapshot.volume, closeTo(1.0 * vm.aiDubOriginalDuckRatio, 0.001));
 
-      // Adjusting speech rate updates rate cleanly & re-prefetches; 1.5x movie speed uses 2.25; 2.0x clamps at 2.50
+      // Adjusting speech rate updates rate cleanly & re-prefetches (debounced 220ms); 1.5x movie speed uses 2.25; 2.0x clamps at 2.50
       await vm.setAiDubSpeechRate(1.5);
       expect(vm.aiDubSpeechRate, closeTo(1.50, 0.001));
       expect(fakeDubEngine.rates.last, closeTo(1.50, 0.001));
+      await Future<void>.delayed(const Duration(milliseconds: 280));
       expect(fakeDubEngine.prefetchedUrls.last, contains('rate=1.50'));
 
       await vm.setSpeed(1.5);
@@ -2020,6 +2034,7 @@ void main() {
       expect(fakeDubEngine.stopCalls, stopsBeforePlayback);
 
       await vm.setAiDubVoice(AiDubVoiceProfile.male);
+      await Future<void>.delayed(const Duration(milliseconds: 280));
       expect(fakeDubEngine.prefetchedUrls.last, contains('voice=male'));
 
       // Seeking to uncovered 600s cleanly stops & retargets ASR job to startSeconds=600

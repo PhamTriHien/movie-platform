@@ -88,6 +88,7 @@ class Media3PlayerPlatformView(
     private var cachedSubtitleUrl: String? = null
     private var cachedSubtitleRawText: String? = null
     private var activeOverlayCues: List<OverlayCue> = emptyList()
+    private var maxOverlayCueDurationMs: Long = 0L
     private var lastRenderedCueKey: String? = null
     private var subtitleDelayMs: Long = 0L
     private val subtitleLoadGeneration = AtomicInteger(0)
@@ -120,7 +121,7 @@ class Media3PlayerPlatformView(
             if (isDisposed) return
             emitCurrentState()
             if (exoPlayer?.isPlaying == true) {
-                mainHandler.postDelayed(this, 500L)
+                mainHandler.postDelayed(this, 250L)
             }
         }
     }
@@ -475,6 +476,7 @@ class Media3PlayerPlatformView(
         activeSubtitleLabel = null
         activeSubtitleFormat = null
         activeOverlayCues = emptyList()
+        maxOverlayCueDurationMs = 0L
         lastRenderedCueKey = null
         subtitleDelayMs = 0L
         customSubtitleView.setCues(emptyList())
@@ -482,14 +484,18 @@ class Media3PlayerPlatformView(
 
     private fun activateOverlaySubtitle(record: SubtitleTrackRecord) {
         disableInternalTextTrack()
-        mainHandler.removeCallbacks(subtitleTickerRunnable)
+        val isUpdatingSameTrack = activeSubtitleLabel == record.label && activeSubtitleUrl != null
         activeSubtitleUrl = record.url
         activeSubtitleLang = record.lang
         activeSubtitleLabel = record.label
         activeSubtitleFormat = record.format
-        activeOverlayCues = emptyList()
-        lastRenderedCueKey = null
-        customSubtitleView.setCues(emptyList())
+        if (!isUpdatingSameTrack) {
+            mainHandler.removeCallbacks(subtitleTickerRunnable)
+            activeOverlayCues = emptyList()
+            maxOverlayCueDurationMs = 0L
+            lastRenderedCueKey = null
+            customSubtitleView.setCues(emptyList())
+        }
 
         val generation = subtitleLoadGeneration.incrementAndGet()
         val sourceUrl = record.url
@@ -501,10 +507,12 @@ class Media3PlayerPlatformView(
             if (isDisposed || generation != subtitleLoadGeneration.get()) return@execute
             val parsedCues = parseSubtitleCues(rawText, formatHint)
             if (isDisposed || generation != subtitleLoadGeneration.get()) return@execute
+            val computedMaxDur = parsedCues.maxOfOrNull { (it.endMs - it.startMs).coerceAtLeast(0L) } ?: 0L
 
             mainHandler.post {
                 if (isDisposed || generation != subtitleLoadGeneration.get()) return@post
                 activeOverlayCues = parsedCues
+                maxOverlayCueDurationMs = computedMaxDur
                 lastRenderedCueKey = null
                 updateOverlaySubtitleCues()
                 mainHandler.removeCallbacks(subtitleTickerRunnable)
@@ -526,8 +534,20 @@ class Media3PlayerPlatformView(
         }
         val currentPos = (overridePositionMs ?: exoPlayer?.currentPosition ?: 0L).coerceAtLeast(0L)
         val effectivePos = currentPos - subtitleDelayMs
+        val searchThreshold = effectivePos - maxOverlayCueDurationMs - 1L
+        var low = 0
+        var high = cues.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (cues[mid].startMs < searchThreshold) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
         val matched = mutableListOf<OverlayCue>()
-        for (cue in cues) {
+        for (i in low until cues.size) {
+            val cue = cues[i]
             if (cue.startMs > effectivePos) {
                 break
             }

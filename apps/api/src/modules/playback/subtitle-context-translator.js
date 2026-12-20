@@ -9,8 +9,19 @@ const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
 const HANGUL_CHAR_RE = /[\uac00-\ud7af]/;
 const KANA_CHAR_RE = /[\u3040-\u30ff]/;
 const LLM_CIRCUIT_COOLDOWN_MS = 60 * 1000;
+const LLM_CONSECUTIVE_FAILURE_COOLDOWN_MS = 30 * 1000;
+const LLM_CONSECUTIVE_FAILURE_LIMIT = 2;
 const LLM_TIMEOUT_MS = 22000;
 let llmCircuitOpenUntilMs = 0;
+let consecutiveLlmFailures = 0;
+
+function recordLlmTransientFailure() {
+  consecutiveLlmFailures += 1;
+  if (consecutiveLlmFailures >= LLM_CONSECUTIVE_FAILURE_LIMIT) {
+    llmCircuitOpenUntilMs = Date.now() + LLM_CONSECUTIVE_FAILURE_COOLDOWN_MS;
+    consecutiveLlmFailures = 0;
+  }
+}
 const CURRENCY_WEN_RE =
   /([一二两三四五六七八九十几半\d]+)\s*文(?!章|字|化|学|件|明|人|武|官|房|雅|案|书|本|钱)/gu;
 
@@ -540,6 +551,7 @@ function parseLlmLinesResponse(rawText, expectedLength) {
 
 export function resetLlmCircuitBreaker() {
   llmCircuitOpenUntilMs = 0;
+  consecutiveLlmFailures = 0;
 }
 
 export async function translateBatchWithLlm(lines, context = {}) {
@@ -576,12 +588,21 @@ export async function translateBatchWithLlm(lines, context = {}) {
       if (!response.ok) {
         if (response.status === 401 || response.status === 403 || response.status === 429) {
           llmCircuitOpenUntilMs = Date.now() + LLM_CIRCUIT_COOLDOWN_MS;
+          consecutiveLlmFailures = 0;
+        } else if (response.status >= 500) {
+          recordLlmTransientFailure();
         }
         return null;
       }
       const payload = await response.json();
       const text = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
-      return parseLlmLinesResponse(text, lines.length);
+      const parsed = parseLlmLinesResponse(text, lines.length);
+      if (parsed) {
+        consecutiveLlmFailures = 0;
+        return parsed;
+      }
+      recordLlmTransientFailure();
+      return null;
     }
 
     const base = env.translationLlmBaseUrl || 'https://api.openai.com/v1';
@@ -602,13 +623,23 @@ export async function translateBatchWithLlm(lines, context = {}) {
     if (!response.ok) {
       if (response.status === 401 || response.status === 403 || response.status === 429) {
         llmCircuitOpenUntilMs = Date.now() + LLM_CIRCUIT_COOLDOWN_MS;
+        consecutiveLlmFailures = 0;
+      } else if (response.status >= 500) {
+        recordLlmTransientFailure();
       }
       return null;
     }
     const payload = await response.json();
     const text = payload?.choices?.[0]?.message?.content;
-    return parseLlmLinesResponse(text, lines.length);
+    const parsed = parseLlmLinesResponse(text, lines.length);
+    if (parsed) {
+      consecutiveLlmFailures = 0;
+      return parsed;
+    }
+    recordLlmTransientFailure();
+    return null;
   } catch {
+    recordLlmTransientFailure();
     return null;
   }
 }

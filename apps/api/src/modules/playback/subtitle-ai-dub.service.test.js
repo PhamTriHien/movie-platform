@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
@@ -29,8 +32,11 @@ import {
   cancelAutoSubtitleJob,
   clearAsrSubtitleJobs,
   getAutoSubtitleJobStatus,
+  sanitizeAsrErrorMessage,
   startAutoSubtitleJob,
+  startProgressiveVietsubFromInput,
 } from './asr-subtitle.service.js';
+import { signSubtitleProxyToken } from './playback-token.service.js';
 import { resolveRequestPublicUrl } from './playback.routes.js';
 import {
   assToWebVtt,
@@ -57,6 +63,25 @@ function jsonResponse(body, status = 200) {
     headers: { 'content-type': 'application/json' },
   });
 }
+
+let testDataDir = null;
+const originalGlobalDataDir = env.dataDir;
+
+test.before(async () => {
+  testDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'subtitle-ai-dub-test-'));
+  env.dataDir = testDataDir;
+});
+
+test.after(async () => {
+  clearSubtitleCaches();
+  clearAiDubCaches();
+  clearAsrSubtitleJobs();
+  env.dataDir = originalGlobalDataDir;
+  if (testDataDir) {
+    await fs.rm(testDataDir, { recursive: true, force: true });
+    testDataDir = null;
+  }
+});
 
 test('subtitle helpers convert SRT with BOM/ASS tags to clean WebVTT cues and serialize deterministically', () => {
   const rawSrt =
@@ -1355,5 +1380,719 @@ test('Stage 1A: resolveRequestPublicUrl, subtitle fallback URLs, Wyzie fallback,
     env.playbackSigningSecret = originalSecret;
     env.cinemetaBaseUrl = originalCinemeta;
     env.ttsNeuralEnabled = originalNeuralEnabled;
+  }
+});
+
+test('progressive subtitle translation returns playhead window immediately and completes in background', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalTranslateBase = env.titleTranslateBaseUrl;
+  env.titleTranslateBaseUrl = 'https://prog-translate.test/translate_a/single';
+  clearSubtitleCaches();
+  clearAsrSubtitleJobs();
+
+  const totalCues = 220;
+  const srt = Array.from({ length: totalCues }, (_, idx) => {
+    const start = idx * 5;
+    const end = start + 3;
+    const fmt = (sec) => {
+      const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+      const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      return `${h}:${m}:${s},000`;
+    };
+    return `${idx + 1}\n${fmt(start)} --> ${fmt(end)}\nLine ${idx + 1}`;
+  }).join('\n\n');
+
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'prog-translate.test') {
+      const q = new URLSearchParams(String(init?.body || '')).get('q') || '';
+      const mapped = q
+        .split('\n')
+        .map((line) => `VI:${line}`)
+        .join('\n');
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return jsonResponse([[[mapped, q]]]);
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const started = await startProgressiveVietsubFromInput({
+      content: srt,
+      label: 'Vietsub Lũy Tiến',
+      apiPublicUrl: 'https://api.example.test',
+      startSeconds: 300,
+    });
+
+    assert.ok(started.progressiveJob?.jobId);
+    assert.equal(started.progressiveJob.status, 'ready');
+    assert.equal(started.cueCount, totalCues);
+    assert.equal(started.cues[60].text, 'VI:Line 61');
+    assert.equal(started.cues[0].text, 'Line 1');
+
+    const jobId = started.progressiveJob.jobId;
+    const unchanged = await getAutoSubtitleJobStatus(jobId, {
+      sinceRevision: started.progressiveJob.revision,
+    });
+    assert.equal(unchanged.cuesUnchanged, true);
+    assert.equal(unchanged.cues, undefined);
+
+    let polled = started.progressiveJob;
+    for (let i = 0; i < 40 && polled.status !== 'completed'; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      polled = await getAutoSubtitleJobStatus(jobId, { sinceRevision: 0 });
+    }
+
+    assert.equal(polled.status, 'completed');
+    assert.ok(polled.revision > started.progressiveJob.revision);
+    assert.equal(polled.cues[0].text, 'VI:Line 1');
+    assert.equal(polled.cues[totalCues - 1].text, `VI:Line ${totalCues}`);
+    const cacheId = polled.track.url.match(/cached\/([0-9a-f-]+)\.vtt/i)[1];
+    const cachedVtt = getCachedCustomVtt(cacheId);
+    assert.ok(cachedVtt.includes('VI:Line 1'));
+    assert.ok(cachedVtt.includes(`VI:Line ${totalCues}`));
+  } finally {
+    clearAsrSubtitleJobs();
+    clearSubtitleCaches();
+    globalThis.fetch = originalFetch;
+    env.titleTranslateBaseUrl = originalTranslateBase;
+  }
+});
+
+test('loadAiDubCues skips redundant translation for signed translateTo=vi subtitle tokens', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalSecret = env.playbackSigningSecret;
+  const originalTranslateBase = env.titleTranslateBaseUrl;
+
+  env.playbackSigningSecret = 'test-skip-retranslate-secret-32b';
+  env.titleTranslateBaseUrl = 'https://skip-retrans.test/translate_a/single';
+  clearSubtitleCaches();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let translateCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'subs-src.test') {
+      return new Response('1\n00:00:01,000 --> 00:00:03,000\nHello hero\n', {
+        status: 200,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      });
+    }
+    if (parsed.hostname === 'skip-retrans.test') {
+      translateCalls += 1;
+      const q = new URLSearchParams(String(init?.body || '')).get('q') || '';
+      return jsonResponse([[[`VI:${q}`, q]]]);
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const token = signSubtitleProxyToken({
+      url: 'https://subs-src.test/hero.srt',
+      translateTo: 'vi',
+    });
+    const vttUrl = `https://api.example.test/v1/playback/subtitles/vtt?token=${encodeURIComponent(token)}`;
+    const loaded = await loadAiDubCues({ vttUrl, translateToVi: true });
+    assert.equal(translateCalls, 1);
+    assert.equal(loaded.totalCues, 1);
+    assert.equal(loaded.cues[0].text, 'VI:Hello hero');
+  } finally {
+    clearSubtitleCaches();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.playbackSigningSecret = originalSecret;
+    env.titleTranslateBaseUrl = originalTranslateBase;
+  }
+});
+
+test('synthesizeVietnameseSpeech honors AbortSignal, shared inFlightTts ref-counting, and low-priority eviction', async () => {
+  const originalNeuralEnabled = env.ttsNeuralEnabled;
+  const originalFetch = globalThis.fetch;
+  clearAiDubCaches();
+  env.ttsNeuralEnabled = true;
+
+  let googleCalls = 0;
+  globalThis.fetch = async () => {
+    googleCalls += 1;
+    return new Response(Uint8Array.from([0x49, 0x44, 0x33, 0x01]), {
+      status: 200,
+      headers: { 'content-type': 'audio/mpeg' },
+    });
+  };
+
+  const gates = [];
+  _setNeuralTtsSynthesizerForTests(
+    (req) =>
+      new Promise((resolve) => {
+        gates.push({
+          text: req.text,
+          release: () =>
+            resolve({
+              buffer: Buffer.from(`AUDIO:${req.text}`),
+              engine: 'piper-neural',
+              appliedRate: 1.0,
+              fitRate: 1.0,
+            }),
+        });
+      })
+  );
+
+  try {
+    const acA = new AbortController();
+    const acB = new AbortController();
+    const sharedText = 'Câu thoại dùng chung giữa hai yêu cầu';
+    const reqA = synthesizeVietnameseSpeech(sharedText, { signal: acA.signal });
+    const reqB = synthesizeVietnameseSpeech(sharedText, { signal: acB.signal });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    acA.abort();
+    await assert.rejects(() => reqA, { name: 'AbortError' });
+    assert.equal(gates.length, 1);
+    gates[0].release();
+    const resB = await reqB;
+    assert.equal(resB.buffer.toString(), `AUDIO:${sharedText}`);
+    assert.equal(googleCalls, 0);
+
+    // Fill 4 active + 16 queued low-priority prefetch slots
+    gates.length = 0;
+    const activeReqs = Array.from({ length: 4 }, (_, i) =>
+      synthesizeVietnameseSpeech(`active-${i}`, { priority: 'high' })
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(gates.length, 4);
+
+    const lowReqs = Array.from({ length: 16 }, (_, i) =>
+      synthesizeVietnameseSpeech(`prefetch-${i}`, { priority: 'low' })
+    );
+    // 17th low-priority prefetch rejects immediately with 503
+    await assert.rejects(
+      () => synthesizeVietnameseSpeech('prefetch-overflow', { priority: 'low' }),
+      { statusCode: 503 }
+    );
+
+    // High-priority request evicts oldest low-priority request (prefetch-0)
+    const urgentReq = synthesizeVietnameseSpeech('urgent-play', { priority: 'high' });
+    await assert.rejects(() => lowReqs[0], { statusCode: 503 });
+
+    // Drain all gates to settle active, urgent, and remaining low-priority requests
+    const drainTimer = setInterval(() => {
+      while (gates.length > 0) {
+        gates.shift().release();
+      }
+    }, 5);
+    try {
+      const settledActive = await Promise.all(activeReqs);
+      assert.equal(settledActive.length, 4);
+      const urgentRes = await urgentReq;
+      assert.equal(urgentRes.buffer.toString(), 'AUDIO:urgent-play');
+      await Promise.all(lowReqs.slice(1));
+    } finally {
+      clearInterval(drainTimer);
+    }
+    assert.equal(googleCalls, 0);
+  } finally {
+    _setNeuralTtsSynthesizerForTests(null);
+    shutdownNeuralTtsWorker();
+    clearAiDubCaches();
+    globalThis.fetch = originalFetch;
+    env.ttsNeuralEnabled = originalNeuralEnabled;
+  }
+});
+
+test('asr-subtitle sanitizes CUDA/DLL/RuntimeError worker messages into clean Vietnamese text', async () => {
+  const dllSanitized = sanitizeAsrErrorMessage(
+    'RuntimeError: Library cublas64_12.dll is not found or cannot be loaded'
+  );
+  assert.equal(dllSanitized.includes('.dll'), false);
+  assert.equal(dllSanitized.includes('cublas'), false);
+  assert.equal(dllSanitized.includes('RuntimeError'), false);
+  assert.equal(
+    dllSanitized,
+    'Không thể khởi chạy bộ nhận diện lời thoại tự động lúc này. Vui lòng thử lại sau.'
+  );
+  assert.equal(
+    sanitizeAsrErrorMessage('Stream timed out while reading m3u8 playlist'),
+    'Luồng video tạm thời không phản hồi khi trích xuất âm thanh.'
+  );
+  assert.equal(
+    sanitizeAsrErrorMessage('Không tìm thấy âm thanh trong tập phim này.'),
+    'Không tìm thấy âm thanh trong tập phim này.'
+  );
+
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedMacCmsEnv = Object.fromEntries(
+    MACCMS_PROVIDER_ENV_KEYS.map((key) => [key, env[key]])
+  );
+  for (const key of MACCMS_PROVIDER_ENV_KEYS) {
+    env[key] = '';
+  }
+  env.ffzyBaseUrl = 'https://ffzy-sanitize.test/api.php/provide/vod';
+  clearMacCmsCache();
+  clearAggregatorCache();
+  clearAsrSubtitleJobs();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'ffzy-sanitize.test') {
+      return jsonResponse({
+        list: [
+          {
+            vod_id: 88999,
+            type_id: 13,
+            type_name: '国产剧',
+            vod_name: 'Sanitize Test',
+            vod_year: '2026',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.ffzy-sanitize.test/poster.jpg',
+            vod_play_from: 'ffm3u8',
+            vod_play_url: 'Tập 1$https://cdn.ffzy-sanitize.test/video.m3u8',
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  _setAsrWorkerFactoryForTests(() => {
+    const proc = new EventEmitter();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.stdin = new PassThrough();
+    proc.killed = false;
+    proc.kill = () => {
+      proc.killed = true;
+    };
+    queueMicrotask(() => {
+      proc.stderr.write('RuntimeError: Library cublas64_12.dll is not found\n');
+      proc.stderr.end();
+      proc.stdout.end();
+      proc.emit('close', 1);
+    });
+    return proc;
+  });
+
+  try {
+    const detail = await getMacCmsTitleBySlug('ff:88999');
+    const started = await startAutoSubtitleJob({
+      episodeId: detail.episodes[0].id,
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(started.status, 'error');
+    assert.equal(started.error.includes('.dll'), false);
+    assert.equal(started.error.includes('cublas'), false);
+    assert.equal(started.error.includes('RuntimeError'), false);
+    assert.equal(
+      started.error,
+      'Không thể khởi chạy bộ nhận diện lời thoại tự động lúc này. Vui lòng thử lại sau.'
+    );
+  } finally {
+    _setAsrWorkerFactoryForTests(null);
+    clearAsrSubtitleJobs();
+    clearMacCmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(savedMacCmsEnv)) {
+      env[key] = value;
+    }
+  }
+});
+
+test('partial Google Translate batch failure keeps succeeded batches and skips long-TTL vttCache', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalSecret = env.playbackSigningSecret;
+  const originalTranslateBase = env.titleTranslateBaseUrl;
+
+  env.playbackSigningSecret = 'test-partial-batch-secret-32-bytes';
+  env.titleTranslateBaseUrl = 'https://partial-trans.test/translate_a/single';
+  clearSubtitleCaches();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const batchLines = [
+    ...Array.from({ length: 60 }, (_, i) => `BATCH1_${String(i).padStart(2, '0')}_${'a'.repeat(49)}`),
+    ...Array.from({ length: 60 }, (_, i) => `BATCH2_${String(i).padStart(2, '0')}_${'b'.repeat(49)}`),
+    ...Array.from({ length: 60 }, (_, i) => `BATCH3_${String(i).padStart(2, '0')}_${'c'.repeat(49)}`),
+  ];
+  const srt = batchLines
+    .map((text, idx) => {
+      const s = idx * 2;
+      const e = s + 1;
+      const fmt = (sec) => {
+        const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+        const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+        const ss = String(sec % 60).padStart(2, '0');
+        return `${h}:${m}:${ss},000`;
+      };
+      return `${idx + 1}\n${fmt(s)} --> ${fmt(e)}\n${text}`;
+    })
+    .join('\n\n');
+
+  let failBatch2 = true;
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'partial-subs.test') {
+      return new Response(srt, {
+        status: 200,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      });
+    }
+    if (parsed.hostname === 'partial-trans.test') {
+      const q = new URLSearchParams(String(init?.body || '')).get('q') || '';
+      if (failBatch2 && q.includes('BATCH2_')) {
+        return new Response('temporary failure', {
+          status: 500,
+          headers: { 'retry-after': '0' },
+        });
+      }
+      const mapped = q
+        .split('\n')
+        .map((line) => `VI:${line}`)
+        .join('\n');
+      return jsonResponse([[[mapped, q]]]);
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const partialOut = await translateTextsToVietnamese(batchLines, { sourceLanguage: 'en' });
+    assert.ok(partialOut[0].startsWith('VI:BATCH1_00_'));
+    assert.equal(partialOut[60], batchLines[60]);
+    assert.ok(partialOut[120].startsWith('VI:BATCH3_00_'));
+
+    clearSubtitleCaches();
+    const token = signSubtitleProxyToken({
+      url: 'https://partial-subs.test/multi.srt',
+      translateTo: 'vi',
+    });
+    const degradedVtt = await serveSignedSubtitleVtt(token);
+    assert.ok(degradedVtt.includes('VI:BATCH1_00_'));
+    assert.ok(degradedVtt.includes(`\n${batchLines[60]}`));
+    assert.ok(degradedVtt.includes('VI:BATCH3_00_'));
+
+    // Because degraded result was not cached in vttCache, recovery refreshes it
+    failBatch2 = false;
+    const recoveredVtt = await serveSignedSubtitleVtt(token);
+    assert.ok(recoveredVtt.includes(`VI:${batchLines[60]}`));
+  } finally {
+    clearSubtitleCaches();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.playbackSigningSecret = originalSecret;
+    env.titleTranslateBaseUrl = originalTranslateBase;
+  }
+});
+
+test('default Google Translate 429 fails over immediately to clients5 dict endpoint and caches cooldown routing', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalTranslateBase = env.titleTranslateBaseUrl;
+  const originalLlmKey = env.translationLlmApiKey;
+  env.titleTranslateBaseUrl = '';
+  env.translationLlmApiKey = '';
+  clearSubtitleCaches();
+
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    const q = new URLSearchParams(String(init?.body || '')).get('q') || '';
+    requests.push({
+      hostname: parsed.hostname,
+      pathname: parsed.pathname,
+      client: parsed.searchParams.get('client'),
+      sl: parsed.searchParams.get('sl'),
+      tl: parsed.searchParams.get('tl'),
+      dt: parsed.searchParams.get('dt'),
+      q,
+    });
+    if (parsed.hostname === 'translate.googleapis.com' && parsed.pathname === '/translate_a/single') {
+      return new Response('rate limited', { status: 429 });
+    }
+    if (
+      parsed.hostname === 'clients5.google.com' &&
+      parsed.pathname === '/translate_a/t' &&
+      parsed.searchParams.get('client') === 'dict-chrome-ex'
+    ) {
+      if (q.includes('你好世界')) {
+        return jsonResponse(['Xin chào thế giới']);
+      }
+      return jsonResponse([['Chúng ta lên đường thôi', 'zh-CN']]);
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const startMs = Date.now();
+    const first = await translateTextsToVietnamese(['你好世界'], { sourceLanguage: 'zh' });
+    const elapsedMs = Date.now() - startMs;
+
+    assert.deepEqual(first, ['Xin chào thế giới']);
+    assert.ok(elapsedMs < 200, `Expected immediate zero-sleep failover, got ${elapsedMs}ms`);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].hostname, 'translate.googleapis.com');
+    assert.equal(requests[0].client, 'gtx');
+    assert.equal(requests[1].hostname, 'clients5.google.com');
+    assert.equal(requests[1].pathname, '/translate_a/t');
+    assert.equal(requests[1].client, 'dict-chrome-ex');
+    assert.equal(requests[1].dt, null);
+
+    const secondStartMs = Date.now();
+    const second = await translateTextsToVietnamese(['我们出发吧'], { sourceLanguage: 'auto' });
+    const secondElapsedMs = Date.now() - secondStartMs;
+
+    assert.deepEqual(second, ['Chúng ta lên đường thôi']);
+    assert.ok(secondElapsedMs < 200);
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].hostname, 'clients5.google.com');
+    assert.equal(requests[2].client, 'dict-chrome-ex');
+  } finally {
+    clearSubtitleCaches();
+    globalThis.fetch = originalFetch;
+    env.titleTranslateBaseUrl = originalTranslateBase;
+    env.translationLlmApiKey = originalLlmKey;
+  }
+});
+
+test('ASR pending cues are hidden from status snapshots and re-translated on the next batch', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalTranslateBase = env.titleTranslateBaseUrl;
+  const originalLlmKey = env.translationLlmApiKey;
+  const savedMacCmsEnv = Object.fromEntries(
+    MACCMS_PROVIDER_ENV_KEYS.map((key) => [key, env[key]])
+  );
+
+  for (const key of MACCMS_PROVIDER_ENV_KEYS) {
+    env[key] = '';
+  }
+  env.ffzyBaseUrl = 'https://ffzy-pending.test/api.php/provide/vod';
+  env.titleTranslateBaseUrl = '';
+  env.translationLlmApiKey = '';
+  clearSubtitleCaches();
+  clearMacCmsCache();
+  clearAggregatorCache();
+  clearAsrSubtitleJobs();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let failTranslate = true;
+  let capturedCfg = null;
+  let workerProc = null;
+
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'ffzy-pending.test') {
+      return jsonResponse({
+        list: [
+          {
+            vod_id: 88456,
+            type_id: 13,
+            type_name: '国产剧',
+            vod_name: 'Pending Retranslate Test',
+            vod_year: '2026',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.ffzy-pending.test/poster.jpg',
+            vod_play_from: 'ffm3u8',
+            vod_play_url: 'Tập 1$https://cdn.ffzy-pending.test/video.m3u8',
+          },
+        ],
+      });
+    }
+    if (
+      parsed.hostname === 'translate.googleapis.com' ||
+      parsed.hostname === 'clients5.google.com' ||
+      parsed.hostname === 'translate.google.com'
+    ) {
+      if (failTranslate) {
+        return new Response('temporary outage', {
+          status: 500,
+          headers: { 'retry-after': '0' },
+        });
+      }
+      const q = new URLSearchParams(String(init?.body || '')).get('q') || '';
+      const mapped = q
+        .split('\n')
+        .map((line) => {
+          if (line.includes('你好世界')) return 'Xin chào thế giới';
+          if (line.includes('我们出发吧')) return 'Chúng ta lên đường thôi';
+          return line;
+        })
+        .join('\n');
+      if (parsed.hostname === 'clients5.google.com') {
+        return jsonResponse([mapped]);
+      }
+      return jsonResponse([[[mapped, q]]]);
+    }
+    return jsonResponse({}, 404);
+  };
+
+  _setAsrWorkerFactoryForTests((cfg) => {
+    capturedCfg = cfg;
+    const proc = new EventEmitter();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.stdin = new PassThrough();
+    proc.killed = false;
+    proc.kill = () => {
+      proc.killed = true;
+    };
+    workerProc = proc;
+
+    queueMicrotask(() => {
+      proc.stdout.write(
+        JSON.stringify({
+          type: 'batch',
+          language: 'zh',
+          windowStart: 0,
+          windowEnd: 8,
+          duration: 120,
+          processedSeconds: 8,
+          segments: [{ start: 1.0, end: 3.5, text: '你好世界' }],
+        }) + '\n'
+      );
+    });
+    return proc;
+  });
+
+  try {
+    const detail = await getMacCmsTitleBySlug('ff:88456');
+    const started = await startAutoSubtitleJob({
+      episodeId: detail.episodes[0].id,
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(capturedCfg.firstWindowSeconds, 8);
+
+    let afterFirst = started;
+    for (let i = 0; i < 40 && afterFirst.revision < 1; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      afterFirst = await getAutoSubtitleJobStatus(started.jobId);
+    }
+    assert.equal(afterFirst.revision, 1);
+    assert.equal(afterFirst.cueCount, 1);
+    assert.equal(afterFirst.cues[0].text, '你好世界');
+    assert.equal('pendingTranslation' in afterFirst.cues[0], false);
+
+    failTranslate = false;
+    workerProc.stdout.write(
+      JSON.stringify({
+        type: 'batch',
+        language: 'zh',
+        windowStart: 8,
+        windowEnd: 38,
+        duration: 120,
+        processedSeconds: 38,
+        segments: [{ start: 9.0, end: 11.5, text: '我们出发吧' }],
+      }) + '\n'
+    );
+    workerProc.stdout.write(
+      JSON.stringify({
+        type: 'done',
+        language: 'zh',
+        duration: 120,
+        processedSeconds: 120,
+      }) + '\n'
+    );
+
+    let afterSecond = afterFirst;
+    for (let i = 0; i < 40 && afterSecond.status !== 'completed'; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      afterSecond = await getAutoSubtitleJobStatus(started.jobId);
+    }
+
+    assert.equal(afterSecond.status, 'completed');
+    assert.ok(afterSecond.revision > afterFirst.revision);
+    assert.equal(afterSecond.cueCount, 2);
+    assert.equal(afterSecond.cues[0].text, 'Xin chào thế giới');
+    assert.equal(afterSecond.cues[1].text, 'Chúng ta lên đường thôi');
+    assert.equal('pendingTranslation' in afterSecond.cues[0], false);
+    assert.equal('pendingTranslation' in afterSecond.cues[1], false);
+  } finally {
+    _setAsrWorkerFactoryForTests(null);
+    clearAsrSubtitleJobs();
+    clearSubtitleCaches();
+    clearMacCmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.titleTranslateBaseUrl = originalTranslateBase;
+    env.translationLlmApiKey = originalLlmKey;
+    for (const [key, value] of Object.entries(savedMacCmsEnv)) {
+      env[key] = value;
+    }
+  }
+});
+
+test('synthesizeVietnameseSpeech auto-translates pure CJK text for vi before calling neural synthesizer', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalNeuralEnabled = env.ttsNeuralEnabled;
+  const originalTranslateBase = env.titleTranslateBaseUrl;
+  const originalLlmKey = env.translationLlmApiKey;
+  env.ttsNeuralEnabled = true;
+  env.titleTranslateBaseUrl = '';
+  env.translationLlmApiKey = '';
+  clearSubtitleCaches();
+  clearAiDubCaches();
+
+  const synthInputs = [];
+  _setNeuralTtsSynthesizerForTests(async (req) => {
+    synthInputs.push(req.text);
+    return {
+      buffer: Buffer.from(`MP3:${req.text}`),
+      engine: 'piper-neural',
+      appliedRate: req.rate,
+      fitRate: req.rate,
+    };
+  });
+
+  let translateShouldFail = false;
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    if (
+      parsed.hostname === 'translate.googleapis.com' ||
+      parsed.hostname === 'clients5.google.com' ||
+      parsed.hostname === 'translate.google.com'
+    ) {
+      if (translateShouldFail) {
+        return new Response('unavailable', {
+          status: 500,
+          headers: { 'retry-after': '0' },
+        });
+      }
+      const q = new URLSearchParams(String(init?.body || '')).get('q') || '';
+      const vi = q === '你好世界' ? 'Xin chào thế giới' : q;
+      if (parsed.hostname === 'clients5.google.com') {
+        return jsonResponse([vi]);
+      }
+      return jsonResponse([[[vi, q]]]);
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const res = await synthesizeVietnameseSpeech('你好世界', { lang: 'vi', voice: 'female' });
+    assert.equal(res.engine, 'piper-neural');
+    assert.deepEqual(synthInputs, ['Xin chào thế giới']);
+
+    const cachedRes = await synthesizeVietnameseSpeech('Xin chào thế giới', {
+      lang: 'vi',
+      voice: 'female',
+    });
+    assert.deepEqual(cachedRes.buffer, res.buffer);
+    assert.equal(synthInputs.length, 1);
+
+    translateShouldFail = true;
+    const fallbackRes = await synthesizeVietnameseSpeech('再见', { lang: 'vi', voice: 'female' });
+    assert.equal(fallbackRes.engine, 'piper-neural');
+    assert.equal(synthInputs[1], '再见');
+  } finally {
+    _setNeuralTtsSynthesizerForTests(null);
+    shutdownNeuralTtsWorker();
+    clearAiDubCaches();
+    clearSubtitleCaches();
+    globalThis.fetch = originalFetch;
+    env.ttsNeuralEnabled = originalNeuralEnabled;
+    env.titleTranslateBaseUrl = originalTranslateBase;
+    env.translationLlmApiKey = originalLlmKey;
   }
 });

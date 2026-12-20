@@ -14,9 +14,13 @@ abstract class AiDubbingEngine {
     VoidCallback? onCompleted,
     VoidCallback? onAutoplayBlocked,
     VoidCallback? onError,
+    VoidCallback? onPlaybackStarted,
+    bool Function()? shouldStartPlayback,
   });
 
   void prefetchUrl(String url);
+
+  void cancelPrefetches();
 
   Future<void> setVolume(double volume);
 

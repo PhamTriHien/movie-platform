@@ -31,6 +31,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   final Map<String, int> _qualityLevelIndexById = {};
   final Map<String, int> _audioTrackIndexById = {};
   final List<void Function()> _listenerCleanups = [];
+  final Map<web.HTMLTrackElement, VoidCallback> _trackLoadCleanups = {};
   Timer? _positionTicker;
   bool _recoveredNetworkOnce = false;
   int _mediaRecoverAttempts = 0;
@@ -114,6 +115,10 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
       cleanup();
     }
     _listenerCleanups.clear();
+    for (final cleanup in _trackLoadCleanups.values) {
+      cleanup();
+    }
+    _trackLoadCleanups.clear();
     _qualityLevelIndexById.clear();
     _audioTrackIndexById.clear();
     _originalCueTimesByTrackUrl.clear();
@@ -653,7 +658,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
     final loadJs = onTrackLoad.toJS;
     el.addEventListener('load', loadJs);
-    _listenerCleanups.add(() => el.removeEventListener('load', loadJs));
+    _trackLoadCleanups[el] = () => el.removeEventListener('load', loadJs);
     return el;
   }
 
@@ -795,6 +800,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
           return;
         }
         trackEl.track.mode = 'disabled';
+        _trackLoadCleanups.remove(trackEl)?.call();
         _originalCueTimesByTrackUrl.remove(subUrl);
         trackEl.remove();
       }

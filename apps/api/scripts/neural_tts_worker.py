@@ -1,7 +1,9 @@
 import asyncio
 import base64
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
+import inspect
 import io
 import json
 import os
@@ -22,12 +24,15 @@ except Exception:
 HAS_PIPER = False
 av = None
 np = None
+onnxruntime = None
+PiperConfig = None
 PiperVoice = None
 SynthesisConfig = None
 try:
     import av
     import numpy as np
-    from piper_tts import PiperVoice, SynthesisConfig
+    import onnxruntime
+    from piper_tts import PiperConfig, PiperVoice, SynthesisConfig
     HAS_PIPER = True
 except Exception:
     pass
@@ -74,11 +79,40 @@ MODEL_SOURCES = {
 
 _WRITE_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
+_CANCEL_LOCK = threading.Lock()
+_CANCELLED_IDS = OrderedDict()
+_MAX_CANCELLED_IDS = 2000
+_EDGE_LOCK = threading.Lock()
+_EDGE_LOOP = None
+_EDGE_THREAD = None
+_EDGE_CONNECTOR = None
 _MODEL_CACHE = {}
 _MODEL_LOAD_LOCKS = {}
 _DOWNLOADING_MODELS = set()
 _DOWNLOAD_FAILED_AT = {}
 _DOWNLOAD_COOLDOWN_SEC = 300.0
+
+
+class _RequestCancelled(Exception):
+    pass
+
+
+def _mark_cancelled(req_id):
+    clean_id = str(req_id or '').strip()
+    if not clean_id:
+        return
+    with _CANCEL_LOCK:
+        _CANCELLED_IDS[clean_id] = None
+        _CANCELLED_IDS.move_to_end(clean_id)
+        while len(_CANCELLED_IDS) > _MAX_CANCELLED_IDS:
+            _CANCELLED_IDS.popitem(last=False)
+
+
+def _is_cancelled(req_id):
+    if not req_id:
+        return False
+    with _CANCEL_LOCK:
+        return req_id in _CANCELLED_IDS
 
 
 def emit(payload):
@@ -147,6 +181,31 @@ def _start_background_model_download(key, onnx_path, json_path, onnx_url, json_u
     thread.start()
 
 
+def _load_piper_voice_with_thread_cap(onnx_path, json_path):
+    init_params = inspect.signature(PiperVoice.__init__).parameters
+    if 'session' not in init_params or 'config' not in init_params:
+        return PiperVoice.load(onnx_path, config_path=json_path)
+
+    with open(json_path, 'r', encoding='utf-8') as cfg_file:
+        config_dict = json.load(cfg_file)
+
+    sess_options = onnxruntime.SessionOptions()
+    sess_options.intra_op_num_threads = max(1, min(2, (os.cpu_count() or 4) // 4))
+    sess_options.inter_op_num_threads = 1
+    sess_options.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+    sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+    session = onnxruntime.InferenceSession(
+        onnx_path,
+        sess_options=sess_options,
+        providers=['CPUExecutionProvider'],
+    )
+    return PiperVoice(
+        config=PiperConfig.from_dict(config_dict),
+        session=session,
+    )
+
+
 def _get_piper_voice(model_key):
     if not HAS_PIPER:
         raise RuntimeError('Piper TTS dependencies are not installed')
@@ -179,9 +238,16 @@ def _get_piper_voice(model_key):
         if cached is not None:
             return cached
 
-        voice = PiperVoice.load(onnx_path, config_path=json_path)
+        voice = _load_piper_voice_with_thread_cap(onnx_path, json_path)
         _MODEL_CACHE[key] = voice
         return voice
+
+
+def _warmup_model(model_key):
+    try:
+        _get_piper_voice(model_key)
+    except Exception:
+        pass
 
 
 def _trim_and_join_chunks(chunk_arrays, sample_rate):
@@ -290,9 +356,11 @@ def _encode_pcm_to_mp3(pcm_float, sample_rate, atempo):
     return buf.getvalue()
 
 
-def _synthesize_piper(req, safe_rate, max_duration=None):
+def _synthesize_piper(req, safe_rate, max_duration=None, req_id=None):
     if not HAS_PIPER:
         raise RuntimeError('Piper TTS dependencies are not installed')
+    if _is_cancelled(req_id):
+        raise _RequestCancelled()
     model_key = str(req.get('modelKey') or 'cake_v3').strip()
     raw_spk = req.get('speakerId')
     speaker_id = int(raw_spk) if raw_spk is not None else None
@@ -307,9 +375,15 @@ def _synthesize_piper(req, safe_rate, max_duration=None):
     )
 
     voice = _get_piper_voice(model_key)
+    if _is_cancelled(req_id):
+        raise _RequestCancelled()
     sample_rate = int(voice.config.sample_rate)
     text = str(req.get('text') or '').strip()
-    chunks = [chunk.audio_float_array for chunk in voice.synthesize(text, cfg)]
+    chunks = []
+    for chunk in voice.synthesize(text, cfg):
+        if _is_cancelled(req_id):
+            raise _RequestCancelled()
+        chunks.append(chunk.audio_float_array)
     pcm = _trim_and_join_chunks(chunks, sample_rate)
     if pcm.size == 0:
         raise RuntimeError('Piper synthesized empty audio')
@@ -321,34 +395,103 @@ def _synthesize_piper(req, safe_rate, max_duration=None):
         max_fit = min(2.15, max(safe_rate, safe_rate * 1.85))
         effective_tempo = min(max_fit, max(safe_rate, needed))
 
+    if _is_cancelled(req_id):
+        raise _RequestCancelled()
     mp3_bytes = _encode_pcm_to_mp3(pcm, sample_rate, effective_tempo)
     if not mp3_bytes:
         raise RuntimeError('Failed to encode Piper audio to MP3')
     return mp3_bytes, round(effective_tempo, 3)
 
 
-async def _edge_fallback_async(text, voice_name, ssml_rate):
-    ssl_ctx = _build_ssl_context()
-    connector = aiohttp.TCPConnector(family=socket.AF_INET, ssl=ssl_ctx, force_close=True)
-    try:
-        comm = edge_tts.Communicate(
-            text=text,
-            voice=voice_name,
-            rate=ssml_rate,
-            pitch='+0Hz',
-            connector=connector,
-            connect_timeout=5,
-            receive_timeout=8,
-            max_retries=1,
-            retry_delay=0.15,
+def _ensure_edge_loop():
+    global _EDGE_LOOP, _EDGE_THREAD, _EDGE_CONNECTOR
+    with _EDGE_LOCK:
+        if (
+            _EDGE_LOOP is not None
+            and not _EDGE_LOOP.is_closed()
+            and _EDGE_THREAD is not None
+            and _EDGE_THREAD.is_alive()
+        ):
+            return _EDGE_LOOP
+
+        ready = threading.Event()
+        loop_holder = {}
+
+        def _loop_runner():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            loop_holder['loop'] = loop
+            ready.set()
+            try:
+                loop.run_forever()
+            finally:
+                loop.close()
+
+        thread = threading.Thread(target=_loop_runner, daemon=True)
+        thread.start()
+        ready.wait(timeout=5.0)
+        _EDGE_LOOP = loop_holder['loop']
+        _EDGE_THREAD = thread
+        _EDGE_CONNECTOR = None
+        return _EDGE_LOOP
+
+
+def _get_edge_connector():
+    global _EDGE_CONNECTOR
+    if _EDGE_CONNECTOR is None or _EDGE_CONNECTOR.closed:
+        _EDGE_CONNECTOR = aiohttp.TCPConnector(
+            family=socket.AF_INET,
+            ssl=_build_ssl_context(),
+            limit=4,
+            keepalive_timeout=30,
         )
-        parts = []
-        async for chunk in comm.stream():
-            if chunk.get('type') == 'audio' and chunk.get('data'):
-                parts.append(chunk['data'])
-        return b''.join(parts)
-    finally:
-        await connector.close()
+    return _EDGE_CONNECTOR
+
+
+def _shutdown_edge_loop():
+    global _EDGE_LOOP, _EDGE_THREAD, _EDGE_CONNECTOR
+    with _EDGE_LOCK:
+        loop = _EDGE_LOOP
+        thread = _EDGE_THREAD
+        connector = _EDGE_CONNECTOR
+        _EDGE_LOOP = None
+        _EDGE_THREAD = None
+        _EDGE_CONNECTOR = None
+
+    if loop is None or loop.is_closed():
+        return
+    try:
+        if connector is not None and not connector.closed:
+            fut = asyncio.run_coroutine_threadsafe(connector.close(), loop)
+            fut.result(timeout=2.0)
+    except Exception:
+        pass
+    try:
+        loop.call_soon_threadsafe(loop.stop)
+    except RuntimeError:
+        pass
+    if thread is not None:
+        thread.join(timeout=2.0)
+
+
+async def _edge_fallback_async(text, voice_name, ssml_rate):
+    connector = _get_edge_connector()
+    comm = edge_tts.Communicate(
+        text=text,
+        voice=voice_name,
+        rate=ssml_rate,
+        pitch='+0Hz',
+        connector=connector,
+        connect_timeout=5,
+        receive_timeout=8,
+        max_retries=1,
+        retry_delay=0.15,
+    )
+    parts = []
+    async for chunk in comm.stream():
+        if chunk.get('type') == 'audio' and chunk.get('data'):
+            parts.append(chunk['data'])
+    return b''.join(parts)
 
 
 def _synthesize_edge_fallback(req, safe_rate):
@@ -358,13 +501,18 @@ def _synthesize_edge_fallback(req, safe_rate):
     edge_voice = str(req.get('edgeVoice') or 'vi-VN-HoaiMyNeural').strip()
     pct = round((safe_rate - 1.0) * 100)
     ssml_rate = f'+{pct}%' if pct >= 0 else f'{pct}%'
-    return asyncio.run(_edge_fallback_async(text, edge_voice, ssml_rate))
+    loop = _ensure_edge_loop()
+    fut = asyncio.run_coroutine_threadsafe(
+        _edge_fallback_async(text, edge_voice, ssml_rate),
+        loop,
+    )
+    return fut.result(timeout=20.0)
 
 
 def process_request(req):
     req_id = str(req.get('id') or '').strip()
     text = str(req.get('text') or '').strip()
-    if not req_id:
+    if not req_id or _is_cancelled(req_id):
         return
     if not text:
         emit({'id': req_id, 'ok': False, 'error': 'Missing text'})
@@ -387,7 +535,14 @@ def process_request(req):
             pass
 
     try:
-        mp3_bytes, fit_rate = _synthesize_piper(req, safe_rate, max_duration=max_duration)
+        mp3_bytes, fit_rate = _synthesize_piper(
+            req,
+            safe_rate,
+            max_duration=max_duration,
+            req_id=req_id,
+        )
+        if _is_cancelled(req_id):
+            return
         emit({
             'id': req_id,
             'ok': True,
@@ -397,11 +552,18 @@ def process_request(req):
             'audioBase64': base64.b64encode(mp3_bytes).decode('ascii'),
         })
         return
+    except _RequestCancelled:
+        return
     except Exception as piper_err:
         last_err = str(piper_err)[:200]
 
+    if _is_cancelled(req_id):
+        return
+
     try:
         edge_bytes = _synthesize_edge_fallback(req, safe_rate)
+        if _is_cancelled(req_id):
+            return
         if edge_bytes:
             emit({
                 'id': req_id,
@@ -415,20 +577,35 @@ def process_request(req):
     except Exception as edge_err:
         last_err = f'{last_err}; edge: {str(edge_err)[:100]}'
 
+    if _is_cancelled(req_id):
+        return
     emit({'id': req_id, 'ok': False, 'error': last_err})
 
 
 def main():
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        for raw_line in sys.stdin:
-            trimmed = raw_line.strip()
-            if not trimmed:
-                continue
-            try:
-                req = json.loads(trimmed)
-            except Exception:
-                continue
-            executor.submit(process_request, req)
+    try:
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            for raw_line in sys.stdin:
+                trimmed = raw_line.strip()
+                if not trimmed:
+                    continue
+                try:
+                    req = json.loads(trimmed)
+                except Exception:
+                    continue
+                if not isinstance(req, dict):
+                    continue
+                msg_type = str(req.get('type') or '').strip().lower()
+                if msg_type == 'cancel':
+                    _mark_cancelled(req.get('id'))
+                    continue
+                if msg_type == 'warmup':
+                    model_key = str(req.get('modelKey') or 'cake_v3').strip()
+                    executor.submit(_warmup_model, model_key)
+                    continue
+                executor.submit(process_request, req)
+    finally:
+        _shutdown_edge_loop()
 
 
 if __name__ == '__main__':

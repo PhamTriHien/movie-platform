@@ -71,6 +71,7 @@ class AiSubtitleJobSnapshot {
     this.error,
     this.track,
     this.cues = const [],
+    this.cuesUnchanged = false,
   });
 
   final String jobId;
@@ -84,6 +85,7 @@ class AiSubtitleJobSnapshot {
   final String? error;
   final SubtitleTrack? track;
   final List<AiDubCue> cues;
+  final bool cuesUnchanged;
 
   bool get isTerminal =>
       status == 'completed' || status == 'error' || status == 'paused';
@@ -133,6 +135,19 @@ class AiSubtitleJobSnapshot {
           .whereType<Map<String, dynamic>>()
           .map(AiDubCue.fromJson)
           .toList(growable: false),
+      cuesUnchanged: json['cuesUnchanged'] == true,
     );
   }
+}
+
+class AiDubCuesResult {
+  const AiDubCuesResult({
+    required this.cues,
+    this.track,
+    this.progressiveJob,
+  });
+
+  final List<AiDubCue> cues;
+  final SubtitleTrack? track;
+  final AiSubtitleJobSnapshot? progressiveJob;
 }

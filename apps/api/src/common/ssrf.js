@@ -11,6 +11,16 @@ const BLOCKED_HOSTNAMES = new Set([
   'metadata.goog',
 ]);
 
+const SAFE_DNS_CACHE_TTL_MS = 60 * 1000;
+const SAFE_DNS_CACHE_MAX_ENTRIES = 500;
+const safeDnsCache = new Map();
+let cachedLookupRef = dns.lookup;
+
+export function clearSsrfDnsCache() {
+  safeDnsCache.clear();
+  cachedLookupRef = dns.lookup;
+}
+
 function ipv4ToInt(ip) {
   const parts = ip.split('.').map(Number);
   return (
@@ -158,6 +168,22 @@ export async function assertSafeExternalUrl(rawUrl) {
     return parsed;
   }
 
+  if (dns.lookup !== cachedLookupRef) {
+    safeDnsCache.clear();
+    cachedLookupRef = dns.lookup;
+  }
+
+  const now = Date.now();
+  const cachedDns = safeDnsCache.get(hostname);
+  if (cachedDns && cachedDns.expiresAt > now) {
+    safeDnsCache.delete(hostname);
+    safeDnsCache.set(hostname, cachedDns);
+    return parsed;
+  }
+  if (cachedDns) {
+    safeDnsCache.delete(hostname);
+  }
+
   let resolved;
   try {
     resolved = await dns.lookup(hostname, { all: true, verbatim: true });
@@ -174,6 +200,14 @@ export async function assertSafeExternalUrl(rawUrl) {
       throw new HttpError(403, 'Resolved IP address is not permitted');
     }
   }
+
+  if (safeDnsCache.size >= SAFE_DNS_CACHE_MAX_ENTRIES) {
+    const oldestKey = safeDnsCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      safeDnsCache.delete(oldestKey);
+    }
+  }
+  safeDnsCache.set(hostname, { expiresAt: Date.now() + SAFE_DNS_CACHE_TTL_MS });
 
   return parsed;
 }

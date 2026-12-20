@@ -8,6 +8,7 @@ import {
   cancelAutoSubtitleJob,
   getAutoSubtitleJobStatus,
   startAutoSubtitleJob,
+  startProgressiveVietsubFromInput,
 } from './asr-subtitle.service.js';
 import {
   createPlaybackSession,
@@ -272,12 +273,26 @@ playbackRouter.get('/subtitles/episode/:episodeId', async (req, res) => {
 
 playbackRouter.post('/subtitles/vietsub', optionalAuth, async (req, res) => {
   const body = req.body || {};
+  const apiPublicUrl = resolveRequestPublicUrl(req);
+  const translateToVi = body.translateToVi !== false;
+  if (body.progressive && translateToVi) {
+    const result = await startProgressiveVietsubFromInput({
+      url: body.url,
+      content: body.content,
+      label: body.label,
+      apiPublicUrl,
+      titleSlug: body.titleSlug ?? null,
+      context: body.context ?? null,
+      startSeconds: Number(body.startSeconds) || 0,
+    });
+    return res.json(result);
+  }
   const result = await createCustomVietsubTrack({
     url: body.url,
     content: body.content,
     label: body.label,
-    translateToVi: body.translateToVi !== false,
-    apiPublicUrl: resolveRequestPublicUrl(req),
+    translateToVi,
+    apiPublicUrl,
     titleSlug: body.titleSlug ?? null,
     context: body.context ?? null,
   });
@@ -315,21 +330,48 @@ playbackRouter.get('/ai-dub/tts', async (req, res) => {
   const voice = typeof req.query.voice === 'string' ? req.query.voice : 'female';
   const rate = req.query.rate !== undefined ? Number(req.query.rate) : 1.0;
   const maxDuration = req.query.maxDuration !== undefined ? Number(req.query.maxDuration) : null;
-  const { buffer, contentType, engine, appliedRate, fitRate, voiceId } =
-    await synthesizeVietnameseSpeech(text, { lang, voice, rate, maxDuration });
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-  res.setHeader(
-    'Access-Control-Expose-Headers',
-    'X-TTS-Engine, X-TTS-Applied-Rate, X-TTS-Fit-Rate, X-TTS-Voice'
-  );
-  res.setHeader('X-TTS-Engine', engine || 'piper-neural');
-  res.setHeader('X-TTS-Applied-Rate', String(appliedRate ?? 1.0));
-  res.setHeader('X-TTS-Fit-Rate', String(fitRate ?? appliedRate ?? 1.0));
-  res.setHeader('X-TTS-Voice', voiceId || 'female');
-  res.setHeader('Content-Type', contentType);
-  res.setHeader('Cache-Control', 'public, max-age=86400');
-  return res.status(200).send(buffer);
+  const priority = req.query.priority === 'prefetch' ? 'low' : 'high';
+  const ac = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      ac.abort();
+    }
+  };
+  res.on('close', onClose);
+  try {
+    const { buffer, contentType, engine, appliedRate, fitRate, voiceId } =
+      await synthesizeVietnameseSpeech(text, {
+        lang,
+        voice,
+        rate,
+        maxDuration,
+        priority,
+        signal: ac.signal,
+      });
+    if (res.writableEnded || ac.signal.aborted) {
+      return undefined;
+    }
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'X-TTS-Engine, X-TTS-Applied-Rate, X-TTS-Fit-Rate, X-TTS-Voice'
+    );
+    res.setHeader('X-TTS-Engine', engine || 'piper-neural');
+    res.setHeader('X-TTS-Applied-Rate', String(appliedRate ?? 1.0));
+    res.setHeader('X-TTS-Fit-Rate', String(fitRate ?? appliedRate ?? 1.0));
+    res.setHeader('X-TTS-Voice', voiceId || 'female');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.status(200).send(buffer);
+  } catch (err) {
+    if (ac.signal.aborted || err?.name === 'AbortError' || res.writableEnded) {
+      return undefined;
+    }
+    throw err;
+  } finally {
+    res.off?.('close', onClose);
+  }
 });
 
 playbackRouter.post('/ai-dub/cues', optionalAuth, async (req, res) => {
@@ -339,6 +381,9 @@ playbackRouter.post('/ai-dub/cues', optionalAuth, async (req, res) => {
     vttText: body.vttText,
     translateToVi: Boolean(body.translateToVi),
     context: body.context ?? null,
+    progressive: Boolean(body.progressive),
+    startSeconds: Number(body.startSeconds) || 0,
+    apiPublicUrl: resolveRequestPublicUrl(req),
   });
   return res.json(result);
 });
