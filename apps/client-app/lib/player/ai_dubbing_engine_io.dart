@@ -14,7 +14,7 @@ class _IoCachedAudio {
 }
 
 class IoAiDubbingEngine implements AiDubbingEngine {
-  static const int _maxCachedFiles = 120;
+  static const int _maxCachedFiles = 32;
   static const int _maxConcurrentPrefetches = 3;
 
   mk.Player? _player;
@@ -83,6 +83,17 @@ class IoAiDubbingEngine implements AiDubbingEngine {
       try {
         final platform = player.platform;
         if (platform is mk.NativePlayer) {
+          unawaited(
+            platform.setProperty('vid', 'no').catchError((_) {}),
+          );
+          unawaited(
+            platform.setProperty('demuxer-max-bytes', '2MiB').catchError((_) {}),
+          );
+          unawaited(
+            platform
+                .setProperty('demuxer-max-back-bytes', '256KiB')
+                .catchError((_) {}),
+          );
           unawaited(
             platform.setProperty('audio-buffer', '0.05').catchError((_) {}),
           );
@@ -448,6 +459,25 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     _activePlayingFilePath = null;
     await _player?.stop();
     _flushPendingDeletes();
+  }
+
+  @override
+  Future<void> releaseIdleResources() async {
+    await stop();
+    await _completedSub?.cancel();
+    _completedSub = null;
+    await _errorSub?.cancel();
+    _errorSub = null;
+    await _player?.dispose();
+    _player = null;
+    _httpClient?.close(force: true);
+    _httpClient = null;
+    final cachedFiles = _fileCache.values.toList(growable: false);
+    _fileCache.clear();
+    for (final entry in cachedFiles) {
+      await _deleteFileQuietly(entry.filePath);
+    }
+    _pendingDeleteFilePaths.clear();
   }
 
   @override

@@ -19,7 +19,7 @@ class _CachedWebAudio {
 }
 
 class WebAiDubbingEngine implements AiDubbingEngine {
-  static const int _maxCachedBlobs = 120;
+  static const int _maxCachedBlobs = 32;
   static const int _maxConcurrentPrefetches = 2;
 
   web.HTMLAudioElement? _audio;
@@ -443,6 +443,21 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       } catch (_) {}
     }
     _deferredRevokeUrls.clear();
+  }
+
+  @override
+  Future<void> releaseIdleResources() async {
+    await stop();
+    try {
+      _audio?.load();
+    } catch (_) {}
+    final entries = _blobUrlCache.values.toList(growable: false);
+    _blobUrlCache.clear();
+    for (final entry in entries) {
+      try {
+        web.URL.revokeObjectURL(entry.blobUrl);
+      } catch (_) {}
+    }
   }
 
   @override

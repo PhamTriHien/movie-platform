@@ -469,6 +469,10 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
         'lowLatencyMode': false,
         'nudgeMaxRetry': 10,
         'maxBufferHole': 1.0,
+        'backBufferLength': 30,
+        'maxBufferLength': 30,
+        'maxMaxBufferLength': 60,
+        'maxBufferSize': 30 * 1000 * 1000,
       }.jsify();
       final hls = _hlsConstructor!.callAsConstructor<JSObject>(config);
       _hlsInstance = hls;

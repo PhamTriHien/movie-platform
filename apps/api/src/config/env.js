@@ -45,6 +45,16 @@ const translationLlmModel = (
   process.env.TRANSLATION_LLM_MODEL ||
   (translationLlmProvider === 'gemini' ? 'gemini-2.5-flash-lite' : 'gpt-4o-mini')
 ).trim();
+const rawTtsIdleTimeout = process.env.TTS_WORKER_IDLE_TIMEOUT_MS;
+const parsedTtsIdleTimeout =
+  rawTtsIdleTimeout === undefined || rawTtsIdleTimeout.trim() === ''
+    ? 240000
+    : Number(rawTtsIdleTimeout.trim());
+const ttsWorkerIdleTimeoutMs = Number.isFinite(parsedTtsIdleTimeout)
+  ? parsedTtsIdleTimeout > 0
+    ? parsedTtsIdleTimeout
+    : 0
+  : 240000;
 
 export const env = {
   nodeEnv: (process.env.NODE_ENV || 'development').trim(),
@@ -257,6 +267,7 @@ export const env = {
   asrMaxDurationSeconds: Number(process.env.ASR_MAX_DURATION_SECONDS || 5400),
   ttsNeuralEnabled: (process.env.TTS_NEURAL_ENABLED || 'true').trim().toLowerCase() !== 'false',
   ttsNeuralTimeoutMs: Number(process.env.TTS_NEURAL_TIMEOUT_MS || 18000),
+  ttsWorkerIdleTimeoutMs,
   translationLlmProvider,
   translationLlmApiKey,
   translationLlmBaseUrl,

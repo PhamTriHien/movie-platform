@@ -124,10 +124,12 @@ export const AI_DUB_VOICES = {
 const ttsAudioCache = createTtlCache(2000);
 const inFlightTts = new Map();
 let neuralWorkerProc = null;
+let neuralWorkerIdleTimer = null;
 const pendingNeuralRequests = new Map();
 const neuralWaitQueue = [];
 let activeNeuralCount = 0;
 let customNeuralSynthesizer = null;
+let customNeuralWorkerSpawner = null;
 let exitHookRegistered = false;
 let googleTtsCooldownUntilMs = 0;
 let googleTts429Streak = 0;
@@ -309,7 +311,42 @@ function rejectAllPendingNeural(reason) {
   }
 }
 
+function clearNeuralWorkerIdleTimer() {
+  if (neuralWorkerIdleTimer) {
+    clearTimeout(neuralWorkerIdleTimer);
+    neuralWorkerIdleTimer = null;
+  }
+}
+
+function scheduleNeuralWorkerIdleShutdown() {
+  clearNeuralWorkerIdleTimer();
+  const idleMs = Number(env.ttsWorkerIdleTimeoutMs ?? 240000);
+  if (
+    !Number.isFinite(idleMs) ||
+    idleMs <= 0 ||
+    !neuralWorkerProc ||
+    activeNeuralCount > 0 ||
+    neuralWaitQueue.length > 0 ||
+    pendingNeuralRequests.size > 0
+  ) {
+    return;
+  }
+  neuralWorkerIdleTimer = setTimeout(() => {
+    neuralWorkerIdleTimer = null;
+    if (
+      activeNeuralCount === 0 &&
+      neuralWaitQueue.length === 0 &&
+      pendingNeuralRequests.size === 0 &&
+      neuralWorkerProc
+    ) {
+      shutdownNeuralTtsWorker();
+    }
+  }, idleMs);
+  neuralWorkerIdleTimer.unref?.();
+}
+
 export function shutdownNeuralTtsWorker() {
+  clearNeuralWorkerIdleTimer();
   const proc = neuralWorkerProc;
   neuralWorkerProc = null;
   rejectAllPendingNeural('Neural TTS worker shutdown');
@@ -326,14 +363,16 @@ function ensureNeuralTtsWorker() {
   }
   registerWorkerExitHook();
   const pythonBin = env.asrPythonBin || 'python';
-  const proc = spawn(pythonBin, [EDGE_TTS_WORKER_PATH], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-    env: {
-      ...process.env,
-      TTS_MODEL_DIR: path.join(env.dataDir, 'tts-models'),
-    },
-  });
+  const proc = customNeuralWorkerSpawner
+    ? customNeuralWorkerSpawner(pythonBin, EDGE_TTS_WORKER_PATH)
+    : spawn(pythonBin, [EDGE_TTS_WORKER_PATH], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: {
+          ...process.env,
+          TTS_MODEL_DIR: path.join(env.dataDir, 'tts-models'),
+        },
+      });
   neuralWorkerProc = proc;
 
   if (proc.stdout) {
@@ -375,6 +414,7 @@ function ensureNeuralTtsWorker() {
 
   proc.on('error', (err) => {
     if (neuralWorkerProc === proc) {
+      clearNeuralWorkerIdleTimer();
       neuralWorkerProc = null;
     }
     rejectAllPendingNeural(err?.message || 'Neural TTS worker error');
@@ -382,12 +422,14 @@ function ensureNeuralTtsWorker() {
 
   proc.on('close', (code) => {
     if (neuralWorkerProc === proc) {
+      clearNeuralWorkerIdleTimer();
       neuralWorkerProc = null;
     }
     rejectAllPendingNeural(`Neural TTS worker exited (${code ?? 'unknown'})`);
   });
 
   sendWorkerControl(proc, { type: 'warmup', modelKey: 'cake_v3' });
+  scheduleNeuralWorkerIdleShutdown();
   return proc;
 }
 
@@ -440,6 +482,7 @@ function dispatchNeuralRequest(params, signal) {
     });
   }
 
+  clearNeuralWorkerIdleTimer();
   const proc = ensureNeuralTtsWorker();
   const reqId = crypto.randomUUID();
   const timeoutMs = Math.max(2000, Number(env.ttsNeuralTimeoutMs || 18000) || 18000);
@@ -514,6 +557,9 @@ function drainNeuralQueue() {
       .finally(() => {
         activeNeuralCount -= 1;
         drainNeuralQueue();
+        if (activeNeuralCount === 0 && neuralWaitQueue.length === 0) {
+          scheduleNeuralWorkerIdleShutdown();
+        }
       });
   }
 }
@@ -551,6 +597,9 @@ async function synthesizeViaWorker({
     } finally {
       activeNeuralCount -= 1;
       drainNeuralQueue();
+      if (activeNeuralCount === 0 && neuralWaitQueue.length === 0) {
+        scheduleNeuralWorkerIdleShutdown();
+      }
     }
   }
 
@@ -1075,4 +1124,9 @@ export function clearAiDubCaches() {
 
 export function _setNeuralTtsSynthesizerForTests(fn) {
   customNeuralSynthesizer = typeof fn === 'function' ? fn : null;
+}
+
+export function _setNeuralWorkerSpawnerForTests(fn) {
+  customNeuralWorkerSpawner = typeof fn === 'function' ? fn : null;
+  shutdownNeuralTtsWorker();
 }

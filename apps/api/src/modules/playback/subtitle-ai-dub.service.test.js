@@ -20,6 +20,7 @@ import {
 } from '../../integrations/video-provider/multi-source.aggregator.js';
 import {
   _setNeuralTtsSynthesizerForTests,
+  _setNeuralWorkerSpawnerForTests,
   AI_DUB_VOICES,
   clearAiDubCaches,
   formatSsmlRate,
@@ -899,6 +900,92 @@ test('neural Vietnamese AI dubbing supports 8 voice profiles, 1.75x rate, cachin
     clearAiDubCaches();
     globalThis.fetch = originalFetch;
     env.ttsNeuralEnabled = origNeuralEnabled;
+  }
+});
+
+test('neural TTS worker auto-unloads after idle timeout and lazily respawns on next request', async () => {
+  const originalIdleTimeout = env.ttsWorkerIdleTimeoutMs;
+  const originalNeuralEnabled = env.ttsNeuralEnabled;
+  const spawnedProcs = [];
+  let spawnCount = 0;
+
+  clearAiDubCaches();
+  env.ttsNeuralEnabled = true;
+  env.ttsWorkerIdleTimeoutMs = 40;
+
+  _setNeuralWorkerSpawnerForTests(() => {
+    spawnCount += 1;
+    const workerIndex = spawnCount;
+    const proc = new EventEmitter();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.stdin = new PassThrough();
+    proc.killed = false;
+    proc.kill = () => {
+      proc.killed = true;
+      proc.stdout.end();
+      proc.stderr.end();
+      proc.stdin.end();
+      proc.emit('close', 0);
+    };
+
+    let stdinBuf = '';
+    proc.stdin.setEncoding('utf8');
+    proc.stdin.on('data', (chunk) => {
+      stdinBuf += chunk;
+      let newlineIdx;
+      while ((newlineIdx = stdinBuf.indexOf('\n')) >= 0) {
+        const line = stdinBuf.slice(0, newlineIdx).trim();
+        stdinBuf = stdinBuf.slice(newlineIdx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (!msg.id || msg.type === 'warmup' || msg.type === 'cancel') {
+          continue;
+        }
+        const audio = Buffer.from(`MP3:${workerIndex}:${msg.text}`);
+        proc.stdout.write(
+          `${JSON.stringify({
+            id: msg.id,
+            ok: true,
+            audioBase64: audio.toString('base64'),
+            engine: 'piper-neural',
+            appliedRate: msg.rate,
+            fitRate: msg.rate,
+          })}\n`
+        );
+      }
+    });
+
+    spawnedProcs.push(proc);
+    return proc;
+  });
+
+  try {
+    const first = await synthesizeVietnameseSpeech('Câu thoại thử nghiệm thứ nhất', {
+      voice: 'female',
+      rate: 1.0,
+    });
+    assert.equal(spawnCount, 1);
+    assert.equal(first.engine, 'piper-neural');
+    assert.equal(first.buffer.toString(), 'MP3:1:Câu thoại thử nghiệm thứ nhất');
+    assert.equal(spawnedProcs[0].killed, false);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(spawnedProcs[0].killed, true);
+
+    const second = await synthesizeVietnameseSpeech('Câu thoại thử nghiệm thứ hai', {
+      voice: 'female',
+      rate: 1.0,
+    });
+    assert.equal(spawnCount, 2);
+    assert.equal(second.engine, 'piper-neural');
+    assert.equal(second.buffer.toString(), 'MP3:2:Câu thoại thử nghiệm thứ hai');
+    assert.equal(spawnedProcs[1].killed, false);
+  } finally {
+    _setNeuralWorkerSpawnerForTests(null);
+    env.ttsWorkerIdleTimeoutMs = originalIdleTimeout;
+    env.ttsNeuralEnabled = originalNeuralEnabled;
+    clearAiDubCaches();
   }
 });
 

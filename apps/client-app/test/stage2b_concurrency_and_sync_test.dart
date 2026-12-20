@@ -298,6 +298,9 @@ class _NoopAiDubbingEngine implements AiDubbingEngine {
 
   @override
   Future<void> stop() async {}
+
+  @override
+  Future<void> releaseIdleResources() async {}
 }
 
 Map<String, dynamic> _titleDetailJson({

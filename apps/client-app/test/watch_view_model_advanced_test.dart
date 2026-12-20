@@ -161,6 +161,7 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
   int pauseCalls = 0;
   int resumeCalls = 0;
   int stopCalls = 0;
+  int releaseCalls = 0;
   int cancelPrefetchCalls = 0;
   bool disposed = false;
   VoidCallback? _onCompleted;
@@ -253,6 +254,11 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
   Future<void> stop() async {
     stopCalls++;
     _onCompleted = null;
+  }
+
+  @override
+  Future<void> releaseIdleResources() async {
+    releaseCalls++;
   }
 
   @override

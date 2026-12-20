@@ -15,6 +15,7 @@ import 'package:movie_client_app/domain/models/auth_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/domain/ports/auth_session_port.dart';
 import 'package:movie_client_app/domain/ports/window_control_port.dart';
+import 'package:movie_client_app/main.dart' show configurePlatformImageCache;
 import 'package:movie_client_app/offline/desktop_offline_vault.dart';
 import 'package:movie_client_app/player/ai_dubbing_engine.dart';
 import 'package:movie_client_app/player/ai_dubbing_models.dart';
@@ -126,6 +127,7 @@ class _PerfAiDubbingEngine implements AiDubbingEngine {
   final List<String> prefetchedUrls = [];
   int cancelPrefetchCalls = 0;
   int stopCalls = 0;
+  int releaseCalls = 0;
 
   VoidCallback? _activeCompleted;
   Completer<void>? _pendingFetchGate;
@@ -201,6 +203,11 @@ class _PerfAiDubbingEngine implements AiDubbingEngine {
   @override
   Future<void> stop() async {
     stopCalls += 1;
+  }
+
+  @override
+  Future<void> releaseIdleResources() async {
+    releaseCalls += 1;
   }
 
   @override
@@ -1051,5 +1058,121 @@ void main() {
 
       vm.dispose();
     });
+
+    test(
+      'toggleAiDubbing(false) calls stop and releaseIdleResources and allows re-enable',
+      () async {
+        final client = buildSingleCueClient([
+          {
+            'index': 0,
+            'startSeconds': 5.0,
+            'endSeconds': 7.0,
+            'text': 'Xin chào thế giới',
+          },
+        ]);
+        final engine = _PerfPlayerEngine();
+        final dubEngine = _PerfAiDubbingEngine();
+        final vm = buildVm(client: client, engine: engine, dubEngine: dubEngine);
+
+        await vm.initialize();
+        await vm.toggleAiDubbing(true);
+
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(milliseconds: 5000),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(dubEngine.playedUrls.length, 1);
+
+        final stopCallsBefore = dubEngine.stopCalls;
+        final releaseCallsBefore = dubEngine.releaseCalls;
+        await vm.toggleAiDubbing(false);
+        expect(vm.isAiDubbingEnabled, isFalse);
+        expect(dubEngine.stopCalls, stopCallsBefore + 1);
+        expect(dubEngine.releaseCalls, releaseCallsBefore + 1);
+
+        await vm.toggleAiDubbing(true);
+        expect(vm.isAiDubbingEnabled, isTrue);
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(milliseconds: 5100),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(dubEngine.playedUrls.length, 2);
+
+        vm.dispose();
+      },
+    );
+  });
+
+  group('Image cache memory caps and pressure handling', () {
+    test('configurePlatformImageCache applies platform-specific cache caps', () {
+      final androidCache = ImageCache();
+      configurePlatformImageCache(
+        isAndroid: true,
+        isAndroidTv: false,
+        cache: androidCache,
+      );
+      expect(androidCache.maximumSize, 100);
+      expect(androidCache.maximumSizeBytes, 48 << 20);
+
+      final tvCache = ImageCache();
+      configurePlatformImageCache(
+        isAndroid: false,
+        isAndroidTv: true,
+        cache: tvCache,
+      );
+      expect(tvCache.maximumSize, 100);
+      expect(tvCache.maximumSizeBytes, 48 << 20);
+
+      final desktopCache = ImageCache();
+      configurePlatformImageCache(
+        isAndroid: false,
+        isAndroidTv: false,
+        cache: desktopCache,
+      );
+      expect(desktopCache.maximumSize, 160);
+      expect(desktopCache.maximumSizeBytes, 80 << 20);
+    });
+
+    testWidgets(
+      'handleMemoryPressure clears PaintingBinding imageCache',
+      (tester) async {
+        final cache = PaintingBinding.instance.imageCache;
+        final pngBytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+        );
+        final provider = MemoryImage(pngBytes);
+        late final ImageStream stream;
+        late final ImageStreamListener listener;
+        await tester.runAsync(() async {
+          final completer = Completer<void>();
+          stream = provider.resolve(ImageConfiguration.empty);
+          listener = ImageStreamListener(
+            (_, _) {
+              if (!completer.isCompleted) completer.complete();
+            },
+            onError: (error, stackTrace) {
+              if (!completer.isCompleted) {
+                completer.completeError(error, stackTrace);
+              }
+            },
+          );
+          stream.addListener(listener);
+          await completer.future.timeout(const Duration(seconds: 5));
+        });
+        expect(cache.currentSize, greaterThan(0));
+
+        tester.binding.handleMemoryPressure();
+        expect(cache.currentSize, 0);
+        expect(cache.currentSizeBytes, 0);
+
+        stream.removeListener(listener);
+      },
+    );
   });
 }

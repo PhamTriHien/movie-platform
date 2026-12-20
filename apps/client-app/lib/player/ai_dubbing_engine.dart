@@ -32,6 +32,8 @@ abstract class AiDubbingEngine {
 
   Future<void> stop();
 
+  Future<void> releaseIdleResources();
+
   Future<void> dispose();
 }
 

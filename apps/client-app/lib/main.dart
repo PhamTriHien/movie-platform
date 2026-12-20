@@ -23,12 +23,29 @@ class AppScrollBehavior extends MaterialScrollBehavior {
       };
 }
 
+void configurePlatformImageCache({
+  required bool isAndroid,
+  required bool isAndroidTv,
+  ImageCache? cache,
+}) {
+  final target = cache ?? PaintingBinding.instance.imageCache;
+  if (isAndroid || isAndroidTv) {
+    target.maximumSize = 100;
+    target.maximumSizeBytes = 48 << 20;
+  } else {
+    target.maximumSize = 160;
+    target.maximumSizeBytes = 80 << 20;
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  PaintingBinding.instance.imageCache.maximumSize = 500;
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 200 << 20;
   initializePlatformBindings();
   await detectAndroidTvEnvironment();
+  configurePlatformImageCache(
+    isAndroid: PlatformInfo.isAndroid,
+    isAndroidTv: PlatformInfo.isAndroidTv,
+  );
 
   final deps = AppDependencies.create();
   await Future.wait([
@@ -150,7 +167,18 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
   }
 
   @override
+  void didHaveMemoryPressure() {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if ((state == AppLifecycleState.paused ||
+            state == AppLifecycleState.hidden) &&
+        (PlatformInfo.isAndroid || PlatformInfo.isIOS)) {
+      PaintingBinding.instance.imageCache.clear();
+    }
     if (state == AppLifecycleState.resumed) {
       unawaited(
         widget.dependencies.syncIfSignedIn(

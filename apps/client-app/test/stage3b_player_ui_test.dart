@@ -176,6 +176,9 @@ class _TestAiDubbingEngine implements AiDubbingEngine {
   }
 
   @override
+  Future<void> releaseIdleResources() async {}
+
+  @override
   Future<void> dispose() async {}
 }
 

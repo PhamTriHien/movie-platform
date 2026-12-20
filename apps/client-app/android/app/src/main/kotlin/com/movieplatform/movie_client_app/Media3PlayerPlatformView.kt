@@ -23,6 +23,7 @@ import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
@@ -148,7 +149,14 @@ class Media3PlayerPlatformView(
     }
 
     private fun createPlayer() {
-        val player = ExoPlayer.Builder(context).build().apply {
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 30_000, 1_500, 3_000)
+            .setBackBuffer(10_000, false)
+            .setTargetBufferBytes(24 * 1024 * 1024)
+            .build()
+        val player = ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .build().apply {
             val attrs = AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)

@@ -156,6 +156,9 @@ class _PerfTestAiDubbingEngine implements AiDubbingEngine {
 
   @override
   Future<void> stop() async {}
+
+  @override
+  Future<void> releaseIdleResources() async {}
 }
 
 class _PerfTestWindowControl implements WindowControlPort {

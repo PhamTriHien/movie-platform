@@ -2181,6 +2181,9 @@ class WatchViewModel extends ChangeNotifier {
       aiDubError = null;
     }
     await _aiDubbingEngine.stop();
+    if (disable) {
+      await _aiDubbingEngine.releaseIdleResources();
+    }
     await _setOriginalAudioDucked(false);
     if (!_disposed) notifyListeners();
   }
