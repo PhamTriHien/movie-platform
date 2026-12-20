@@ -190,26 +190,36 @@ GoRouter createAppRouter(
             routes: [
               GoRoute(
                 path: '/search',
-                pageBuilder: (context, state) => buildShellTabPage(
-                  key: state.pageKey,
-                  child: SearchScreen(
-                    catalogRepository: deps.catalogRepository,
-                    profileRepository: deps.profileRepository,
-                    authSession: deps.authRepository,
-                    userSyncRepository: deps.userSyncRepository,
-                    activityBus: deps.activityBus,
-                    routeTriggerEpoch: searchRouteEpoch,
-                    initialQuery: state.uri.queryParameters['q'],
-                    initialSort: state.uri.queryParameters['sort'],
-                    initialGenre: state.uri.queryParameters['genre'],
-                    initialType: state.uri.queryParameters['type'],
-                    initialCountry: state.uri.queryParameters['country'],
-                    initialSource: state.uri.queryParameters['source'],
-                    initialCategory: state.uri.queryParameters['category'],
-                    initialYear:
-                        int.tryParse(state.uri.queryParameters['year'] ?? ''),
-                  ),
-                ),
+                pageBuilder: (context, state) {
+                  final rawCategory = state.uri.queryParameters['category'];
+                  final legacySource =
+                      state.uri.queryParameters['source']?.trim().toLowerCase();
+                  final resolvedCategory =
+                      (rawCategory != null && rawCategory.trim().isNotEmpty)
+                          ? rawCategory
+                          : (legacySource == 'ai' || legacySource == 'archive')
+                              ? legacySource
+                              : null;
+                  return buildShellTabPage(
+                    key: state.pageKey,
+                    child: SearchScreen(
+                      catalogRepository: deps.catalogRepository,
+                      profileRepository: deps.profileRepository,
+                      authSession: deps.authRepository,
+                      userSyncRepository: deps.userSyncRepository,
+                      activityBus: deps.activityBus,
+                      routeTriggerEpoch: searchRouteEpoch,
+                      initialQuery: state.uri.queryParameters['q'],
+                      initialSort: state.uri.queryParameters['sort'],
+                      initialGenre: state.uri.queryParameters['genre'],
+                      initialType: state.uri.queryParameters['type'],
+                      initialCountry: state.uri.queryParameters['country'],
+                      initialCategory: resolvedCategory,
+                      initialYear:
+                          int.tryParse(state.uri.queryParameters['year'] ?? ''),
+                    ),
+                  );
+                },
               ),
             ],
           ),

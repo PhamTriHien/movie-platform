@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { HttpError } from '../../common/errors.js';
-import { optionalAuth } from '../auth/supabase-auth.middleware.js';
+import { optionalAuth, requireAuth } from '../auth/supabase-auth.middleware.js';
 import {
   getCatalogRecommendations,
   getCatalogSources,
@@ -96,7 +96,10 @@ catalogRouter.get('/episodes/:episodeSlug', async (req, res) => {
   res.json(payload);
 });
 
-catalogRouter.get('/sources', async (_req, res) => {
+catalogRouter.get('/sources', requireAuth, async (req, res) => {
+  if (req.user?.role !== 'admin') {
+    throw new HttpError(403, 'Admin role required', 'Forbidden');
+  }
   const sources = await getCatalogSources();
   res.json(sources);
 });

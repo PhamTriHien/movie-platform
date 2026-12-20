@@ -606,9 +606,11 @@ class _WatchCommunitySectionState extends State<WatchCommunitySection> {
                 for (final ext in response.externalRatings) ...[
                   Builder(
                     builder: (context) {
-                      final displayLabel =
-                          ext.label.toLowerCase().contains('movielens')
-                              ? 'Cộng đồng'
+                      final lowerLabel = ext.label.toLowerCase();
+                      final displayLabel = lowerLabel.contains('movielens')
+                          ? 'Cộng đồng'
+                          : lowerLabel.contains('archive')
+                              ? 'Kho kinh điển'
                               : ext.label;
                       return Container(
                         padding: const EdgeInsets.symmetric(

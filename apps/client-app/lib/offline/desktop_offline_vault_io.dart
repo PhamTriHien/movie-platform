@@ -243,7 +243,7 @@ class DesktopOfflineVault {
     }
 
     if (segmentEntries.isEmpty) {
-      throw const FormatException('Danh sách phát HLS không có phân đoạn media.');
+      throw const FormatException('Nội dung tải xuống không hợp lệ hoặc đã hết hạn.');
     }
 
     final total = segmentEntries.length;

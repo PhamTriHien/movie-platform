@@ -1726,7 +1726,7 @@ class WatchViewModel extends ChangeNotifier {
           if (_consecutiveAiDubTtsErrors >= 3) {
             aiDubState = AiDubState.error;
             aiDubError =
-                'Không thể phát âm thanh lồng tiếng từ máy chủ TTS. Vui lòng kiểm tra kết nối và thử lại.';
+                'Không thể phát âm thanh lồng tiếng lúc này. Vui lòng kiểm tra kết nối và thử lại.';
           }
         },
         onCompleted: () {

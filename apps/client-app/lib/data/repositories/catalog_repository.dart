@@ -21,7 +21,7 @@ class CatalogRepository {
     this.activityBus,
   });
 
-  static const _homeCacheSettingKey = 'cached_home_catalog_v4';
+  static const _homeCacheSettingKey = 'cached_home_catalog_v5';
 
   final ApiClient _apiClient;
   final LocalOfflineDb? _localDb;
@@ -244,7 +244,7 @@ class CatalogRepository {
   Future<List<CatalogSourceOption>> fetchCatalogSources() async {
     final json = await _apiClient.getJson(
       '/v1/catalog/sources',
-      authenticated: false,
+      authenticated: true,
     );
     final rawList = json is List
         ? json

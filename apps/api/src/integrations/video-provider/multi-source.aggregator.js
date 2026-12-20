@@ -222,8 +222,13 @@ const VALID_CATEGORIES = new Set([
   'international',
   'movies',
   'series',
+  'ultra-hd',
+  'china',
+  'asia',
   'animation',
   'tv-shows',
+  'ai',
+  'indie',
   'archive',
 ]);
 const VALID_SORTS = new Set(['latest', 'rating', 'year']);
@@ -1437,6 +1442,40 @@ export function matchesCategoryFilter(item, cleanCategory) {
         slug.startsWith('ia:')
       );
     }
+    case 'ai':
+      return (
+        item.source === 'ai' ||
+        String(item.slug || '').startsWith('ai:') ||
+        matchesCanonicalGenre(item.genres, 'phim-ai')
+      );
+    case 'ultra-hd':
+      return (
+        /\b(?:4k|uhd|2k)\b/i.test(String(item.quality || '')) ||
+        ['vsmov', 'suoni', 'zuid', 'niuniu', 'sdzy', 'yzzy'].includes(item.source)
+      );
+    case 'china':
+      return (
+        (Boolean(item.countryCode) && countryMatchesFilter(item.countryCode, 'trung-quoc')) ||
+        isBilibiliSource(item.source) ||
+        ['changzhang', 'hongniu', 'lzi', 'ikun'].includes(item.source)
+      );
+    case 'asia':
+      return (
+        (Boolean(item.countryCode) &&
+          ['trung-quoc', 'han-quoc', 'nhat-ban', 'thai-lan', 'dai-loan', 'hong-kong', 'an-do'].some(
+            (c) => countryMatchesFilter(item.countryCode, c)
+          )) ||
+        ['ffzy', 'wujin', 'rycj', 'bfzy', 'dytt'].includes(item.source)
+      );
+    case 'indie':
+      return (
+        ['peertube', 'dailymotion', 'youtube'].includes(item.source) ||
+        isPeerTubeInstanceSource(item.source) ||
+        isDailymotionChannelSource(item.source) ||
+        isYouTubeSource(item.source) ||
+        isOdyseeSource(item.source) ||
+        isVimeoSource(item.source)
+      );
     default:
       return true;
   }
@@ -2223,31 +2262,66 @@ async function fetchFreshHomeCatalog(expectedGeneration = homeCatalogGeneration)
   pushRail('international', 'Phim quốc tế chọn lọc', localizedInternational, 'portrait');
   pushRail('movies', 'Phim lẻ chọn lọc', localizedMovies, 'portrait');
   pushRail('series', 'Phim bộ đặc sắc', localizedSeries, 'portrait');
-  pushRail('animation', 'Hoạt hình', localizedAnimation, 'portrait');
+  pushRail(
+    'ultra-hd',
+    'Phim 4K chọn lọc',
+    interleaveAndDeduplicateByRawSlug([
+      localizedVsmov,
+      localizedSuoni,
+      localizedZuid,
+      localizedNiuniu,
+      localizedSdzy,
+      localizedYzzy,
+    ]).slice(0, 24),
+    'portrait'
+  );
+  pushRail(
+    'china',
+    'Phim Trung Quốc tuyển chọn',
+    interleaveAndDeduplicateByRawSlug([
+      localizedBilibili,
+      localizedChangzhang,
+      localizedHongniu,
+      localizedLzi,
+      localizedIkun,
+    ]).slice(0, 24),
+    'portrait'
+  );
+  pushRail(
+    'asia',
+    'Điện ảnh Châu Á',
+    interleaveAndDeduplicateByRawSlug([
+      localizedFfzy,
+      localizedWujin,
+      localizedRycj,
+      localizedBfzy,
+      localizedDytt,
+    ]).slice(0, 24),
+    'portrait'
+  );
+  pushRail(
+    'animation',
+    'Hoạt hình & Anime',
+    interleaveAndDeduplicateByRawSlug([
+      localizedAnimation,
+      localizedK20Anime,
+      localizedModu,
+    ]).slice(0, 24),
+    'portrait'
+  );
   pushRail('tv-shows', 'TV Shows', localizedTvShows, 'portrait');
-  pushRail('vsmov', 'Phim4K chọn lọc', localizedVsmov, 'portrait');
-  pushRail('suoni', 'Phim 4K · SuoNi', localizedSuoni, 'portrait');
-  pushRail('zuid', 'Netflix & 4K · ZuiDa', localizedZuid, 'portrait');
-  pushRail('niuniu', 'Phim 4K · NiuNiu', localizedNiuniu, 'portrait');
-  pushRail('wujin', 'Netflix & Quốc tế · WuJin', localizedWujin, 'portrait');
-  pushRail('rycj', 'Điện ảnh · RuYi', localizedRycj, 'portrait');
-  pushRail('sdzy', 'Phim 4K · ShanDian', localizedSdzy, 'portrait');
-  pushRail('bfzy', 'Điện ảnh · BaoFeng', localizedBfzy, 'portrait');
-  pushRail('lzi', 'Phim chọn lọc · LiangZi', localizedLzi, 'portrait');
-  pushRail('dytt', 'Phim rạp · DYTT', localizedDytt, 'portrait');
-  pushRail('modu', 'Anime & Phim · MoDu', localizedModu, 'portrait');
-  pushRail('yzzy', 'Phim Full HD · YouZhi', localizedYzzy, 'portrait');
-  pushRail('hongniu', 'Phim bộ & Lẻ · HongNiu', localizedHongniu, 'portrait');
-  pushRail('archive', 'Kinh điển quốc tế', localizedArchive, 'landscape');
-  pushRail('peertube', 'Phim độc lập · PeerTube', localizedPeerTube, 'landscape');
-  pushRail('dailymotion', 'Phim chọn lọc · Dailymotion', localizedDailymotion, 'landscape');
   pushRail('ai', 'Phim AI chọn lọc', localizedAi, 'landscape');
-  pushRail('ffzy', 'Phim Châu Á · FeiFan', localizedFfzy, 'portrait');
-  pushRail('ikun', 'Phim tuyển chọn · iKun', localizedIkun, 'portrait');
-  pushRail('bilibili', 'Phim Bộ Trung Quốc · Bilibili', localizedBilibili, 'portrait');
-  pushRail('changzhang', 'Phim Trung Quốc HD · ChangZhang', localizedChangzhang, 'portrait');
-  pushRail('k20_anime', 'K20 AnimeVietsub HD', localizedK20Anime, 'portrait');
-  pushRail('yt_muse_vn', 'YouTube Bản Quyền · Anime & Phim Việt', localizedYtMuse, 'landscape');
+  pushRail(
+    'indie',
+    'Phim độc lập & Phim ngắn',
+    interleaveAndDeduplicateByRawSlug([
+      localizedPeerTube,
+      localizedDailymotion,
+      localizedYtMuse,
+    ]).slice(0, 24),
+    'landscape'
+  );
+  pushRail('archive', 'Kinh điển quốc tế', localizedArchive, 'landscape');
 
   const taxonomies =
     taxonomiesRes.status === 'fulfilled' ? taxonomiesRes.value : { genres: [], countries: [] };
@@ -2782,6 +2856,115 @@ export async function getAggregatedLatestTitles({
     return finalizeLatestResult(await getArchiveFeatureFilms({ page: safePage, limit: safeLimit }));
   }
 
+  const collectInterleaved = async (poolTasks) => {
+    const settled = await Promise.allSettled(poolTasks);
+    const buckets = [];
+    let total = 0;
+    for (const outcome of settled) {
+      if (outcome.status === 'fulfilled' && outcome.value) {
+        const list = Array.isArray(outcome.value.items) ? outcome.value.items : [];
+        if (list.length > 0) {
+          buckets.push(list);
+        }
+        total += Number(outcome.value.total) || 0;
+      }
+    }
+    const items = interleaveAndDeduplicateByRawSlug(buckets).slice(0, safeLimit);
+    return finalizeLatestResult({
+      items,
+      total: Math.max(total, items.length),
+      page: safePage,
+      limit: safeLimit,
+    });
+  };
+
+  if (cleanCategory === 'ai') {
+    return finalizeLatestResult(await getAiFilms({ page: safePage, limit: safeLimit }));
+  }
+
+  if (cleanCategory === 'ultra-hd') {
+    const poolTasks = [];
+    if (env.vsmovBaseUrl) {
+      poolTasks.push(
+        getVsmovLatest({ category: 'latest', page: safePage, limit: Math.min(safeLimit, 12), prefixSlug: true })
+      );
+    }
+    for (const [envKey, providerKey] of [
+      ['suoniBaseUrl', 'suoni'],
+      ['zuidBaseUrl', 'zuid'],
+      ['niuniuBaseUrl', 'niuniu'],
+      ['sdzyBaseUrl', 'sdzy'],
+      ['yzzyBaseUrl', 'yzzy'],
+    ]) {
+      if (env[envKey]) {
+        poolTasks.push(getMacCmsLatest({ providerKey, page: safePage, limit: Math.min(safeLimit, 10) }));
+      }
+    }
+    return collectInterleaved(poolTasks);
+  }
+
+  if (cleanCategory === 'china') {
+    const poolTasks = [];
+    if (env.bilibiliApiBaseUrl) {
+      poolTasks.push(
+        getBilibiliFilms({ sourceKey: 'bilibili', page: safePage, limit: Math.min(safeLimit, 10) })
+      );
+    }
+    if (env.changzhangBaseUrl) {
+      poolTasks.push(
+        getMacCmsLatest({ providerKey: 'changzhang', category: 'china', page: safePage, limit: Math.min(safeLimit, 10) })
+      );
+    }
+    for (const [envKey, providerKey] of [
+      ['hongniuBaseUrl', 'hongniu'],
+      ['lziBaseUrl', 'lzi'],
+      ['ikunBaseUrl', 'ikun'],
+    ]) {
+      if (env[envKey]) {
+        poolTasks.push(getMacCmsLatest({ providerKey, page: safePage, limit: Math.min(safeLimit, 10) }));
+      }
+    }
+    if (env.phimApiBaseUrl) {
+      poolTasks.push(searchLiveTitles({ country: 'trung-quoc', page: safePage, limit: safeLimit }));
+    }
+    return collectInterleaved(poolTasks);
+  }
+
+  if (cleanCategory === 'asia') {
+    const poolTasks = [];
+    for (const [envKey, providerKey] of [
+      ['ffzyBaseUrl', 'ffzy'],
+      ['wujinBaseUrl', 'wujin'],
+      ['rycjBaseUrl', 'rycj'],
+      ['bfzyBaseUrl', 'bfzy'],
+      ['dyttBaseUrl', 'dytt'],
+    ]) {
+      if (env[envKey]) {
+        poolTasks.push(getMacCmsLatest({ providerKey, page: safePage, limit: Math.min(safeLimit, 10) }));
+      }
+    }
+    if (env.phimApiBaseUrl) {
+      poolTasks.push(searchLiveTitles({ country: 'han-quoc', page: safePage, limit: Math.min(safeLimit, 12) }));
+    }
+    return collectInterleaved(poolTasks);
+  }
+
+  if (cleanCategory === 'indie') {
+    const poolTasks = [];
+    if (env.peerTubeSearchBaseUrl) {
+      poolTasks.push(getPeerTubeFilms({ page: safePage, limit: Math.min(safeLimit, 12) }));
+    }
+    if (env.dailymotionApiBaseUrl) {
+      poolTasks.push(getDailymotionFilms({ page: safePage, limit: Math.min(safeLimit, 12) }));
+    }
+    if (env.youtubeFeedBaseUrl) {
+      poolTasks.push(
+        getYouTubeFilms({ sourceKey: 'yt_muse_vn', page: safePage, limit: Math.min(safeLimit, 12) })
+      );
+    }
+    return collectInterleaved(poolTasks);
+  }
+
   if (cleanCategory === 'vietnam') {
     return fetchVietnameseCatalog({ page: safePage, limit: safeLimit });
   }
@@ -2817,6 +3000,15 @@ export async function getAggregatedLatestTitles({
       getMacCmsLatest({
         providerKey: 'modu',
         category: 'animation',
+        page: safePage,
+        limit: Math.min(safeLimit, 10),
+      })
+    );
+  }
+  if (cleanCategory === 'animation' && env.k20AnimeBaseUrl) {
+    tasks.push(
+      getK20Films({
+        sourceKey: 'k20_anime',
         page: safePage,
         limit: Math.min(safeLimit, 10),
       })

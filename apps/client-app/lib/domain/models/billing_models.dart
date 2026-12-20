@@ -281,6 +281,22 @@ class TitleRentalItem {
       status.toLowerCase() == 'active' &&
       (expiresAt == null || expiresAt!.isAfter(DateTime.now()));
 
+  String get displayTitle {
+    var raw = titleSlug.trim();
+    raw = raw.replaceFirst(
+      RegExp(r'^[a-z0-9_]+:(?:[a-z0-9_]+~)*', caseSensitive: false),
+      '',
+    );
+    raw = raw.replaceAll(RegExp(r'[-_]+'), ' ').trim();
+    if (raw.isEmpty || RegExp(r'^\d+$').hasMatch(raw)) {
+      return 'Phim đã thuê';
+    }
+    return raw
+        .split(RegExp(r'\s+'))
+        .map((w) => w.isEmpty ? '' : '${w[0].toUpperCase()}${w.substring(1)}')
+        .join(' ');
+  }
+
   factory TitleRentalItem.fromJson(Map<String, dynamic> json) {
     return TitleRentalItem(
       id: json['id']?.toString() ?? '',

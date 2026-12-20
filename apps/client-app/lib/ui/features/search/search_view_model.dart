@@ -101,6 +101,11 @@ class SearchViewModel extends ChangeNotifier {
     (key: 'theaters', label: 'Chiếu rạp'),
     (key: 'vietnam', label: 'Phim Việt'),
     (key: 'international', label: 'Phim quốc tế'),
+    (key: 'ultra-hd', label: 'Phim 4K'),
+    (key: 'china', label: 'Phim Trung Quốc'),
+    (key: 'asia', label: 'Điện ảnh Châu Á'),
+    (key: 'ai', label: 'Phim AI'),
+    (key: 'indie', label: 'Độc lập & Phim ngắn'),
     (key: 'upcoming', label: 'Sắp chiếu'),
     (key: 'top-rated', label: 'Top đánh giá cao'),
     (key: 'movies', label: 'Phim lẻ'),
@@ -117,7 +122,6 @@ class SearchViewModel extends ChangeNotifier {
   ];
 
   String query = '';
-  String? selectedSource;
   String? selectedCategory;
   String? selectedType;
   String? selectedGenre;
@@ -127,7 +131,6 @@ class SearchViewModel extends ChangeNotifier {
   bool isLoading = false;
   bool isLoadingMore = false;
   String? errorMessage;
-  List<CatalogSourceOption> sources = const [];
   List<Genre> genres = const [];
   List<CountryOption> countries = const [];
   List<String> searchHistory = const [];
@@ -146,7 +149,6 @@ class SearchViewModel extends ChangeNotifier {
 
   int get activeFilterCount {
     var count = 0;
-    if (selectedSource != null) count++;
     if (selectedCategory != null) count++;
     if (selectedType != null) count++;
     if (selectedGenre != null) count++;
@@ -159,7 +161,6 @@ class SearchViewModel extends ChangeNotifier {
   bool get _shouldUseTopRatedEndpoint =>
       selectedCategory == 'top-rated' &&
       query.trim().isEmpty &&
-      selectedSource == null &&
       selectedType == null &&
       selectedGenre == null &&
       selectedCountry == null &&
@@ -187,7 +188,6 @@ class SearchViewModel extends ChangeNotifier {
     String? initialGenre,
     String? initialType,
     String? initialCountry,
-    String? initialSource,
     String? initialCategory,
     int? initialYear,
   }) {
@@ -203,7 +203,6 @@ class SearchViewModel extends ChangeNotifier {
     selectedGenre = _normalizeParam(initialGenre);
     selectedType = _normalizeParam(initialType);
     selectedCountry = _normalizeParam(initialCountry);
-    selectedSource = _normalizeParam(initialSource);
     selectedYear = (initialYear != null &&
             initialYear >= 1888 &&
             initialYear <= 2100)
@@ -213,18 +212,6 @@ class SearchViewModel extends ChangeNotifier {
         (isKidsMode && selectedGenre == null ? 'animation' : null);
     loadInitialFilters();
     search();
-  }
-
-  List<CatalogSourceOption> _filterAvailableSources(
-    List<CatalogSourceOption> raw,
-  ) {
-    final activeKey = selectedSource;
-    return raw
-        .where(
-          (src) =>
-              src.available || (activeKey != null && src.key == activeKey),
-        )
-        .toList(growable: false);
   }
 
   Future<void> loadInitialFilters() async {
@@ -239,34 +226,13 @@ class SearchViewModel extends ChangeNotifier {
           ? home.genres.where(isKidsSafeGenre).toList(growable: false)
           : home.genres;
       countries = home.countries;
-      sources = _filterAvailableSources(home.sources);
       searchHistory = history;
-
-      if (home.sources.isEmpty) {
-        try {
-          final fetchedSources = await _catalogRepository.fetchCatalogSources();
-          if (_disposed || epoch != _filtersEpoch) return;
-          if (fetchedSources.isNotEmpty) {
-            sources = _filterAvailableSources(fetchedSources);
-          }
-        } catch (_) {}
-      }
-
       notifyListeners();
     } catch (_) {
       try {
-        final fallback = await Future.wait([
-          _catalogRepository.getSearchHistory(),
-          _catalogRepository.fetchCatalogSources().catchError(
-                (_) => const <CatalogSourceOption>[],
-              ),
-        ]);
+        final history = await _catalogRepository.getSearchHistory();
         if (_disposed || epoch != _filtersEpoch) return;
-        searchHistory = fallback[0] as List<String>;
-        final fetchedSources = fallback[1] as List<CatalogSourceOption>;
-        if (fetchedSources.isNotEmpty) {
-          sources = _filterAvailableSources(fetchedSources);
-        }
+        searchHistory = history;
         notifyListeners();
       } catch (_) {}
     }
@@ -282,14 +248,6 @@ class SearchViewModel extends ChangeNotifier {
     if (selectedSort == sortKey) return;
     _debounce?.cancel();
     selectedSort = sortKey;
-    search();
-  }
-
-  void setSourceFilter(String? sourceKey) {
-    final normalized = _normalizeParam(sourceKey);
-    if (selectedSource == normalized) return;
-    _debounce?.cancel();
-    selectedSource = normalized;
     search();
   }
 
@@ -340,7 +298,6 @@ class SearchViewModel extends ChangeNotifier {
 
   void clearAllFilters() {
     _debounce?.cancel();
-    selectedSource = null;
     selectedCategory = null;
     selectedType = null;
     selectedGenre = null;
@@ -384,7 +341,6 @@ class SearchViewModel extends ChangeNotifier {
 
     if (_shouldUseLatestEndpoint) {
       return _catalogRepository.fetchLatestTitles(
-        source: selectedSource,
         category: selectedCategory,
         page: page,
         limit: pageSize,
@@ -393,7 +349,6 @@ class SearchViewModel extends ChangeNotifier {
 
     return _catalogRepository.searchTitles(
       query: query.trim(),
-      source: selectedSource,
       category: selectedCategory,
       type: selectedType,
       genre: selectedGenre,

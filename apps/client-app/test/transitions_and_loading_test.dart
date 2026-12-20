@@ -768,7 +768,7 @@ void main() {
         expect(full.rails.length, 15);
         await Future<void>.delayed(const Duration(milliseconds: 30));
 
-        final rawCached = await localDb.getSetting('cached_home_catalog_v4');
+        final rawCached = await localDb.getSetting('cached_home_catalog_v5');
         expect(rawCached, isNotNull);
         final decoded = jsonDecode(rawCached!) as Map<String, dynamic>;
         final cachedRails = decoded['rails'] as List<dynamic>;
@@ -846,8 +846,6 @@ void main() {
         addTearDown(vm.dispose);
 
         await vm.load();
-        expect(vm.availableSources.length, 1);
-        expect(vm.availableSources.first.key, 'phimapi');
 
         var fullNotifications = 0;
         vm.addListener(() => fullNotifications += 1);

@@ -282,5 +282,20 @@ void main() {
         isNull,
       );
     });
+
+    test('TitleRentalItem.displayTitle strips provider prefixes cleanly', () {
+      TitleRentalItem make(String slug) => TitleRentalItem(
+            id: 'r-1',
+            titleSlug: slug,
+            amountVnd: 29000,
+            rentalHours: 72,
+            status: 'active',
+          );
+
+      expect(make('nc:dao-hai-tac').displayTitle, 'Dao Hai Tac');
+      expect(make('vs:sub~tro-choi-con-muc').displayTitle, 'Tro Choi Con Muc');
+      expect(make('ia:night_of_the_living_dead').displayTitle, 'Night Of The Living Dead');
+      expect(make('yt_muse_vn:12345').displayTitle, 'Phim đã thuê');
+    });
   });
 }

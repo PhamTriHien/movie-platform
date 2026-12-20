@@ -3,6 +3,7 @@ import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
 import { query } from '../../database/db.js';
 import { searchAggregatedTitles } from '../../integrations/video-provider/multi-source.aggregator.js';
+import { sanitizePublicTitleSummary } from '../../integrations/video-provider/source-normalizer.js';
 import { mapTitleSummaryRow } from '../catalog/catalog.service.js';
 
 const VALID_SORTS = new Set(['latest', 'rating', 'year']);
@@ -15,8 +16,13 @@ const VALID_CATEGORIES = new Set([
   'upcoming',
   'movies',
   'series',
+  'ultra-hd',
+  'china',
+  'asia',
   'animation',
   'tv-shows',
+  'ai',
+  'indie',
   'archive',
 ]);
 
@@ -148,6 +154,21 @@ function buildPostgresCategoryClause(category) {
       )`;
     case 'archive':
       return `t.external_source = 'archive'`;
+    case 'ultra-hd':
+      return `coalesce(t.seo_meta->>'quality', '') ~* '\\y(4k|uhd|2k)\\y'`;
+    case 'china':
+      return `t.country_code = 'trung-quoc'`;
+    case 'asia':
+      return `t.country_code = ANY(ARRAY['trung-quoc', 'han-quoc', 'nhat-ban', 'thai-lan', 'dai-loan', 'hong-kong', 'an-do'])`;
+    case 'ai':
+      return `(t.external_source = 'ai' OR t.slug LIKE 'ai:%' OR EXISTS (
+        SELECT 1
+        FROM movie.title_genres tg
+        JOIN movie.genres g ON g.id = tg.genre_id
+        WHERE tg.title_id = t.id AND g.slug = 'phim-ai'
+      ))`;
+    case 'indie':
+      return `(t.external_source IN ('peertube', 'dailymotion', 'youtube', 'odysee', 'vimeo') OR t.slug ~ '^(pt|dm|yt|od|vm):')`;
     default:
       return 'TRUE';
   }
@@ -371,8 +392,9 @@ export async function searchTitles({
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
   const cleanCountry = typeof country === 'string' && country.trim() ? country.trim() : undefined;
 
+  let result;
   if (!env.hasDatabaseUrl || (source && source !== 'all')) {
-    return searchAggregatedTitles({
+    result = await searchAggregatedTitles({
       q,
       type,
       genre,
@@ -384,11 +406,9 @@ export async function searchTitles({
       page: safePage,
       limit: safeLimit,
     });
-  }
-
-  if (env.meilisearchHost && (!cleanCategory || cleanCategory === 'latest')) {
+  } else if (env.meilisearchHost && (!cleanCategory || cleanCategory === 'latest')) {
     try {
-      const meiliResult = await searchWithMeilisearch({
+      result = await searchWithMeilisearch({
         q,
         type,
         genre,
@@ -398,23 +418,27 @@ export async function searchTitles({
         page: safePage,
         limit: safeLimit,
       });
-      if (meiliResult) {
-        return meiliResult;
-      }
     } catch {
       // Fallback to PostgreSQL pg_trgm search when Meilisearch index is unavailable
     }
   }
 
-  return searchWithPostgres({
-    q,
-    type,
-    genre,
-    country: cleanCountry,
-    year: parsedYear,
-    category: cleanCategory,
-    sort: cleanSort,
-    page: safePage,
-    limit: safeLimit,
-  });
+  if (!result) {
+    result = await searchWithPostgres({
+      q,
+      type,
+      genre,
+      country: cleanCountry,
+      year: parsedYear,
+      category: cleanCategory,
+      sort: cleanSort,
+      page: safePage,
+      limit: safeLimit,
+    });
+  }
+
+  return {
+    ...result,
+    items: Array.isArray(result?.items) ? result.items.map(sanitizePublicTitleSummary) : [],
+  };
 }

@@ -249,117 +249,26 @@ Future<Finder> _pumpHomeAndScrollToSection(
 
 void main() {
   testWidgets(
-    'HomeScreen renders Nguồn phim category with all 6 sources and filters live latest titles',
+    'HomeScreen renders curated in-app categories only and hides backend source picker and provider labels',
     (tester) async {
       final latestRequests = <Map<String, String>>[];
       final client = _buildCatalogMockClient(
         latestRequests: latestRequests,
         sources: const [
           {'key': 'phimapi', 'label': 'KKPhim', 'available': true},
-          {'key': 'nguonc', 'label': 'Nguồn C', 'available': true},
-          {'key': 'vsmov', 'label': 'Phim4K', 'available': true},
-          {
-            'key': 'archive',
-            'label': 'Kinh điển quốc tế',
-            'available': true,
-          },
-          {'key': 'peertube', 'label': 'PeerTube', 'available': true},
-          {'key': 'dailymotion', 'label': 'Dailymotion', 'available': true},
-          {'key': 'ai', 'label': 'Phim AI', 'available': true},
-        ],
-        latestBySource: const {
-          'phimapi': (title: 'Phim Độc Quyền KKPhim', sourceLabel: 'KKPhim'),
-          'nguonc': (title: 'Phim Từ Nguồn C', sourceLabel: 'Nguồn C'),
-          'ai': (title: 'Neon AI Short Film', sourceLabel: 'Phim AI'),
-        },
-      );
-
-      final catalogRepo = CatalogRepository(
-        apiClient: ApiClient(
-          baseUrl: 'http://localhost:4000',
-          httpClient: client,
-        ),
-      );
-      await _pumpHomeAndScrollToSection(tester, catalogRepo);
-
-      expect(find.text('Nguồn phim'), findsOneWidget);
-      expect(find.text('Tất cả'), findsOneWidget);
-      expect(find.text('KKPhim'), findsWidgets);
-      expect(find.text('Nguồn C'), findsOneWidget);
-      expect(find.text('Phim4K'), findsOneWidget);
-      expect(find.text('Kinh điển quốc tế'), findsOneWidget);
-      expect(find.text('PeerTube'), findsOneWidget);
-      expect(find.text('Dailymotion'), findsOneWidget);
-      expect(find.text('Phim AI'), findsOneWidget);
-      expect(find.text('Phim mới nhất'), findsOneWidget);
-      expect(find.text('Phim Tổng Hợp Mới'), findsOneWidget);
-
-      await tester.tap(find.widgetWithText(ChoiceChip, 'KKPhim'));
-      await tester.pumpAndSettle();
-
-      expect(
-        latestRequests.any((q) => q['source'] == 'phimapi'),
-        isTrue,
-      );
-      expect(find.text('Phim mới nhất · KKPhim'), findsOneWidget);
-      expect(find.text('Phim Độc Quyền KKPhim'), findsOneWidget);
-
-      await tester.tap(find.widgetWithText(ChoiceChip, 'Nguồn C'));
-      await tester.pumpAndSettle();
-
-      expect(
-        latestRequests.any((q) => q['source'] == 'nguonc'),
-        isTrue,
-      );
-      expect(find.text('Phim mới nhất · Nguồn C'), findsOneWidget);
-      expect(find.text('Phim Từ Nguồn C'), findsOneWidget);
-
-      await tester.tap(find.widgetWithText(ChoiceChip, 'Phim AI'));
-      await tester.pumpAndSettle();
-
-      expect(
-        latestRequests.any((q) => q['source'] == 'ai'),
-        isTrue,
-      );
-      expect(find.text('Phim mới nhất · Phim AI'), findsOneWidget);
-      expect(find.text('Neon AI Short Film'), findsOneWidget);
-
-      await tester.tap(find.widgetWithText(ChoiceChip, 'Tất cả'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Phim mới nhất'), findsOneWidget);
-      expect(find.text('Phim Tổng Hợp Mới'), findsOneWidget);
-      expect(latestRequests.last.containsKey('source'), isFalse);
-    },
-  );
-
-  testWidgets(
-    'HomeScreen renders Phim Việt, Phim quốc tế, Chiếu rạp and new 4K/Cinema source chips with expected /v1/catalog/latest params',
-    (tester) async {
-      final latestRequests = <Map<String, String>>[];
-      final client = _buildCatalogMockClient(
-        latestRequests: latestRequests,
-        sources: const [
-          {'key': 'phimapi', 'label': 'KKPhim', 'available': true},
-          {'key': 'nguonc', 'label': 'Nguồn C', 'available': true},
-          {'key': 'vsmov', 'label': 'Phim4K', 'available': true},
           {'key': 'suoni', 'label': 'SuoNi 4K', 'available': true},
-          {'key': 'zuid', 'label': 'ZuiDa 4K', 'available': true},
-          {'key': 'rycj', 'label': 'RuYi Cinema', 'available': true},
-          {'key': 'sdzy', 'label': 'ShanDian 4K', 'available': true},
-          {'key': 'ai', 'label': 'Phim AI', 'available': true},
+          {'key': 'peertube', 'label': 'PeerTube', 'available': true},
+          {'key': 'bilibili', 'label': 'Bilibili', 'available': true},
         ],
         latestByCategory: const {
           'theaters': 'Phim Chiếu Rạp Đặc Sắc',
           'vietnam': 'Phim Việt Nam Mới',
           'international': 'Phim Quốc Tế Tuyển Chọn',
-        },
-        latestBySource: const {
-          'suoni': (title: 'SuoNi 4K Feature', sourceLabel: 'SuoNi 4K'),
-          'zuid': (title: 'ZuiDa 4K Feature', sourceLabel: 'ZuiDa 4K'),
-          'rycj': (title: 'RuYi Cinema Feature', sourceLabel: 'RuYi Cinema'),
-          'sdzy': (title: 'ShanDian 4K Feature', sourceLabel: 'ShanDian 4K'),
-          'ai': (title: 'Neon AI Short Film', sourceLabel: 'Phim AI'),
+          'ultra-hd': 'Phim 4K Siêu Nét',
+          'china': 'Phim Trung Quốc Hay',
+          'asia': 'Phim Châu Á Chọn Lọc',
+          'ai': 'Neon AI Short Film',
+          'indie': 'Phim Ngắn Độc Lập',
         },
       );
 
@@ -370,6 +279,14 @@ void main() {
         ),
       );
       await _pumpHomeAndScrollToSection(tester, catalogRepo);
+
+      expect(find.text('Nguồn phim'), findsNothing);
+      expect(find.text('KKPhim'), findsNothing);
+      expect(find.text('SuoNi 4K'), findsNothing);
+      expect(find.text('PeerTube'), findsNothing);
+      expect(find.text('Bilibili'), findsNothing);
+      expect(find.text('Phim mới nhất'), findsOneWidget);
+      expect(find.text('Phim Tổng Hợp Mới'), findsOneWidget);
 
       const categoryCases = [
         (label: 'Chiếu rạp', key: 'theaters', title: 'Phim Chiếu Rạp Đặc Sắc'),
@@ -378,6 +295,15 @@ void main() {
           label: 'Phim quốc tế',
           key: 'international',
           title: 'Phim Quốc Tế Tuyển Chọn',
+        ),
+        (label: 'Phim 4K', key: 'ultra-hd', title: 'Phim 4K Siêu Nét'),
+        (label: 'Phim Trung Quốc', key: 'china', title: 'Phim Trung Quốc Hay'),
+        (label: 'Châu Á', key: 'asia', title: 'Phim Châu Á Chọn Lọc'),
+        (label: 'Phim AI', key: 'ai', title: 'Neon AI Short Film'),
+        (
+          label: 'Độc lập & Phim ngắn',
+          key: 'indie',
+          title: 'Phim Ngắn Độc Lập',
         ),
       ];
 
@@ -390,35 +316,34 @@ void main() {
 
         expect(latestRequests.last['category'], item.key);
         expect(latestRequests.last.containsKey('source'), isFalse);
-        expect(find.text('Phim mới nhất'), findsOneWidget);
-        expect(find.text(item.title), findsOneWidget);
-      }
-
-      const sourceCases = [
-        (label: 'SuoNi 4K', key: 'suoni', title: 'SuoNi 4K Feature'),
-        (label: 'ZuiDa 4K', key: 'zuid', title: 'ZuiDa 4K Feature'),
-        (label: 'RuYi Cinema', key: 'rycj', title: 'RuYi Cinema Feature'),
-        (label: 'ShanDian 4K', key: 'sdzy', title: 'ShanDian 4K Feature'),
-        (label: 'Phim AI', key: 'ai', title: 'Neon AI Short Film'),
-      ];
-
-      for (final item in sourceCases) {
-        final chip = find.widgetWithText(ChoiceChip, item.label);
-        expect(chip, findsOneWidget);
-        await tester.ensureVisible(chip);
-        await tester.tap(chip);
-        await tester.pumpAndSettle();
-
-        expect(latestRequests.last['source'], item.key);
-        expect(latestRequests.last.containsKey('category'), isFalse);
         expect(find.text('Phim mới nhất · ${item.label}'), findsOneWidget);
         expect(find.text(item.title), findsOneWidget);
       }
+
+      final categoryScrollable = find
+          .ancestor(
+            of: find.widgetWithText(ChoiceChip, 'Độc lập & Phim ngắn'),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final allLatestChip = find.widgetWithText(ChoiceChip, 'Mới cập nhật');
+      await tester.scrollUntilVisible(
+        allLatestChip,
+        -250,
+        scrollable: categoryScrollable,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(allLatestChip);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Phim mới nhất'), findsOneWidget);
+      expect(latestRequests.last['category'], 'latest');
+      expect(latestRequests.last.containsKey('source'), isFalse);
     },
   );
 
   testWidgets(
-    'HomeScreen routes Xem tất cả for vietnam, international, and 4K/Cinema rails',
+    'HomeScreen routes Xem tất cả strictly to /search?category=..., /search?type=..., /schedule, or /search',
     (tester) async {
       tester.view.devicePixelRatio = 1.0;
       tester.view.physicalSize = const Size(1280, 960);
@@ -426,6 +351,11 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
 
       const railCases = [
+        (
+          key: 'theaters',
+          title: 'Phim chiếu rạp',
+          expectedRoute: '/search?category=theaters',
+        ),
         (
           key: 'vietnam',
           title: 'Phim Việt chọn lọc',
@@ -437,24 +367,44 @@ void main() {
           expectedRoute: '/search?category=international',
         ),
         (
+          key: 'ultra-hd',
+          title: 'Phim 4K tuyển chọn',
+          expectedRoute: '/search?category=ultra-hd',
+        ),
+        (
+          key: 'china',
+          title: 'Phim Trung Quốc nổi bật',
+          expectedRoute: '/search?category=china',
+        ),
+        (
+          key: 'asia',
+          title: 'Điện ảnh Châu Á',
+          expectedRoute: '/search?category=asia',
+        ),
+        (
+          key: 'ai',
+          title: 'Phim AI chọn lọc',
+          expectedRoute: '/search?category=ai',
+        ),
+        (
+          key: 'indie',
+          title: 'Phim độc lập & Phim ngắn',
+          expectedRoute: '/search?category=indie',
+        ),
+        (
+          key: 'movies',
+          title: 'Phim lẻ hay',
+          expectedRoute: '/search?type=movie',
+        ),
+        (
+          key: 'series',
+          title: 'Phim bộ mới',
+          expectedRoute: '/search?type=series',
+        ),
+        (
           key: 'suoni',
-          title: 'SuoNi 4K chọn lọc',
-          expectedRoute: '/search?source=suoni',
-        ),
-        (
-          key: 'zuid',
-          title: 'ZuiDa 4K chọn lọc',
-          expectedRoute: '/search?source=zuid',
-        ),
-        (
-          key: 'sdzy',
-          title: 'ShanDian 4K chọn lọc',
-          expectedRoute: '/search?source=sdzy',
-        ),
-        (
-          key: 'rycj',
-          title: 'RuYi Cinema chọn lọc',
-          expectedRoute: '/search?source=rycj',
+          title: 'Tuyển chọn đặc biệt',
+          expectedRoute: '/search',
         ),
       ];
 
@@ -570,204 +520,6 @@ void main() {
     },
   );
 
-  testWidgets(
-    'HomeScreen renders all 8 newly added source chips and filters /v1/catalog/latest',
-    (tester) async {
-      final latestRequests = <Map<String, String>>[];
-      const newSources = [
-        (key: 'niuniu', label: 'NiuNiu 4K'),
-        (key: 'wujin', label: 'WuJin Netflix'),
-        (key: 'bfzy', label: 'BaoFeng'),
-        (key: 'lzi', label: 'LiangZi'),
-        (key: 'dytt', label: 'DYTT Cinema'),
-        (key: 'modu', label: 'MoDu Anime'),
-        (key: 'yzzy', label: 'YouZhi HD'),
-        (key: 'hongniu', label: 'HongNiu HD'),
-      ];
-
-      final client = _buildCatalogMockClient(
-        latestRequests: latestRequests,
-        sources: [
-          {'key': 'phimapi', 'label': 'KKPhim', 'available': true},
-          for (final src in newSources)
-            {'key': src.key, 'label': src.label, 'available': true},
-        ],
-        rails: const [],
-        latestBySource: {
-          for (final src in newSources)
-            src.key: (title: '${src.label} Latest', sourceLabel: src.label),
-        },
-      );
-
-      final catalogRepo = CatalogRepository(
-        apiClient: ApiClient(
-          baseUrl: 'http://localhost:4000',
-          httpClient: client,
-        ),
-      );
-      await _pumpHomeAndScrollToSection(tester, catalogRepo);
-
-      for (final src in newSources) {
-        final chip = find.widgetWithText(ChoiceChip, src.label);
-        expect(chip, findsOneWidget);
-        await Scrollable.ensureVisible(
-          tester.element(chip),
-          alignment: 0.5,
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(chip);
-        await tester.pumpAndSettle();
-
-        expect(latestRequests.last['source'], src.key);
-        expect(find.text('Phim mới nhất · ${src.label}'), findsOneWidget);
-        expect(find.text('${src.label} Latest'), findsOneWidget);
-      }
-    },
-  );
-
-  testWidgets(
-    'HomeScreen routes Xem tất cả for all 8 newly added source rails',
-    (tester) async {
-      tester.view.devicePixelRatio = 1.0;
-      tester.view.physicalSize = const Size(1280, 960);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      addTearDown(tester.view.resetPhysicalSize);
-
-      const railCases = [
-        (
-          key: 'niuniu',
-          title: 'Phim 4K · NiuNiu',
-          expectedRoute: '/search?source=niuniu',
-        ),
-        (
-          key: 'wujin',
-          title: 'Netflix & Quốc tế · WuJin',
-          expectedRoute: '/search?source=wujin',
-        ),
-        (
-          key: 'bfzy',
-          title: 'Điện ảnh · BaoFeng',
-          expectedRoute: '/search?source=bfzy',
-        ),
-        (
-          key: 'lzi',
-          title: 'Phim chọn lọc · LiangZi',
-          expectedRoute: '/search?source=lzi',
-        ),
-        (
-          key: 'dytt',
-          title: 'Phim rạp · DYTT',
-          expectedRoute: '/search?source=dytt',
-        ),
-        (
-          key: 'modu',
-          title: 'Anime & Phim · MoDu',
-          expectedRoute: '/search?source=modu',
-        ),
-        (
-          key: 'yzzy',
-          title: 'Phim Full HD · YouZhi',
-          expectedRoute: '/search?source=yzzy',
-        ),
-        (
-          key: 'hongniu',
-          title: 'Phim bộ & Lẻ · HongNiu',
-          expectedRoute: '/search?source=hongniu',
-        ),
-      ];
-
-      final client = _buildCatalogMockClient(
-        latestRequests: <Map<String, String>>[],
-        sources: const [],
-        rails: [
-          for (final rail in railCases)
-            {
-              'key': rail.key,
-              'title': rail.title,
-              'items': [
-                _movieJson(
-                  id: 'm-${rail.key}',
-                  slug: '${rail.key}-sample',
-                  title: 'Sample ${rail.key}',
-                  source: rail.key,
-                ),
-              ],
-            },
-        ],
-      );
-
-      final catalogRepo = CatalogRepository(
-        apiClient: ApiClient(
-          baseUrl: 'http://localhost:4000',
-          httpClient: client,
-        ),
-      );
-      final authSession = _TestAuthSession();
-
-      final router = GoRouter(
-        initialLocation: '/',
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) => HomeScreen(
-              catalogRepository: catalogRepo,
-              authSession: authSession,
-            ),
-          ),
-          GoRoute(
-            path: '/search',
-            builder: (context, state) => Scaffold(
-              body: Text('route:${state.uri}'),
-            ),
-          ),
-        ],
-      );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp.router(
-          theme: AppTheme.dark(),
-          routerConfig: router,
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      for (final rail in railCases) {
-        final outerScrollable = find.descendant(
-          of: find.byType(RefreshIndicator),
-          matching: find.byType(Scrollable),
-        ).first;
-        await tester.scrollUntilVisible(
-          find.text(rail.title),
-          180,
-          scrollable: outerScrollable,
-        );
-        await tester.pumpAndSettle();
-
-        final headerRow = find.ancestor(
-          of: find.text(rail.title),
-          matching: find.byType(Row),
-        ).first;
-        final seeAllButton = find.descendant(
-          of: headerRow,
-          matching: find.widgetWithText(TextButton, 'Xem tất cả'),
-        );
-        await Scrollable.ensureVisible(
-          tester.element(seeAllButton),
-          alignment: 0.5,
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(seeAllButton);
-        await tester.pumpAndSettle();
-
-        expect(find.text('route:${rail.expectedRoute}'), findsOneWidget);
-
-        router.go('/');
-        await tester.pumpAndSettle();
-      }
-    },
-  );
-
   test(
     'HomeViewModel.load paints home catalog progressively before delayed latest request finishes',
     () async {
@@ -850,106 +602,6 @@ void main() {
       await loadFuture;
       expect(vm.latestTitles.length, 1);
       expect(vm.isLoading, isFalse);
-    },
-  );
-
-  testWidgets(
-    'HomeScreen collapses >18 sources, supports inline filtering, and keeps selected source visible when collapsed',
-    (tester) async {
-      final latestRequests = <Map<String, String>>[];
-      final sources = List<Map<String, dynamic>>.generate(25, (index) {
-        final number = index + 1;
-        return {
-          'key': 'src$number',
-          'label': 'Nguồn Số ${number.toString().padLeft(2, '0')}',
-          'available': true,
-        };
-      });
-
-      final client = _buildCatalogMockClient(
-        latestRequests: latestRequests,
-        sources: sources,
-        latestBySource: const {
-          'src25': (title: 'Phim Riêng Nguồn 25', sourceLabel: 'Nguồn Số 25'),
-        },
-      );
-
-      final catalogRepo = CatalogRepository(
-        apiClient: ApiClient(
-          baseUrl: 'http://localhost:4000',
-          httpClient: client,
-        ),
-      );
-      await _pumpHomeAndScrollToSection(tester, catalogRepo);
-
-      expect(find.widgetWithText(ChoiceChip, 'Tất cả'), findsOneWidget);
-      for (var i = 1; i <= 18; i++) {
-        expect(
-          find.widgetWithText(
-            ChoiceChip,
-            'Nguồn Số ${i.toString().padLeft(2, '0')}',
-          ),
-          findsOneWidget,
-        );
-      }
-      expect(find.widgetWithText(ActionChip, '+7 nguồn'), findsOneWidget);
-      expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 25'), findsNothing);
-
-      final expandChip = find.widgetWithText(ActionChip, '+7 nguồn');
-      await Scrollable.ensureVisible(
-        tester.element(expandChip),
-        alignment: 0.5,
-      );
-      await tester.tap(expandChip);
-      await tester.pumpAndSettle();
-
-      expect(find.widgetWithText(ActionChip, 'Thu gọn'), findsOneWidget);
-      final filterHint = find.text('Lọc 25 nguồn phim...');
-      expect(filterHint, findsOneWidget);
-      final filterField = find.ancestor(
-        of: filterHint,
-        matching: find.byType(TextField),
-      );
-      expect(filterField, findsOneWidget);
-
-      await Scrollable.ensureVisible(
-        tester.element(filterField),
-        alignment: 0.3,
-      );
-      await tester.enterText(filterField, 'Nguồn Số 25');
-      await tester.pumpAndSettle();
-
-      final chip25 = find.widgetWithText(ChoiceChip, 'Nguồn Số 25');
-      expect(chip25, findsOneWidget);
-      expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 01'), findsNothing);
-
-      await Scrollable.ensureVisible(
-        tester.element(chip25),
-        alignment: 0.5,
-      );
-      await tester.tap(chip25);
-      await tester.pumpAndSettle();
-
-      expect(latestRequests.last['source'], 'src25');
-      expect(find.text('Phim mới nhất · Nguồn Số 25'), findsOneWidget);
-      expect(find.text('Phim Riêng Nguồn 25'), findsOneWidget);
-
-      final collapseChip = find.widgetWithText(ActionChip, 'Thu gọn');
-      await Scrollable.ensureVisible(
-        tester.element(collapseChip),
-        alignment: 0.5,
-      );
-      await tester.tap(collapseChip);
-      await tester.pumpAndSettle();
-
-      expect(find.widgetWithText(ActionChip, 'Thu gọn'), findsNothing);
-      expect(find.text('Lọc 25 nguồn phim...'), findsNothing);
-      expect(find.widgetWithText(ActionChip, '+7 nguồn'), findsOneWidget);
-      final collapsedChip25 = find.widgetWithText(ChoiceChip, 'Nguồn Số 25');
-      expect(collapsedChip25, findsOneWidget);
-      expect(tester.widget<ChoiceChip>(collapsedChip25).selected, isTrue);
-      expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 01'), findsOneWidget);
-      expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 18'), findsNothing);
     },
   );
 
@@ -1089,78 +741,6 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('route:/search?genre=kiem-hiep'), findsOneWidget);
-    },
-  );
-
-  testWidgets(
-    'HomeScreen _SourceCategorySection filters Vietnamese sources diacritic-insensitively',
-    (tester) async {
-      final sources = <Map<String, dynamic>>[
-        for (var i = 1; i <= 18; i++)
-          {
-            'key': 'src$i',
-            'label': 'Nguồn Số ${i.toString().padLeft(2, '0')}',
-            'available': true,
-          },
-        {
-          'key': 'dm-vn',
-          'label': 'Phim Lẻ Việt · DM',
-          'available': true,
-        },
-        {
-          'key': 'archive',
-          'label': 'Kinh điển quốc tế',
-          'available': true,
-        },
-      ];
-
-      final client = _buildCatalogMockClient(
-        latestRequests: <Map<String, String>>[],
-        sources: sources,
-      );
-      final catalogRepo = CatalogRepository(
-        apiClient: ApiClient(
-          baseUrl: 'http://localhost:4000',
-          httpClient: client,
-        ),
-      );
-      await _pumpHomeAndScrollToSection(tester, catalogRepo);
-
-      final expandChip = find.widgetWithText(ActionChip, '+2 nguồn');
-      await Scrollable.ensureVisible(
-        tester.element(expandChip),
-        alignment: 0.5,
-      );
-      await tester.tap(expandChip);
-      await tester.pumpAndSettle();
-
-      final filterField = find.ancestor(
-        of: find.text('Lọc 20 nguồn phim...'),
-        matching: find.byType(TextField),
-      );
-      await Scrollable.ensureVisible(
-        tester.element(filterField),
-        alignment: 0.3,
-      );
-
-      await tester.enterText(filterField, 'phim viet');
-      await tester.pumpAndSettle();
-      expect(
-        find.widgetWithText(ChoiceChip, 'Phim Lẻ Việt · DM'),
-        findsOneWidget,
-      );
-      expect(find.widgetWithText(ChoiceChip, 'Nguồn Số 01'), findsNothing);
-
-      await tester.enterText(filterField, 'kinh dien');
-      await tester.pumpAndSettle();
-      expect(
-        find.widgetWithText(ChoiceChip, 'Kinh điển quốc tế'),
-        findsOneWidget,
-      );
-      expect(
-        find.widgetWithText(ChoiceChip, 'Phim Lẻ Việt · DM'),
-        findsNothing,
-      );
     },
   );
 }

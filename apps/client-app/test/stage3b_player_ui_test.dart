@@ -545,7 +545,7 @@ void main() {
       );
 
       expect(
-        find.text('Thiết bị này chưa hỗ trợ phát trực tiếp nguồn nhúng'),
+        find.text('Thiết bị này chưa hỗ trợ phát trực tiếp video này.'),
         findsOneWidget,
       );
       expect(find.text('Mở trình duyệt'), findsOneWidget);
@@ -1010,11 +1010,19 @@ void main() {
         // Docked top bar + InlineEmbedPlayer rendered cleanly outside each other.
         expect(find.byType(InlineEmbedPlayer), findsOneWidget);
         expect(find.byTooltip('Quay lại'), findsOneWidget);
-        expect(find.byTooltip('Đổi nguồn phát'), findsOneWidget);
+        expect(find.byTooltip('Đổi máy chủ phát'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byTooltip('Đổi máy chủ phát'),
+            matching: find.text('Máy chủ 1'),
+          ),
+          findsOneWidget,
+        );
         expect(find.byTooltip('Danh sách tập'), findsOneWidget);
         expect(find.byTooltip('Tập tiếp theo'), findsOneWidget);
         expect(find.byTooltip('Bình luận & Đánh giá'), findsOneWidget);
-        expect(find.byTooltip('Mở ngoài trình duyệt'), findsOneWidget);
+        expect(find.byTooltip('Mở ngoài trình duyệt'), findsNothing);
+        expect(find.text('Mở nguồn gốc'), findsNothing);
         expect(find.byTooltip('Toàn màn hình'), findsOneWidget);
 
         // Verify docked top bar does not overlap InlineEmbedPlayer vertical bounds.
@@ -1085,10 +1093,10 @@ void main() {
         expect(windowControl.fullscreenCalls.last, isFalse);
 
         // Switch from embed server to native server via docked Server Switcher!
-        await tester.tap(find.byTooltip('Đổi nguồn phát'));
+        await tester.tap(find.byTooltip('Đổi máy chủ phát'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
-        await tester.tap(find.text('Máy chủ trực tiếp').last);
+        await tester.tap(find.text('Máy chủ 2').last);
         await tester.pump();
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 80)),
@@ -1103,10 +1111,10 @@ void main() {
         expect(find.text('Tải tập này'), findsOneWidget);
 
         // Narrow phone width in embed mode must not overflow.
-        await tester.tap(find.byTooltip('Nguồn phát'));
+        await tester.tap(find.byTooltip('Máy chủ phát'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
-        await tester.tap(find.text('Máy chủ nhúng').last);
+        await tester.tap(find.text('Máy chủ 1').last);
         await tester.pump();
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 80)),
@@ -1121,6 +1129,46 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
         await tester.runAsync(() => uiLocalDb.close());
+      },
+    );
+
+    test(
+      'formatPlaybackServerDisplayLabel masks raw provider names defensively',
+      () {
+        PlaybackSource make(String label, String serverName) => PlaybackSource(
+              id: 's-1',
+              label: label,
+              serverName: serverName,
+              streamType: 'hls',
+              manifestUrl: 'https://cdn.example.com/a.m3u8',
+              directManifestUrl: 'https://cdn.example.com/a.m3u8',
+            );
+
+        expect(
+          formatPlaybackServerDisplayLabel(make('KKPhim', 'VIP #1'), 0),
+          'Máy chủ 1',
+        );
+        expect(
+          formatPlaybackServerDisplayLabel(
+            make('SuoNi 4K', 'Thuyet Minh'),
+            1,
+          ),
+          'Máy chủ 2 · Thuyết minh',
+        );
+        expect(
+          formatPlaybackServerDisplayLabel(
+            make('Bilibili Vietsub', 'BL'),
+            2,
+          ),
+          'Máy chủ 3 · Vietsub',
+        );
+        expect(
+          formatPlaybackServerDisplayLabel(
+            make('Máy chủ 1 · Lồng tiếng', 'NguonC'),
+            0,
+          ),
+          'Máy chủ 1 · Lồng tiếng',
+        );
       },
     );
   });

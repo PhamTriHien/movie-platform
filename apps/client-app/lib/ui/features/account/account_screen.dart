@@ -1305,7 +1305,7 @@ class _AccountScreenState extends State<AccountScreen> {
             ),
             const SizedBox(height: 14),
             const Text(
-              'Ngôn ngữ nguồn ưu tiên',
+              'Âm thanh / Phụ đề ưu tiên',
               style: TextStyle(fontSize: 13, color: AppTheme.textSecondary),
             ),
             const SizedBox(height: 8),

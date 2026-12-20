@@ -853,7 +853,7 @@ class _MyRentalsSection extends StatelessWidget {
               dense: true,
               onTap: () => onOpenTitle(r.titleSlug),
               title: Text(
-                r.titleSlug,
+                r.displayTitle,
                 style: const TextStyle(fontWeight: FontWeight.w600),
               ),
               subtitle: Text(

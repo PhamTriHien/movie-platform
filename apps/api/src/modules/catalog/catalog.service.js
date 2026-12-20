@@ -23,6 +23,11 @@ import {
   getLiveSitemapEntries,
 } from '../../integrations/video-provider/phimapi.live.js';
 import { formatReleaseLabel } from '../../integrations/video-provider/provider-utils.js';
+import {
+  sanitizePublicHomeCatalog,
+  sanitizePublicTitleDetail,
+  sanitizePublicTitleSummary,
+} from '../../integrations/video-provider/source-normalizer.js';
 
 const HOME_CACHE_KEY = 'catalog:home:v2';
 const HOME_CACHE_TTL_SECONDS = 60;
@@ -183,7 +188,11 @@ export async function getTopRatedTitles({ page = 1, limit = 24 } = {}) {
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
 
   if (!env.hasDatabaseUrl) {
-    return getAggregatedTopRatedTitles({ page: safePage, limit: safeLimit });
+    const res = await getAggregatedTopRatedTitles({ page: safePage, limit: safeLimit });
+    return {
+      ...res,
+      items: Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [],
+    };
   }
 
   const offset = (safePage - 1) * safeLimit;
@@ -211,7 +220,7 @@ export async function getTopRatedTitles({ page = 1, limit = 24 } = {}) {
   ]);
 
   return {
-    items: itemsResult.rows.map(mapTitleSummaryRow),
+    items: itemsResult.rows.map(mapTitleSummaryRow).map(sanitizePublicTitleSummary),
     total: countResult.rows[0]?.total ?? 0,
     page: safePage,
     limit: safeLimit,
@@ -245,12 +254,16 @@ export async function getCatalogRecommendations({
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 16;
 
   if (!env.hasDatabaseUrl) {
-    return getPersonalizedRecommendations({
+    const res = await getPersonalizedRecommendations({
       preferredGenres,
       preferredCountries,
       excludeSlugs,
       limit: safeLimit,
     });
+    return {
+      ...res,
+      items: Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [],
+    };
   }
 
   let cleanGenres = normalizeStringArray(preferredGenres, 2);
@@ -319,7 +332,7 @@ export async function getCatalogRecommendations({
     .map((entry) => entry.item);
 
   return {
-    items,
+    items: items.map(sanitizePublicTitleSummary),
     reasonGenres: cleanGenres,
   };
 }
@@ -404,9 +417,18 @@ export async function listLatestTitles({ source = 'all', category = 'latest', pa
     category === 'vietnam' ||
     category === 'international' ||
     category === 'upcoming' ||
-    category === 'archive'
+    category === 'archive' ||
+    category === 'ultra-hd' ||
+    category === 'china' ||
+    category === 'asia' ||
+    category === 'ai' ||
+    category === 'indie'
   ) {
-    return getAggregatedLatestTitles({ source, category, page, limit });
+    const res = await getAggregatedLatestTitles({ source, category, page, limit });
+    return {
+      ...res,
+      items: Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [],
+    };
   }
 
   const mappedType = category === 'movies' ? 'movie' : category === 'series' ? 'series' : undefined;
@@ -415,14 +437,14 @@ export async function listLatestTitles({ source = 'all', category = 'latest', pa
 
 export async function getHomeCatalog({ forceRefresh = false } = {}) {
   if (!env.hasDatabaseUrl) {
-    return getAggregatedHomeCatalog({ forceRefresh });
+    return sanitizePublicHomeCatalog(await getAggregatedHomeCatalog({ forceRefresh }));
   }
 
   if (!forceRefresh) {
     try {
       const cached = await getJson(HOME_CACHE_KEY);
       if (cached) {
-        return cached;
+        return sanitizePublicHomeCatalog(cached);
       }
     } catch {
       // Proceed directly to PostgreSQL when Redis cache is unavailable
@@ -492,13 +514,13 @@ export async function getHomeCatalog({ forceRefresh = false } = {}) {
     rails.push({ key: 'series', title: 'Phim bộ đặc sắc', cardAspect: 'portrait', items: seriesItems });
   }
 
-  const payload = {
+  const payload = sanitizePublicHomeCatalog({
     featured: recentItems[0] ?? null,
     rails,
     genres,
     countries,
-    sources: getCatalogSourcesStatus(),
-  };
+    sources: [],
+  });
 
   try {
     await setJson(HOME_CACHE_KEY, payload, HOME_CACHE_TTL_SECONDS);
@@ -519,7 +541,11 @@ export async function listTitles({ type, genre, country, year, page = 1, limit =
   }
 
   if (!env.hasDatabaseUrl) {
-    return searchAggregatedTitles({ type, genre, country, year: parsedYear, page, limit });
+    const res = await searchAggregatedTitles({ type, genre, country, year: parsedYear, page, limit });
+    return {
+      ...res,
+      items: Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [],
+    };
   }
 
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
@@ -580,7 +606,7 @@ export async function listTitles({ type, genre, country, year, page = 1, limit =
   );
 
   return {
-    items: itemsResult.rows.map(mapTitleSummaryRow),
+    items: itemsResult.rows.map(mapTitleSummaryRow).map(sanitizePublicTitleSummary),
     total: countResult.rows[0]?.total ?? 0,
     page: safePage,
     limit: safeLimit,
@@ -589,7 +615,7 @@ export async function listTitles({ type, genre, country, year, page = 1, limit =
 
 export async function getTitleBySlug(slug) {
   if (!env.hasDatabaseUrl) {
-    return getAggregatedTitleBySlug(slug);
+    return sanitizePublicTitleDetail(await getAggregatedTitleBySlug(slug));
   }
 
   const titleResult = await query(
@@ -746,7 +772,7 @@ export async function getTitleBySlug(slug) {
     readMetaString(seoMeta, 'episodeTotal', 'episode_total') ??
     (episodes.length > 0 ? String(episodes.length) : null);
 
-  return {
+  return sanitizePublicTitleDetail({
     ...summary,
     trailerUrl,
     actors,
@@ -763,7 +789,7 @@ export async function getTitleBySlug(slug) {
     seoMeta,
     seasons,
     episodes,
-  };
+  });
 }
 
 export async function getSitemapEntries() {
@@ -915,7 +941,17 @@ export async function getUpcomingCatalog({ year, month, page = 1, limit = 24 } =
   }
 
   if (!env.hasDatabaseUrl) {
-    return getAggregatedUpcomingCatalog({ year, month, page, limit });
+    const res = await getAggregatedUpcomingCatalog({ year, month, page, limit });
+    return {
+      ...res,
+      items: Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [],
+      groups: Array.isArray(res?.groups)
+        ? res.groups.map((group) => ({
+            ...group,
+            items: Array.isArray(group?.items) ? group.items.map(sanitizePublicTitleSummary) : [],
+          }))
+        : [],
+    };
   }
 
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
@@ -954,11 +990,14 @@ export async function getUpcomingCatalog({ year, month, page = 1, limit = 24 } =
   const items = orderedItems.slice(offset, offset + safeLimit);
 
   return {
-    items,
+    items: items.map(sanitizePublicTitleSummary),
     total: orderedItems.length,
     page: safePage,
     limit: safeLimit,
-    groups,
+    groups: groups.map((group) => ({
+      ...group,
+      items: Array.isArray(group?.items) ? group.items.map(sanitizePublicTitleSummary) : [],
+    })),
     availableYears,
     availableMonths,
   };
@@ -1027,13 +1066,16 @@ function buildReleaseSchedulePayload(poolItems, upcomingData) {
         if (diffDays === 0) bucketIndex = 0;
       }
     }
-    days[bucketIndex].items.push(item);
+    days[bucketIndex].items.push(sanitizePublicTitleSummary(item));
   });
 
   return {
     generatedAt: now.toISOString(),
     days,
-    upcomingGroups: upcomingData?.groups || [],
+    upcomingGroups: (upcomingData?.groups || []).map((group) => ({
+      ...group,
+      items: Array.isArray(group?.items) ? group.items.map(sanitizePublicTitleSummary) : [],
+    })),
     upcomingTotal: upcomingData?.total || 0,
     availableYears: upcomingData?.availableYears || [],
     availableMonths: upcomingData?.availableMonths || [],

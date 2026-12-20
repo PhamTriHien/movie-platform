@@ -114,7 +114,10 @@ test('createPlaybackSession signs dedicated tokens for multi-server sources and 
     assert.notEqual(defaultSession.directManifestUrl, 'https://cdn.example.com/vs/master.m3u8');
 
     const secondSource = defaultSession.sources[1];
-    assert.equal(secondSource.serverName, 'Lồng Tiếng #1');
+    assert.equal(defaultSession.sources[0].label, 'Máy chủ 1 · Vietsub');
+    assert.equal(defaultSession.sources[0].serverName, 'Máy chủ 1 · Vietsub');
+    assert.equal(secondSource.label, 'Máy chủ 2 · Lồng tiếng');
+    assert.equal(secondSource.serverName, 'Máy chủ 2 · Lồng tiếng');
     const secondToken = new URL(secondSource.manifestUrl).searchParams.get('token');
     const secondClaims = verifyHlsProxyToken(secondToken, {
       secret: env.playbackSigningSecret,

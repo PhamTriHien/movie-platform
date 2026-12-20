@@ -1090,3 +1090,118 @@ export function normalizeProgressEpisodeTitle(rawEpisodeTitle, episodeSlug = '',
 
   return cleanEpisodeTitle(clean, epNum, { title, isSingleMovie: !(epNum && epNum > 0) });
 }
+
+export function formatPlaybackServerLabel(rawLabel, index = 0) {
+  const raw = String(rawLabel ?? '');
+  let variant = '';
+  if (/(?:thuyết\s*minh|thuyet\s*minh|thuyet-minh|\btm\b)/i.test(raw)) {
+    variant = 'Thuyết minh';
+  } else if (/(?:lồng\s*tiếng|long\s*tieng|long-tieng|\blt\b|\bdub(?:bed)?\b)/i.test(raw)) {
+    variant = 'Lồng tiếng';
+  } else if (/(?:vietsub|viet\s*sub|phụ\s*đề\s*việt|sub\s*việt)/i.test(raw)) {
+    variant = 'Vietsub';
+  }
+  const num = Number.isInteger(index) && index >= 0 ? index + 1 : 1;
+  return variant ? `Máy chủ ${num} · ${variant}` : `Máy chủ ${num}`;
+}
+
+export function sanitizePlaybackSources(sources) {
+  if (!Array.isArray(sources)) {
+    return [];
+  }
+  return sources.map((src, idx) => {
+    if (!src || typeof src !== 'object') {
+      return src;
+    }
+    const label = formatPlaybackServerLabel(src.label || src.serverName, idx);
+    return {
+      ...src,
+      label,
+      serverName: label,
+    };
+  });
+}
+
+export function sanitizePublicTitleSummary(item) {
+  if (!item || typeof item !== 'object') {
+    return item;
+  }
+  const {
+    source: _source,
+    sourceLabel: _sourceLabel,
+    providerLabel: _providerLabel,
+    provider: _provider,
+    ...rest
+  } = item;
+  return rest;
+}
+
+export function sanitizePublicTitleDetail(detail) {
+  if (!detail || typeof detail !== 'object') {
+    return detail;
+  }
+  const cleanSummary = sanitizePublicTitleSummary(detail);
+  const sanitizeEpisode = (ep) => {
+    if (!ep || typeof ep !== 'object' || !Array.isArray(ep.availableServers)) {
+      return ep;
+    }
+    return {
+      ...ep,
+      availableServers: ep.availableServers.map((srv, idx) => formatPlaybackServerLabel(srv, idx)),
+    };
+  };
+
+  let nextSeoMeta = cleanSummary.seoMeta;
+  if (nextSeoMeta && typeof nextSeoMeta === 'object' && !Array.isArray(nextSeoMeta)) {
+    const {
+      source: _source,
+      sourceLabel: _sourceLabel,
+      provider: _provider,
+      providerLabel: _providerLabel,
+      ...seoRest
+    } = nextSeoMeta;
+    nextSeoMeta = seoRest;
+  }
+
+  return {
+    ...cleanSummary,
+    ...(Array.isArray(cleanSummary.relatedTitles)
+      ? { relatedTitles: cleanSummary.relatedTitles.map(sanitizePublicTitleSummary) }
+      : {}),
+    ...(Array.isArray(cleanSummary.episodes)
+      ? { episodes: cleanSummary.episodes.map(sanitizeEpisode) }
+      : {}),
+    ...(Array.isArray(cleanSummary.seasons)
+      ? {
+          seasons: cleanSummary.seasons.map((season) =>
+            season && typeof season === 'object'
+              ? {
+                  ...season,
+                  ...(Array.isArray(season.episodes)
+                    ? { episodes: season.episodes.map(sanitizeEpisode) }
+                    : {}),
+                }
+              : season
+          ),
+        }
+      : {}),
+    ...(nextSeoMeta !== cleanSummary.seoMeta ? { seoMeta: nextSeoMeta } : {}),
+  };
+}
+
+export function sanitizePublicHomeCatalog(home) {
+  if (!home || typeof home !== 'object') {
+    return home;
+  }
+  return {
+    ...home,
+    featured: home.featured ? sanitizePublicTitleSummary(home.featured) : null,
+    rails: Array.isArray(home.rails)
+      ? home.rails.map((r) => ({
+          ...r,
+          items: Array.isArray(r.items) ? r.items.map(sanitizePublicTitleSummary) : [],
+        }))
+      : [],
+    sources: [],
+  };
+}

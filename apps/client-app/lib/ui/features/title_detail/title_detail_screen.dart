@@ -1586,8 +1586,6 @@ class _MetadataSectionState extends State<_MetadataSection> {
                         )
                     : null,
               ),
-            if (detail.sourceLabel != null && detail.sourceLabel!.isNotEmpty)
-              Chip(label: Text(_sanitizeSourceLabel(detail.sourceLabel!))),
             if (detail.ageRating != null && detail.ageRating!.isNotEmpty)
               Chip(label: Text(detail.ageRating!)),
             for (final genre in detail.genres)
@@ -2324,10 +2322,13 @@ String? _formatEpisodeSubtitle(
   return parts.join(' · ');
 }
 
-String _sanitizeSourceLabel(String raw) {
+String _sanitizeExternalRatingLabel(String raw) {
   final lower = raw.toLowerCase();
   if (lower.contains('movielens') || lower.contains('tsv')) {
-    return 'Kinh điển quốc tế';
+    return 'Cộng đồng';
+  }
+  if (lower.contains('internet archive') || lower.contains('archive')) {
+    return 'Kho kinh điển';
   }
   return raw;
 }
@@ -2746,7 +2747,7 @@ class _ExternalRatingsCard extends StatelessWidget {
                             ),
                             const SizedBox(width: 4),
                             Text(
-                              '${_sanitizeSourceLabel(ext.label.isNotEmpty ? ext.label : ext.source)}: ${ext.rating.toStringAsFixed(1)}/${ext.scale}',
+                              '${_sanitizeExternalRatingLabel(ext.label.isNotEmpty ? ext.label : ext.source)}: ${ext.rating.toStringAsFixed(1)}/${ext.scale}',
                               style: const TextStyle(
                                 fontWeight: FontWeight.w700,
                                 color: AppTheme.textPrimary,

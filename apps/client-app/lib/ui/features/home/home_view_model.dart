@@ -180,7 +180,6 @@ class HomeViewModel extends ChangeNotifier {
       _lastIsKids = nextIsKids;
       if (nextIsKids) {
         selectedLatestCategory = 'animation';
-        selectedLatestSource = null;
       } else if (selectedLatestCategory == 'animation') {
         selectedLatestCategory = 'latest';
       }
@@ -199,6 +198,11 @@ class HomeViewModel extends ChangeNotifier {
     (key: 'theaters', label: 'Chiếu rạp'),
     (key: 'vietnam', label: 'Phim Việt'),
     (key: 'international', label: 'Phim quốc tế'),
+    (key: 'ultra-hd', label: 'Phim 4K'),
+    (key: 'china', label: 'Phim Trung Quốc'),
+    (key: 'asia', label: 'Châu Á'),
+    (key: 'ai', label: 'Phim AI'),
+    (key: 'indie', label: 'Độc lập & Phim ngắn'),
     (key: 'upcoming', label: 'Sắp chiếu'),
     (key: 'top-rated', label: 'Top đánh giá cao'),
     (key: 'movies', label: 'Phim lẻ'),
@@ -216,14 +220,12 @@ class HomeViewModel extends ChangeNotifier {
   HomeCatalogResponse? catalog;
   List<TitleSummary> _cachedHeroItems = const [];
   List<HomeRail> _cachedExtraRails = const [];
-  List<CatalogSourceOption> _cachedAvailableSources = const [];
   List<ContinueWatchingItem> continueWatching = const [];
   List<TitleSummary> watchlist = const [];
   Set<String> watchlistIds = const {};
   List<TitleSummary> recommendedTitles = const [];
   List<String> recommendationReasonGenres = const [];
   String selectedLatestCategory = 'latest';
-  String? selectedLatestSource;
   List<TitleSummary> latestTitles = const [];
   int unreadNotificationsCount = 0;
   int? coinBalance;
@@ -235,20 +237,14 @@ class HomeViewModel extends ChangeNotifier {
 
   List<TitleSummary> get heroItems => _cachedHeroItems;
   List<HomeRail> get extraRails => _cachedExtraRails;
-  List<CatalogSourceOption> get availableSources => _cachedAvailableSources;
 
   void _rebuildDerivedCatalog() {
     final home = catalog;
     if (home == null) {
       _cachedHeroItems = const [];
       _cachedExtraRails = const [];
-      _cachedAvailableSources = const [];
       return;
     }
-
-    _cachedAvailableSources = List<CatalogSourceOption>.unmodifiable(
-      home.sources.where((src) => src.available),
-    );
 
     final kids = isKidsMode;
     final items = <TitleSummary>[];
@@ -389,20 +385,10 @@ class HomeViewModel extends ChangeNotifier {
   }
 
   Future<void> selectLatestCategory(String category) async {
-    if (selectedLatestSource == null && selectedLatestCategory == category) {
+    if (selectedLatestCategory == category) {
       return;
     }
     selectedLatestCategory = category;
-    selectedLatestSource = null;
-    await _loadLatestTitles(notifyLoading: true);
-  }
-
-  Future<void> selectLatestSource(String? sourceKey) async {
-    final normalized = sourceKey?.trim();
-    final nextSource =
-        (normalized == null || normalized.isEmpty) ? null : normalized;
-    if (selectedLatestSource == nextSource) return;
-    selectedLatestSource = nextSource;
     await _loadLatestTitles(notifyLoading: true);
   }
 
@@ -467,16 +453,14 @@ class HomeViewModel extends ChangeNotifier {
 
     try {
       final PagedTitlesResponse response;
-      if (selectedLatestSource == null && selectedLatestCategory == 'top-rated') {
+      if (selectedLatestCategory == 'top-rated') {
         response = await _catalogRepository.fetchTopRatedTitles(
           page: 1,
           limit: 16,
         );
       } else {
         response = await _catalogRepository.fetchLatestTitles(
-          category:
-              selectedLatestSource == null ? selectedLatestCategory : null,
-          source: selectedLatestSource,
+          category: selectedLatestCategory,
           page: 1,
           limit: 16,
         );

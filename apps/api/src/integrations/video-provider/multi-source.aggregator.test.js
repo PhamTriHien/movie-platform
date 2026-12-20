@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../../app.js';
-import { HttpError } from '../../common/errors.js';
+import { errorHandler, HttpError } from '../../common/errors.js';
 import { jsonCompressionMiddleware } from '../../common/compression.middleware.js';
 import { env } from '../../config/env.js';
 import {
@@ -61,12 +62,17 @@ import {
   derivePlaybackMode,
   derivePosterAspect,
   formatConciseDurationText,
+  formatPlaybackServerLabel,
   normalizeCountry,
   normalizeEpisodeProgress,
   normalizeLangLabel,
   normalizeQualityLabel,
   normalizeTitleDetail,
   normalizeTitleSummary,
+  sanitizePlaybackSources,
+  sanitizePublicHomeCatalog,
+  sanitizePublicTitleDetail,
+  sanitizePublicTitleSummary,
 } from './source-normalizer.js';
 import { clearNguonCCache } from './nguonc.live.js';
 import { clearPeerTubeCache } from './peertube.live.js';
@@ -1763,12 +1769,20 @@ test('multi-source.aggregator integrates VSMov (Phim4K), PeerTube, and Dailymoti
       latestRail.items.map((i) => i.slug),
       ['vs:only-vsmov', 'shared-vsmov-kk']
     );
-    assert.ok(home.rails.some((r) => r.key === 'vsmov' && r.title === 'Phim4K chọn lọc'));
-    assert.ok(home.rails.some((r) => r.key === 'ffzy' && r.title === 'Phim Châu Á · FeiFan'));
-    assert.ok(home.rails.some((r) => r.key === 'ikun' && r.title === 'Phim tuyển chọn · iKun'));
-    assert.ok(home.rails.some((r) => r.key === 'peertube'));
-    assert.ok(home.rails.some((r) => r.key === 'dailymotion'));
+    assert.ok(home.rails.some((r) => r.key === 'ultra-hd' && r.title === 'Phim 4K chọn lọc'));
+    assert.ok(home.rails.some((r) => r.key === 'asia' && r.title === 'Điện ảnh Châu Á'));
+    assert.ok(home.rails.some((r) => r.key === 'china' && r.title === 'Phim Trung Quốc tuyển chọn'));
+    assert.ok(home.rails.some((r) => r.key === 'indie' && r.title === 'Phim độc lập & Phim ngắn'));
     assert.ok(home.rails.some((r) => r.key === 'ai' && r.title === 'Phim AI chọn lọc'));
+    const ultraHdRail = home.rails.find((r) => r.key === 'ultra-hd');
+    assert.ok(ultraHdRail.items.some((i) => i.source === 'vsmov'));
+    const asiaRail = home.rails.find((r) => r.key === 'asia');
+    assert.ok(asiaRail.items.some((i) => i.slug === 'ff:4001'));
+    const chinaRail = home.rails.find((r) => r.key === 'china');
+    assert.ok(chinaRail.items.some((i) => i.slug === 'ik:5001'));
+    const indieRail = home.rails.find((r) => r.key === 'indie');
+    assert.ok(indieRail.items.some((i) => i.source === 'peertube'));
+    assert.ok(indieRail.items.some((i) => i.source === 'dailymotion'));
 
     const searchAll = await searchAggregatedTitles({ q: 'horizon', source: 'all' });
     assert.ok(searchAll.items.some((i) => i.slug === 'vs:only-vsmov'));
@@ -1819,7 +1833,11 @@ test('multi-source.aggregator integrates VSMov (Phim4K), PeerTube, and Dailymoti
       platform: 'web',
     });
     assert.equal(vsSession.streamType, 'hls');
-    assert.ok(vsSession.sources.some((s) => s.serverName === 'Thuyết Minh' && s.streamType === 'hls'));
+    assert.ok(
+      vsSession.sources.some(
+        (s) => /^Máy chủ \d+ · Thuyết minh$/.test(s.serverName) && s.streamType === 'hls'
+      )
+    );
 
     const ptDetail = await getAggregatedTitleBySlug(`pt:pt.example.org~${ptUuid}`);
     const ptSession = await createPlaybackSession({
@@ -2326,10 +2344,14 @@ test('multi-source.aggregator aggregates vietnam, international, multi-source th
     assert.ok(
       railSummary.some((r) => r.key === 'international' && r.title === 'Phim quốc tế chọn lọc')
     );
-    assert.ok(railSummary.some((r) => r.key === 'suoni' && r.title === 'Phim 4K · SuoNi'));
-    assert.ok(railSummary.some((r) => r.key === 'zuid' && r.title === 'Netflix & 4K · ZuiDa'));
-    assert.ok(railSummary.some((r) => r.key === 'rycj' && r.title === 'Điện ảnh · RuYi'));
-    assert.ok(railSummary.some((r) => r.key === 'sdzy' && r.title === 'Phim 4K · ShanDian'));
+    assert.ok(railSummary.some((r) => r.key === 'ultra-hd' && r.title === 'Phim 4K chọn lọc'));
+    assert.ok(railSummary.some((r) => r.key === 'asia' && r.title === 'Điện ảnh Châu Á'));
+    const ultraHdItems = home.rails.find((r) => r.key === 'ultra-hd').items;
+    assert.ok(ultraHdItems.some((item) => item.slug === 'sn:62001'));
+    assert.ok(ultraHdItems.some((item) => item.slug === 'zd:71001'));
+    assert.ok(ultraHdItems.some((item) => item.source === 'sdzy'));
+    const asiaItems = home.rails.find((r) => r.key === 'asia').items;
+    assert.ok(asiaItems.some((item) => item.slug === 'ry:90001'));
 
     const snDetail = await getAggregatedTitleBySlug('sn:62001');
     assert.equal(snDetail.quality, '4K');
@@ -2624,14 +2646,10 @@ test('multi-source aggregator integrates 8 new MacCMS10 providers, animation MoD
 
     const home = await getAggregatedHomeCatalog();
     const expectedRails = [
-      ['niuniu', 'Phim 4K · NiuNiu'],
-      ['wujin', 'Netflix & Quốc tế · WuJin'],
-      ['bfzy', 'Điện ảnh · BaoFeng'],
-      ['lzi', 'Phim chọn lọc · LiangZi'],
-      ['dytt', 'Phim rạp · DYTT'],
-      ['modu', 'Anime & Phim · MoDu'],
-      ['yzzy', 'Phim Full HD · YouZhi'],
-      ['hongniu', 'Phim bộ & Lẻ · HongNiu'],
+      ['ultra-hd', 'Phim 4K chọn lọc'],
+      ['china', 'Phim Trung Quốc tuyển chọn'],
+      ['asia', 'Điện ảnh Châu Á'],
+      ['animation', 'Hoạt hình & Anime'],
     ];
     for (const [key, title] of expectedRails) {
       assert.ok(
@@ -2639,6 +2657,18 @@ test('multi-source aggregator integrates 8 new MacCMS10 providers, animation MoD
         `Missing rail ${key} -> ${title}`
       );
     }
+    const ultraHdSources = new Set(home.rails.find((r) => r.key === 'ultra-hd').items.map((i) => i.source));
+    assert.ok(ultraHdSources.has('niuniu'));
+    assert.ok(ultraHdSources.has('yzzy'));
+    const chinaSources = new Set(home.rails.find((r) => r.key === 'china').items.map((i) => i.source));
+    assert.ok(chinaSources.has('lzi'));
+    assert.ok(chinaSources.has('hongniu'));
+    const asiaSources = new Set(home.rails.find((r) => r.key === 'asia').items.map((i) => i.source));
+    assert.ok(asiaSources.has('wujin'));
+    assert.ok(asiaSources.has('bfzy'));
+    assert.ok(asiaSources.has('dytt'));
+    const animSources = new Set(home.rails.find((r) => r.key === 'animation').items.map((i) => i.source));
+    assert.ok(animSources.has('modu'));
 
     const animLatest = await getAggregatedLatestTitles({
       source: 'all',
@@ -3623,8 +3653,10 @@ test('multi-source.aggregator wires 403 sources, lazy Bilibili playback proxy fo
     assert.ok(kungfuSearch.items.some((i) => i.slug === 'ia:Kung_Fu_Master_HK'));
 
     const home = await getAggregatedHomeCatalog();
-    assert.ok(home.rails.some((r) => r.key === 'bilibili'));
-    assert.ok(home.rails.some((r) => r.key === 'changzhang'));
+    const chinaRail = home.rails.find((r) => r.key === 'china');
+    assert.ok(chinaRail);
+    assert.ok(chinaRail.items.some((i) => i.source === 'bilibili'));
+    assert.ok(chinaRail.items.some((i) => i.source === 'changzhang'));
   } finally {
     clearPhimApiCache();
     clearBilibiliCache();
@@ -3829,8 +3861,12 @@ test('multi-source.aggregator wires 403 sources across K20, YouTube RSS, MacCMS1
     assert.ok(animeSlugs.includes('yt:WhC2qGNqYsg'));
 
     const home = await getAggregatedHomeCatalog();
-    assert.ok(home.rails.some((r) => r.key === 'k20_anime'));
-    assert.ok(home.rails.some((r) => r.key === 'yt_muse_vn'));
+    const animationRail = home.rails.find((r) => r.key === 'animation');
+    assert.ok(animationRail);
+    assert.ok(animationRail.items.some((i) => i.source === 'k20_anime'));
+    const indieRail = home.rails.find((r) => r.key === 'indie');
+    assert.ok(indieRail);
+    assert.ok(indieRail.items.some((i) => i.source === 'yt_muse_vn'));
   } finally {
     clearPhimApiCache();
     clearK20Cache();
@@ -4131,19 +4167,21 @@ test('multi-source.aggregator translates CJK/JP/KR/RU titles into VietSub and en
 
   try {
     const home = await getAggregatedHomeCatalog();
-    const suoniRail = home.rails.find((r) => r.key === 'suoni');
-    assert.ok(suoniRail);
-    const onceUpon = suoniRail.items.find((i) => i.slug === 'sn:6001');
+    const ultraHdRail = home.rails.find((r) => r.key === 'ultra-hd');
+    assert.ok(ultraHdRail);
+    const onceUpon = ultraHdRail.items.find((i) => i.slug === 'sn:6001');
     assert.equal(onceUpon.title, 'Ngày xửa ngày xưa ở mỹ');
     assert.equal(onceUpon.originalTitle, '美国往事国语4K');
 
-    const czRail = home.rails.find((r) => r.key === 'changzhang');
-    assert.equal(czRail.items[0].title, 'Khánh Dư Niên');
-    assert.equal(czRail.items[0].originalTitle, '庆余年');
+    const chinaRail = home.rails.find((r) => r.key === 'china');
+    assert.ok(chinaRail);
+    const czItem = chinaRail.items.find((i) => i.source === 'changzhang');
+    assert.equal(czItem.title, 'Khánh Dư Niên');
+    assert.equal(czItem.originalTitle, '庆余年');
 
-    const biliRail = home.rails.find((r) => r.key === 'bilibili');
-    assert.equal(biliRail.items[0].title, 'Đấu La Đại Lục');
-    assert.equal(biliRail.items[0].originalTitle, '斗罗大陆');
+    const biliItem = chinaRail.items.find((i) => i.source === 'bilibili');
+    assert.equal(biliItem.title, 'Đấu La Đại Lục');
+    assert.equal(biliItem.originalTitle, '斗罗大陆');
 
     const ytKbsLatest = await getAggregatedLatestTitles({ source: 'yt_kbs_world' });
     assert.equal(ytKbsLatest.items[0].title, 'Trò chơi con mực');
@@ -5241,9 +5279,10 @@ test('Stage 3A: enriched source schema, home cardAspect, relatedTitles fallback,
 
   try {
     const home = await getAggregatedHomeCatalog({ forceRefresh: true });
-    const dmRail = home.rails.find((r) => r.key === 'dailymotion');
-    assert.ok(dmRail);
-    assert.equal(dmRail.cardAspect, 'landscape');
+    const indieRail = home.rails.find((r) => r.key === 'indie');
+    assert.ok(indieRail);
+    assert.equal(indieRail.cardAspect, 'landscape');
+    assert.ok(indieRail.items.some((i) => i.source === 'dailymotion'));
     const latestRail = home.rails.find((r) => r.key === 'latest');
     assert.ok(latestRail);
     assert.equal(latestRail.cardAspect, 'portrait');
@@ -5286,5 +5325,372 @@ test('Stage 3A: enriched source schema, home cardAspect, relatedTitles fallback,
     env.hasDatabaseUrl = originalHasDb;
     restoreProviderEnv(savedProviderEnv);
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('source-normalizer sanitizes playback server labels and public catalog/detail/home payloads', () => {
+  assert.equal(formatPlaybackServerLabel('KKPhim • #Hà Nội (Vietsub)', 0), 'Máy chủ 1 · Vietsub');
+  assert.equal(formatPlaybackServerLabel('Thuyết Minh #1', 1), 'Máy chủ 2 · Thuyết minh');
+  assert.equal(formatPlaybackServerLabel('NguonC Lồng Tiếng', 2), 'Máy chủ 3 · Lồng tiếng');
+  assert.equal(formatPlaybackServerLabel('PeerTube HLS', 0), 'Máy chủ 1');
+  assert.equal(formatPlaybackServerLabel('Bilibili Embed', 1), 'Máy chủ 2');
+  assert.equal(formatPlaybackServerLabel('snm3u8', 2), 'Máy chủ 3');
+  assert.equal(formatPlaybackServerLabel('Default', 3), 'Máy chủ 4');
+  assert.equal(formatPlaybackServerLabel('Widevine DRM', 4), 'Máy chủ 5');
+
+  const sanitizedSources = sanitizePlaybackSources([
+    {
+      id: 's1',
+      label: 'KKPhim • Vietsub #1',
+      serverName: 'KKPhim • Vietsub #1',
+      streamType: 'hls',
+      isEmbed: false,
+      manifestUrl: 'https://cdn.test/1.m3u8',
+      directManifestUrl: 'https://cdn.test/1.m3u8',
+      isDefault: true,
+    },
+    {
+      id: 's2',
+      label: 'Bilibili Embed',
+      serverName: 'Bilibili Embed',
+      streamType: 'embed',
+      isEmbed: true,
+      manifestUrl: 'https://embed.test/2',
+      directManifestUrl: 'https://embed.test/2',
+      isDefault: false,
+    },
+  ]);
+  assert.equal(sanitizedSources[0].label, 'Máy chủ 1 · Vietsub');
+  assert.equal(sanitizedSources[0].serverName, 'Máy chủ 1 · Vietsub');
+  assert.equal(sanitizedSources[0].manifestUrl, 'https://cdn.test/1.m3u8');
+  assert.equal(sanitizedSources[1].label, 'Máy chủ 2');
+  assert.equal(sanitizedSources[1].serverName, 'Máy chủ 2');
+  assert.equal(sanitizedSources[1].isEmbed, true);
+
+  const summary = sanitizePublicTitleSummary({
+    slug: 'demo',
+    title: 'Demo',
+    source: 'suoni',
+    sourceLabel: 'SuoNi 4K',
+    provider: 'suoni',
+    providerLabel: 'SuoNi',
+  });
+  assert.deepEqual(summary, { slug: 'demo', title: 'Demo' });
+
+  const detail = sanitizePublicTitleDetail({
+    slug: 'demo',
+    title: 'Demo',
+    source: 'phimapi',
+    sourceLabel: 'KKPhim',
+    provider: 'kkphim',
+    providerLabel: 'KKPhim',
+    relatedTitles: [{ slug: 'rel', title: 'Rel', source: 'nguonc', sourceLabel: 'Nguồn C' }],
+    episodes: [
+      { id: 'ep1', availableServers: ['KKPhim • #Hà Nội (Vietsub)', 'Thuyết Minh #1', 'snm3u8'] },
+    ],
+    seasons: [
+      {
+        id: 's1',
+        episodes: [{ id: 'ep1', availableServers: ['Bilibili Embed', 'Lồng Tiếng'] }],
+      },
+    ],
+    seoMeta: {
+      quality: '4K',
+      source: 'suoni',
+      sourceLabel: 'SuoNi 4K',
+      provider: 'suoni',
+      providerLabel: 'SuoNi',
+    },
+  });
+  assert.equal('source' in detail, false);
+  assert.equal('sourceLabel' in detail, false);
+  assert.equal('provider' in detail, false);
+  assert.equal('providerLabel' in detail, false);
+  assert.deepEqual(detail.relatedTitles, [{ slug: 'rel', title: 'Rel' }]);
+  assert.deepEqual(detail.episodes[0].availableServers, [
+    'Máy chủ 1 · Vietsub',
+    'Máy chủ 2 · Thuyết minh',
+    'Máy chủ 3',
+  ]);
+  assert.deepEqual(detail.seasons[0].episodes[0].availableServers, [
+    'Máy chủ 1',
+    'Máy chủ 2 · Lồng tiếng',
+  ]);
+  assert.deepEqual(detail.seoMeta, { quality: '4K' });
+
+  const home = sanitizePublicHomeCatalog({
+    featured: { slug: 'f', title: 'Featured', source: 'vsmov', sourceLabel: 'Phim4K' },
+    rails: [
+      {
+        key: 'ultra-hd',
+        title: 'Phim 4K chọn lọc',
+        items: [{ slug: 'u1', title: 'U1', source: 'suoni', sourceLabel: 'SuoNi 4K' }],
+      },
+    ],
+    sources: [{ key: 'phimapi', label: 'KKPhim' }],
+  });
+  assert.deepEqual(home.featured, { slug: 'f', title: 'Featured' });
+  assert.deepEqual(home.rails[0].items, [{ slug: 'u1', title: 'U1' }]);
+  assert.deepEqual(home.sources, []);
+});
+
+test('GET /v1/catalog/sources requires admin role, curated home rails hide provider brands, and errorHandler sanitizes upstream errors', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSupabaseRest = env.supabaseRestEnabled;
+  const originalSupabaseUrl = env.supabaseUrl;
+  const originalJwtAud = env.supabaseJwtAud;
+  const originalDataDir = env.dataDir;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'catalog-privacy-test-'));
+  const { privateKey, publicKey } = await generateKeyPair('RS256');
+  const publicJwk = await exportJWK(publicKey);
+  publicJwk.kid = 'catalog-privacy-kid';
+  publicJwk.alg = 'RS256';
+  publicJwk.use = 'sig';
+
+  const jwksServer = http.createServer((req, res) => {
+    if (req.url === '/auth/v1/.well-known/jwks.json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ keys: [publicJwk] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => jwksServer.listen(0, '127.0.0.1', resolve));
+  const jwksUrl = `http://127.0.0.1:${jwksServer.address().port}`;
+
+  const app = createApp();
+  const apiServer = http.createServer(app);
+  await new Promise((resolve) => apiServer.listen(0, '127.0.0.1', resolve));
+  const apiUrl = `http://127.0.0.1:${apiServer.address().port}`;
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.supabaseUrl = jwksUrl;
+  env.supabaseJwtAud = 'authenticated';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.suoniBaseUrl = 'https://suoni.test';
+  env.changzhangBaseUrl = 'https://changzhang.test';
+  env.ffzyBaseUrl = 'https://ffzy.test';
+  env.peerTubeSearchBaseUrl = 'https://peertube.test';
+  clearPhimApiCache();
+  clearMacCmsCache();
+  clearPeerTubeCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === '127.0.0.1') {
+      return originalFetch(url, init);
+    }
+    if (parsed.hostname === 'phimapi.test') {
+      if (parsed.pathname === '/danh-sach/phim-moi-cap-nhat-v3') {
+        return jsonResponse({
+          items: [{ slug: 'kk-home', name: 'KK Home', type: 'single' }],
+          pagination: { totalItems: 1 },
+        });
+      }
+      if (parsed.pathname === '/the-loai' || parsed.pathname === '/quoc-gia') {
+        return jsonResponse([]);
+      }
+      return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+    }
+    if (parsed.hostname === 'suoni.test') {
+      return jsonResponse({
+        code: 1,
+        total: 1,
+        list: [
+          {
+            vod_id: 62001,
+            type_id: 62,
+            vod_name: 'Demo 4K',
+            type_name: '4K电影',
+            vod_area: '美国',
+            vod_remarks: '4K',
+            vod_pic: 'https://cdn.suoni.test/62001.jpg',
+            vod_play_from: 'snm3u8',
+            vod_play_url: '4K$https://cdn.suoni.test/1.m3u8',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'changzhang.test') {
+      return jsonResponse({
+        code: 1,
+        total: 1,
+        list: [
+          {
+            vod_id: 7001,
+            type_id: 1,
+            vod_name: 'Demo CN',
+            type_name: '国产剧',
+            vod_area: '中国大陆',
+            vod_remarks: 'Tập 1',
+            vod_pic: 'https://cdn.cz.test/7001.jpg',
+            vod_play_from: 'czm3u8',
+            vod_play_url: 'Ep1$https://cdn.cz.test/1.m3u8',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'ffzy.test') {
+      return jsonResponse({
+        code: 1,
+        total: 1,
+        list: [
+          {
+            vod_id: 4001,
+            type_id: 6,
+            vod_name: 'Demo Asia',
+            type_name: '动作片',
+            vod_area: '韩国',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.ff.test/4001.jpg',
+            vod_play_from: 'ffm3u8',
+            vod_play_url: 'HD$https://cdn.ff.test/1.m3u8',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'peertube.test') {
+      return jsonResponse({
+        total: 1,
+        data: [
+          {
+            uuid: '11111111-1111-4111-8111-111111111111',
+            name: 'Indie Short',
+            duration: 900,
+            account: { host: 'pt.example.org', name: 'creator' },
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const signRoleToken = (sub, role) =>
+      new SignJWT({ email: `${role}@example.com`, app_metadata: { role } })
+        .setProtectedHeader({ alg: 'RS256', kid: publicJwk.kid })
+        .setIssuer(`${jwksUrl}/auth/v1`)
+        .setAudience('authenticated')
+        .setSubject(sub)
+        .setIssuedAt()
+        .setExpirationTime('10m')
+        .sign(privateKey);
+
+    const unauthRes = await originalFetch(`${apiUrl}/v1/catalog/sources`);
+    assert.equal(unauthRes.status, 401);
+
+    const viewerToken = await signRoleToken('viewer-1', 'viewer');
+    const viewerRes = await originalFetch(`${apiUrl}/v1/catalog/sources`, {
+      headers: { Authorization: `Bearer ${viewerToken}` },
+    });
+    assert.equal(viewerRes.status, 403);
+
+    const adminToken = await signRoleToken('admin-1', 'admin');
+    const adminRes = await originalFetch(`${apiUrl}/v1/catalog/sources`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminRes.status, 200);
+    const adminSources = await adminRes.json();
+    assert.equal(adminSources.length, 403);
+
+    const homeRes = await originalFetch(`${apiUrl}/v1/catalog/home?refresh=1`);
+    assert.equal(homeRes.status, 200);
+    const home = await homeRes.json();
+    assert.deepEqual(home.sources, []);
+    assert.equal('source' in home.featured, false);
+    assert.equal('sourceLabel' in home.featured, false);
+    const railKeys = home.rails.map((r) => r.key);
+    assert.ok(railKeys.includes('latest'));
+    assert.ok(railKeys.includes('ultra-hd'));
+    assert.ok(railKeys.includes('china'));
+    assert.ok(railKeys.includes('asia'));
+    assert.ok(railKeys.includes('indie'));
+    const forbiddenBrandRe =
+      /(?:kkphim|phimapi|nguonc|nguồn\s*c|suoni|zuida|niuniu|wujin|ruyi|shandian|baofeng|liangzi|dytt|modu|youzhi|hongniu|feifan|ikun|bilibili|changzhang|k20|peertube|dailymotion|youtube)/i;
+    for (const rail of home.rails) {
+      assert.equal(
+        forbiddenBrandRe.test(rail.title),
+        false,
+        `Rail title leaked provider brand: ${rail.title}`
+      );
+      for (const item of rail.items) {
+        assert.equal('source' in item, false);
+        assert.equal('sourceLabel' in item, false);
+        assert.equal('provider' in item, false);
+        assert.equal('providerLabel' in item, false);
+      }
+    }
+
+    const ultraHd = await getAggregatedLatestTitles({ category: 'ultra-hd', page: 1, limit: 10 });
+    assert.ok(ultraHd.items.some((item) => item.source === 'suoni'));
+    const china = await getAggregatedLatestTitles({ category: 'china', page: 1, limit: 10 });
+    assert.ok(china.items.some((item) => item.source === 'changzhang'));
+    const asia = await getAggregatedLatestTitles({ category: 'asia', page: 1, limit: 10 });
+    assert.ok(asia.items.some((item) => item.source === 'ffzy'));
+    const indie = await getAggregatedLatestTitles({ category: 'indie', page: 1, limit: 10 });
+    assert.ok(indie.items.some((item) => item.source === 'peertube'));
+
+    const callErrorHandler = (err) => {
+      let statusCode = null;
+      let payload = null;
+      const res = {
+        headersSent: false,
+        status(code) {
+          statusCode = code;
+          return this;
+        },
+        json(body) {
+          payload = body;
+          return this;
+        },
+      };
+      errorHandler(err, {}, res, () => {});
+      return { statusCode, payload };
+    };
+
+    const notFound = callErrorHandler(new HttpError(404, 'Title not found on SuoNi 4K'));
+    assert.equal(notFound.statusCode, 404);
+    assert.equal(notFound.payload.message, 'Không tìm thấy phim hoặc nội dung hiện không khả dụng.');
+
+    const misconfigured = callErrorHandler(
+      new HttpError(503, 'PHIMAPI_BASE_URL is not configured')
+    );
+    assert.equal(misconfigured.statusCode, 503);
+    assert.equal(
+      misconfigured.payload.message,
+      'Tạm thời không thể tải dữ liệu phim. Vui lòng thử lại sau.'
+    );
+
+    const badParam = callErrorHandler(new HttpError(400, 'Unsupported Foo source: bar'));
+    assert.equal(badParam.statusCode, 400);
+    assert.equal(badParam.payload.message, 'Tham số yêu cầu không hợp lệ.');
+
+    const unrelated = callErrorHandler(new HttpError(404, 'Episode not found'));
+    assert.equal(unrelated.payload.message, 'Episode not found');
+  } finally {
+    clearPhimApiCache();
+    clearMacCmsCache();
+    clearPeerTubeCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalSupabaseRest;
+    env.supabaseUrl = originalSupabaseUrl;
+    env.supabaseJwtAud = originalJwtAud;
+    env.dataDir = originalDataDir;
+    restoreProviderEnv(savedProviderEnv);
+    await new Promise((resolve) => apiServer.close(resolve));
+    await new Promise((resolve) => jwksServer.close(resolve));
+    await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

@@ -329,7 +329,7 @@ void main() {
 
   group('Stage 3B-1 HomeScreen & SearchViewModel', () {
     testWidgets(
-      'HomeScreen groups multi-family sources into 2-level picker, renders 16:9 rails, and routes bilibili/yt_muse_vn/archive See-All correctly',
+      'HomeScreen hides backend source picker, renders 16:9 curated rails, and routes See-All via /search?category=...',
       (tester) async {
         tester.view.devicePixelRatio = 1.0;
         tester.view.physicalSize = const Size(1280, 960);
@@ -342,30 +342,30 @@ void main() {
               'featured': null,
               'rails': [
                 {
-                  'key': 'bilibili',
-                  'title': 'Phim Bộ Trung Quốc · Bilibili',
-                  'cardAspect': 'portrait',
+                  'key': 'ai',
+                  'title': 'Phim AI chọn lọc',
+                  'cardAspect': 'landscape',
                   'items': [
                     {
-                      'id': 'm-bl-1',
-                      'slug': 'bl:donghua-1',
-                      'type': 'series',
-                      'title': 'Hoạt Hình Bilibili',
-                      'posterAspect': 'portrait',
+                      'id': 'm-ai-1',
+                      'slug': 'ai:short-1',
+                      'type': 'movie',
+                      'title': 'Phim AI 16:9',
+                      'posterAspect': 'landscape',
                       'genres': const [],
                     },
                   ],
                 },
                 {
-                  'key': 'yt_muse_vn',
-                  'title': 'YouTube Bản Quyền',
+                  'key': 'indie',
+                  'title': 'Phim độc lập & Phim ngắn',
                   'cardAspect': 'landscape',
                   'items': [
                     {
-                      'id': 'm-yt-1',
-                      'slug': 'yt_muse_vn:anime-1',
-                      'type': 'series',
-                      'title': 'Anime Bản Quyền 16:9',
+                      'id': 'm-indie-1',
+                      'slug': 'pt:indie-1',
+                      'type': 'movie',
+                      'title': 'Phim Ngắn Độc Lập',
                       'posterAspect': 'landscape',
                       'genres': const [],
                     },
@@ -400,26 +400,6 @@ void main() {
                   'parentSource': null,
                 },
                 {
-                  'key': 'dailymotion',
-                  'label': 'Dailymotion',
-                  'available': true,
-                  'family': 'dailymotion',
-                  'familyLabel': 'Dailymotion',
-                  'posterAspect': 'landscape',
-                  'isFeatured': true,
-                  'parentSource': null,
-                },
-                {
-                  'key': 'dm_vn',
-                  'label': 'Phim Lẻ Việt · DM',
-                  'available': true,
-                  'family': 'dailymotion',
-                  'familyLabel': 'Dailymotion',
-                  'posterAspect': 'landscape',
-                  'isFeatured': false,
-                  'parentSource': 'dailymotion',
-                },
-                {
                   'key': 'bilibili',
                   'label': 'Bilibili',
                   'available': true,
@@ -427,16 +407,6 @@ void main() {
                   'familyLabel': 'Bilibili & Hoa Ngữ',
                   'isFeatured': true,
                   'parentSource': null,
-                },
-                {
-                  'key': 'yt_muse_vn',
-                  'label': 'Muse Việt Nam',
-                  'available': true,
-                  'family': 'youtube',
-                  'familyLabel': 'YouTube Chính Thức',
-                  'posterAspect': 'landscape',
-                  'isFeatured': false,
-                  'parentSource': 'youtube',
                 },
               ],
             });
@@ -486,46 +456,10 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final outerScrollable = find
-            .descendant(
-              of: find.byType(RefreshIndicator),
-              matching: find.byType(Scrollable),
-            )
-            .first;
-        await tester.scrollUntilVisible(
-          find.text('Nguồn phim'),
-          240,
-          scrollable: outerScrollable,
-        );
-        await tester.pumpAndSettle();
+        expect(find.text('Nguồn phim'), findsNothing);
+        expect(find.text('KKPhim'), findsNothing);
+        expect(find.text('Bilibili'), findsNothing);
 
-        // Family pills visible; non-featured sub-source hidden under 'Tất cả'
-        expect(
-          find.widgetWithText(ChoiceChip, 'Phim Việt & Quốc Tế'),
-          findsOneWidget,
-        );
-        expect(
-          find.widgetWithText(ChoiceChip, 'Dailymotion (2)'),
-          findsOneWidget,
-        );
-        expect(find.widgetWithText(ChoiceChip, 'Phim Lẻ Việt · DM'), findsNothing);
-
-        // Selecting Dailymotion family expands only Dailymotion's sources
-        final dmFamilyChip = find.widgetWithText(ChoiceChip, 'Dailymotion (2)');
-        await Scrollable.ensureVisible(
-          tester.element(dmFamilyChip),
-          alignment: 0.5,
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(dmFamilyChip);
-        await tester.pumpAndSettle();
-        expect(
-          find.widgetWithText(ChoiceChip, 'Phim Lẻ Việt · DM'),
-          findsOneWidget,
-        );
-        expect(find.widgetWithText(ChoiceChip, 'KKPhim'), findsNothing);
-
-        // Scroll to Bilibili & YouTube & Archive rails and check See-All routes
         Future<void> checkRailSeeAll(String railTitle, String expectedRoute) async {
           final scrollable = find
               .descendant(
@@ -540,15 +474,10 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          if (railTitle == 'YouTube Bản Quyền') {
-            final card = tester.widget<TitleCard>(
-              find.ancestor(
-                of: find.text('Anime Bản Quyền 16:9'),
-                matching: find.byType(TitleCard),
-              ),
-            );
-            expect(card.aspectRatio, closeTo(16 / 9, 0.001));
-          }
+          final card = tester.widget<TitleCard>(
+            find.byType(TitleCard).first,
+          );
+          expect(card.aspectRatio, closeTo(16 / 9, 0.001));
 
           final headerRow = find
               .ancestor(
@@ -573,25 +502,21 @@ void main() {
           await tester.pumpAndSettle();
         }
 
+        await checkRailSeeAll('Phim AI chọn lọc', '/search?category=ai');
         await checkRailSeeAll(
-          'Phim Bộ Trung Quốc · Bilibili',
-          '/search?source=bilibili',
+          'Phim độc lập & Phim ngắn',
+          '/search?category=indie',
         );
-        await checkRailSeeAll(
-          'YouTube Bản Quyền',
-          '/search?source=yt_muse_vn',
-        );
-        await checkRailSeeAll(
-          'Kinh điển quốc tế',
-          '/search?category=archive',
-        );
+        await checkRailSeeAll('Kinh điển quốc tế', '/search?category=archive');
       },
     );
 
     test(
-      'SearchViewModel filters available == true sources while keeping active selectedSource',
+      'SearchViewModel exposes curated in-app categories without backend source filters',
       () async {
+        final requestedPaths = <String>[];
         final client = MockClient((request) async {
+          requestedPaths.add(request.url.path);
           if (request.url.path == '/v1/catalog/home') {
             return _jsonResponse({
               'featured': null,
@@ -600,16 +525,11 @@ void main() {
               'countries': const [],
               'sources': [
                 {'key': 'phimapi', 'label': 'KKPhim', 'available': true},
-                {'key': 'disabled_a', 'label': 'Offline A', 'available': false},
-                {
-                  'key': 'deep_linked',
-                  'label': 'Deep Linked',
-                  'available': false,
-                },
               ],
             });
           }
-          if (request.url.path == '/v1/search') {
+          if (request.url.path == '/v1/catalog/latest' ||
+              request.url.path == '/v1/search') {
             return _jsonResponse({
               'items': const [],
               'total': 0,
@@ -630,42 +550,28 @@ void main() {
         );
         addTearDown(vm.dispose);
 
-        vm.initialize(initialSource: 'deep_linked');
+        vm.initialize(initialCategory: 'ai');
         await Future<void>.delayed(const Duration(milliseconds: 30));
 
-        expect(vm.sources.map((s) => s.key), ['phimapi', 'deep_linked']);
+        expect(requestedPaths, isNot(contains('/v1/catalog/sources')));
         expect(
-          SearchViewModel.categoryOptions.any((c) => c.key == 'archive'),
-          isTrue,
+          SearchViewModel.categoryOptions.map((c) => c.key),
+          containsAll(['ultra-hd', 'china', 'asia', 'ai', 'indie', 'archive']),
         );
         expect(
-          HomeViewModel.latestCategories.any((c) => c.key == 'archive'),
-          isTrue,
+          HomeViewModel.latestCategories.map((c) => c.key),
+          containsAll(['ultra-hd', 'china', 'asia', 'ai', 'indie', 'archive']),
         );
       },
     );
 
     testWidgets(
-      'SearchScreen switches to 16:9 landscape grid for landscape sources and caps unified source matches',
+      'SearchScreen switches to 16:9 landscape grid for curated landscape categories and hides backend source picker',
       (tester) async {
         tester.view.devicePixelRatio = 1.0;
         tester.view.physicalSize = const Size(1280, 960);
         addTearDown(tester.view.resetDevicePixelRatio);
         addTearDown(tester.view.resetPhysicalSize);
-
-        final manySources = List<Map<String, dynamic>>.generate(18, (i) {
-          final idx = i + 1;
-          return {
-            'key': 'yt_ch_$idx',
-            'label': 'Kênh YouTube $idx',
-            'available': true,
-            'family': 'youtube',
-            'familyLabel': 'YouTube Chính Thức',
-            'posterAspect': 'landscape',
-            'isFeatured': idx <= 2,
-            'parentSource': idx == 1 ? null : 'youtube',
-          };
-        });
 
         final client = MockClient((request) async {
           if (request.url.path == '/v1/catalog/home') {
@@ -674,7 +580,10 @@ void main() {
               'rails': const [],
               'genres': const [],
               'countries': const [],
-              'sources': manySources,
+              'sources': const [
+                {'key': 'phimapi', 'label': 'KKPhim', 'available': true},
+                {'key': 'peertube', 'label': 'PeerTube', 'available': true},
+              ],
             });
           }
           if (request.url.path == '/v1/search' ||
@@ -682,8 +591,8 @@ void main() {
             return _jsonResponse({
               'items': [
                 {
-                  'id': 'yt-1',
-                  'slug': 'yt_ch_1:video-1',
+                  'id': 'ai-1',
+                  'slug': 'ai:video-1',
                   'type': 'movie',
                   'title': 'Video Landscape Grid',
                   'posterAspect': 'landscape',
@@ -708,7 +617,7 @@ void main() {
                   httpClient: client,
                 ),
               ),
-              initialSource: 'yt_ch_1',
+              initialCategory: 'ai',
             ),
           ),
         );
@@ -720,14 +629,21 @@ void main() {
         await tester.tap(find.widgetWithText(OutlinedButton, 'Bộ lọc'));
         await tester.pumpAndSettle();
 
+        expect(find.text('Nguồn phim'), findsNothing);
+        expect(find.text('KKPhim'), findsNothing);
+        expect(find.text('PeerTube'), findsNothing);
+
         final unifiedField = find.ancestor(
-          of: find.text('Tìm thể loại, nguồn phim, quốc gia, năm...'),
+          of: find.text('Tìm thể loại, danh mục, quốc gia, năm...'),
           matching: find.byType(TextField),
         );
-        await tester.enterText(unifiedField, 'youtube');
+        await tester.enterText(unifiedField, 'indie');
         await tester.pumpAndSettle();
 
-        expect(find.widgetWithText(ActionChip, '+6 nguồn khác'), findsOneWidget);
+        expect(
+          find.widgetWithText(ChoiceChip, 'Độc lập & Phim ngắn'),
+          findsOneWidget,
+        );
       },
     );
   });
@@ -853,6 +769,7 @@ void main() {
               'episodeCurrent': 'Full',
               'episodeTotal': '1',
               'durationText': '98 phút',
+              'sourceLabel': 'KKPhim',
               'supportsDownload': false,
               'genres': const [],
               'seasons': const [],
@@ -934,6 +851,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Phim Nhúng Dailymotion'), findsOneWidget);
+        expect(find.text('KKPhim'), findsNothing);
         expect(find.text('Full / 1'), findsNothing);
         expect(find.text('Số tập'), findsNothing);
         expect(find.text('Full'), findsOneWidget);

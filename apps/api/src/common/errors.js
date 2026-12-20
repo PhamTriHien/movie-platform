@@ -22,6 +22,24 @@ export class HttpError extends Error {
   }
 }
 
+const UPSTREAM_ERROR_RE =
+  /(?:_BASE_URL|_API_URL|not found on\s+\S|returned HTTP\s+\d|request failed:|No playable.*(?:on|for)\s+\S|Unsupported\s+\S+\s+source:|Unable to load live catalog from)/i;
+
+function sanitizePublicErrorMessage(statusCode, message) {
+  const raw = typeof message === 'string' ? message : String(message ?? '');
+  if (![400, 404, 502, 503].includes(statusCode) || !UPSTREAM_ERROR_RE.test(raw)) {
+    return raw;
+  }
+  if (statusCode === 502 || statusCode === 503) {
+    console.warn(`[http ${statusCode}] ${raw}`);
+    return 'Tạm thời không thể tải dữ liệu phim. Vui lòng thử lại sau.';
+  }
+  if (statusCode === 404) {
+    return 'Không tìm thấy phim hoặc nội dung hiện không khả dụng.';
+  }
+  return 'Tham số yêu cầu không hợp lệ.';
+}
+
 export function notFoundHandler(req, _res, next) {
   next(new HttpError(404, `Route ${req.method} ${req.originalUrl} not found`, 'Not Found'));
 }
@@ -34,7 +52,7 @@ export function errorHandler(err, _req, res, next) {
   if (err instanceof HttpError) {
     return res.status(err.statusCode).json({
       statusCode: err.statusCode,
-      message: err.message,
+      message: sanitizePublicErrorMessage(err.statusCode, err.message),
       error: err.error,
       ...(err.details?.code ? { code: err.details.code } : {}),
       ...(err.details ? { details: err.details } : {}),

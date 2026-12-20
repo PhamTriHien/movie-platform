@@ -18,8 +18,11 @@ Authoritative project rules aligned with [GLOSSARY.md](./GLOSSARY.md) and [docs/
 - Every entry returned by `getCatalogSourcesStatus()` MUST include `family`, `familyLabel`, `contentLanguage`, `playbackMode` (`native` | `hybrid` | `embed`), `posterAspect` (`portrait` | `landscape`), `isFeatured`, and `parentSource`.
 - **Aspect-ratio fidelity**:
   - Landscape (`16:9`) sources MUST use `16:9` aspect in dedicated landscape rails and landscape search grids, or non-cropping framed presentation in mixed grids. Never hard-crop `16:9` covers into `2:3` or `2:3` posters into `96×56` boxes.
-- **Navigation & Source Filtering**:
-  - Source pickers MUST group 403+ sources into 2-level `Family -> Source` selectors and filter `available == true` consistently.
+- **Navigation & Source Privacy**:
+  - Backend providers (403+ sources) remain strictly internal to `apps/api` (exposed only through admin-only diagnostics on `/v1/catalog/sources` behind `requireAuth` + `admin` role).
+  - Public catalog and search endpoints MUST strip `source`, `sourceLabel`, `provider`, and `providerLabel` from items/details (and `seoMeta`), and return `sources: []` on `/v1/catalog/home`.
+  - Home rails and categories MUST use curated in-app names only (never backend provider brand names); playback server labels MUST normalize to neutral Vietnamese labels (`Máy chủ N` or `Máy chủ N · Vietsub|Thuyết minh|Lồng tiếng`).
+  - Frontend UI MUST NOT display backend source pickers, source badges, upstream browser links, or raw provider errors.
   - All `Title` / `Watch` navigation MUST use `buildTitleRoute(slug)` and `buildWatchRoute(slug)` (URL-encoding slugs containing `:`, `~`, `%`).
 - **UI cleanliness**: Render concise, purposeful end-user Vietnamese UI only. Never display internal library/protocol jargon (`HLS`, `MP4`, `MacCMS`, `WebView2`, `iframe`, `SQLite`) or developer spec notes on user controls.
 

@@ -121,50 +121,25 @@ class _HomeScreenState extends State<HomeScreen> {
     switch (railKey) {
       case 'upcoming':
         return '/schedule?tab=upcoming';
-      case 'theaters':
-        return '/search?category=theaters';
-      case 'vietnam':
-        return '/search?category=vietnam';
-      case 'international':
-        return '/search?category=international';
       case 'movies':
         return '/search?type=movie';
       case 'series':
         return '/search?type=series';
+      case 'theaters':
+      case 'vietnam':
+      case 'international':
+      case 'ultra-hd':
+      case 'china':
+      case 'asia':
       case 'animation':
-        return '/search?category=animation';
       case 'tv-shows':
-        return '/search?category=tv-shows';
+      case 'ai':
+      case 'indie':
       case 'archive':
-        return '/search?category=archive';
+        return '/search?category=$railKey';
       default:
-        final hasMatchingSource =
-            _viewModel.availableSources.any((src) => src.key == railKey);
-        if (hasMatchingSource) {
-          return '/search?source=${Uri.encodeQueryComponent(railKey)}';
-        }
-        final typeParam = _resolveRailTypeParam(railKey);
-        if (typeParam != null) {
-          return '/search?type=$typeParam';
-        }
-        if (railKey.isNotEmpty && railKey != 'latest') {
-          return '/search?source=${Uri.encodeQueryComponent(railKey)}';
-        }
         return '/search';
     }
-  }
-
-  String? _resolveRailTypeParam(String railKey) {
-    final lower = railKey.toLowerCase();
-    if (lower.contains('movie') ||
-        lower.contains('phim-le') ||
-        lower.contains('single')) {
-      return 'movie';
-    }
-    if (lower.contains('series') || lower.contains('phim-bo')) {
-      return 'series';
-    }
-    return null;
   }
 
   @override
@@ -309,32 +284,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         child: RepaintBoundary(
                           child: ValueListenableBuilder<int>(
                             valueListenable: _viewModel.latestSectionVersion,
-                            builder: (context, _, _) => _SourceCategorySection(
-                              sources: _viewModel.availableSources,
-                              selectedSource: _viewModel.selectedLatestSource,
-                              onSelectSource: _viewModel.selectLatestSource,
-                              onSeeAll: () {
-                                final source = _viewModel.selectedLatestSource;
-                                if (source != null && source.isNotEmpty) {
-                                  context.go(
-                                    '/search?source=${Uri.encodeQueryComponent(source)}',
-                                  );
-                                } else {
-                                  context.go('/search');
-                                }
-                              },
-                            ),
-                          ),
-                        ),
-                      ),
-                      SliverToBoxAdapter(
-                        child: RepaintBoundary(
-                          child: ValueListenableBuilder<int>(
-                            valueListenable: _viewModel.latestSectionVersion,
                             builder: (context, _, _) => _LatestHighlightSection(
-                              sources: _viewModel.availableSources,
                               selectedCategory: _viewModel.selectedLatestCategory,
-                              selectedSource: _viewModel.selectedLatestSource,
                               items: _viewModel.latestTitles,
                               isLoading: _viewModel.isLoadingLatest,
                               errorMessage: _viewModel.latestErrorMessage,
@@ -347,12 +298,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 }
                               },
                               onSeeAll: () {
-                                final source = _viewModel.selectedLatestSource;
-                                if (source != null && source.isNotEmpty) {
-                                  context.go(
-                                    '/search?source=${Uri.encodeQueryComponent(source)}',
-                                  );
-                                } else if (_viewModel.selectedLatestCategory ==
+                                if (_viewModel.selectedLatestCategory ==
                                     'top-rated') {
                                   context.go(
                                     '/search?category=top-rated&sort=rating',
@@ -1577,302 +1523,6 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
   }
 }
 
-String _formatCatalogSourceLabel(CatalogSourceOption source) {
-  final lowerKey = source.key.toLowerCase();
-  final lowerLabel = source.label.toLowerCase();
-  if (lowerKey.contains('movielens') ||
-      lowerKey == 'international' ||
-      lowerLabel.contains('movielens')) {
-    return 'Kinh điển quốc tế';
-  }
-  return source.label.isNotEmpty ? source.label : source.key;
-}
-
-class _SourceCategorySection extends StatefulWidget {
-  const _SourceCategorySection({
-    required this.sources,
-    required this.selectedSource,
-    required this.onSelectSource,
-    required this.onSeeAll,
-  });
-
-  final List<CatalogSourceOption> sources;
-  final String? selectedSource;
-  final ValueChanged<String?> onSelectSource;
-  final VoidCallback onSeeAll;
-
-  @override
-  State<_SourceCategorySection> createState() => _SourceCategorySectionState();
-}
-
-class _SourceCategorySectionState extends State<_SourceCategorySection> {
-  static const int _collapsedSubSourceLimit = 18;
-
-  String? _selectedFamily;
-  bool _expanded = false;
-  final TextEditingController _filterController = TextEditingController();
-  String _filterQuery = '';
-
-  @override
-  void dispose() {
-    _filterController.dispose();
-    super.dispose();
-  }
-
-  List<CatalogSourceOption> _rootOrFeaturedSources() {
-    final featured = <CatalogSourceOption>[];
-    final roots = <CatalogSourceOption>[];
-    for (final src in widget.sources) {
-      if (src.isFeatured) {
-        featured.add(src);
-      } else if (src.parentSource == null) {
-        roots.add(src);
-      }
-    }
-    final combined = <CatalogSourceOption>[...featured, ...roots];
-    final base = combined.isNotEmpty ? combined : widget.sources;
-    final activeKey = widget.selectedSource;
-    if (activeKey != null && !base.any((s) => s.key == activeKey)) {
-      final selectedMatch = widget.sources
-          .cast<CatalogSourceOption?>()
-          .firstWhere((s) => s?.key == activeKey, orElse: () => null);
-      if (selectedMatch != null) {
-        return [selectedMatch, ...base];
-      }
-    }
-    return base;
-  }
-
-  List<CatalogSourceOption> _collapsedItems(List<CatalogSourceOption> pool) {
-    final selectedIndex =
-        pool.indexWhere((s) => s.key == widget.selectedSource);
-    if (selectedIndex >= _collapsedSubSourceLimit) {
-      return [
-        pool[selectedIndex],
-        ...pool.take(_collapsedSubSourceLimit - 1),
-      ];
-    }
-    return pool.take(_collapsedSubSourceLimit).toList(growable: false);
-  }
-
-  List<CatalogSourceOption> _filteredItems(List<CatalogSourceOption> pool) {
-    if (normalizeViText(_filterQuery).isEmpty) {
-      return pool;
-    }
-    return pool
-        .where(
-          (src) => matchesViQuery(
-            _filterQuery,
-            [_formatCatalogSourceLabel(src), src.key],
-          ),
-        )
-        .toList(growable: false);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (widget.sources.isEmpty) {
-      return const SizedBox.shrink();
-    }
-
-    final hasFamilyMetadata = widget.sources.any(
-      (s) => s.family != null && s.family!.trim().isNotEmpty,
-    );
-    if (!hasFamilyMetadata) {
-      return _CollapsibleChipSection<CatalogSourceOption>(
-        title: 'Nguồn phim',
-        items: widget.sources,
-        collapsedLimit: 18,
-        expandUnitLabel: 'nguồn',
-        searchHint: 'Lọc ${widget.sources.length} nguồn phim...',
-        emptyLabel: 'Không tìm thấy nguồn phù hợp',
-        maxExpandedHeight: 260,
-        onSeeAll: widget.onSeeAll,
-        isSelected: (src) => src.key == widget.selectedSource,
-        searchFieldsOf: (src) => [_formatCatalogSourceLabel(src), src.key],
-        leadingChip: ChoiceChip(
-          label: const Text('Tất cả'),
-          selected: widget.selectedSource == null,
-          onSelected: (_) => widget.onSelectSource(null),
-        ),
-        chipBuilder: (context, src) => ChoiceChip(
-          label: Text(_formatCatalogSourceLabel(src)),
-          selected: widget.selectedSource == src.key,
-          onSelected: (_) => widget.onSelectSource(src.key),
-        ),
-      );
-    }
-
-    final groups = groupCatalogSourcesByFamily(widget.sources);
-    final activeFamilyKey =
-        groups.any((g) => g.family == _selectedFamily) ? _selectedFamily : null;
-    final activeGroup = activeFamilyKey == null
-        ? null
-        : groups.firstWhere((g) => g.family == activeFamilyKey);
-
-    final subPool = activeGroup != null
-        ? activeGroup.sources
-        : _rootOrFeaturedSources();
-    final canCollapse = subPool.length > _collapsedSubSourceLimit;
-    final visibleSubs = !canCollapse
-        ? subPool
-        : (_expanded ? _filteredItems(subPool) : _collapsedItems(subPool));
-
-    final subChipsWrap = Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        for (final src in visibleSubs)
-          ChoiceChip(
-            label: Text(_formatCatalogSourceLabel(src)),
-            selected: widget.selectedSource == src.key,
-            onSelected: (_) => widget.onSelectSource(src.key),
-          ),
-        if (canCollapse && !_expanded)
-          ActionChip(
-            avatar: const Icon(Icons.expand_more, size: 16),
-            label: Text('+${subPool.length - visibleSubs.length} nguồn'),
-            onPressed: () => setState(() => _expanded = true),
-          ),
-        if (canCollapse && _expanded)
-          ActionChip(
-            avatar: const Icon(Icons.expand_less, size: 16),
-            label: const Text('Thu gọn'),
-            onPressed: () {
-              _filterController.clear();
-              setState(() {
-                _filterQuery = '';
-                _expanded = false;
-              });
-            },
-          ),
-      ],
-    );
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _RailHeader(
-          title: 'Nguồn phim',
-          showChevrons: false,
-          onPrevious: () {},
-          onNext: () {},
-          onSeeAll: widget.onSeeAll,
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              ChoiceChip(
-                label: const Text('Tất cả'),
-                selected:
-                    activeFamilyKey == null && widget.selectedSource == null,
-                onSelected: (_) {
-                  _filterController.clear();
-                  setState(() {
-                    _selectedFamily = null;
-                    _filterQuery = '';
-                    _expanded = false;
-                  });
-                  widget.onSelectSource(null);
-                },
-              ),
-              for (final group in groups)
-                ChoiceChip(
-                  label: Text(
-                    group.sources.length > 1
-                        ? '${group.label} (${group.sources.length})'
-                        : group.label,
-                  ),
-                  selected: activeFamilyKey == group.family,
-                  onSelected: (_) {
-                    _filterController.clear();
-                    setState(() {
-                      _selectedFamily =
-                          activeFamilyKey == group.family ? null : group.family;
-                      _filterQuery = '';
-                      _expanded = false;
-                    });
-                  },
-                ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: AppTheme.surface,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: AppTheme.borderSubtle),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (canCollapse && _expanded) ...[
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 360),
-                      child: TextField(
-                        controller: _filterController,
-                        onChanged: (v) => setState(() => _filterQuery = v),
-                        decoration: InputDecoration(
-                          isDense: true,
-                          prefixIcon: const Icon(Icons.search, size: 18),
-                          hintText: 'Lọc ${subPool.length} nguồn phim...',
-                          suffixIcon: _filterQuery.isNotEmpty
-                              ? IconButton(
-                                  icon: const Icon(Icons.close, size: 16),
-                                  onPressed: () {
-                                    _filterController.clear();
-                                    setState(() => _filterQuery = '');
-                                  },
-                                )
-                              : null,
-                        ),
-                      ),
-                    ),
-                  ),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 220),
-                    child: SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          subChipsWrap,
-                          if (visibleSubs.isEmpty)
-                            const Padding(
-                              padding: EdgeInsets.only(top: 10),
-                              child: Text(
-                                'Không tìm thấy nguồn phù hợp',
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  color: AppTheme.textSecondary,
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ] else
-                  subChipsWrap,
-              ],
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 class _CollapsibleChipSection<T> extends StatefulWidget {
   const _CollapsibleChipSection({
     required this.title,
@@ -2054,9 +1704,7 @@ class _CollapsibleChipSectionState<T> extends State<_CollapsibleChipSection<T>> 
 
 class _LatestHighlightSection extends StatefulWidget {
   const _LatestHighlightSection({
-    required this.sources,
     required this.selectedCategory,
-    required this.selectedSource,
     required this.items,
     required this.isLoading,
     required this.errorMessage,
@@ -2066,9 +1714,7 @@ class _LatestHighlightSection extends StatefulWidget {
     required this.onSeeAll,
   });
 
-  final List<CatalogSourceOption> sources;
   final String selectedCategory;
-  final String? selectedSource;
   final List<TitleSummary> items;
   final bool isLoading;
   final String? errorMessage;
@@ -2088,8 +1734,7 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
   @override
   void didUpdateWidget(covariant _LatestHighlightSection oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.selectedCategory != widget.selectedCategory ||
-        oldWidget.selectedSource != widget.selectedSource) {
+    if (oldWidget.selectedCategory != widget.selectedCategory) {
       if (_scrollController.hasClients && _scrollController.offset != 0) {
         _scrollController.jumpTo(0);
       }
@@ -2115,31 +1760,20 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
   }
 
   String _resolveHeaderTitle() {
-    final activeKey = widget.selectedSource;
-    if (activeKey == null || activeKey.isEmpty) {
+    if (widget.selectedCategory == 'latest') {
       return 'Phim mới nhất';
     }
-    final match = widget.sources.cast<CatalogSourceOption?>().firstWhere(
-          (src) => src?.key == activeKey,
-          orElse: () => null,
-        );
-    final label =
-        match != null ? _formatCatalogSourceLabel(match) : activeKey;
+    final match = HomeViewModel.latestCategories
+        .where((cat) => cat.key == widget.selectedCategory)
+        .firstOrNull;
+    final label = match?.label ?? widget.selectedCategory;
     return 'Phim mới nhất · $label';
   }
 
   bool _isLandscapeSelection() {
-    final activeKey = widget.selectedSource;
-    if (activeKey != null && activeKey.isNotEmpty) {
-      final match = widget.sources.cast<CatalogSourceOption?>().firstWhere(
-            (src) => src?.key == activeKey,
-            orElse: () => null,
-          );
-      if (match?.posterAspect == 'landscape') {
-        return true;
-      }
-    }
-    return widget.selectedSource == null && widget.selectedCategory == 'archive';
+    return widget.selectedCategory == 'archive' ||
+        widget.selectedCategory == 'ai' ||
+        widget.selectedCategory == 'indie';
   }
 
   @override
@@ -2217,7 +1851,7 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
     } else {
       latestContent = SizedBox(
         key: ValueKey(
-          'latest-items-${widget.selectedSource ?? widget.selectedCategory}',
+          'latest-items-${widget.selectedCategory}',
         ),
         height: isLandscapeLoaded ? 204 : 284,
         child: ListView.builder(
@@ -2264,8 +1898,7 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
               for (final cat in HomeViewModel.latestCategories) ...[
                 ChoiceChip(
                   label: Text(cat.label),
-                  selected: widget.selectedSource == null &&
-                      widget.selectedCategory == cat.key,
+                  selected: widget.selectedCategory == cat.key,
                   onSelected: (_) => widget.onSelectCategory(cat.key),
                 ),
                 const SizedBox(width: 8),

@@ -372,8 +372,10 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Bộ lọc nâng cao'), findsOneWidget);
+        expect(find.text('Nguồn phim'), findsNothing);
+        expect(find.widgetWithText(ChoiceChip, 'NASA Archive'), findsNothing);
         final unifiedHint =
-            find.text('Tìm thể loại, nguồn phim, quốc gia, năm...');
+            find.text('Tìm thể loại, danh mục, quốc gia, năm...');
         expect(unifiedHint, findsOneWidget);
         final unifiedField = find.ancestor(
           of: unifiedHint,
@@ -406,13 +408,19 @@ void main() {
         await tester.pumpAndSettle();
         expect(searchRequests.last['country'], 'han-quoc');
 
+        await tester.enterText(unifiedField, 'phim ai');
+        await tester.pumpAndSettle();
+        final aiCategoryChip = find.widgetWithText(ChoiceChip, 'Phim AI');
+        expect(aiCategoryChip, findsOneWidget);
+        await tester.tap(aiCategoryChip);
+        await tester.pumpAndSettle();
+        expect(searchRequests.last['category'], 'ai');
+        expect(searchRequests.last.containsKey('source'), isFalse);
+
         await tester.enterText(unifiedField, 'nasa');
         await tester.pumpAndSettle();
-        final nasaChip = find.widgetWithText(ChoiceChip, 'NASA Archive');
-        expect(nasaChip, findsOneWidget);
-        await tester.tap(nasaChip);
-        await tester.pumpAndSettle();
-        expect(searchRequests.last['source'], 'nasa');
+        expect(find.widgetWithText(ChoiceChip, 'NASA Archive'), findsNothing);
+        expect(find.text('Không tìm thấy mục lọc phù hợp'), findsOneWidget);
 
         await tester.enterText(unifiedField, '1941');
         await tester.pumpAndSettle();
@@ -433,7 +441,9 @@ void main() {
         await tester.tap(clearUnified);
         await tester.pumpAndSettle();
 
-        expect(find.widgetWithText(ChoiceChip, 'NASA Archive'), findsOneWidget);
+        expect(find.text('Nguồn phim'), findsNothing);
+        expect(find.widgetWithText(ChoiceChip, 'NASA Archive'), findsNothing);
+        expect(find.widgetWithText(ChoiceChip, 'Phim AI'), findsOneWidget);
 
         final sheetScrollable = find.descendant(
           of: find.byType(DraggableScrollableSheet),
@@ -525,7 +535,8 @@ void main() {
         await tester.tap(applyBtn);
         await tester.pumpAndSettle();
 
-        expect(find.widgetWithText(InputChip, 'NASA Archive'), findsOneWidget);
+        expect(find.widgetWithText(InputChip, 'Phim AI'), findsOneWidget);
+        expect(find.widgetWithText(InputChip, 'NASA Archive'), findsNothing);
         expect(find.widgetWithText(InputChip, 'Hàn Quốc'), findsOneWidget);
         expect(find.widgetWithText(InputChip, 'Tiên Hiệp'), findsOneWidget);
         expect(find.widgetWithText(InputChip, 'Năm 1941'), findsOneWidget);
@@ -565,7 +576,7 @@ void main() {
         await tester.pumpAndSettle();
 
         final unifiedField = find.ancestor(
-          of: find.text('Tìm thể loại, nguồn phim, quốc gia, năm...'),
+          of: find.text('Tìm thể loại, danh mục, quốc gia, năm...'),
           matching: find.byType(TextField),
         );
 

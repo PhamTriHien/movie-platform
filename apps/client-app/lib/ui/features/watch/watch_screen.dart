@@ -33,8 +33,32 @@ import '../../core/fade_in_network_image.dart';
 import '../../core/inline_embed_player.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
+import '../../core/vi_text_matcher.dart';
 import 'watch_community_section.dart';
 import 'watch_view_model.dart';
+
+final RegExp _cleanServerLabelPattern = RegExp(
+  r'^Máy chủ \d+(?:\s*·\s*(?:Vietsub|Thuyết minh|Lồng tiếng))?$',
+);
+
+String formatPlaybackServerDisplayLabel(PlaybackSource src, int index) {
+  final trimmedLabel = src.label.trim();
+  if (_cleanServerLabelPattern.hasMatch(trimmedLabel)) {
+    return trimmedLabel;
+  }
+  final normalized = normalizeViText('${src.label} ${src.serverName}');
+  String? variant;
+  if (normalized.contains('thuyet minh')) {
+    variant = 'Thuyết minh';
+  } else if (normalized.contains('long tieng')) {
+    variant = 'Lồng tiếng';
+  } else if (normalized.contains('vietsub')) {
+    variant = 'Vietsub';
+  }
+  return variant != null
+      ? 'Máy chủ ${index + 1} · $variant'
+      : 'Máy chủ ${index + 1}';
+}
 
 enum _WatchOverlayPanel {
   none,
@@ -325,17 +349,6 @@ class _WatchScreenState extends State<WatchScreen> {
       if (!mounted) return;
       setState(() => _centerFlashIcon = null);
     });
-  }
-
-  Future<void> _openEmbedUrl(String url) async {
-    final uri = Uri.tryParse(url);
-    if (uri == null) return;
-    final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
-    if (!launched && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Không thể mở liên kết nguồn phát.')),
-      );
-    }
   }
 
   Future<void> _showShortcutsDialog() async {
@@ -1721,7 +1734,7 @@ class _WatchScreenState extends State<WatchScreen> {
                               ? _showSourceSwitcherDialog
                               : null,
                           icon: const Icon(Icons.dns_outlined, size: 18),
-                          label: const Text('Đổi nguồn phát'),
+                          label: const Text('Đổi máy chủ'),
                         ),
                       ],
                     ),
@@ -1860,7 +1873,6 @@ class _WatchScreenState extends State<WatchScreen> {
         _viewModel.activeAdSlot != null;
     final episodeCount = _viewModel.detail?.allEpisodes.length ?? 0;
     final hasMultipleEpisodes = episodeCount > 1;
-    final externalUrl = _viewModel.activeDirectEmbedFallbackUrl ?? embedUrl;
 
     return ColoredBox(
       color: Colors.black,
@@ -1894,8 +1906,6 @@ class _WatchScreenState extends State<WatchScreen> {
             onNextEpisode: _viewModel.playNextEpisode,
             onToggleCommunity: () => _togglePanel(_WatchOverlayPanel.community),
             onToggleAlwaysOnTop: _viewModel.toggleAlwaysOnTop,
-            onOpenExternal:
-                externalUrl != null ? () => _openEmbedUrl(externalUrl) : null,
             onToggleFullscreen: _viewModel.toggleFullscreen,
           ),
           Expanded(
@@ -1914,9 +1924,7 @@ class _WatchScreenState extends State<WatchScreen> {
                         _viewModel.activeDirectEmbedFallbackUrl ??
                             _viewModel.activeSession?.directManifestUrl,
                     hidden: hideNativeWebView,
-                    onOpenExternal: externalUrl != null
-                        ? () => _openEmbedUrl(externalUrl)
-                        : null,
+                    onOpenExternal: null,
                   ),
                 ..._buildSharedStageOverlays(
                   context,
@@ -2240,7 +2248,6 @@ class _WatchScreenState extends State<WatchScreen> {
                         showPip: (isTouch || PlatformInfo.isWeb) &&
                             capabilities.supportsNativeControls,
                         isAlwaysOnTop: _viewModel.isAlwaysOnTop,
-                        onOpenEmbedSource: null,
                         onBack: _handleBack,
                         onToggleAlwaysOnTop: _viewModel.toggleAlwaysOnTop,
                         onEnterPip: _viewModel.enterPictureInPicture,
@@ -2474,28 +2481,28 @@ class _WatchScreenState extends State<WatchScreen> {
       await showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: const Text('Đổi nguồn phát'),
+          title: const Text('Đổi máy chủ phát'),
           content: SizedBox(
             width: 360,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                for (final src in sources)
+                for (var i = 0; i < sources.length; i++)
                   ListTile(
                     leading: Icon(
-                      src.id == _viewModel.selectedSourceId
+                      sources[i].id == _viewModel.selectedSourceId
                           ? Icons.radio_button_checked
                           : Icons.radio_button_off,
-                      color: src.id == _viewModel.selectedSourceId
+                      color: sources[i].id == _viewModel.selectedSourceId
                           ? AppTheme.primary
                           : AppTheme.textSecondary,
                     ),
                     title: Text(
-                      src.label.isNotEmpty ? src.label : src.serverName,
+                      formatPlaybackServerDisplayLabel(sources[i], i),
                     ),
                     onTap: () {
                       Navigator.of(dialogContext).pop();
-                      _viewModel.switchServer(src.id);
+                      _viewModel.switchServer(sources[i].id);
                     },
                   ),
               ],
@@ -2557,7 +2564,7 @@ class _WatchScreenState extends State<WatchScreen> {
           return StatefulBuilder(
             builder: (dialogContext, setDialogState) {
               return AlertDialog(
-                title: const Text('Báo lỗi nguồn phát'),
+                title: const Text('Báo lỗi phát video'),
                 content: SizedBox(
                   width: 400,
                   child: Column(
@@ -2637,7 +2644,7 @@ class _WatchScreenState extends State<WatchScreen> {
                             Navigator.of(dialogContext).pop();
                             messenger.showSnackBar(
                               const SnackBar(
-                                content: Text('Đã gửi báo lỗi nguồn phát.'),
+                                content: Text('Đã gửi báo lỗi phát video.'),
                               ),
                             );
                           },
@@ -2861,19 +2868,19 @@ class _WatchScreenState extends State<WatchScreen> {
           ),
           if (sources.length > 1) ...[
             const SizedBox(height: 14),
-            const _PanelSectionLabel('Nguồn phát'),
+            const _PanelSectionLabel('Máy chủ phát'),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
               runSpacing: 8,
               children: [
-                for (final src in sources)
+                for (var i = 0; i < sources.length; i++)
                   ChoiceChip(
                     label: Text(
-                      src.label.isNotEmpty ? src.label : src.serverName,
+                      formatPlaybackServerDisplayLabel(sources[i], i),
                     ),
-                    selected: src.id == _viewModel.selectedSourceId,
-                    onSelected: (_) => _viewModel.switchServer(src.id),
+                    selected: sources[i].id == _viewModel.selectedSourceId,
+                    onSelected: (_) => _viewModel.switchServer(sources[i].id),
                   ),
               ],
             ),
@@ -3725,7 +3732,6 @@ class _DockedEmbedTopBar extends StatelessWidget {
     required this.onNextEpisode,
     required this.onToggleCommunity,
     required this.onToggleAlwaysOnTop,
-    this.onOpenExternal,
     required this.onToggleFullscreen,
   });
 
@@ -3752,16 +3758,12 @@ class _DockedEmbedTopBar extends StatelessWidget {
   final VoidCallback onNextEpisode;
   final VoidCallback onToggleCommunity;
   final VoidCallback onToggleAlwaysOnTop;
-  final VoidCallback? onOpenExternal;
   final VoidCallback onToggleFullscreen;
 
   String _activeSourceLabel() {
-    final match = sources.cast<PlaybackSource?>().firstWhere(
-          (s) => s?.id == selectedSourceId,
-          orElse: () => null,
-        );
-    if (match == null) return 'Nguồn';
-    return match.label.isNotEmpty ? match.label : match.serverName;
+    final idx = sources.indexWhere((s) => s.id == selectedSourceId);
+    if (idx < 0) return 'Máy chủ';
+    return formatPlaybackServerDisplayLabel(sources[idx], idx);
   }
 
   @override
@@ -3827,19 +3829,20 @@ class _DockedEmbedTopBar extends StatelessWidget {
                       const SizedBox(width: 6),
                       if (sources.length > 1) ...[
                         PopupMenuButton<String>(
-                          tooltip: 'Đổi nguồn phát',
+                          tooltip: 'Đổi máy chủ phát',
                           initialValue: selectedSourceId,
                           onOpened: onSourceMenuOpened,
                           onCanceled: onSourceMenuCanceled,
                           onSelected: onSourceChanged,
                           itemBuilder: (context) => [
-                            for (final src in sources)
+                            for (var i = 0; i < sources.length; i++)
                               PopupMenuItem<String>(
-                                value: src.id,
+                                value: sources[i].id,
                                 child: Text(
-                                  src.label.isNotEmpty
-                                      ? src.label
-                                      : src.serverName,
+                                  formatPlaybackServerDisplayLabel(
+                                    sources[i],
+                                    i,
+                                  ),
                                 ),
                               ),
                           ],
@@ -3912,12 +3915,6 @@ class _DockedEmbedTopBar extends StatelessWidget {
                           highlighted: isAlwaysOnTop,
                           onPressed: onToggleAlwaysOnTop,
                         ),
-                      if (onOpenExternal != null)
-                        _DockedIconButton(
-                          tooltip: 'Mở ngoài trình duyệt',
-                          icon: Icons.open_in_new_rounded,
-                          onPressed: onOpenExternal!,
-                        ),
                       _DockedIconButton(
                         tooltip: isFullscreen ? 'Thu nhỏ' : 'Toàn màn hình',
                         icon: isFullscreen
@@ -3977,7 +3974,6 @@ class _TopCinemaBar extends StatelessWidget {
     required this.isTouch,
     required this.showPip,
     required this.isAlwaysOnTop,
-    this.onOpenEmbedSource,
     required this.onBack,
     required this.onToggleAlwaysOnTop,
     required this.onEnterPip,
@@ -3992,7 +3988,6 @@ class _TopCinemaBar extends StatelessWidget {
   final bool isTouch;
   final bool showPip;
   final bool isAlwaysOnTop;
-  final VoidCallback? onOpenEmbedSource;
   final VoidCallback onBack;
   final VoidCallback onToggleAlwaysOnTop;
   final VoidCallback onEnterPip;
@@ -4095,18 +4090,6 @@ class _TopCinemaBar extends StatelessWidget {
                 ),
               ],
               const SizedBox(width: 8),
-              if (onOpenEmbedSource != null) ...[
-                TextButton.icon(
-                  onPressed: onOpenEmbedSource,
-                  style: TextButton.styleFrom(
-                    foregroundColor: AppTheme.textPrimary,
-                    backgroundColor: Colors.black.withValues(alpha: 0.48),
-                  ),
-                  icon: const Icon(Icons.open_in_new, size: 16),
-                  label: const Text('Mở nguồn gốc'),
-                ),
-                const SizedBox(width: 8),
-              ],
               if (isDesktop && !isWeb)
                 _GlassCircleButton(
                   tooltip: isAlwaysOnTop ? 'Bỏ ghim nổi' : 'Ghim cửa sổ nổi',
@@ -4640,12 +4623,9 @@ class _BottomCinemaBar extends StatelessWidget {
   final VoidCallback onInteract;
 
   String _activeSourceLabel() {
-    final match = sources.cast<PlaybackSource?>().firstWhere(
-          (s) => s?.id == selectedSourceId,
-          orElse: () => null,
-        );
-    if (match == null) return 'Nguồn';
-    return match.label.isNotEmpty ? match.label : match.serverName;
+    final idx = sources.indexWhere((s) => s.id == selectedSourceId);
+    if (idx < 0) return 'Máy chủ';
+    return formatPlaybackServerDisplayLabel(sources[idx], idx);
   }
 
   @override
@@ -4835,16 +4815,16 @@ class _BottomCinemaBar extends StatelessWidget {
                   ],
                   if (sources.length > 1) ...[
                     PopupMenuButton<String>(
-                      tooltip: 'Nguồn phát',
+                      tooltip: 'Máy chủ phát',
                       initialValue: selectedSourceId,
                       onOpened: onInteract,
                       onSelected: onSourceChanged,
                       itemBuilder: (context) => [
-                        for (final src in sources)
+                        for (var i = 0; i < sources.length; i++)
                           PopupMenuItem(
-                            value: src.id,
+                            value: sources[i].id,
                             child: Text(
-                              src.label.isNotEmpty ? src.label : src.serverName,
+                              formatPlaybackServerDisplayLabel(sources[i], i),
                             ),
                           ),
                       ],

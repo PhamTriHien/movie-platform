@@ -39,6 +39,7 @@ import {
   getCachedTitleMeta,
   resolveAnyLiveEpisodeByIdAsync,
 } from '../../integrations/video-provider/multi-source.aggregator.js';
+import { sanitizePlaybackSources } from '../../integrations/video-provider/source-normalizer.js';
 import {
   extractYouTubeVideoId,
   renderEmbedFrameHtml,
@@ -694,9 +695,10 @@ async function createLivePlaybackSession({
     };
   });
 
+  const sanitizedSources = sanitizePlaybackSources(sources);
   const cleanSourceId = typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null;
   const activeSource =
-    (cleanSourceId && sources.find((src) => src.id === cleanSourceId)) || sources[0];
+    (cleanSourceId && sanitizedSources.find((src) => src.id === cleanSourceId)) || sanitizedSources[0];
 
   let resumePositionSeconds = 0;
   if (user?.id) {
@@ -741,10 +743,10 @@ async function createLivePlaybackSession({
     activeSourceId: activeSource.id,
     manifestUrl: activeSource.manifestUrl,
     directManifestUrl: activeSource.directManifestUrl,
-    sources,
+    sources: sanitizedSources,
     capabilities: buildPlaybackCapabilities({
       activeStreamType: activeSource.streamType,
-      sources,
+      sources: sanitizedSources,
       drm: null,
       platform,
     }),
@@ -1021,7 +1023,8 @@ export async function createPlaybackSession({
     };
   });
 
-  const activeSource = sources.find((src) => src.id === rawAsset.id) || sources[0];
+  const sanitizedSources = sanitizePlaybackSources(sources);
+  const activeSource = sanitizedSources.find((src) => src.id === rawAsset.id) || sanitizedSources[0];
 
   let drm = null;
   if (normalizedAsset.drmProtected && normalizedAsset.drmLicenseUrl) {
@@ -1058,10 +1061,10 @@ export async function createPlaybackSession({
     activeSourceId: activeSource.id,
     manifestUrl: activeSource.manifestUrl,
     directManifestUrl: activeSource.directManifestUrl,
-    sources,
+    sources: sanitizedSources,
     capabilities: buildPlaybackCapabilities({
       activeStreamType: isDash ? 'dash' : 'hls',
-      sources,
+      sources: sanitizedSources,
       drm,
       platform,
     }),

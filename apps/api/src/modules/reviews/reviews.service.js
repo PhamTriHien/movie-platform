@@ -280,7 +280,7 @@ async function buildExternalRatings(slug, meta) {
   if (mlEntry && mlEntry.rating > 0) {
     externalRatings.push({
       source: 'movielens',
-      label: 'MovieLens',
+      label: 'Cộng đồng',
       rating: mlEntry.rating,
       scale: 5,
       votes: mlEntry.votes ?? null,
@@ -292,7 +292,7 @@ async function buildExternalRatings(slug, meta) {
   if (/^ia:/i.test(slug) && typeof meta?.rating === 'number' && meta.rating > 0) {
     externalRatings.push({
       source: 'archive',
-      label: 'Internet Archive',
+      label: 'Kho kinh điển',
       rating: Number(meta.rating.toFixed(1)),
       scale: 10,
       votes: typeof meta.voteCount === 'number' ? meta.voteCount : null,

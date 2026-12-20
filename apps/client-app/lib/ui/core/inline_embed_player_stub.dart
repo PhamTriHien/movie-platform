@@ -35,7 +35,7 @@ class InlineEmbedPlayer extends StatelessWidget {
               ),
               const SizedBox(height: 10),
               const Text(
-                'Thiết bị này chưa hỗ trợ phát trực tiếp nguồn nhúng',
+                'Thiết bị này chưa hỗ trợ phát trực tiếp video này.',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: Color(0xFFF8FAFC),
