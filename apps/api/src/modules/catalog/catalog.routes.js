@@ -23,6 +23,22 @@ import {
 
 export const catalogRouter = Router();
 
+function matchesIfNoneMatch(headerValue, etag) {
+  if (!etag) {
+    return false;
+  }
+  const raw = Array.isArray(headerValue) ? headerValue.join(',') : headerValue;
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return false;
+  }
+  const normalizeTag = (tag) => tag.trim().replace(/^W\//, '');
+  const target = normalizeTag(etag);
+  return raw.split(',').some((token) => {
+    const candidate = token.trim();
+    return candidate === '*' || normalizeTag(candidate) === target;
+  });
+}
+
 catalogRouter.get('/image-proxy', async (req, res) => {
   const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
   if (!rawUrl.trim()) {
@@ -37,10 +53,16 @@ catalogRouter.get('/image-proxy', async (req, res) => {
   });
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-  res.setHeader('Content-Type', proxied.contentType);
   if (proxied.cacheControl) {
     res.setHeader('Cache-Control', proxied.cacheControl);
   }
+  if (proxied.etag) {
+    res.setHeader('ETag', proxied.etag);
+    if (matchesIfNoneMatch(req.headers['if-none-match'], proxied.etag)) {
+      return res.status(304).end();
+    }
+  }
+  res.setHeader('Content-Type', proxied.contentType);
   return res.status(200).send(proxied.buffer);
 });
 

@@ -25,6 +25,7 @@ class TvFocusable extends StatefulWidget {
     this.semanticLabel,
     this.showFocusRing = true,
     this.cursor = SystemMouseCursors.click,
+    this.trackHover = true,
   });
 
   final VoidCallback? onTap;
@@ -40,6 +41,7 @@ class TvFocusable extends StatefulWidget {
   final String? semanticLabel;
   final bool showFocusRing;
   final MouseCursor cursor;
+  final bool trackHover;
 
   @override
   State<TvFocusable> createState() => _TvFocusableState();
@@ -49,9 +51,31 @@ class _TvFocusableState extends State<TvFocusable> {
   FocusNode? _ownedFocusNode;
   bool _isFocused = false;
   bool _isHovered = false;
+  bool _hasEverFocused = false;
+  late final Map<Type, Action<Intent>> _activateActions =
+      <Type, Action<Intent>>{
+    ActivateIntent: CallbackAction<ActivateIntent>(
+      onInvoke: (_) {
+        widget.onTap?.call();
+        return null;
+      },
+    ),
+  };
 
   FocusNode get _effectiveFocusNode =>
       widget.focusNode ?? (_ownedFocusNode ??= FocusNode());
+
+  @override
+  void didUpdateWidget(covariant TvFocusable oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final enabled = widget.onTap != null;
+    if ((!widget.trackHover || !enabled) && _isHovered) {
+      _isHovered = false;
+    }
+    if (!enabled && _isFocused) {
+      _isFocused = false;
+    }
+  }
 
   @override
   void dispose() {
@@ -59,7 +83,22 @@ class _TvFocusableState extends State<TvFocusable> {
     super.dispose();
   }
 
+  void _handleMouseEnter(PointerEnterEvent _) {
+    if (!_isHovered) {
+      setState(() => _isHovered = true);
+    }
+  }
+
+  void _handleMouseExit(PointerExitEvent _) {
+    if (_isHovered) {
+      setState(() => _isHovered = false);
+    }
+  }
+
   void _handleFocusChange(bool focused) {
+    if (focused) {
+      _hasEverFocused = true;
+    }
     if (_isFocused != focused) {
       setState(() => _isFocused = focused);
     }
@@ -87,7 +126,8 @@ class _TvFocusableState extends State<TvFocusable> {
     if (key == LogicalKeyboardKey.select ||
         key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.numpadEnter ||
-        key == LogicalKeyboardKey.gameButtonA) {
+        key == LogicalKeyboardKey.gameButtonA ||
+        key == LogicalKeyboardKey.space) {
       widget.onTap?.call();
       return KeyEventResult.handled;
     }
@@ -121,7 +161,7 @@ class _TvFocusableState extends State<TvFocusable> {
       );
     }
 
-    if (widget.scaleOnFocus != 1.0) {
+    if (widget.scaleOnFocus != 1.0 && _hasEverFocused) {
       content = AnimatedScale(
         scale: (_isFocused && enabled) ? widget.scaleOnFocus : 1.0,
         duration: MediaQuery.disableAnimationsOf(context)
@@ -132,42 +172,24 @@ class _TvFocusableState extends State<TvFocusable> {
       );
     }
 
+    final trackHover = widget.trackHover && enabled;
     return Semantics(
       button: true,
       enabled: enabled,
       label: widget.semanticLabel,
-      child: Focus(
-        canRequestFocus: false,
-        skipTraversal: true,
-        onKeyEvent: _handleKeyEvent,
-        child: FocusableActionDetector(
+      child: Actions(
+        actions: enabled ? _activateActions : const <Type, Action<Intent>>{},
+        child: Focus(
           focusNode: _effectiveFocusNode,
           autofocus: widget.autofocus,
-          enabled: enabled,
-          mouseCursor: enabled ? widget.cursor : MouseCursor.defer,
+          canRequestFocus: enabled,
+          skipTraversal: !enabled,
           onFocusChange: _handleFocusChange,
-          actions: enabled
-              ? <Type, Action<Intent>>{
-                  ActivateIntent: CallbackAction<ActivateIntent>(
-                    onInvoke: (_) {
-                      widget.onTap?.call();
-                      return null;
-                    },
-                  ),
-                }
-              : null,
+          onKeyEvent: _handleKeyEvent,
           child: MouseRegion(
             cursor: enabled ? widget.cursor : MouseCursor.defer,
-            onEnter: (_) {
-              if (!_isHovered) {
-                setState(() => _isHovered = true);
-              }
-            },
-            onExit: (_) {
-              if (_isHovered) {
-                setState(() => _isHovered = false);
-              }
-            },
+            onEnter: trackHover ? _handleMouseEnter : null,
+            onExit: trackHover ? _handleMouseExit : null,
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: widget.onTap,

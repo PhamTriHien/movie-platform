@@ -71,6 +71,7 @@ class RewardsViewModel extends ChangeNotifier {
   List<RewardRedemption> redemptions = const [];
   AdRewardSession? activeAdSession;
   int adCountdownSeconds = 0;
+  final ValueNotifier<int> adCountdownNotifier = ValueNotifier<int>(0);
   RedeemRewardResult? lastRedeemResult;
 
   Timer? _adTimer;
@@ -166,6 +167,7 @@ class RewardsViewModel extends ChangeNotifier {
       if (_disposed) return;
       activeAdSession = session;
       adCountdownSeconds = session.minWatchSeconds;
+      adCountdownNotifier.value = adCountdownSeconds;
       _startAdCountdown();
     } on DomainApiException catch (e) {
       if (_disposed) return;
@@ -191,11 +193,12 @@ class RewardsViewModel extends ChangeNotifier {
       }
       if (adCountdownSeconds <= 1) {
         adCountdownSeconds = 0;
+        adCountdownNotifier.value = 0;
         timer.cancel();
       } else {
         adCountdownSeconds -= 1;
+        adCountdownNotifier.value = adCountdownSeconds;
       }
-      notifyListeners();
     });
   }
 
@@ -204,6 +207,7 @@ class RewardsViewModel extends ChangeNotifier {
     _adTimer = null;
     activeAdSession = null;
     adCountdownSeconds = 0;
+    adCountdownNotifier.value = 0;
     notifyListeners();
   }
 
@@ -226,6 +230,7 @@ class RewardsViewModel extends ChangeNotifier {
       _adTimer = null;
       activeAdSession = null;
       adCountdownSeconds = 0;
+      adCountdownNotifier.value = 0;
       if (res.wallet != null) {
         wallet = res.wallet;
       }
@@ -306,6 +311,7 @@ class RewardsViewModel extends ChangeNotifier {
     _authSession.removeListener(_onAuthChanged);
     activityBus?.removeListener(_onActivityBusChanged);
     _adTimer?.cancel();
+    adCountdownNotifier.dispose();
     super.dispose();
   }
 }

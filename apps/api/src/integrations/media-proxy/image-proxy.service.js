@@ -1,13 +1,21 @@
+import crypto from 'node:crypto';
 import sharp from 'sharp';
 import { HttpError } from '../../common/errors.js';
 import { assertSafeExternalUrl } from '../../common/ssrf.js';
 
-const MAX_CACHE_ENTRIES = 900;
 const CACHE_TTL_MS = 15 * 60 * 1000;
-const MAX_CACHE_BYTES = 120 * 1024 * 1024;
+const CACHE_SWEEP_INTERVAL_MS = 60_000;
+const RAW_CACHE_MAX_ENTRIES = 150;
+const RAW_CACHE_MAX_BYTES = 40 * 1024 * 1024;
+const RESIZED_CACHE_MAX_ENTRIES = 1200;
+const RESIZED_CACHE_MAX_BYTES = 100 * 1024 * 1024;
+const MAX_CONCURRENT_FETCHES = 12;
+const MAX_CONCURRENT_TRANSFORMS = 3;
 const MAX_SINGLE_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
-const REQUEST_TIMEOUT_MS = 15000;
+const FETCH_DEADLINE_MS = 12_000;
+const RAW_CACHE_CONTROL = 'public, max-age=86400';
+const RESIZED_CACHE_CONTROL = 'public, max-age=604800, immutable';
 const MIN_RESIZE_DIMENSION = 64;
 const MAX_RESIZE_DIMENSION = 2560;
 const MIN_WEBP_QUALITY = 50;
@@ -47,71 +55,148 @@ const IMAGE_REQUEST_HEADERS = {
   'user-agent': 'MoviePlatformImageProxy/1.0 (https://github.com/PhamTriHien/movie-platform)',
 };
 
-const imageCache = new Map();
-const inFlightImages = new Map();
-const inFlightRawImages = new Map();
-let totalCacheBytes = 0;
+function createSemaphore(limit) {
+  let active = 0;
+  const queue = [];
 
-function deleteCacheEntry(key) {
-  const existing = imageCache.get(key);
-  if (!existing) {
-    return;
+  function acquire() {
+    if (active < limit) {
+      active += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => queue.push(resolve));
   }
-  totalCacheBytes = Math.max(0, totalCacheBytes - existing.buffer.length);
-  imageCache.delete(key);
-}
 
-function getCachedImage(key) {
-  const entry = imageCache.get(key);
-  if (!entry) {
-    return null;
+  function release() {
+    const next = queue.shift();
+    if (next) {
+      next();
+      return;
+    }
+    active = Math.max(0, active - 1);
   }
-  if (Date.now() > entry.expiresAt) {
-    deleteCacheEntry(key);
-    return null;
-  }
-  imageCache.delete(key);
-  imageCache.set(key, entry);
-  return {
-    contentType: entry.contentType,
-    buffer: entry.buffer,
-    cacheControl: entry.cacheControl,
+
+  return async function run(task) {
+    await acquire();
+    try {
+      return await task();
+    } finally {
+      release();
+    }
   };
 }
 
-function setCachedImage(key, value) {
-  if (!Buffer.isBuffer(value.buffer) || value.buffer.length > MAX_SINGLE_IMAGE_BYTES) {
-    return;
-  }
-
-  deleteCacheEntry(key);
-
-  const now = Date.now();
-  for (const [entryKey, entry] of imageCache.entries()) {
-    if (now > entry.expiresAt) {
-      deleteCacheEntry(entryKey);
-    }
-  }
-
-  while (
-    imageCache.size >= MAX_CACHE_ENTRIES ||
-    totalCacheBytes + value.buffer.length > MAX_CACHE_BYTES
-  ) {
-    const oldestKey = imageCache.keys().next().value;
-    if (oldestKey === undefined) {
-      break;
-    }
-    deleteCacheEntry(oldestKey);
-  }
-
-  imageCache.set(key, {
-    contentType: value.contentType,
-    buffer: value.buffer,
-    cacheControl: value.cacheControl,
-    expiresAt: now + CACHE_TTL_MS,
-  });
-  totalCacheBytes += value.buffer.length;
+function computeImageEtag(variantKey, byteLength) {
+  const digest = crypto
+    .createHash('sha1')
+    .update(`${variantKey}:${byteLength}`)
+    .digest('hex')
+    .slice(0, 16);
+  return `"${digest}"`;
 }
+
+function createImageCache({ maxEntries, maxBytes, ttlMs, sweepIntervalMs }) {
+  const entries = new Map();
+  let totalBytes = 0;
+  let lastSweepAt = Date.now();
+
+  function remove(key) {
+    const existing = entries.get(key);
+    if (!existing) {
+      return;
+    }
+    totalBytes = Math.max(0, totalBytes - existing.buffer.length);
+    entries.delete(key);
+  }
+
+  function sweepExpired(now) {
+    if (now - lastSweepAt < sweepIntervalMs) {
+      return;
+    }
+    lastSweepAt = now;
+    for (const [entryKey, entry] of entries.entries()) {
+      if (now > entry.expiresAt) {
+        remove(entryKey);
+      }
+    }
+  }
+
+  function get(key) {
+    const entry = entries.get(key);
+    if (!entry) {
+      return null;
+    }
+    if (Date.now() > entry.expiresAt) {
+      remove(key);
+      return null;
+    }
+    entries.delete(key);
+    entries.set(key, entry);
+    return {
+      contentType: entry.contentType,
+      buffer: entry.buffer,
+      cacheControl: entry.cacheControl,
+      etag: entry.etag,
+    };
+  }
+
+  function set(key, value) {
+    if (
+      !Buffer.isBuffer(value.buffer) ||
+      value.buffer.length > MAX_SINGLE_IMAGE_BYTES ||
+      value.buffer.length > maxBytes
+    ) {
+      return;
+    }
+
+    remove(key);
+
+    const now = Date.now();
+    sweepExpired(now);
+
+    while (entries.size >= maxEntries || totalBytes + value.buffer.length > maxBytes) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      remove(oldestKey);
+    }
+
+    entries.set(key, {
+      contentType: value.contentType,
+      buffer: value.buffer,
+      cacheControl: value.cacheControl,
+      etag: value.etag,
+      expiresAt: now + ttlMs,
+    });
+    totalBytes += value.buffer.length;
+  }
+
+  function clear() {
+    entries.clear();
+    totalBytes = 0;
+    lastSweepAt = Date.now();
+  }
+
+  return { get, set, clear };
+}
+
+const fetchSemaphore = createSemaphore(MAX_CONCURRENT_FETCHES);
+const transformSemaphore = createSemaphore(MAX_CONCURRENT_TRANSFORMS);
+const rawImageCache = createImageCache({
+  maxEntries: RAW_CACHE_MAX_ENTRIES,
+  maxBytes: RAW_CACHE_MAX_BYTES,
+  ttlMs: CACHE_TTL_MS,
+  sweepIntervalMs: CACHE_SWEEP_INTERVAL_MS,
+});
+const resizedImageCache = createImageCache({
+  maxEntries: RESIZED_CACHE_MAX_ENTRIES,
+  maxBytes: RESIZED_CACHE_MAX_BYTES,
+  ttlMs: CACHE_TTL_MS,
+  sweepIntervalMs: CACHE_SWEEP_INTERVAL_MS,
+});
+const inFlightImages = new Map();
+const inFlightRawImages = new Map();
 
 async function readLimitedBuffer(response, maxBytes) {
   const declaredLength = Number.parseInt(response.headers.get('content-length') || '', 10);
@@ -206,66 +291,90 @@ export function getImageFallbackUrls(urlStr) {
 }
 
 async function fetchImagePayload(startUrl) {
-  let currentUrl = startUrl;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const validatedUrl = await assertSafeExternalUrl(currentUrl);
-    let response;
-    try {
-      response = await fetch(validatedUrl.toString(), {
-        method: 'GET',
-        headers: IMAGE_REQUEST_HEADERS,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-    } catch (err) {
-      if (err instanceof HttpError) {
+  return fetchSemaphore(async () => {
+    const deadline = Date.now() + FETCH_DEADLINE_MS;
+    let currentUrl = startUrl;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      if (deadline - Date.now() <= 0) {
+        throw new HttpError(504, 'Remote image request timed out', 'Gateway Timeout');
+      }
+      const validatedUrl = await assertSafeExternalUrl(currentUrl);
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new HttpError(504, 'Remote image request timed out', 'Gateway Timeout');
+      }
+      let response;
+      try {
+        response = await fetch(validatedUrl.toString(), {
+          method: 'GET',
+          headers: IMAGE_REQUEST_HEADERS,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(Math.max(500, remainingMs)),
+        });
+      } catch (err) {
+        if (err instanceof HttpError) {
+          throw err;
+        }
+        if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+          throw new HttpError(504, 'Remote image request timed out', 'Gateway Timeout');
+        }
+        throw new HttpError(
+          502,
+          `Unable to fetch remote image: ${err?.message || 'network error'}`,
+          'Bad Gateway'
+        );
+      }
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) {
+          throw new HttpError(502, 'Upstream image redirect missing location header', 'Bad Gateway');
+        }
+        if (hop === MAX_REDIRECTS) {
+          throw new HttpError(502, 'Too many upstream image redirects', 'Bad Gateway');
+        }
+        currentUrl = new URL(location, validatedUrl).toString();
+        continue;
+      }
+
+      if (!response.ok) {
+        const err = new HttpError(502, `Upstream image origin returned HTTP ${response.status}`, 'Bad Gateway');
+        err.upstreamStatus = response.status;
         throw err;
       }
-      throw new HttpError(
-        502,
-        `Unable to fetch remote image: ${err?.message || 'network error'}`,
-        'Bad Gateway'
-      );
-    }
 
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      if (!location) {
-        throw new HttpError(502, 'Upstream image redirect missing location header', 'Bad Gateway');
+      const rawContentType = response.headers.get('content-type') || '';
+      const contentType = normalizeImageContentType(rawContentType);
+      if (!contentType) {
+        const rawToken = rawContentType.split(';')[0].trim().toLowerCase();
+        throw new HttpError(
+          415,
+          `Unsupported image content type: ${rawToken || 'unknown'}`,
+          'Unsupported Media Type'
+        );
       }
-      if (hop === MAX_REDIRECTS) {
-        throw new HttpError(502, 'Too many upstream image redirects', 'Bad Gateway');
+
+      let buffer;
+      try {
+        buffer = await readLimitedBuffer(response, MAX_SINGLE_IMAGE_BYTES);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          throw err;
+        }
+        if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+          throw new HttpError(504, 'Remote image request timed out', 'Gateway Timeout');
+        }
+        throw err;
       }
-      currentUrl = new URL(location, validatedUrl).toString();
-      continue;
+      return {
+        contentType,
+        buffer,
+        cacheControl: RAW_CACHE_CONTROL,
+      };
     }
 
-    if (!response.ok) {
-      const err = new HttpError(502, `Upstream image origin returned HTTP ${response.status}`, 'Bad Gateway');
-      err.upstreamStatus = response.status;
-      throw err;
-    }
-
-    const rawContentType = response.headers.get('content-type') || '';
-    const contentType = normalizeImageContentType(rawContentType);
-    if (!contentType) {
-      const rawToken = rawContentType.split(';')[0].trim().toLowerCase();
-      throw new HttpError(
-        415,
-        `Unsupported image content type: ${rawToken || 'unknown'}`,
-        'Unsupported Media Type'
-      );
-    }
-
-    const buffer = await readLimitedBuffer(response, MAX_SINGLE_IMAGE_BYTES);
-    return {
-      contentType,
-      buffer,
-      cacheControl: 'public, max-age=86400',
-    };
-  }
-
-  throw new HttpError(502, 'Failed to fetch remote image', 'Bad Gateway');
+    throw new HttpError(502, 'Failed to fetch remote image', 'Bad Gateway');
+  });
 }
 
 function parseBoundedInt(rawValue, min, max, fallback) {
@@ -311,7 +420,7 @@ export function normalizeResizeOptions(options = {}) {
 }
 
 async function resolveRawImage(cacheKey) {
-  const cached = getCachedImage(cacheKey);
+  const cached = rawImageCache.get(cacheKey);
   if (cached) {
     return cached;
   }
@@ -323,8 +432,9 @@ async function resolveRawImage(cacheKey) {
 
   const fetchPromise = (async () => {
     try {
-      const payload = await fetchImagePayload(cacheKey);
-      setCachedImage(cacheKey, payload);
+      const raw = await fetchImagePayload(cacheKey);
+      const payload = { ...raw, etag: computeImageEtag(cacheKey, raw.buffer.byteLength) };
+      rawImageCache.set(cacheKey, payload);
       return payload;
     } catch (primaryErr) {
       const status = primaryErr?.upstreamStatus;
@@ -335,8 +445,9 @@ async function resolveRawImage(cacheKey) {
       const fallbacks = getImageFallbackUrls(cacheKey);
       for (const fallbackUrl of fallbacks) {
         try {
-          const payload = await fetchImagePayload(fallbackUrl);
-          setCachedImage(cacheKey, payload);
+          const raw = await fetchImagePayload(fallbackUrl);
+          const payload = { ...raw, etag: computeImageEtag(cacheKey, raw.buffer.byteLength) };
+          rawImageCache.set(cacheKey, payload);
           return payload;
         } catch {
           // Try next resolution tier
@@ -357,28 +468,31 @@ async function resolveRawImage(cacheKey) {
   }
 }
 
-async function resizeImagePayload(rawPayload, resize) {
+async function resizeImagePayload(rawPayload, resize, variantKey) {
   if (!resize || rawPayload.contentType === 'image/gif') {
     return rawPayload;
   }
 
   try {
-    const resizedBuffer = await sharp(rawPayload.buffer)
-      .rotate()
-      .resize({
-        width: resize.width || undefined,
-        height: resize.height || undefined,
-        fit: resize.fit,
-        position: 'centre',
-        withoutEnlargement: true,
-      })
-      .webp({ quality: resize.quality, effort: 3 })
-      .toBuffer();
+    const resizedBuffer = await transformSemaphore(() =>
+      sharp(rawPayload.buffer)
+        .rotate()
+        .resize({
+          width: resize.width || undefined,
+          height: resize.height || undefined,
+          fit: resize.fit,
+          position: 'centre',
+          withoutEnlargement: true,
+        })
+        .webp({ quality: resize.quality, effort: 3 })
+        .toBuffer()
+    );
 
     return {
       contentType: 'image/webp',
       buffer: resizedBuffer,
-      cacheControl: 'public, max-age=86400',
+      cacheControl: RESIZED_CACHE_CONTROL,
+      etag: computeImageEtag(variantKey, resizedBuffer.byteLength),
     };
   } catch {
     return rawPayload;
@@ -406,11 +520,12 @@ export async function proxyRemoteImage(rawUrl, options = {}) {
 
   const cacheKey = parsed.toString();
   const resize = normalizeResizeOptions(options);
-  const variantKey = resize
-    ? `${cacheKey}|w=${resize.width || 0}|h=${resize.height || 0}|fit=${resize.fit}|q=${resize.quality}`
-    : cacheKey;
+  if (!resize) {
+    return resolveRawImage(cacheKey);
+  }
 
-  const cached = getCachedImage(variantKey);
+  const variantKey = `${cacheKey}|w=${resize.width || 0}|h=${resize.height || 0}|fit=${resize.fit}|q=${resize.quality}`;
+  const cached = resizedImageCache.get(variantKey);
   if (cached) {
     return cached;
   }
@@ -422,13 +537,13 @@ export async function proxyRemoteImage(rawUrl, options = {}) {
 
   const workPromise = (async () => {
     const rawPayload = await resolveRawImage(cacheKey);
-    if (!resize || rawPayload.contentType === 'image/gif') {
+    if (rawPayload.contentType === 'image/gif') {
       return rawPayload;
     }
 
-    const outputPayload = await resizeImagePayload(rawPayload, resize);
+    const outputPayload = await resizeImagePayload(rawPayload, resize, variantKey);
     if (outputPayload !== rawPayload) {
-      setCachedImage(variantKey, outputPayload);
+      resizedImageCache.set(variantKey, outputPayload);
     }
     return outputPayload;
   })();
@@ -444,8 +559,8 @@ export async function proxyRemoteImage(rawUrl, options = {}) {
 }
 
 export function clearImageProxyCache() {
-  imageCache.clear();
+  rawImageCache.clear();
+  resizedImageCache.clear();
   inFlightImages.clear();
   inFlightRawImages.clear();
-  totalCacheBytes = 0;
 }

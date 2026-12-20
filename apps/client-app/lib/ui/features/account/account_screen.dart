@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
@@ -1497,22 +1498,23 @@ class _AccountScreenState extends State<AccountScreen> {
         listenable: _viewModel,
         builder: (context, _) {
           if (_viewModel.isLoading && !_viewModel.isSignedIn) {
-            return Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 460),
-                child: ListView(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.all(24),
-                  physics: const NeverScrollableScrollPhysics(),
-                  children: const [
-                    SkeletonBox(height: 36, width: 180, borderRadius: 8),
-                    SizedBox(height: 18),
-                    SkeletonBox(height: 54, borderRadius: 10),
-                    SizedBox(height: 12),
-                    SkeletonBox(height: 54, borderRadius: 10),
-                    SizedBox(height: 18),
-                    SkeletonBox(height: 44, borderRadius: 10),
-                  ],
+            return SkeletonPulseScope(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 460),
+                  child: ListView(
+                    padding: const EdgeInsets.all(24),
+                    physics: const NeverScrollableScrollPhysics(),
+                    children: const [
+                      SkeletonBox(height: 36, width: 180, borderRadius: 8),
+                      SizedBox(height: 18),
+                      SkeletonBox(height: 54, borderRadius: 10),
+                      SizedBox(height: 12),
+                      SkeletonBox(height: 54, borderRadius: 10),
+                      SizedBox(height: 18),
+                      SkeletonBox(height: 44, borderRadius: 10),
+                    ],
+                  ),
                 ),
               ),
             );
@@ -1954,6 +1956,9 @@ class _AccountScreenState extends State<AccountScreen> {
                                   final avatarUrl = resolveDisplayImageUrl(
                                     profile?.avatarUrl,
                                     apiBaseUrl: widget.authSession.apiBaseUrl,
+                                    maxWidth: kIsWeb ? 128 : null,
+                                    maxHeight: kIsWeb ? 128 : null,
+                                    fit: kIsWeb ? 'cover' : null,
                                   );
                                   if (avatarUrl == null) {
                                     return const Icon(
@@ -1967,6 +1972,10 @@ class _AccountScreenState extends State<AccountScreen> {
                                       width: 44,
                                       height: 44,
                                       fit: BoxFit.cover,
+                                      cacheWidth: kIsWeb ? null : 128,
+                                      cacheHeight: kIsWeb ? null : 128,
+                                      filterQuality: FilterQuality.low,
+                                      gaplessPlayback: true,
                                       errorBuilder: (_, _, _) => const Icon(
                                         Icons.person,
                                         color: AppTheme.primary,

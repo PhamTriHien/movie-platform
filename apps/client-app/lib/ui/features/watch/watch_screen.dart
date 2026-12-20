@@ -1,8 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show ValueListenable, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
@@ -133,6 +132,7 @@ class _WatchScreenState extends State<WatchScreen> {
   int _selectedEpisodeRangeIndex = 0;
   static const int _episodeRangeSize = 50;
   bool _episodesHubExpanded = false;
+  bool _episodesFilterExpanded = false;
   bool _synopsisExpanded = false;
   final ScrollController _hubScrollController = ScrollController();
   final TextEditingController _partyCodeController = TextEditingController();
@@ -179,6 +179,7 @@ class _WatchScreenState extends State<WatchScreen> {
       _episodeFilter = '';
       _selectedEpisodeRangeIndex = 0;
       _episodesHubExpanded = false;
+      _episodesFilterExpanded = false;
       _synopsisExpanded = false;
       _allowImmediatePop = false;
       _hasPopped = false;
@@ -496,23 +497,20 @@ class _WatchScreenState extends State<WatchScreen> {
       _WatchOverlayPanel.none => const SizedBox.shrink(),
     };
 
-    return SizedBox(
+    return RepaintBoundary(
       key: ValueKey(panel),
-      width: panelWidth,
-      height: double.infinity,
-      child: ClipRect(
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-          child: Material(
-            color: const Color(0xDD0C1018),
-            child: DecoratedBox(
-              decoration: const BoxDecoration(
-                border: Border(left: BorderSide(color: Colors.white12)),
-              ),
-              child: SafeArea(
-                left: false,
-                child: body,
-              ),
+      child: SizedBox(
+        width: panelWidth,
+        height: double.infinity,
+        child: Material(
+          color: const Color(0xF50B0F17),
+          child: DecoratedBox(
+            decoration: const BoxDecoration(
+              border: Border(left: BorderSide(color: Colors.white12)),
+            ),
+            child: SafeArea(
+              left: false,
+              child: body,
             ),
           ),
         ),
@@ -595,12 +593,17 @@ class _WatchScreenState extends State<WatchScreen> {
     final safeRangeIndex =
         _selectedEpisodeRangeIndex.clamp(0, rangeCount > 0 ? rangeCount - 1 : 0);
 
+    final isFilteredCapped = trimmedFilter.isNotEmpty &&
+        !_episodesFilterExpanded &&
+        filtered.length > _episodeRangeSize;
     final visibleEpisodes = useRanges
         ? filtered.sublist(
             safeRangeIndex * _episodeRangeSize,
             ((safeRangeIndex + 1) * _episodeRangeSize).clamp(0, filtered.length),
           )
-        : filtered;
+        : (isFilteredCapped
+            ? filtered.take(_episodeRangeSize).toList(growable: false)
+            : filtered);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -619,7 +622,10 @@ class _WatchScreenState extends State<WatchScreen> {
               if (episodes.length > 15) ...[
                 TextField(
                   onChanged: (value) {
-                    setState(() => _episodeFilter = value);
+                    setState(() {
+                      _episodeFilter = value;
+                      _episodesFilterExpanded = false;
+                    });
                   },
                   decoration: const InputDecoration(
                     hintText: 'Tìm nhanh số tập...',
@@ -682,6 +688,25 @@ class _WatchScreenState extends State<WatchScreen> {
                   );
                 },
               ),
+              if (trimmedFilter.isNotEmpty &&
+                  filtered.length > _episodeRangeSize) ...[
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: () => setState(
+                    () => _episodesFilterExpanded = !_episodesFilterExpanded,
+                  ),
+                  icon: Icon(
+                    _episodesFilterExpanded
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                  ),
+                  label: Text(
+                    _episodesFilterExpanded
+                        ? 'Thu gọn'
+                        : 'Xem thêm (${filtered.length - _episodeRangeSize} tập)',
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -1126,6 +1151,7 @@ class _WatchScreenState extends State<WatchScreen> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: TvFocusable(
+                      trackHover: false,
                       borderRadius: BorderRadius.circular(8),
                       onTap: _viewModel.selectedSubtitle == null ||
                               _viewModel.subtitleDelaySeconds.abs() < 0.01
@@ -1715,13 +1741,10 @@ class _WatchScreenState extends State<WatchScreen> {
 
   List<Widget> _buildSharedStageOverlays(
     BuildContext context, {
-    required Size screenSize,
     required PlaybackCapabilities capabilities,
-    required _WatchOverlayPanel effectivePanel,
     required bool hasMultipleEpisodes,
   }) {
     final snapshot = _viewModel.playerSnapshot;
-    final hasPanelOpen = effectivePanel != _WatchOverlayPanel.none;
     final showBuffering =
         capabilities.supportsNativeControls && snapshot.isBuffering;
     final showNativeError =
@@ -1841,72 +1864,6 @@ class _WatchScreenState extends State<WatchScreen> {
             }
           },
         ),
-      Positioned.fill(
-        child: IgnorePointer(
-          ignoring: !hasPanelOpen,
-          child: GestureDetector(
-            behavior: HitTestBehavior.translucent,
-            onTap: _closePanel,
-            child: AnimatedOpacity(
-              opacity: hasPanelOpen ? 1.0 : 0.0,
-              duration: MediaQuery.disableAnimationsOf(context)
-                  ? Duration.zero
-                  : const Duration(milliseconds: 160),
-              child: const ColoredBox(color: Color(0x4D000000)),
-            ),
-          ),
-        ),
-      ),
-      Positioned(
-        top: 0,
-        bottom: 0,
-        right: 0,
-        child: IgnorePointer(
-          ignoring: !hasPanelOpen,
-          child: ExcludeFocus(
-            excluding: !hasPanelOpen,
-            child: FocusScope(
-              node: _panelFocusScopeNode,
-              child: AnimatedSwitcher(
-                duration: MediaQuery.disableAnimationsOf(context)
-                    ? Duration.zero
-                    : const Duration(milliseconds: 180),
-                reverseDuration: MediaQuery.disableAnimationsOf(context)
-                    ? Duration.zero
-                    : const Duration(milliseconds: 160),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                layoutBuilder: (currentChild, previousChildren) {
-                  return Stack(
-                    alignment: Alignment.centerRight,
-                    children: [
-                      ...previousChildren,
-                      ?currentChild,
-                    ],
-                  );
-                },
-                transitionBuilder: (child, animation) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1.0, 0.0),
-                      end: Offset.zero,
-                    ).animate(animation),
-                    child: FadeTransition(
-                      opacity: animation,
-                      child: child,
-                    ),
-                  );
-                },
-                child: hasPanelOpen
-                    ? _buildSideOverlayPanel(context, screenSize, effectivePanel)
-                    : const SizedBox.shrink(
-                        key: ValueKey('watch-panel-closed'),
-                      ),
-              ),
-            ),
-          ),
-        ),
-      ),
     ];
   }
 
@@ -1968,9 +1925,11 @@ class _WatchScreenState extends State<WatchScreen> {
               fit: StackFit.expand,
               children: [
                 if (PlatformInfo.isWeb)
-                  _viewModel.playerEngine.buildVideoView(
-                    fit: _viewModel.fitMode.boxFit,
-                    subtitleStyle: _viewModel.subtitleStyle,
+                  RepaintBoundary(
+                    child: _viewModel.playerEngine.buildVideoView(
+                      fit: _viewModel.fitMode.boxFit,
+                      subtitleStyle: _viewModel.subtitleStyle,
+                    ),
                   )
                 else if (embedUrl != null)
                   InlineEmbedPlayer(
@@ -1983,9 +1942,7 @@ class _WatchScreenState extends State<WatchScreen> {
                   ),
                 ..._buildSharedStageOverlays(
                   context,
-                  screenSize: screenSize,
                   capabilities: capabilities,
-                  effectivePanel: effectivePanel,
                   hasMultipleEpisodes: hasMultipleEpisodes,
                 ),
               ],
@@ -2032,9 +1989,11 @@ class _WatchScreenState extends State<WatchScreen> {
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        _viewModel.playerEngine.buildVideoView(
-                          fit: _viewModel.fitMode.boxFit,
-                          subtitleStyle: _viewModel.subtitleStyle,
+                        RepaintBoundary(
+                          child: _viewModel.playerEngine.buildVideoView(
+                            fit: _viewModel.fitMode.boxFit,
+                            subtitleStyle: _viewModel.subtitleStyle,
+                          ),
                         ),
                 if (capabilities.supportsNativeControls)
                   Positioned.fill(
@@ -2333,6 +2292,8 @@ class _WatchScreenState extends State<WatchScreen> {
                         duration: const Duration(milliseconds: 200),
                         child: _BottomCinemaBar(
                           snapshot: snapshot,
+                          playbackSnapshotListenable:
+                              _viewModel.playbackSnapshotNotifier,
                           scrubberFocusNode: _scrubberFocusNode,
                           sources: _viewModel.availableSources,
                           selectedSourceId: _viewModel.selectedSourceId,
@@ -2402,9 +2363,7 @@ class _WatchScreenState extends State<WatchScreen> {
                 ),
                 ..._buildSharedStageOverlays(
                   context,
-                  screenSize: screenSize,
                   capabilities: capabilities,
-                  effectivePanel: effectivePanel,
                   hasMultipleEpisodes: hasMultipleEpisodes,
                 ),
                 if (_viewModel.isTouchLocked)
@@ -2893,17 +2852,18 @@ class _WatchScreenState extends State<WatchScreen> {
     final canExpandSynopsis = synopsis.length > 180;
     final sources = _viewModel.availableSources;
 
-    return Container(
-      decoration: BoxDecoration(
-        color: AppTheme.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppTheme.borderSubtle),
-      ),
-      padding: const EdgeInsets.all(18),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+    return RepaintBoundary(
+      child: Container(
+        decoration: BoxDecoration(
+          color: AppTheme.surface,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: AppTheme.borderSubtle),
+        ),
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
@@ -3136,6 +3096,7 @@ class _WatchScreenState extends State<WatchScreen> {
           ],
         ],
       ),
+    ),
     );
   }
 
@@ -3168,25 +3129,32 @@ class _WatchScreenState extends State<WatchScreen> {
         : filtered;
 
     const previewLimit = 24;
-    final canExpand = !_episodesHubExpanded && rangeSlice.length > previewLimit;
-    final visibleEpisodes =
-        canExpand ? rangeSlice.take(previewLimit).toList(growable: false) : rangeSlice;
+    final filterOverCap =
+        trimmedFilter.isNotEmpty && filtered.length > _episodeRangeSize;
+    final visibleEpisodes = filterOverCap
+        ? (_episodesFilterExpanded
+            ? filtered
+            : filtered.take(_episodeRangeSize).toList(growable: false))
+        : ((!_episodesHubExpanded && rangeSlice.length > previewLimit)
+            ? rangeSlice.take(previewLimit).toList(growable: false)
+            : rangeSlice);
 
-    return Container(
-      decoration: BoxDecoration(
-        color: AppTheme.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppTheme.borderSubtle),
-      ),
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              const Expanded(
-                child: Text(
-                  'Chọn tập',
+    return RepaintBoundary(
+      child: Container(
+        decoration: BoxDecoration(
+          color: AppTheme.surface,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: AppTheme.borderSubtle),
+        ),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Chọn tập',
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w800,
@@ -3216,7 +3184,10 @@ class _WatchScreenState extends State<WatchScreen> {
           if (episodes.length > 12) ...[
             const SizedBox(height: 12),
             TextField(
-              onChanged: (value) => setState(() => _episodeFilter = value),
+              onChanged: (value) => setState(() {
+                _episodeFilter = value;
+                _episodesFilterExpanded = false;
+              }),
               decoration: const InputDecoration(
                 hintText: 'Tìm nhanh số tập...',
                 isDense: true,
@@ -3271,7 +3242,24 @@ class _WatchScreenState extends State<WatchScreen> {
               );
             },
           ),
-          if (rangeSlice.length > previewLimit) ...[
+          if (filterOverCap) ...[
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: () => setState(
+                () => _episodesFilterExpanded = !_episodesFilterExpanded,
+              ),
+              icon: Icon(
+                _episodesFilterExpanded
+                    ? Icons.expand_less_rounded
+                    : Icons.expand_more_rounded,
+              ),
+              label: Text(
+                _episodesFilterExpanded
+                    ? 'Thu gọn danh sách tập'
+                    : 'Xem thêm (${filtered.length - _episodeRangeSize} tập)',
+              ),
+            ),
+          ] else if (rangeSlice.length > previewLimit) ...[
             const SizedBox(height: 12),
             OutlinedButton.icon(
               onPressed: () =>
@@ -3290,35 +3278,38 @@ class _WatchScreenState extends State<WatchScreen> {
           ],
         ],
       ),
+    ),
     );
   }
 
   Widget _buildRelatedTitlesCard(TitleDetail detail) {
     if (detail.relatedTitles.isEmpty) return const SizedBox.shrink();
 
-    return Container(
-      decoration: BoxDecoration(
-        color: AppTheme.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppTheme.borderSubtle),
-      ),
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const Text(
-            'Phim tương tự',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w800,
-              color: AppTheme.textPrimary,
+    return RepaintBoundary(
+      child: Container(
+        decoration: BoxDecoration(
+          color: AppTheme.surface,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: AppTheme.borderSubtle),
+        ),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Phim tương tự',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: AppTheme.textPrimary,
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
-          for (final item in detail.relatedTitles.take(6))
-            TvFocusable(
-              borderRadius: BorderRadius.circular(10),
-              onTap: () => context.push(buildTitleRoute(item.slug)),
+            const SizedBox(height: 12),
+            for (final item in detail.relatedTitles.take(6))
+              TvFocusable(
+                trackHover: false,
+                borderRadius: BorderRadius.circular(10),
+                onTap: () => context.push(buildTitleRoute(item.slug)),
               builder: (context, isFocused, isHovered) => Padding(
                 padding: const EdgeInsets.symmetric(vertical: 6),
                 child: Row(
@@ -3341,6 +3332,7 @@ class _WatchScreenState extends State<WatchScreen> {
                                   url: posterUrl,
                                   fit: BoxFit.cover,
                                   cacheHeight: kIsWeb ? null : 240,
+                                  filterQuality: FilterQuality.low,
                                   errorBuilder: (_, _, _) => const ColoredBox(
                                     color: AppTheme.surfaceElevated,
                                     child: Icon(
@@ -3401,6 +3393,7 @@ class _WatchScreenState extends State<WatchScreen> {
             ),
         ],
       ),
+    ),
     );
   }
 
@@ -3483,7 +3476,11 @@ class _WatchScreenState extends State<WatchScreen> {
                                 children: [
                                   _buildWatchHubTitleCard(detail),
                                   const SizedBox(height: 18),
-                                  WatchCommunitySection(viewModel: _viewModel),
+                                  RepaintBoundary(
+                                    child: WatchCommunitySection(
+                                      viewModel: _viewModel,
+                                    ),
+                                  ),
                                 ],
                               ),
                             ),
@@ -3512,7 +3509,11 @@ class _WatchScreenState extends State<WatchScreen> {
                               _buildWatchHubEpisodesCard(detail),
                             ],
                             const SizedBox(height: 16),
-                            WatchCommunitySection(viewModel: _viewModel),
+                            RepaintBoundary(
+                              child: WatchCommunitySection(
+                                viewModel: _viewModel,
+                              ),
+                            ),
                             if (detail.relatedTitles.isNotEmpty) ...[
                               const SizedBox(height: 16),
                               _buildRelatedTitlesCard(detail),
@@ -3550,6 +3551,11 @@ class _WatchScreenState extends State<WatchScreen> {
         final isFullscreen = _viewModel.isFullscreen;
         final isOffline = _viewModel.offlineRecord != null;
         final size = MediaQuery.sizeOf(context);
+        final capabilities = _viewModel.capabilities;
+        final effectivePanel = _isPanelAllowed(_activePanel, capabilities)
+            ? _activePanel
+            : _WatchOverlayPanel.none;
+        final hasPanelOpen = effectivePanel != _WatchOverlayPanel.none;
 
         return PopScope<Object?>(
           canPop: _allowImmediatePop,
@@ -3561,9 +3567,88 @@ class _WatchScreenState extends State<WatchScreen> {
             child: Scaffold(
               backgroundColor:
                   isFullscreen || isOffline ? Colors.black : AppTheme.background,
-              body: isFullscreen || isOffline
-                  ? _buildPlayerCanvas(context, size)
-                  : _buildWindowedWatchHub(context, size),
+              body: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ExcludeFocus(
+                    excluding: hasPanelOpen,
+                    child: isFullscreen || isOffline
+                        ? _buildPlayerCanvas(context, size)
+                        : _buildWindowedWatchHub(context, size),
+                  ),
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      ignoring: !hasPanelOpen,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        onTap: _closePanel,
+                        child: AnimatedOpacity(
+                          opacity: hasPanelOpen ? 1.0 : 0.0,
+                          duration: MediaQuery.disableAnimationsOf(context)
+                              ? Duration.zero
+                              : const Duration(milliseconds: 160),
+                          child: const ColoredBox(color: Color(0x4D000000)),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    top: 0,
+                    bottom: 0,
+                    right: 0,
+                    child: IgnorePointer(
+                      ignoring: !hasPanelOpen,
+                      child: ExcludeFocus(
+                        excluding: !hasPanelOpen,
+                        child: FocusScope(
+                          node: _panelFocusScopeNode,
+                          child: AnimatedSwitcher(
+                            duration: MediaQuery.disableAnimationsOf(context)
+                                ? Duration.zero
+                                : const Duration(milliseconds: 180),
+                            reverseDuration:
+                                MediaQuery.disableAnimationsOf(context)
+                                    ? Duration.zero
+                                    : const Duration(milliseconds: 160),
+                            switchInCurve: Curves.easeOutCubic,
+                            switchOutCurve: Curves.easeInCubic,
+                            layoutBuilder: (currentChild, previousChildren) {
+                              return Stack(
+                                alignment: Alignment.centerRight,
+                                children: [
+                                  ...previousChildren,
+                                  ?currentChild,
+                                ],
+                              );
+                            },
+                            transitionBuilder: (child, animation) {
+                              return SlideTransition(
+                                position: Tween<Offset>(
+                                  begin: const Offset(1.0, 0.0),
+                                  end: Offset.zero,
+                                ).animate(animation),
+                                child: FadeTransition(
+                                  opacity: animation,
+                                  child: child,
+                                ),
+                              );
+                            },
+                            child: hasPanelOpen
+                                ? _buildSideOverlayPanel(
+                                    context,
+                                    size,
+                                    effectivePanel,
+                                  )
+                                : const SizedBox.shrink(
+                                    key: ValueKey('watch-panel-closed'),
+                                  ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         );
@@ -4873,6 +4958,7 @@ class _PreRollAdOverlay extends StatelessWidget {
 class _BottomCinemaBar extends StatelessWidget {
   const _BottomCinemaBar({
     required this.snapshot,
+    required this.playbackSnapshotListenable,
     this.scrubberFocusNode,
     required this.sources,
     required this.selectedSourceId,
@@ -4917,6 +5003,7 @@ class _BottomCinemaBar extends StatelessWidget {
   });
 
   final PlayerSnapshot snapshot;
+  final ValueListenable<PlayerSnapshot> playbackSnapshotListenable;
   final FocusNode? scrubberFocusNode;
   final List<PlaybackSource> sources;
   final String? selectedSourceId;
@@ -4990,14 +5077,19 @@ class _BottomCinemaBar extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              _CinemaScrubber(
-                focusNode: scrubberFocusNode,
-                position: snapshot.position,
-                buffered: snapshot.bufferedPosition,
-                duration: snapshot.duration,
-                isDesktop: isDesktop,
-                onSeek: onSeek,
-                onInteract: onInteract,
+              RepaintBoundary(
+                child: ValueListenableBuilder<PlayerSnapshot>(
+                  valueListenable: playbackSnapshotListenable,
+                  builder: (context, liveSnapshot, _) => _CinemaScrubber(
+                    focusNode: scrubberFocusNode,
+                    position: liveSnapshot.position,
+                    buffered: liveSnapshot.bufferedPosition,
+                    duration: liveSnapshot.duration,
+                    isDesktop: isDesktop,
+                    onSeek: onSeek,
+                    onInteract: onInteract,
+                  ),
+                ),
               ),
               const SizedBox(height: 4),
               Row(
@@ -5075,31 +5167,37 @@ class _BottomCinemaBar extends StatelessWidget {
                               ),
                             ),
                           const SizedBox(width: 6),
-                          Text.rich(
-                            TextSpan(
-                              children: [
+                          RepaintBoundary(
+                            child: ValueListenableBuilder<PlayerSnapshot>(
+                              valueListenable: playbackSnapshotListenable,
+                              builder: (context, liveSnapshot, _) => Text.rich(
                                 TextSpan(
-                                  text: formatDurationShort(
-                                    snapshot.position.inSeconds,
-                                  ),
-                                  style: const TextStyle(
-                                    color: AppTheme.textPrimary,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                                  children: [
+                                    TextSpan(
+                                      text: formatDurationShort(
+                                        liveSnapshot.position.inSeconds,
+                                      ),
+                                      style: const TextStyle(
+                                        color: AppTheme.textPrimary,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    TextSpan(
+                                      text:
+                                          ' / ${formatDurationShort(liveSnapshot.duration.inSeconds)}',
+                                      style: TextStyle(
+                                        color:
+                                            Colors.white.withValues(alpha: 0.56),
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                TextSpan(
-                                  text:
-                                      ' / ${formatDurationShort(snapshot.duration.inSeconds)}',
-                                  style: TextStyle(
-                                    color: Colors.white.withValues(alpha: 0.56),
-                                    fontWeight: FontWeight.w500,
-                                  ),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontFeatures: [FontFeature.tabularFigures()],
                                 ),
-                              ],
-                            ),
-                            style: const TextStyle(
-                              fontSize: 12,
-                              fontFeatures: [FontFeature.tabularFigures()],
+                              ),
                             ),
                           ),
                         ],
@@ -5111,6 +5209,7 @@ class _BottomCinemaBar extends StatelessWidget {
                     Tooltip(
                       message: 'Danh sách tập',
                       child: TvFocusable(
+                        trackHover: false,
                         borderRadius: BorderRadius.circular(8),
                         onTap: onToggleEpisodes,
                         showFocusRing: false,
@@ -5131,6 +5230,7 @@ class _BottomCinemaBar extends StatelessWidget {
                     Tooltip(
                       message: 'Bình luận & Đánh giá',
                       child: TvFocusable(
+                        trackHover: false,
                         borderRadius: BorderRadius.circular(8),
                         onTap: onToggleCommunity,
                         showFocusRing: false,
@@ -5149,6 +5249,7 @@ class _BottomCinemaBar extends StatelessWidget {
                     Tooltip(
                       message: 'Xem chung',
                       child: TvFocusable(
+                        trackHover: false,
                         borderRadius: BorderRadius.circular(8),
                         onTap: onToggleWatchParty,
                         showFocusRing: false,
@@ -5177,6 +5278,7 @@ class _BottomCinemaBar extends StatelessWidget {
                     Tooltip(
                       message: 'Phụ đề',
                       child: TvFocusable(
+                        trackHover: false,
                         borderRadius: BorderRadius.circular(8),
                         onTap: onToggleSubtitles,
                         showFocusRing: false,
@@ -5194,6 +5296,7 @@ class _BottomCinemaBar extends StatelessWidget {
                     Tooltip(
                       message: 'Lồng tiếng AI',
                       child: TvFocusable(
+                        trackHover: false,
                         borderRadius: BorderRadius.circular(8),
                         onTap: onToggleAiDub,
                         showFocusRing: false,
@@ -5210,6 +5313,7 @@ class _BottomCinemaBar extends StatelessWidget {
                   Tooltip(
                     message: 'Cài đặt phát',
                     child: TvFocusable(
+                      trackHover: false,
                       borderRadius: BorderRadius.circular(8),
                       onTap: onToggleSettings,
                       showFocusRing: false,

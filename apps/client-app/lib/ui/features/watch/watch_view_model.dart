@@ -198,6 +198,8 @@ class WatchViewModel extends ChangeNotifier {
   Duration _lastObservedPosition = Duration.zero;
   String? _loadedDubCueUrl;
   PlayerSnapshot playerSnapshot = const PlayerSnapshot();
+  final ValueNotifier<PlayerSnapshot> playbackSnapshotNotifier =
+      ValueNotifier<PlayerSnapshot>(const PlayerSnapshot());
   SubtitleStyleConfig _subtitleStyle = const SubtitleStyleConfig();
 
   bool isInWatchlist = false;
@@ -576,10 +578,20 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   void _onPlayerSnapshot(PlayerSnapshot snapshot) {
+    if (_disposed) return;
+    final prev = playerSnapshot;
     final prevStatus = _lastStatus;
-    final prevVolume = playerSnapshot.volume;
+    final prevVolume = prev.volume;
+    final prevShowIntro = isInIntroWindow;
+    final prevShowOutro = isInOutroWindow;
+    final prevShowControls = showControls;
+    final prevAiDubActiveCueText = aiDubActiveCueText;
+    final prevAiDubAutoplayBlocked = aiDubAutoplayBlocked;
+    final prevAiDubState = aiDubState;
+    final prevAiDubError = aiDubError;
     _lastStatus = snapshot.status;
     playerSnapshot = snapshot;
+    playbackSnapshotNotifier.value = snapshot;
     if (snapshot.position > Duration.zero) {
       _pendingResumePosition = null;
     }
@@ -668,7 +680,30 @@ class WatchViewModel extends ChangeNotifier {
 
     _syncAiDubWithSnapshot(snapshot);
 
-    if (!_disposed) {
+    final prevCompleted = prev.status == PlayerStatus.completed;
+    final nextCompleted = snapshot.status == PlayerStatus.completed;
+    final structuralChanged = prev.status != snapshot.status ||
+        prev.isPlaying != snapshot.isPlaying ||
+        prev.isBuffering != snapshot.isBuffering ||
+        prevCompleted != nextCompleted ||
+        prev.duration != snapshot.duration ||
+        prev.playbackSpeed != snapshot.playbackSpeed ||
+        (prev.volume - snapshot.volume).abs() > 0.005 ||
+        (prev.volume <= 0.001) != (snapshot.volume <= 0.001) ||
+        prev.errorMessage != snapshot.errorMessage ||
+        prev.selectedQualityId != snapshot.selectedQualityId ||
+        prev.videoQualities.length != snapshot.videoQualities.length ||
+        prev.selectedAudioTrackId != snapshot.selectedAudioTrackId ||
+        prev.audioTracks.length != snapshot.audioTracks.length ||
+        prevShowIntro != isInIntroWindow ||
+        prevShowOutro != isInOutroWindow ||
+        prevShowControls != showControls ||
+        prevAiDubActiveCueText != aiDubActiveCueText ||
+        prevAiDubAutoplayBlocked != aiDubAutoplayBlocked ||
+        prevAiDubState != aiDubState ||
+        prevAiDubError != aiDubError;
+
+    if (!_disposed && structuralChanged) {
       notifyListeners();
     }
   }
@@ -2054,9 +2089,13 @@ class WatchViewModel extends ChangeNotifier {
           cueFailed = true;
           _consecutiveAiDubTtsErrors += 1;
           if (_consecutiveAiDubTtsErrors >= 3) {
+            final changed = aiDubState != AiDubState.error;
             aiDubState = AiDubState.error;
             aiDubError =
                 'Không thể phát âm thanh lồng tiếng lúc này. Vui lòng kiểm tra kết nối và thử lại.';
+            if (changed && !_disposed) {
+              notifyListeners();
+            }
           }
         },
         onCompleted: () {
@@ -4418,6 +4457,7 @@ class WatchViewModel extends ChangeNotifier {
     _releaseActiveResources();
     _aiDubbingEngine.dispose();
     _playerEngine.dispose();
+    playbackSnapshotNotifier.dispose();
     super.dispose();
   }
 }

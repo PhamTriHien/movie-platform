@@ -554,6 +554,7 @@ class TitleDetailViewModel extends ChangeNotifier {
   }
 
   void selectSeason(int index) {
+    if (selectedSeasonIndex == index) return;
     selectedSeasonIndex = index;
     notifyListeners();
   }
@@ -580,6 +581,8 @@ class TitleDetailViewModel extends ChangeNotifier {
     }
   }
 
+  static const int _downloadProgressThrottleMs = 150;
+
   Future<String?> downloadEpisode(EpisodeItem episode) async {
     final current = detail;
     if (current == null) return null;
@@ -587,6 +590,8 @@ class TitleDetailViewModel extends ChangeNotifier {
       return 'Nguồn phát hiện tại không hỗ trợ tải ngoại tuyến.';
     }
 
+    final progressWatch = Stopwatch()..start();
+    var hasEmittedProgress = false;
     downloadProgressByEpisode[episode.id] = 0.0;
     notifyListeners();
 
@@ -596,7 +601,17 @@ class TitleDetailViewModel extends ChangeNotifier {
         episode: episode,
         onProgress: (completed, total) {
           if (total > 0 && !_disposed) {
-            downloadProgressByEpisode[episode.id] = completed / total;
+            final ratio = (completed / total).clamp(0.0, 1.0);
+            final isBoundary =
+                !hasEmittedProgress || ratio == 0.0 || ratio >= 1.0;
+            if (!isBoundary &&
+                progressWatch.elapsedMilliseconds <
+                    _downloadProgressThrottleMs) {
+              return;
+            }
+            hasEmittedProgress = true;
+            progressWatch.reset();
+            downloadProgressByEpisode[episode.id] = ratio;
             notifyListeners();
           }
         },

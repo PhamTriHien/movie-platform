@@ -164,28 +164,30 @@ class _SkeletonBoxState extends State<SkeletonBox>
     return SizedBox(
       width: widget.width,
       height: widget.height,
-      child: AnimatedBuilder(
-        animation: pulse,
-        builder: (context, _) {
-          final slide = -1.5 + 3.0 * pulse.value;
-          return DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: radius,
-              border: border,
-              gradient: LinearGradient(
-                begin: Alignment.centerLeft,
-                end: Alignment.centerRight,
-                stops: const [0.15, 0.5, 0.85],
-                colors: const [
-                  AppTheme.surfaceElevated,
-                  _shimmerHighlight,
-                  AppTheme.surfaceElevated,
-                ],
-                transform: _ShimmerSlideTransform(slide),
+      child: RepaintBoundary(
+        child: AnimatedBuilder(
+          animation: pulse,
+          builder: (context, _) {
+            final slide = -1.5 + 3.0 * pulse.value;
+            return DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: radius,
+                border: border,
+                gradient: LinearGradient(
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                  stops: const [0.15, 0.5, 0.85],
+                  colors: const [
+                    AppTheme.surfaceElevated,
+                    _shimmerHighlight,
+                    AppTheme.surfaceElevated,
+                  ],
+                  transform: _ShimmerSlideTransform(slide),
+                ),
               ),
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }

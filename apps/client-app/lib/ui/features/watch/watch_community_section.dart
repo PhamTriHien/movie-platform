@@ -29,13 +29,18 @@ class _WatchCommunitySectionState extends State<WatchCommunitySection> {
   late final TextEditingController _reviewAuthorController;
   late final TextEditingController _reviewBodyController;
   int _selectedMovieRating = 5;
-  String? _syncedMyReviewSignature;
+  String? _syncedTitleSlug;
+  String? _syncedMyReviewId;
+  int? _syncedMyReviewRating;
+  String? _syncedMyReviewComment;
+  String? _syncedMyReviewAuthor;
   bool _commentAuthorTouched = false;
   bool _reviewAuthorTouched = false;
 
   @override
   void initState() {
     super.initState();
+    _syncedTitleSlug = widget.viewModel.slug;
     final defaultAuthor = widget.viewModel.defaultAuthorName;
     _commentAuthorController = TextEditingController(text: defaultAuthor);
     _commentBodyController = TextEditingController();
@@ -54,29 +59,53 @@ class _WatchCommunitySectionState extends State<WatchCommunitySection> {
 
   void _syncDefaultsFromViewModel() {
     final vm = widget.viewModel;
-    final defaultAuthor = vm.defaultAuthorName;
-    if (!_commentAuthorTouched && _commentAuthorController.text.isEmpty) {
+    final slug = vm.slug;
+    if (_syncedTitleSlug != slug) {
+      _syncedTitleSlug = slug;
+      _syncedMyReviewId = null;
+      _syncedMyReviewRating = null;
+      _syncedMyReviewComment = null;
+      _syncedMyReviewAuthor = null;
+      _commentAuthorTouched = false;
+      _reviewAuthorTouched = false;
+      final defaultAuthor = vm.defaultAuthorName;
       _commentAuthorController.text = defaultAuthor;
+      _reviewAuthorController.text = defaultAuthor;
+    } else if (!_commentAuthorTouched && _commentAuthorController.text.isEmpty) {
+      _commentAuthorController.text = vm.defaultAuthorName;
     }
 
     final myReview = vm.reviewsResponse?.myReview;
-    if (myReview != null) {
-      final signature = '${myReview.id}:${myReview.rating}:${myReview.comment}:${myReview.authorName}';
-      if (_syncedMyReviewSignature != signature) {
-        _syncedMyReviewSignature = signature;
-        _selectedMovieRating = myReview.rating.clamp(1, 5);
-        _reviewBodyController.text = myReview.comment;
+    if (myReview == null) {
+      if (_syncedMyReviewId != null) {
+        _syncedMyReviewId = null;
+        _syncedMyReviewRating = null;
+        _syncedMyReviewComment = null;
+        _syncedMyReviewAuthor = null;
+        _selectedMovieRating = 5;
+        _reviewBodyController.clear();
         if (!_reviewAuthorTouched) {
-          _reviewAuthorController.text = myReview.authorName;
+          _reviewAuthorController.text = vm.defaultAuthorName;
         }
       }
-    } else if (_syncedMyReviewSignature != null) {
-      _syncedMyReviewSignature = null;
-      _selectedMovieRating = 5;
-      _reviewBodyController.clear();
-      if (!_reviewAuthorTouched) {
-        _reviewAuthorController.text = defaultAuthor;
-      }
+      return;
+    }
+
+    if (_syncedMyReviewId == myReview.id &&
+        _syncedMyReviewRating == myReview.rating &&
+        _syncedMyReviewComment == myReview.comment &&
+        _syncedMyReviewAuthor == myReview.authorName) {
+      return;
+    }
+
+    _syncedMyReviewId = myReview.id;
+    _syncedMyReviewRating = myReview.rating;
+    _syncedMyReviewComment = myReview.comment;
+    _syncedMyReviewAuthor = myReview.authorName;
+    _selectedMovieRating = myReview.rating.clamp(1, 5);
+    _reviewBodyController.text = myReview.comment;
+    if (!_reviewAuthorTouched) {
+      _reviewAuthorController.text = myReview.authorName;
     }
   }
 
@@ -907,7 +936,7 @@ class _EpisodeCommentCard extends StatelessWidget {
         item.authorName.trim().isNotEmpty ? item.authorName.trim()[0].toUpperCase() : 'K';
     final hideContent = item.isSpoiler && !isSpoilerRevealed;
 
-    return Container(
+    final card = Container(
       margin: EdgeInsets.only(bottom: 10, left: isReply ? 22 : 0),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -1040,6 +1069,7 @@ class _EpisodeCommentCard extends StatelessWidget {
           const SizedBox(height: 8),
           if (hideContent)
             TvFocusable(
+              trackHover: false,
               borderRadius: BorderRadius.circular(8),
               onTap: () => onRevealSpoiler(item.id),
               builder: (context, isFocused, isHovered) => Container(
@@ -1156,6 +1186,7 @@ class _EpisodeCommentCard extends StatelessWidget {
         ],
       ),
     );
+    return isReply ? card : RepaintBoundary(child: card);
   }
 }
 
@@ -1170,7 +1201,7 @@ class _MovieReviewCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final card = Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -1260,6 +1291,7 @@ class _MovieReviewCard extends StatelessWidget {
         ],
       ),
     );
+    return RepaintBoundary(child: card);
   }
 }
 

@@ -59,7 +59,7 @@ class LibraryViewModel extends ChangeNotifier {
     final nowSignedIn = _authSession.isSignedIn;
     if (nowSignedIn != _wasSignedIn) {
       _wasSignedIn = nowSignedIn;
-      load();
+      load(force: true);
     }
   }
 
@@ -68,7 +68,7 @@ class LibraryViewModel extends ChangeNotifier {
     final nextProfileId = profileRepository?.activeProfileId;
     if (nextProfileId != _lastProfileId) {
       _lastProfileId = nextProfileId;
-      load();
+      load(force: true);
     }
   }
 
@@ -85,6 +85,8 @@ class LibraryViewModel extends ChangeNotifier {
     load();
   }
 
+  static const Duration _loadCooldown = Duration(milliseconds: 400);
+
   bool isLoading = false;
   String? errorMessage;
   List<ContinueWatchingItem> continueWatching = const [];
@@ -94,11 +96,29 @@ class LibraryViewModel extends ChangeNotifier {
   List<LocalOfflineRecord> downloads = const [];
   int totalStorageBytes = 0;
   bool _disposed = false;
+  int _loadEpoch = 0;
+  DateTime? _lastLoadStartedAt;
+  DateTime? _lastLoadCompletedAt;
 
   ValueListenable<Map<String, ActiveDownloadTask>> get activeDownloads =>
       _offlineRepository.activeDownloads;
 
-  Future<void> load() async {
+  Future<void> load({bool force = false}) async {
+    final now = DateTime.now();
+    if (!force) {
+      if (isLoading &&
+          _lastLoadStartedAt != null &&
+          now.difference(_lastLoadStartedAt!) < _loadCooldown) {
+        return;
+      }
+      if (!isLoading &&
+          _lastLoadCompletedAt != null &&
+          now.difference(_lastLoadCompletedAt!) < _loadCooldown) {
+        return;
+      }
+    }
+    final epoch = ++_loadEpoch;
+    _lastLoadStartedAt = now;
     isLoading = true;
     errorMessage = null;
     notifyListeners();
@@ -112,7 +132,7 @@ class LibraryViewModel extends ChangeNotifier {
         _offlineRepository.syncAndListDownloads(),
         _offlineRepository.getTotalStorageBytes(),
       ]);
-      if (_disposed) return;
+      if (_disposed || epoch != _loadEpoch) return;
 
       continueWatching = results[0] as List<ContinueWatchingItem>;
       watchHistory = results[1] as List<ContinueWatchingItem>;
@@ -127,7 +147,7 @@ class LibraryViewModel extends ChangeNotifier {
         try {
           final updates =
               await _catalogRepository.checkWatchlistUpdates(seriesWatchlist);
-          if (!_disposed) {
+          if (!_disposed && epoch == _loadEpoch) {
             updatesBySlug = {for (final u in updates) u.slug: u};
           }
         } catch (_) {}
@@ -135,10 +155,11 @@ class LibraryViewModel extends ChangeNotifier {
         updatesBySlug = const {};
       }
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _loadEpoch) return;
       errorMessage = e.toString();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _loadEpoch) {
+        _lastLoadCompletedAt = DateTime.now();
         isLoading = false;
         notifyListeners();
       }

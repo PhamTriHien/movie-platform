@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
@@ -39,6 +41,7 @@ class AdminScreen extends StatefulWidget {
 class _AdminScreenState extends State<AdminScreen> {
   late final AdminViewModel _viewModel;
   final TextEditingController _sourceSearchController = TextEditingController();
+  Timer? _sourceSearchDebounce;
   String _sourceFilterQuery = '';
 
   @override
@@ -53,8 +56,17 @@ class _AdminScreenState extends State<AdminScreen> {
     )..load();
   }
 
+  void _onSourceSearchChanged(String value) {
+    _sourceSearchDebounce?.cancel();
+    _sourceSearchDebounce = Timer(const Duration(milliseconds: 180), () {
+      if (!mounted) return;
+      setState(() => _sourceFilterQuery = value);
+    });
+  }
+
   @override
   void dispose() {
+    _sourceSearchDebounce?.cancel();
     _sourceSearchController.dispose();
     _viewModel.dispose();
     super.dispose();
@@ -142,17 +154,19 @@ class _AdminScreenState extends State<AdminScreen> {
           listenable: _viewModel,
           builder: (context, _) {
             if (_viewModel.isLoading && _viewModel.reviews.isEmpty) {
-              return Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 960),
-                  child: ListView.separated(
-                    padding: const EdgeInsets.all(16),
-                    physics: const NeverScrollableScrollPhysics(),
-                    itemCount: 4,
-                    separatorBuilder: (_, _) => const SizedBox(height: 12),
-                    itemBuilder: (_, _) => const SkeletonBox(
-                      height: 96,
-                      borderRadius: 12,
+              return SkeletonPulseScope(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 960),
+                    child: ListView.separated(
+                      padding: const EdgeInsets.all(16),
+                      physics: const NeverScrollableScrollPhysics(),
+                      itemCount: 4,
+                      separatorBuilder: (_, _) => const SizedBox(height: 12),
+                      itemBuilder: (_, _) => const SkeletonBox(
+                        height: 96,
+                        borderRadius: 12,
+                      ),
                     ),
                   ),
                 ),
@@ -387,212 +401,263 @@ class _AdminScreenState extends State<AdminScreen> {
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 960),
-        child: ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            Text(
-              'Nguồn danh mục phim (${_viewModel.sources.length})',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
+        child: CustomScrollView(
+          slivers: [
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'Nguồn danh mục phim (${_viewModel.sources.length})',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                    ),
+                    const SizedBox(height: 10),
+                    if (_viewModel.sources.isNotEmpty) ...[
+                      ValueListenableBuilder<TextEditingValue>(
+                        valueListenable: _sourceSearchController,
+                        builder: (context, value, _) {
+                          return TvTextFieldEscape(
+                            controller: _sourceSearchController,
+                            builder: (context, focusNode) => TextField(
+                              focusNode: focusNode,
+                              controller: _sourceSearchController,
+                              onChanged: _onSourceSearchChanged,
+                              decoration: InputDecoration(
+                                isDense: true,
+                                prefixIcon: const Icon(Icons.search, size: 18),
+                                hintText: 'Tìm nguồn phim...',
+                                suffixIcon: value.text.isNotEmpty
+                                    ? IconButton(
+                                        icon: const Icon(Icons.close, size: 16),
+                                        onPressed: () {
+                                          _sourceSearchDebounce?.cancel();
+                                          _sourceSearchController.clear();
+                                          setState(
+                                            () => _sourceFilterQuery = '',
+                                          );
+                                        },
+                                      )
+                                    : null,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                    if (_viewModel.sources.isNotEmpty &&
+                        filteredSources.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: Text(
+                          'Không tìm thấy nguồn phù hợp',
+                          style: TextStyle(color: AppTheme.textSecondary),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             ),
-            const SizedBox(height: 10),
-            if (_viewModel.sources.isNotEmpty) ...[
-              TvTextFieldEscape(
-                controller: _sourceSearchController,
-                builder: (context, focusNode) => TextField(
-                  focusNode: focusNode,
-                  controller: _sourceSearchController,
-                  onChanged: (value) =>
-                      setState(() => _sourceFilterQuery = value),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    prefixIcon: const Icon(Icons.search, size: 18),
-                    hintText: 'Tìm nguồn phim...',
-                    suffixIcon: _sourceFilterQuery.isNotEmpty
-                        ? IconButton(
-                            icon: const Icon(Icons.close, size: 16),
-                            onPressed: () {
-                              _sourceSearchController.clear();
-                              setState(() => _sourceFilterQuery = '');
-                            },
-                          )
-                        : null,
-                  ),
+            if (filteredSources.isNotEmpty)
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                sliver: SliverList.builder(
+                  itemCount: filteredSources.length,
+                  itemBuilder: (context, index) {
+                    final source = filteredSources[index];
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: ListTile(
+                        leading: Icon(
+                          source.available
+                              ? Icons.check_circle
+                              : Icons.pause_circle,
+                          color: source.available
+                              ? Colors.greenAccent
+                              : AppTheme.textSecondary,
+                        ),
+                        title: Text(
+                          _safeSourceLabel(source),
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        subtitle: Text(
+                          source.titleCount != null
+                              ? '${source.titleCount} đầu phim · ${source.available ? 'Đang hoạt động' : 'Tạm tắt'}'
+                              : (source.available
+                                  ? 'Đang hoạt động'
+                                  : 'Tạm tắt'),
+                          style: const TextStyle(color: AppTheme.textSecondary),
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ),
-              const SizedBox(height: 10),
-            ],
-            if (_viewModel.sources.isNotEmpty && filteredSources.isEmpty)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
-                child: Text(
-                  'Không tìm thấy nguồn phù hợp',
-                  style: TextStyle(color: AppTheme.textSecondary),
-                ),
-              )
-            else
-              for (final source in filteredSources)
-                Card(
-                  margin: const EdgeInsets.only(bottom: 10),
-                  child: ListTile(
-                    leading: Icon(
-                      source.available ? Icons.check_circle : Icons.pause_circle,
-                      color: source.available
-                          ? Colors.greenAccent
-                          : AppTheme.textSecondary,
-                    ),
-                    title: Text(
-                      _safeSourceLabel(source),
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                    subtitle: Text(
-                      source.titleCount != null
-                          ? '${source.titleCount} đầu phim · ${source.available ? 'Đang hoạt động' : 'Tạm tắt'}'
-                          : (source.available ? 'Đang hoạt động' : 'Tạm tắt'),
-                      style: const TextStyle(color: AppTheme.textSecondary),
-                    ),
-                  ),
-                ),
-            if (datasets != null) ...[
-              const SizedBox(height: 18),
-              Text(
-                'Dữ liệu điểm xếp hạng',
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-              ),
-              const SizedBox(height: 10),
-              Card(
-                margin: const EdgeInsets.only(bottom: 10),
-                child: ListTile(
-                  leading: Icon(
-                    datasets.imdb.loaded
-                        ? Icons.star_rounded
-                        : Icons.hourglass_empty,
-                    color: datasets.imdb.loaded
-                        ? AppTheme.primary
-                        : AppTheme.textSecondary,
-                  ),
-                  title: const Text(
-                    'Kho điểm quốc tế',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  subtitle: Text(
-                    datasets.imdb.loaded
-                        ? 'Đã nạp ${datasets.imdb.count} đầu phim'
-                        : (datasets.imdb.fileExists
-                            ? 'Sẵn sàng nạp khi khởi động'
-                            : 'Chưa đồng bộ dữ liệu'),
-                    style: const TextStyle(color: AppTheme.textSecondary),
-                  ),
-                ),
-              ),
-              Card(
-                child: ListTile(
-                  leading: Icon(
-                    datasets.community.loaded
-                        ? Icons.people_alt_outlined
-                        : Icons.hourglass_empty,
-                    color: datasets.community.loaded
-                        ? AppTheme.primary
-                        : AppTheme.textSecondary,
-                  ),
-                  title: const Text(
-                    'Kho đánh giá cộng đồng',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  subtitle: Text(
-                    datasets.community.loaded
-                        ? '${datasets.community.moviesCount} phim · ${datasets.community.ratingsCount} lượt chấm điểm'
-                        : (datasets.community.fileExists
-                            ? 'Sẵn sàng nạp khi khởi động'
-                            : 'Chưa đồng bộ dữ liệu'),
-                    style: const TextStyle(color: AppTheme.textSecondary),
-                  ),
-                ),
-              ),
-            ],
-            if (widget.billingRepository != null) ...[
-              const SizedBox(height: 22),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Mã ưu đãi (${_viewModel.vouchers.length})',
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (datasets != null) ...[
+                      const SizedBox(height: 18),
+                      Text(
+                        'Dữ liệu điểm xếp hạng',
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
+                      const SizedBox(height: 10),
+                      Card(
+                        margin: const EdgeInsets.only(bottom: 10),
+                        child: ListTile(
+                          leading: Icon(
+                            datasets.imdb.loaded
+                                ? Icons.star_rounded
+                                : Icons.hourglass_empty,
+                            color: datasets.imdb.loaded
+                                ? AppTheme.primary
+                                : AppTheme.textSecondary,
                           ),
-                    ),
-                  ),
-                  FilledButton.tonalIcon(
-                    onPressed: _openCreateVoucherDialog,
-                    icon: const Icon(Icons.add, size: 18),
-                    label: const Text('Tạo mã mới'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              for (final v in _viewModel.vouchers)
-                Card(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  child: SwitchListTile(
-                    title: Text(
-                      '${v.code} · ${v.discountType == 'percent' ? 'Giảm ${v.discountValue}%' : 'Giảm ${formatCurrencyVnd(v.discountValue)}'}',
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                    subtitle: Text(
-                      'Đã dùng ${v.usedCount}${v.maxUses != null ? '/${v.maxUses}' : ''} lượt',
-                      style: const TextStyle(color: AppTheme.textSecondary),
-                    ),
-                    value: v.isActive,
-                    onChanged: (next) => _viewModel.toggleVoucher(v, next),
-                  ),
-                ),
-            ],
-            if (widget.commercialRepository != null) ...[
-              const SizedBox(height: 22),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Chiến dịch quảng cáo (${_viewModel.adCampaigns.length})',
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
+                          title: const Text(
+                            'Kho điểm quốc tế',
+                            style: TextStyle(fontWeight: FontWeight.w700),
                           ),
-                    ),
-                  ),
-                  FilledButton.tonalIcon(
-                    onPressed: _openCreateAdCampaignDialog,
-                    icon: const Icon(Icons.add, size: 18),
-                    label: const Text('Tạo chiến dịch'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              for (final c in _viewModel.adCampaigns)
-                Card(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  child: SwitchListTile(
-                    title: Text(
-                      c.name,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                    subtitle: Text(
-                      '${c.durationSeconds}s (bỏ qua sau ${c.skipAfterSeconds}s) · ${c.impressionsCount} hiển thị',
-                      style: const TextStyle(color: AppTheme.textSecondary),
-                    ),
-                    value: c.isActive,
-                    onChanged: (next) => _viewModel.toggleAdCampaign(c, next),
-                  ),
+                          subtitle: Text(
+                            datasets.imdb.loaded
+                                ? 'Đã nạp ${datasets.imdb.count} đầu phim'
+                                : (datasets.imdb.fileExists
+                                    ? 'Sẵn sàng nạp khi khởi động'
+                                    : 'Chưa đồng bộ dữ liệu'),
+                            style:
+                                const TextStyle(color: AppTheme.textSecondary),
+                          ),
+                        ),
+                      ),
+                      Card(
+                        child: ListTile(
+                          leading: Icon(
+                            datasets.community.loaded
+                                ? Icons.people_alt_outlined
+                                : Icons.hourglass_empty,
+                            color: datasets.community.loaded
+                                ? AppTheme.primary
+                                : AppTheme.textSecondary,
+                          ),
+                          title: const Text(
+                            'Kho đánh giá cộng đồng',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: Text(
+                            datasets.community.loaded
+                                ? '${datasets.community.moviesCount} phim · ${datasets.community.ratingsCount} lượt chấm điểm'
+                                : (datasets.community.fileExists
+                                    ? 'Sẵn sàng nạp khi khởi động'
+                                    : 'Chưa đồng bộ dữ liệu'),
+                            style:
+                                const TextStyle(color: AppTheme.textSecondary),
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (widget.billingRepository != null) ...[
+                      const SizedBox(height: 22),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'Mã ưu đãi (${_viewModel.vouchers.length})',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                          FilledButton.tonalIcon(
+                            onPressed: _openCreateVoucherDialog,
+                            icon: const Icon(Icons.add, size: 18),
+                            label: const Text('Tạo mã mới'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      for (final v in _viewModel.vouchers)
+                        Card(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          child: SwitchListTile(
+                            title: Text(
+                              '${v.code} · ${v.discountType == 'percent' ? 'Giảm ${v.discountValue}%' : 'Giảm ${formatCurrencyVnd(v.discountValue)}'}',
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w700),
+                            ),
+                            subtitle: Text(
+                              'Đã dùng ${v.usedCount}${v.maxUses != null ? '/${v.maxUses}' : ''} lượt',
+                              style: const TextStyle(
+                                color: AppTheme.textSecondary,
+                              ),
+                            ),
+                            value: v.isActive,
+                            onChanged: (next) =>
+                                _viewModel.toggleVoucher(v, next),
+                          ),
+                        ),
+                    ],
+                    if (widget.commercialRepository != null) ...[
+                      const SizedBox(height: 22),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'Chiến dịch quảng cáo (${_viewModel.adCampaigns.length})',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                          FilledButton.tonalIcon(
+                            onPressed: _openCreateAdCampaignDialog,
+                            icon: const Icon(Icons.add, size: 18),
+                            label: const Text('Tạo chiến dịch'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      for (final c in _viewModel.adCampaigns)
+                        Card(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          child: SwitchListTile(
+                            title: Text(
+                              c.name,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w700),
+                            ),
+                            subtitle: Text(
+                              '${c.durationSeconds}s (bỏ qua sau ${c.skipAfterSeconds}s) · ${c.impressionsCount} hiển thị',
+                              style: const TextStyle(
+                                color: AppTheme.textSecondary,
+                              ),
+                            ),
+                            value: c.isActive,
+                            onChanged: (next) =>
+                                _viewModel.toggleAdCampaign(c, next),
+                          ),
+                        ),
+                      const SizedBox(height: 18),
+                      FilledButton.icon(
+                        onPressed: _openBroadcastNotificationDialog,
+                        icon: const Icon(Icons.campaign_outlined),
+                        label: const Text('Gửi thông báo toàn hệ thống'),
+                      ),
+                    ],
+                  ],
                 ),
-              const SizedBox(height: 18),
-              FilledButton.icon(
-                onPressed: _openBroadcastNotificationDialog,
-                icon: const Icon(Icons.campaign_outlined),
-                label: const Text('Gửi thông báo toàn hệ thống'),
               ),
-            ],
+            ),
           ],
         ),
       ),

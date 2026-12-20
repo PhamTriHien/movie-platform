@@ -51,16 +51,20 @@ class OfflineRepository {
   final DesktopOfflineVault _desktopVault;
   final AndroidMedia3OfflineBridge _androidBridge;
 
+  static const int _progressThrottleMs = 150;
+
   final ValueNotifier<Map<String, ActiveDownloadTask>> activeDownloads =
       ValueNotifier(const {});
   final Set<String> _cancelledEpisodeIds = {};
   final Map<String, Completer<void>> _pauseCompleters = {};
   final Map<String, String> _androidDownloadIdsByEpisode = {};
   final Map<String, String> _episodeIdsByAndroidDownload = {};
+  final Map<String, Stopwatch> _androidProgressWatches = {};
   StreamSubscription<AndroidMedia3OfflineProgressEvent>? _androidProgressSub;
 
   void dispose() {
     _androidProgressSub?.cancel();
+    _androidProgressWatches.clear();
   }
 
   void _onAndroidProgressEvent(AndroidMedia3OfflineProgressEvent event) {
@@ -73,6 +77,7 @@ class OfflineRepository {
         event.status == 'removing') {
       _episodeIdsByAndroidDownload.remove(event.id);
       _androidDownloadIdsByEpisode.remove(episodeId);
+      _androidProgressWatches.remove(episodeId);
       _removeTask(episodeId);
       if (event.status == 'completed') {
         unawaited(
@@ -87,10 +92,23 @@ class OfflineRepository {
     }
 
     if (current != null) {
+      final nextProgress = (event.progressPercent / 100.0).clamp(0.0, 1.0);
+      final nextPaused = event.status == 'stopped';
+      final watch = _androidProgressWatches[episodeId];
+      final isBoundary = watch == null ||
+          nextProgress <= 0.0 ||
+          nextProgress >= 1.0 ||
+          nextPaused != current.isPaused;
+      if (!isBoundary && watch.elapsedMilliseconds < _progressThrottleMs) {
+        return;
+      }
+      (_androidProgressWatches[episodeId] ??= Stopwatch())
+        ..reset()
+        ..start();
       _setTask(
         current.copyWith(
-          progress: (event.progressPercent / 100.0).clamp(0.0, 1.0),
-          isPaused: event.status == 'stopped',
+          progress: nextProgress,
+          isPaused: nextPaused,
         ),
       );
     }
@@ -103,6 +121,7 @@ class OfflineRepository {
   }
 
   void _removeTask(String episodeId) {
+    _androidProgressWatches.remove(episodeId);
     if (!activeDownloads.value.containsKey(episodeId)) return;
     final next = Map<String, ActiveDownloadTask>.from(activeDownloads.value)
       ..remove(episodeId);
@@ -319,7 +338,19 @@ class OfflineRepository {
           }
         }
 
+        final progressWatch = Stopwatch()..start();
+        var hasEmittedProgress = false;
+
         void handleProgress(int completed, int total) {
+          final isFinal = total > 0 && completed >= total;
+          if (hasEmittedProgress &&
+              !isFinal &&
+              completed > 0 &&
+              progressWatch.elapsedMilliseconds < _progressThrottleMs) {
+            return;
+          }
+          hasEmittedProgress = true;
+          progressWatch.reset();
           if (total > 0) {
             final currentTask = activeDownloads.value[episode.id];
             if (currentTask != null) {

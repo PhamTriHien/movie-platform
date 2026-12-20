@@ -56,6 +56,7 @@ class _HomeScreenState extends State<HomeScreen> {
   late final HomeViewModel _viewModel;
   final ScrollController _scrollController = ScrollController();
   final ValueNotifier<bool> _heroVisible = ValueNotifier<bool>(true);
+  double _heroHeight = 440.0;
 
   @override
   void initState() {
@@ -71,6 +72,21 @@ class _HomeScreenState extends State<HomeScreen> {
       userSyncRepository: widget.userSyncRepository,
       activityBus: widget.activityBus,
     )..load();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextHeroHeight = _resolveHeroHeight(MediaQuery.sizeOf(context).width);
+    if (_heroHeight != nextHeroHeight) {
+      _heroHeight = nextHeroHeight;
+      if (_scrollController.hasClients) {
+        final visible = _scrollController.offset < _heroHeight;
+        if (_heroVisible.value != visible) {
+          _heroVisible.value = visible;
+        }
+      }
+    }
   }
 
   @override
@@ -101,8 +117,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _onHomeScroll() {
     if (!mounted || !_scrollController.hasClients) return;
-    final heroHeight = _resolveHeroHeight(MediaQuery.sizeOf(context).width);
-    final visible = _scrollController.offset < heroHeight;
+    final visible = _scrollController.offset < _heroHeight;
     if (_heroVisible.value != visible) {
       _heroVisible.value = visible;
     }
@@ -196,7 +211,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   onRefresh: () => _viewModel.load(forceRefresh: true),
                   child: CustomScrollView(
                     controller: _scrollController,
-                    scrollCacheExtent: const ScrollCacheExtent.pixels(720),
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(360),
                     slivers: [
                       if (heroItems.isNotEmpty)
                         SliverToBoxAdapter(
@@ -379,10 +394,7 @@ class _HomeScreenState extends State<HomeScreen> {
             right: 0,
             child: RepaintBoundary(
               child: ListenableBuilder(
-                listenable: Listenable.merge([
-                  _viewModel,
-                  _viewModel.headerStateVersion,
-                ]),
+                listenable: _viewModel.headerStateVersion,
                 builder: (context, _) => _FloatingHomeHeader(
                   isKidsMode: _viewModel.isKidsMode,
                   isSignedIn: _viewModel.isSignedIn,
@@ -492,6 +504,7 @@ class _FloatingHomeHeader extends StatelessWidget {
                     child: TvFocusable(
                       borderRadius: BorderRadius.circular(10),
                       ensureVisible: false,
+                      trackHover: false,
                       semanticLabel: 'Khám phá',
                       onTap: onTapBrand,
                       builder: (_, _, _) => Row(
@@ -812,6 +825,12 @@ double _resolveHeroHeight(double width) {
   return 300.0;
 }
 
+int _bucketHeroWidth(int px) {
+  if (px <= 1280) return 1280;
+  if (px <= 1600) return 1600;
+  return 1920;
+}
+
 class _HeroCarousel extends StatefulWidget {
   const _HeroCarousel({
     required this.items,
@@ -839,32 +858,37 @@ class _HeroCarouselState extends State<_HeroCarousel> {
   Timer? _autoTimer;
   int _currentIndex = 0;
   bool _hasFocus = false;
+  bool _tickerEnabled = true;
 
   @override
   void initState() {
     super.initState();
-    widget.isVisible.addListener(_onVisibilityChanged);
-    if (widget.isVisible.value) {
-      _startAutoTimer();
-    }
+    widget.isVisible.addListener(_syncAutoTimer);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
+    _syncAutoTimer();
   }
 
   @override
   void didUpdateWidget(covariant _HeroCarousel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isVisible != widget.isVisible) {
-      oldWidget.isVisible.removeListener(_onVisibilityChanged);
-      widget.isVisible.addListener(_onVisibilityChanged);
-      _onVisibilityChanged();
+      oldWidget.isVisible.removeListener(_syncAutoTimer);
+      widget.isVisible.addListener(_syncAutoTimer);
+      _syncAutoTimer();
     }
     if (_currentIndex >= widget.items.length) {
       _currentIndex = 0;
     }
   }
 
-  void _onVisibilityChanged() {
+  void _syncAutoTimer() {
     if (!mounted) return;
-    if (widget.isVisible.value) {
+    if (_tickerEnabled && widget.isVisible.value) {
       if (_autoTimer == null || !_autoTimer!.isActive) {
         _startAutoTimer();
       }
@@ -878,6 +902,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
     _autoTimer?.cancel();
     _autoTimer = Timer.periodic(const Duration(seconds: 7), (_) {
       if (!mounted ||
+          !_tickerEnabled ||
           !widget.isVisible.value ||
           _hovered.value ||
           _hasFocus ||
@@ -907,7 +932,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
 
   @override
   void dispose() {
-    widget.isVisible.removeListener(_onVisibilityChanged);
+    widget.isVisible.removeListener(_syncAutoTimer);
     _autoTimer?.cancel();
     _hovered.dispose();
     _pageController.dispose();
@@ -1031,6 +1056,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                         borderRadius: BorderRadius.circular(999),
                         focusBorderWidth: 2.0,
                         ensureVisible: false,
+                        trackHover: false,
                         semanticLabel: 'Slide ${i + 1}',
                         onTap: () => _goToPage(i),
                         builder: (_, _, _) => Padding(
@@ -1085,12 +1111,11 @@ class _HeroSlide extends StatelessWidget {
     final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0);
     final int? cacheWidth = kIsWeb
         ? null
-        : math
-            .max(safeWidth * dpr, heroHeight * dpr * (16 / 9))
-            .round()
-            .clamp(1280, 1920);
+        : _bucketHeroWidth(
+            math.max(safeWidth * dpr, heroHeight * dpr * (16 / 9)).round(),
+          );
     final webMaxWidth = kIsWeb
-        ? math.max(safeWidth * dpr, 1280.0).round().clamp(1280, 1920)
+        ? _bucketHeroWidth(math.max(safeWidth * dpr, 1280.0).round())
         : null;
     final imageUrl = resolveDisplayImageUrl(
       title.backdropUrl ?? title.posterUrl,
@@ -1125,7 +1150,7 @@ class _HeroSlide extends StatelessWidget {
             url: imageUrl,
             fit: BoxFit.cover,
             cacheWidth: cacheWidth,
-            filterQuality: FilterQuality.medium,
+            filterQuality: kIsWeb ? FilterQuality.low : FilterQuality.medium,
             errorBuilder: (_, _, _) =>
                 const ColoredBox(color: AppTheme.surfaceElevated),
           )
@@ -1351,7 +1376,7 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
         ? null
         : (240 * MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0))
             .round()
-            .clamp(480, 960);
+            .clamp(280, 560);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1369,9 +1394,9 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             scrollDirection: Axis.horizontal,
             itemExtent: 252,
-            scrollCacheExtent: const ScrollCacheExtent.pixels(560),
+            scrollCacheExtent: const ScrollCacheExtent.pixels(220),
             addAutomaticKeepAlives: false,
-            addRepaintBoundaries: false,
+            addRepaintBoundaries: true,
             itemCount: widget.items.length,
             itemBuilder: (context, index) {
               final item = widget.items[index];
@@ -1407,6 +1432,7 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
                           borderRadius: BorderRadius.circular(12),
                           scaleOnFocus: 1.02,
                           ensureVisibleAlignment: 0.4,
+                          trackHover: false,
                           semanticLabel: item.displayTitle,
                           onTap: () => widget.onTapItem(item),
                           builder: (_, _, _) => ClipRRect(
@@ -1520,6 +1546,7 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
                             borderRadius: BorderRadius.circular(999),
                             focusBorderWidth: 2.0,
                             ensureVisibleAlignment: 0.4,
+                            trackHover: false,
                             semanticLabel: 'Xóa khỏi danh sách tiếp tục xem',
                             onTap: () => widget.onDismissItem(item),
                             builder: (_, _, _) => DecoratedBox(
@@ -1891,9 +1918,9 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
           padding: const EdgeInsets.symmetric(horizontal: 16),
           scrollDirection: Axis.horizontal,
           itemExtent: isLandscapeLoaded ? 252 : 160,
-          scrollCacheExtent: const ScrollCacheExtent.pixels(560),
+          scrollCacheExtent: const ScrollCacheExtent.pixels(220),
           addAutomaticKeepAlives: false,
-          addRepaintBoundaries: false,
+          addRepaintBoundaries: true,
           itemCount: widget.items.length,
           itemBuilder: (context, index) {
             final title = widget.items[index];
@@ -2020,9 +2047,9 @@ class _TitleListRailSectionState extends State<_TitleListRailSection> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             scrollDirection: Axis.horizontal,
             itemExtent: itemExtent,
-            scrollCacheExtent: const ScrollCacheExtent.pixels(560),
+            scrollCacheExtent: const ScrollCacheExtent.pixels(220),
             addAutomaticKeepAlives: false,
-            addRepaintBoundaries: false,
+            addRepaintBoundaries: true,
             itemCount: widget.items.length,
             itemBuilder: (context, index) {
               final title = widget.items[index];

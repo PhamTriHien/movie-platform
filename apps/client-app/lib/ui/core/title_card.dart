@@ -1,5 +1,3 @@
-import 'dart:ui' show ImageFilter;
-
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
@@ -9,13 +7,20 @@ import 'fade_in_network_image.dart';
 import 'proxied_image_url.dart';
 import 'tv_focus_utils.dart';
 
+int _bucketImageSize(int px) {
+  if (px <= 240) return 240;
+  if (px <= 320) return 320;
+  if (px <= 480) return 480;
+  return 640;
+}
+
 class FramedBackdropImage extends StatelessWidget {
   const FramedBackdropImage({
     super.key,
     required this.url,
     this.cacheWidth,
     this.cacheHeight,
-    this.filterQuality = FilterQuality.medium,
+    this.filterQuality = FilterQuality.low,
     required this.errorBuilder,
   });
 
@@ -27,32 +32,25 @@ class FramedBackdropImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        ImageFiltered(
-          imageFilter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-          child: FadeInNetworkImage(
-            url: url,
-            fit: BoxFit.cover,
-            cacheWidth: cacheWidth,
-            cacheHeight: cacheHeight,
-            filterQuality: FilterQuality.low,
-            errorBuilder: errorBuilder,
-          ),
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Color(0xFF151B28),
+            Color(0xFF0A0D14),
+          ],
         ),
-        ColoredBox(
-          color: Colors.black.withValues(alpha: 0.45),
-        ),
-        FadeInNetworkImage(
-          url: url,
-          fit: BoxFit.contain,
-          cacheWidth: cacheWidth,
-          cacheHeight: cacheHeight,
-          filterQuality: filterQuality,
-          errorBuilder: errorBuilder,
-        ),
-      ],
+      ),
+      child: FadeInNetworkImage(
+        url: url,
+        fit: BoxFit.contain,
+        cacheWidth: cacheWidth,
+        cacheHeight: cacheHeight,
+        filterQuality: filterQuality,
+        errorBuilder: errorBuilder,
+      ),
     );
   }
 }
@@ -76,6 +74,14 @@ class TitleCard extends StatefulWidget {
 }
 
 class _TitleCardState extends State<TitleCard> {
+  final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
+
+  @override
+  void dispose() {
+    _hovered.dispose();
+    super.dispose();
+  }
+
   String? _bottomBadgeText(TitleSummary title) {
     final ep = title.episodeCurrent?.trim();
     final quality = title.quality?.trim();
@@ -115,10 +121,10 @@ class _TitleCardState extends State<TitleCard> {
       final isLandscapeCard = widget.aspectRatio >= 1.2;
       final useFramedLandscape =
           title.isLandscapePoster && widget.aspectRatio < 1.0;
-      final targetW = (resolvedWidth * dpr).round().clamp(220, 640);
-      final minH = (220 / widget.aspectRatio).round().clamp(120, 240);
-      final targetH =
-          (resolvedWidth / widget.aspectRatio * dpr).round().clamp(minH, 720);
+      final targetW = _bucketImageSize((resolvedWidth * dpr).round());
+      final targetH = _bucketImageSize(
+        (resolvedWidth / widget.aspectRatio * dpr).round(),
+      );
       final rawArtwork = (isLandscapeCard &&
               (title.posterUrl == null || title.posterUrl!.trim().isEmpty))
           ? title.backdropUrl
@@ -134,7 +140,7 @@ class _TitleCardState extends State<TitleCard> {
         return FramedBackdropImage(
           url: posterUrl,
           cacheWidth: kIsWeb ? null : targetW,
-          filterQuality: kIsWeb ? FilterQuality.low : FilterQuality.medium,
+          filterQuality: FilterQuality.low,
           errorBuilder: (_, _, _) => const _PosterFallback(),
         );
       }
@@ -142,7 +148,7 @@ class _TitleCardState extends State<TitleCard> {
         url: posterUrl,
         fit: BoxFit.cover,
         cacheHeight: kIsWeb ? null : targetH,
-        filterQuality: kIsWeb ? FilterQuality.low : FilterQuality.medium,
+        filterQuality: FilterQuality.low,
         errorBuilder: (_, _, _) => const _PosterFallback(),
       );
     }
@@ -295,39 +301,7 @@ class _TitleCardState extends State<TitleCard> {
     Widget buildPosterFrame(
       double resolvedWidth, {
       required bool isFocused,
-      required bool isHovered,
     }) {
-      final isActive = isFocused || isHovered;
-      final posterStack = Stack(
-        fit: StackFit.expand,
-        children: [
-          buildPosterImage(resolvedWidth),
-          ...posterOverlays,
-          if (isActive)
-            IgnorePointer(
-              child: Center(
-                child: Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.76),
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: AppTheme.primary,
-                      width: 1.5,
-                    ),
-                  ),
-                  child: const Icon(
-                    Icons.play_arrow_rounded,
-                    color: AppTheme.primary,
-                    size: 28,
-                  ),
-                ),
-              ),
-            ),
-        ],
-      );
-
       return AspectRatio(
         aspectRatio: widget.aspectRatio,
         child: Stack(
@@ -335,29 +309,64 @@ class _TitleCardState extends State<TitleCard> {
           children: [
             ClipRRect(
               borderRadius: BorderRadius.circular(10),
-              child: posterStack,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  buildPosterImage(resolvedWidth),
+                  ...posterOverlays,
+                ],
+              ),
             ),
             Positioned.fill(
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color:
-                          isActive ? AppTheme.primary : AppTheme.borderSubtle,
-                      width: isFocused ? 2.5 : 1.5,
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _hovered,
+                builder: (context, isHovered, _) {
+                  final isActive = isFocused || isHovered;
+                  return IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: isActive
+                              ? AppTheme.primary
+                              : AppTheme.borderSubtle,
+                          width: isFocused ? 2.5 : 1.5,
+                        ),
+                        boxShadow: isFocused
+                            ? [
+                                BoxShadow(
+                                  color:
+                                      AppTheme.primary.withValues(alpha: 0.28),
+                                  blurRadius: 10,
+                                  spreadRadius: 0.5,
+                                ),
+                              ]
+                            : null,
+                      ),
+                      child: isActive
+                          ? Center(
+                              child: Container(
+                                width: 44,
+                                height: 44,
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.76),
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: AppTheme.primary,
+                                    width: 1.5,
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.play_arrow_rounded,
+                                  color: AppTheme.primary,
+                                  size: 28,
+                                ),
+                              ),
+                            )
+                          : null,
                     ),
-                    boxShadow: isFocused
-                        ? [
-                            BoxShadow(
-                              color: AppTheme.primary.withValues(alpha: 0.28),
-                              blurRadius: 10,
-                              spreadRadius: 0.5,
-                            ),
-                          ]
-                        : null,
-                  ),
-                ),
+                  );
+                },
               ),
             ),
           ],
@@ -367,61 +376,64 @@ class _TitleCardState extends State<TitleCard> {
 
     return SizedBox(
       width: widget.width,
-      child: TvFocusable(
-        borderRadius: BorderRadius.circular(10),
-        scaleOnFocus: 1.03,
-        semanticLabel: title.title,
-        showFocusRing: false,
-        onTap: widget.onTap,
-        builder: (context, isFocused, isHovered) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (hasExplicitWidth)
-                buildPosterFrame(
-                  widget.width,
-                  isFocused: isFocused,
-                  isHovered: isHovered,
-                )
-              else
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final resolvedWidth = constraints.maxWidth.isFinite &&
-                            constraints.maxWidth > 0
-                        ? constraints.maxWidth
-                        : 220.0;
-                    return buildPosterFrame(
-                      resolvedWidth,
-                      isFocused: isFocused,
-                      isHovered: isHovered,
-                    );
-                  },
-                ),
-              const SizedBox(height: 8),
-              Text(
-                title.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                      color: AppTheme.textPrimary,
-                      height: 1.25,
-                    ),
-              ),
-              if (subtitleText.isNotEmpty) ...[
-                const SizedBox(height: 2),
+      child: MouseRegion(
+        onEnter: (_) => _hovered.value = true,
+        onExit: (_) => _hovered.value = false,
+        child: TvFocusable(
+          borderRadius: BorderRadius.circular(10),
+          scaleOnFocus: 1.03,
+          semanticLabel: title.title,
+          showFocusRing: false,
+          trackHover: false,
+          onTap: widget.onTap,
+          builder: (context, isFocused, _) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (hasExplicitWidth)
+                  buildPosterFrame(
+                    widget.width,
+                    isFocused: isFocused,
+                  )
+                else
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final resolvedWidth = constraints.maxWidth.isFinite &&
+                              constraints.maxWidth > 0
+                          ? constraints.maxWidth
+                          : 220.0;
+                      return buildPosterFrame(
+                        resolvedWidth,
+                        isFocused: isFocused,
+                      );
+                    },
+                  ),
+                const SizedBox(height: 8),
                 Text(
-                  subtitleText,
-                  maxLines: 1,
+                  title.title,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: AppTheme.textSecondary,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.textPrimary,
+                        height: 1.25,
                       ),
                 ),
+                if (subtitleText.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitleText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: AppTheme.textSecondary,
+                        ),
+                  ),
+                ],
               ],
-            ],
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }

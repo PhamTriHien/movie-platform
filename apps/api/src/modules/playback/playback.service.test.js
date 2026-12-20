@@ -656,7 +656,7 @@ test('proxyRemoteImage resizes and converts images to WebP via sharp with varian
       quality: 82,
     });
     assert.equal(resized.contentType, 'image/webp');
-    assert.equal(resized.cacheControl, 'public, max-age=86400');
+    assert.equal(resized.cacheControl, 'public, max-age=604800, immutable');
     assert.equal(fetchCount, 1);
 
     const resizedMeta = await sharp(resized.buffer).metadata();

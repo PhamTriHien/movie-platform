@@ -73,8 +73,7 @@ class SearchViewModel extends ChangeNotifier {
     try {
       final history = await _catalogRepository.getSearchHistory();
       if (_disposed) return;
-      searchHistory = history;
-      notifyListeners();
+      searchHistoryNotifier.value = history;
     } catch (_) {}
   }
 
@@ -133,17 +132,21 @@ class SearchViewModel extends ChangeNotifier {
   String? errorMessage;
   List<Genre> genres = const [];
   List<CountryOption> countries = const [];
-  List<String> searchHistory = const [];
+  final ValueNotifier<List<String>> searchHistoryNotifier =
+      ValueNotifier<List<String>>(const []);
+  List<String> get searchHistory => searchHistoryNotifier.value;
   List<TitleSummary> results = const [];
   int total = 0;
   int currentPage = 1;
   static const int pageSize = 20;
+  static const Duration _loadMoreErrorCooldown = Duration(seconds: 3);
   Timer? _debounce;
   bool _disposed = false;
   int _searchEpoch = 0;
   int _filtersEpoch = 0;
   int _serverLoadedCount = 0;
   bool _hasMoreServerPages = false;
+  DateTime? _loadMoreErrorCooldownUntil;
 
   bool get hasMore => _hasMoreServerPages;
 
@@ -226,14 +229,13 @@ class SearchViewModel extends ChangeNotifier {
           ? home.genres.where(isKidsSafeGenre).toList(growable: false)
           : home.genres;
       countries = home.countries;
-      searchHistory = history;
+      searchHistoryNotifier.value = history;
       notifyListeners();
     } catch (_) {
       try {
         final history = await _catalogRepository.getSearchHistory();
         if (_disposed || epoch != _filtersEpoch) return;
-        searchHistory = history;
-        notifyListeners();
+        searchHistoryNotifier.value = history;
       } catch (_) {}
     }
   }
@@ -315,20 +317,16 @@ class SearchViewModel extends ChangeNotifier {
 
   Future<void> removeHistoryQuery(String value) async {
     await _catalogRepository.removeSearchQuery(value);
-    searchHistory = searchHistory
+    if (_disposed) return;
+    searchHistoryNotifier.value = searchHistoryNotifier.value
         .where((item) => item != value)
         .toList(growable: false);
-    if (!_disposed) {
-      notifyListeners();
-    }
   }
 
   Future<void> clearHistory() async {
     await _catalogRepository.clearSearchHistory();
-    searchHistory = const [];
-    if (!_disposed) {
-      notifyListeners();
-    }
+    if (_disposed) return;
+    searchHistoryNotifier.value = const [];
   }
 
   Future<PagedTitlesResponse> _fetchPage(int page) {
@@ -365,14 +363,14 @@ class SearchViewModel extends ChangeNotifier {
       await _catalogRepository.recordSearchQuery(trimmedQuery);
       final history = await _catalogRepository.getSearchHistory();
       if (!_disposed) {
-        searchHistory = history;
-        notifyListeners();
+        searchHistoryNotifier.value = history;
       }
     } catch (_) {}
   }
 
   Future<void> search() async {
     _debounce?.cancel();
+    _loadMoreErrorCooldownUntil = null;
     final epoch = ++_searchEpoch;
     currentPage = 1;
     isLoading = true;
@@ -409,6 +407,8 @@ class SearchViewModel extends ChangeNotifier {
 
   Future<void> loadMore() async {
     if (isLoading || isLoadingMore || !hasMore) return;
+    final cooldown = _loadMoreErrorCooldownUntil;
+    if (cooldown != null && DateTime.now().isBefore(cooldown)) return;
     final epoch = _searchEpoch;
     isLoadingMore = true;
     notifyListeners();
@@ -417,6 +417,7 @@ class SearchViewModel extends ChangeNotifier {
     try {
       final response = await _fetchPage(nextPage);
       if (_disposed || epoch != _searchEpoch) return;
+      _loadMoreErrorCooldownUntil = null;
       final incoming = isKidsMode
           ? response.items.where(isKidsSafeTitle).toList(growable: false)
           : response.items;
@@ -428,6 +429,8 @@ class SearchViewModel extends ChangeNotifier {
           response.items.isNotEmpty && _serverLoadedCount < response.total;
     } catch (e) {
       if (_disposed || epoch != _searchEpoch) return;
+      _loadMoreErrorCooldownUntil =
+          DateTime.now().add(_loadMoreErrorCooldown);
       errorMessage = e.toString();
     } finally {
       if (!_disposed && epoch == _searchEpoch) {
@@ -445,6 +448,7 @@ class SearchViewModel extends ChangeNotifier {
     userSyncRepository?.removeListener(_onSyncChanged);
     activityBus?.removeListener(_onActivityBusChanged);
     _debounce?.cancel();
+    searchHistoryNotifier.dispose();
     super.dispose();
   }
 }

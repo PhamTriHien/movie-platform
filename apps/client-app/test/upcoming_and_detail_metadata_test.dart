@@ -805,7 +805,17 @@ void main() {
       expect(find.text('Danh sách tập (1)'), findsOneWidget);
       expect(find.text('Bình luận & Đánh giá (1)'), findsOneWidget);
       expect(find.text('Phim rất cuốn!'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Phim tương tự & Đề xuất (1)'),
+        250,
+        scrollable: find.byType(Scrollable).first,
+      );
       expect(find.text('Phim tương tự & Đề xuất (1)'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Phim Đề Xuất Tương Tự'),
+        250,
+        scrollable: find.byType(Scrollable).first,
+      );
       expect(find.text('Phim Đề Xuất Tương Tự'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());

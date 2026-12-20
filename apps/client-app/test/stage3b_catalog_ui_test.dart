@@ -292,7 +292,7 @@ void main() {
             of: find.byType(TitleCard),
             matching: find.byType(ImageFiltered),
           ),
-          findsOneWidget,
+          findsNothing,
         );
 
         await tester.pumpWidget(

@@ -218,7 +218,6 @@ class AccountViewModel extends ChangeNotifier {
 
   Future<void> updateSettings(AppSettings next) async {
     await _settingsRepository.update(next);
-    notifyListeners();
   }
 
   Future<void> clearWatchHistory() async {

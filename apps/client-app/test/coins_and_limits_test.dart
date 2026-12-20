@@ -663,6 +663,11 @@ void main() {
       expect(find.text('120 Xu'), findsOneWidget);
       expect(find.text('Điểm danh nhận +15 Xu'), findsOneWidget);
       expect(find.text('Xem quảng cáo nhận +20 Xu'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Mã giảm giá 20.000đ'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
       expect(find.text('1 ngày Premium'), findsOneWidget);
       expect(find.text('Mã giảm giá 20.000đ'), findsOneWidget);
 

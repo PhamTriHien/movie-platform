@@ -578,20 +578,27 @@ void main() {
             );
 
             expect(find.byType(Image), findsOneWidget);
-            final initialOpacity = tester.widget<AnimatedOpacity>(
-              find.byType(AnimatedOpacity),
+            expect(find.byType(AnimatedOpacity), findsNothing);
+            expect(
+              find.descendant(
+                of: find.byType(FadeInNetworkImage),
+                matching: find.byType(ColoredBox),
+              ),
+              findsOneWidget,
             );
-            expect(initialOpacity.opacity, 0.0);
 
             await tester.runAsync(
               () => Future<void>.delayed(const Duration(milliseconds: 50)),
             );
             await tester.pump();
-            final loadedOpacity = tester.widget<AnimatedOpacity>(
-              find.byType(AnimatedOpacity),
-            );
-            expect(loadedOpacity.opacity, 1.0);
+            await tester.pump();
+            final loadedImage = tester.widget<Image>(find.byType(Image));
+            expect(loadedImage.opacity, isNotNull);
+            expect(loadedImage.opacity!.value, lessThan(1.0));
             await tester.pumpAndSettle();
+            final settledImage = tester.widget<Image>(find.byType(Image));
+            expect(settledImage.opacity, isNull);
+            expect(find.byType(AnimatedOpacity), findsNothing);
 
             // Second mount with a distinct key hits imageCache synchronously
             // (wasSynchronouslyLoaded == true) with zero AnimatedOpacity.
@@ -671,7 +678,7 @@ void main() {
 
         final image = tester.widget<Image>(find.byType(Image));
         final resized = image.image as ResizeImage;
-        expect(resized.height, 444);
+        expect(resized.height, 480);
 
         final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
         addTearDown(gesture.removePointer);

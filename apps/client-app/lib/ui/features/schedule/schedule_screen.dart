@@ -404,63 +404,73 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                       ),
                     ],
                   )
-                : ListView.separated(
-                    padding: const EdgeInsets.all(16),
-                    itemCount: visibleGroups.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 24),
-                    itemBuilder: (context, index) {
-                      final group = visibleGroups[index];
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              const Icon(
-                                Icons.calendar_month_rounded,
-                                size: 18,
-                                color: AppTheme.primary,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  group.label,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .titleMedium
-                                      ?.copyWith(
-                                        fontWeight: FontWeight.w700,
-                                        color: AppTheme.textPrimary,
-                                      ),
+                : CustomScrollView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    slivers: [
+                      for (var i = 0; i < visibleGroups.length; i++) ...[
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(
+                            16,
+                            i == 0 ? 16 : 24,
+                            16,
+                            12,
+                          ),
+                          sliver: SliverToBoxAdapter(
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.calendar_month_rounded,
+                                  size: 18,
+                                  color: AppTheme.primary,
                                 ),
-                              ),
-                              DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: AppTheme.surfaceElevated,
-                                  borderRadius: BorderRadius.circular(999),
-                                  border:
-                                      Border.all(color: AppTheme.borderSubtle),
-                                ),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 4,
-                                  ),
+                                const SizedBox(width: 8),
+                                Expanded(
                                   child: Text(
-                                    '${group.items.length} phim',
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                      color: AppTheme.textSecondary,
+                                    visibleGroups[i].label,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleMedium
+                                        ?.copyWith(
+                                          fontWeight: FontWeight.w700,
+                                          color: AppTheme.textPrimary,
+                                        ),
+                                  ),
+                                ),
+                                DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.surfaceElevated,
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(
+                                      color: AppTheme.borderSubtle,
+                                    ),
+                                  ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 4,
+                                    ),
+                                    child: Text(
+                                      '${visibleGroups[i].items.length} phim',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: AppTheme.textSecondary,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                          const SizedBox(height: 12),
-                          GridView.builder(
-                            shrinkWrap: true,
-                            physics: const NeverScrollableScrollPhysics(),
+                        ),
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(
+                            16,
+                            0,
+                            16,
+                            i == visibleGroups.length - 1 ? 16 : 0,
+                          ),
+                          sliver: SliverGrid(
                             gridDelegate:
                                 const SliverGridDelegateWithMaxCrossAxisExtent(
                               maxCrossAxisExtent: 185,
@@ -468,20 +478,22 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                               crossAxisSpacing: 16,
                               childAspectRatio: 0.52,
                             ),
-                            itemCount: group.items.length,
-                            itemBuilder: (context, itemIndex) {
-                              final item = group.items[itemIndex];
-                              return TitleCard(
-                                title: item,
-                                width: double.infinity,
-                                onTap: () =>
-                                    context.push(buildTitleRoute(item.slug)),
-                              );
-                            },
+                            delegate: SliverChildBuilderDelegate(
+                              (context, itemIndex) {
+                                final item = visibleGroups[i].items[itemIndex];
+                                return TitleCard(
+                                  title: item,
+                                  width: double.infinity,
+                                  onTap: () =>
+                                      context.push(buildTitleRoute(item.slug)),
+                                );
+                              },
+                              childCount: visibleGroups[i].items.length,
+                            ),
                           ),
-                        ],
-                      );
-                    },
+                        ),
+                      ],
+                    ],
                   ),
           ),
         ),

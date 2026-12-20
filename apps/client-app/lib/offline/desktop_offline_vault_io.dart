@@ -63,6 +63,7 @@ class DesktopOfflineVault {
   static const int macLength = 16;
   static const int keyLengthBytes = 32;
   static const int mp4ChunkSizeBytes = 512 * 1024;
+  static const int _progressThrottleMs = 150;
   static const String _keyStorageName = 'movie_platform_desktop_vault_key_v1';
 
   final SecureKeyValueStore _secureStorage;
@@ -248,6 +249,21 @@ class DesktopOfflineVault {
 
     final total = segmentEntries.length;
     var completed = 0;
+    final progressWatch = onProgress == null ? null : (Stopwatch()..start());
+    var hasEmittedProgress = false;
+
+    void emitProgress(int done, int totalCount) {
+      if (onProgress == null) return;
+      final isFinal = totalCount > 0 && done >= totalCount;
+      if (hasEmittedProgress &&
+          !isFinal &&
+          progressWatch!.elapsedMilliseconds < _progressThrottleMs) {
+        return;
+      }
+      hasEmittedProgress = true;
+      progressWatch!.reset();
+      onProgress(done, totalCount);
+    }
 
     for (final target in segmentEntries) {
       if (waitIfPaused != null) {
@@ -269,7 +285,7 @@ class DesktopOfflineVault {
       final outFile = File(p.join(episodeDir.path, target.localFileName));
       await outFile.writeAsBytes(encrypted, flush: true);
       completed++;
-      onProgress?.call(completed, total);
+      emitProgress(completed, total);
     }
 
     final playlistFile = File(p.join(episodeDir.path, 'playlist.m3u8'));
@@ -309,6 +325,20 @@ class DesktopOfflineVault {
     var chunkIndex = 0;
     var writtenOffset = 0;
     var receivedBytes = 0;
+    final progressWatch = onProgress == null ? null : (Stopwatch()..start());
+    var hasEmittedProgress = false;
+
+    void emitProgress(int done, int totalCount, {bool force = false}) {
+      if (onProgress == null) return;
+      if (!force &&
+          hasEmittedProgress &&
+          progressWatch!.elapsedMilliseconds < _progressThrottleMs) {
+        return;
+      }
+      hasEmittedProgress = true;
+      progressWatch!.reset();
+      onProgress(done, totalCount);
+    }
 
     Future<void> flushChunk(Uint8List plainChunk) async {
       final encrypted = await encryptBytes(plainChunk);
@@ -360,9 +390,13 @@ class DesktopOfflineVault {
         }
 
         if (totalHeaderBytes > 0) {
-          onProgress?.call(receivedBytes, totalHeaderBytes);
+          emitProgress(
+            receivedBytes,
+            totalHeaderBytes,
+            force: receivedBytes >= totalHeaderBytes,
+          );
         } else {
-          onProgress?.call(receivedBytes, receivedBytes);
+          emitProgress(receivedBytes, receivedBytes);
         }
       }
 
@@ -394,7 +428,7 @@ class DesktopOfflineVault {
         flush: true,
       );
 
-      onProgress?.call(writtenOffset, writtenOffset);
+      emitProgress(writtenOffset, writtenOffset, force: true);
       return manifestFile.path;
     } on DownloadCancelledException {
       rethrow;

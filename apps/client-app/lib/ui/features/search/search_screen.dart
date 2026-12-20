@@ -57,7 +57,7 @@ class _SearchScreenState extends State<SearchScreen> {
   final _controller = TextEditingController();
   final _searchFocusNode = FocusNode();
   final _scrollController = ScrollController();
-  bool _sortFocused = false;
+  final ValueNotifier<bool> _sortFocusedNotifier = ValueNotifier<bool>(false);
 
   List<int> get _yearOptions {
     final currentYear = DateTime.now().year;
@@ -127,6 +127,7 @@ class _SearchScreenState extends State<SearchScreen> {
     _scrollController.dispose();
     _searchFocusNode.dispose();
     _controller.dispose();
+    _sortFocusedNotifier.dispose();
     _viewModel.dispose();
     super.dispose();
   }
@@ -329,20 +330,25 @@ class _SearchScreenState extends State<SearchScreen> {
                           canRequestFocus: false,
                           skipTraversal: true,
                           onFocusChange: (focused) {
-                            if (_sortFocused != focused) {
-                              setState(() => _sortFocused = focused);
+                            if (_sortFocusedNotifier.value != focused) {
+                              _sortFocusedNotifier.value = focused;
                             }
                           },
-                          child: DecoratedBox(
-                            position: DecorationPosition.foreground,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: _sortFocused
-                                    ? AppTheme.primary
-                                    : AppTheme.borderSubtle,
-                                width: _sortFocused ? 2.2 : 1,
+                          child: ValueListenableBuilder<bool>(
+                            valueListenable: _sortFocusedNotifier,
+                            builder: (context, sortFocused, child) =>
+                                DecoratedBox(
+                              position: DecorationPosition.foreground,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: sortFocused
+                                      ? AppTheme.primary
+                                      : AppTheme.borderSubtle,
+                                  width: sortFocused ? 2.2 : 1,
+                                ),
                               ),
+                              child: child,
                             ),
                             child: Material(
                               color: AppTheme.surfaceElevated,
@@ -803,42 +809,54 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
             if (hasUnifiedQuery)
               ..._buildUnifiedMatches(viewModel, safeGenres, safeCategories)
             else ...[
-              if (viewModel.searchHistory.isNotEmpty) ...[
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    const Text(
-                      'Tìm kiếm gần đây',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: AppTheme.textSecondary,
+              ValueListenableBuilder<List<String>>(
+                valueListenable: viewModel.searchHistoryNotifier,
+                builder: (context, history, _) {
+                  if (history.isEmpty) {
+                    return const SizedBox.shrink();
+                  }
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          const Text(
+                            'Tìm kiếm gần đây',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                          const Spacer(),
+                          TextButton(
+                            onPressed: viewModel.clearHistory,
+                            child: const Text('Xóa lịch sử'),
+                          ),
+                        ],
                       ),
-                    ),
-                    const Spacer(),
-                    TextButton(
-                      onPressed: viewModel.clearHistory,
-                      child: const Text('Xóa lịch sử'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final term in viewModel.searchHistory)
-                      InputChip(
-                        label: Text(term),
-                        onPressed: () {
-                          widget.onSelectHistoryTerm(term);
-                          Navigator.of(context).pop();
-                        },
-                        onDeleted: () => viewModel.removeHistoryQuery(term),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final term in history)
+                            InputChip(
+                              label: Text(term),
+                              onPressed: () {
+                                widget.onSelectHistoryTerm(term);
+                                Navigator.of(context).pop();
+                              },
+                              onDeleted: () =>
+                                  viewModel.removeHistoryQuery(term),
+                            ),
+                        ],
                       ),
-                  ],
-                ),
-              ],
+                    ],
+                  );
+                },
+              ),
               const SizedBox(height: 18),
               const _FilterSectionTitle('Danh mục'),
               const SizedBox(height: 8),

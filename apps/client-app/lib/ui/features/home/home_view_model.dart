@@ -313,6 +313,7 @@ class HomeViewModel extends ChangeNotifier {
         notifyListeners();
       } else {
         isLoading = true;
+        _notifyHeaderState();
         notifyListeners();
       }
     } else {

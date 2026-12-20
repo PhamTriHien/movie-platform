@@ -278,17 +278,19 @@ class _PlansScreenState extends State<PlansScreen> {
         listenable: _viewModel,
         builder: (context, _) {
           if (_viewModel.isLoading && _viewModel.plans.isEmpty) {
-            return Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 960),
-                child: ListView.separated(
-                  padding: const EdgeInsets.all(16),
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: 3,
-                  separatorBuilder: (_, _) => const SizedBox(height: 14),
-                  itemBuilder: (_, _) => const SkeletonBox(
-                    height: 170,
-                    borderRadius: 12,
+            return SkeletonPulseScope(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 960),
+                  child: ListView.separated(
+                    padding: const EdgeInsets.all(16),
+                    physics: const NeverScrollableScrollPhysics(),
+                    itemCount: 3,
+                    separatorBuilder: (_, _) => const SizedBox(height: 14),
+                    itemBuilder: (_, _) => const SkeletonBox(
+                      height: 170,
+                      borderRadius: 12,
+                    ),
                   ),
                 ),
               ),

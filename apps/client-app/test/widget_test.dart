@@ -139,11 +139,11 @@ void main() {
     );
 
     final image = tester.widget<Image>(find.byType(Image));
-    expect(image.filterQuality, FilterQuality.medium);
+    expect(image.filterQuality, FilterQuality.low);
     if (!kIsWeb) {
       expect(image.image, isA<ResizeImage>());
       final resized = image.image as ResizeImage;
-      expect(resized.height, 444);
+      expect(resized.height, 480);
       expect(resized.width, isNull);
     } else {
       expect(image.image, isNot(isA<ResizeImage>()));
@@ -193,11 +193,11 @@ void main() {
     );
 
     final image = tester.widget<Image>(find.byType(Image));
-    expect(image.filterQuality, FilterQuality.medium);
+    expect(image.filterQuality, FilterQuality.low);
     if (!kIsWeb) {
       expect(image.image, isA<ResizeImage>());
       final resized = image.image as ResizeImage;
-      expect(resized.height, 600);
+      expect(resized.height, 640);
       expect(resized.width, isNull);
     } else {
       expect(image.image, isNot(isA<ResizeImage>()));

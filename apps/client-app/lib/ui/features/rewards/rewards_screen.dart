@@ -216,18 +216,20 @@ class _RewardsScreenState extends State<RewardsScreen> {
         listenable: _viewModel,
         builder: (context, _) {
           if (_viewModel.isLoading && _viewModel.wallet == null) {
-            return Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 960),
-                child: ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: const [
-                    SkeletonBox(height: 150, borderRadius: 14),
-                    SizedBox(height: 16),
-                    SkeletonBox(height: 140, borderRadius: 14),
-                    SizedBox(height: 16),
-                    SkeletonBox(height: 220, borderRadius: 14),
-                  ],
+            return SkeletonPulseScope(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 960),
+                  child: ListView(
+                    padding: const EdgeInsets.all(16),
+                    children: const [
+                      SkeletonBox(height: 150, borderRadius: 14),
+                      SizedBox(height: 16),
+                      SkeletonBox(height: 140, borderRadius: 14),
+                      SizedBox(height: 16),
+                      SkeletonBox(height: 220, borderRadius: 14),
+                    ],
+                  ),
                 ),
               ),
             );
@@ -267,210 +269,262 @@ class _RewardsScreenState extends State<RewardsScreen> {
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 980),
-                child: ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: [
-                    _BalanceAndCheckInBanner(
-                      wallet: wallet,
-                      isSignedIn: _viewModel.isSignedIn,
-                      isCheckingIn: _viewModel.isCheckingIn,
-                      onCheckIn: _handleCheckIn,
-                      onSignIn: () => context.go('/account'),
-                    ),
-                    if (_viewModel.lastRedeemResult?.resultCode != null &&
-                        _viewModel.lastRedeemResult!.resultCode!
-                            .startsWith('XU')) ...[
-                      const SizedBox(height: 14),
-                      _VoucherHighlightCard(
-                        code: _viewModel.lastRedeemResult!.resultCode!,
-                        summary: _viewModel.lastRedeemResult!.resultSummary,
-                        onCopy: () {
-                          final code = _viewModel.lastRedeemResult!.resultCode!;
-                          Clipboard.setData(ClipboardData(text: code));
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('Đã sao chép mã $code.')),
-                          );
-                        },
-                        onGoPlans: () => context.push('/plans'),
-                      ),
-                    ],
-                    const SizedBox(height: 16),
-                    _DailyRewardedAdCard(
-                      wallet: wallet,
-                      policy: policy,
-                      activeAd: _viewModel.activeAdSession,
-                      countdownSeconds: _viewModel.adCountdownSeconds,
-                      isStarting: _viewModel.isStartingAd,
-                      isClaiming: _viewModel.isClaimingAd,
-                      onStartAd: _viewModel.startRewardedAd,
-                      onClaimAd: _handleClaimAd,
-                      onCancelAd: _viewModel.cancelRewardedAd,
-                      onOpenSponsor: _openSponsorLink,
-                    ),
-                    const SizedBox(height: 20),
-                    Text(
-                      'Cửa hàng đổi quà',
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                            fontWeight: FontWeight.w800,
-                          ),
-                    ),
-                    const SizedBox(height: 4),
-                    const Text(
-                      'Dùng Xu tích lũy để đổi ngày dùng gói Premium hoặc mã giảm giá.',
-                      style: TextStyle(
-                        color: AppTheme.textSecondary,
-                        fontSize: 13,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    if (_viewModel.rewards.isEmpty)
-                      const Card(
-                        child: Padding(
-                          padding: EdgeInsets.all(16),
-                          child: Text(
-                            'Hiện chưa có gói quà khả dụng.',
-                            style: TextStyle(color: AppTheme.textSecondary),
-                          ),
-                        ),
-                      )
-                    else
-                      GridView.builder(
-                        shrinkWrap: true,
-                        physics: const NeverScrollableScrollPhysics(),
-                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: isWide ? 2 : 1,
-                          mainAxisSpacing: 12,
-                          crossAxisSpacing: 12,
-                          mainAxisExtent: 158,
-                        ),
-                        itemCount: _viewModel.rewards.length,
-                        itemBuilder: (context, index) {
-                          final item = _viewModel.rewards[index];
-                          return _RewardCatalogCard(
-                            item: item,
-                            balance: wallet.balance,
-                            isSignedIn: _viewModel.isSignedIn,
-                            isRedeeming: _viewModel.redeemingCode == item.code,
-                            onRedeem: () => _handleRedeem(item),
-                          );
-                        },
-                      ),
-                    if (_viewModel.redemptions.isNotEmpty) ...[
-                      const SizedBox(height: 22),
-                      Text(
-                        'Quà đã đổi gần đây',
-                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w700,
+                child: CustomScrollView(
+                  slivers: [
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+                      sliver: SliverToBoxAdapter(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _BalanceAndCheckInBanner(
+                              wallet: wallet,
+                              isSignedIn: _viewModel.isSignedIn,
+                              isCheckingIn: _viewModel.isCheckingIn,
+                              onCheckIn: _handleCheckIn,
+                              onSignIn: () => context.go('/account'),
                             ),
-                      ),
-                      const SizedBox(height: 10),
-                      for (final r in _viewModel.redemptions.take(10))
-                        Card(
-                          margin: const EdgeInsets.only(bottom: 8),
-                          child: ListTile(
-                            dense: true,
-                            leading: const Icon(
-                              Icons.card_giftcard,
-                              color: AppTheme.primary,
-                            ),
-                            title: Text(
-                              r.resultSummary.isNotEmpty
-                                  ? r.resultSummary
-                                  : r.rewardCode,
-                              style: const TextStyle(fontWeight: FontWeight.w600),
-                            ),
-                            subtitle: Text(
-                              '-${r.costCoins} Xu · ${_formatDateTime(r.createdAt)}',
-                              style: const TextStyle(
-                                color: AppTheme.textSecondary,
-                                fontSize: 12,
+                            if (_viewModel.lastRedeemResult?.resultCode != null &&
+                                _viewModel.lastRedeemResult!.resultCode!
+                                    .startsWith('XU')) ...[
+                              const SizedBox(height: 14),
+                              _VoucherHighlightCard(
+                                code: _viewModel.lastRedeemResult!.resultCode!,
+                                summary:
+                                    _viewModel.lastRedeemResult!.resultSummary,
+                                onCopy: () {
+                                  final code =
+                                      _viewModel.lastRedeemResult!.resultCode!;
+                                  Clipboard.setData(ClipboardData(text: code));
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text('Đã sao chép mã $code.'),
+                                    ),
+                                  );
+                                },
+                                onGoPlans: () => context.push('/plans'),
                               ),
+                            ],
+                            const SizedBox(height: 16),
+                            ValueListenableBuilder<int>(
+                              valueListenable: _viewModel.adCountdownNotifier,
+                              builder: (context, countdownSeconds, _) {
+                                return _DailyRewardedAdCard(
+                                  wallet: wallet,
+                                  policy: policy,
+                                  activeAd: _viewModel.activeAdSession,
+                                  countdownSeconds: countdownSeconds,
+                                  isStarting: _viewModel.isStartingAd,
+                                  isClaiming: _viewModel.isClaimingAd,
+                                  onStartAd: _viewModel.startRewardedAd,
+                                  onClaimAd: _handleClaimAd,
+                                  onCancelAd: _viewModel.cancelRewardedAd,
+                                  onOpenSponsor: _openSponsorLink,
+                                );
+                              },
                             ),
-                            trailing: r.resultCode != null &&
-                                    r.resultCode!.startsWith('XU')
-                                ? OutlinedButton.icon(
-                                    onPressed: () {
-                                      Clipboard.setData(
-                                        ClipboardData(text: r.resultCode!),
-                                      );
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        SnackBar(
-                                          content: Text(
-                                            'Đã sao chép mã ${r.resultCode!}.',
-                                          ),
-                                        ),
-                                      );
-                                    },
-                                    icon: const Icon(Icons.copy, size: 15),
-                                    label: Text(r.resultCode!),
-                                  )
-                                : null,
-                          ),
-                        ),
-                    ],
-                    const SizedBox(height: 22),
-                    Text(
-                      'Lịch sử Xu gần đây',
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
-                    ),
-                    const SizedBox(height: 10),
-                    if (wallet.transactions.isEmpty)
-                      const Card(
-                        child: Padding(
-                          padding: EdgeInsets.all(16),
-                          child: Text(
-                            'Chưa có giao dịch Xu nào. Điểm danh hoặc xem quảng cáo để nhận Xu đầu tiên!',
-                            style: TextStyle(color: AppTheme.textSecondary),
-                          ),
-                        ),
-                      )
-                    else
-                      for (final tx in wallet.transactions.take(15))
-                        Card(
-                          margin: const EdgeInsets.only(bottom: 8),
-                          child: ListTile(
-                            dense: true,
-                            leading: CircleAvatar(
-                              radius: 17,
-                              backgroundColor: tx.amount >= 0
-                                  ? Colors.green.withValues(alpha: 0.16)
-                                  : AppTheme.navIndicator,
-                              child: Icon(
-                                tx.amount >= 0
-                                    ? Icons.add_circle_outline
-                                    : Icons.remove_circle_outline,
-                                size: 18,
-                                color: tx.amount >= 0
-                                    ? Colors.greenAccent
-                                    : AppTheme.primary,
-                              ),
+                            const SizedBox(height: 20),
+                            Text(
+                              'Cửa hàng đổi quà',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleLarge
+                                  ?.copyWith(fontWeight: FontWeight.w800),
                             ),
-                            title: Text(
-                              tx.description,
-                              style: const TextStyle(fontWeight: FontWeight.w600),
-                            ),
-                            subtitle: Text(
-                              '${_formatDateTime(tx.createdAt)} · Còn ${tx.balanceAfter} Xu',
-                              style: const TextStyle(
-                                color: AppTheme.textSecondary,
-                                fontSize: 12,
-                              ),
-                            ),
-                            trailing: Text(
-                              tx.amount >= 0
-                                  ? '+${tx.amount} Xu'
-                                  : '${tx.amount} Xu',
+                            const SizedBox(height: 4),
+                            const Text(
+                              'Dùng Xu tích lũy để đổi ngày dùng gói Premium hoặc mã giảm giá.',
                               style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                color: tx.amount >= 0
-                                    ? Colors.greenAccent
-                                    : AppTheme.primary,
+                                color: AppTheme.textSecondary,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (_viewModel.rewards.isEmpty)
+                      const SliverPadding(
+                        padding: EdgeInsets.symmetric(horizontal: 16),
+                        sliver: SliverToBoxAdapter(
+                          child: Card(
+                            child: Padding(
+                              padding: EdgeInsets.all(16),
+                              child: Text(
+                                'Hiện chưa có gói quà khả dụng.',
+                                style: TextStyle(color: AppTheme.textSecondary),
                               ),
                             ),
                           ),
                         ),
+                      )
+                    else
+                      SliverPadding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        sliver: SliverGrid(
+                          gridDelegate:
+                              SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: isWide ? 2 : 1,
+                            mainAxisSpacing: 12,
+                            crossAxisSpacing: 12,
+                            mainAxisExtent: 158,
+                          ),
+                          delegate: SliverChildBuilderDelegate(
+                            (context, index) {
+                              final item = _viewModel.rewards[index];
+                              return _RewardCatalogCard(
+                                item: item,
+                                balance: wallet.balance,
+                                isSignedIn: _viewModel.isSignedIn,
+                                isRedeeming:
+                                    _viewModel.redeemingCode == item.code,
+                                onRedeem: () => _handleRedeem(item),
+                              );
+                            },
+                            childCount: _viewModel.rewards.length,
+                          ),
+                        ),
+                      ),
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                      sliver: SliverToBoxAdapter(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (_viewModel.redemptions.isNotEmpty) ...[
+                              const SizedBox(height: 22),
+                              Text(
+                                'Quà đã đổi gần đây',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleMedium
+                                    ?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                              const SizedBox(height: 10),
+                              for (final r in _viewModel.redemptions.take(10))
+                                Card(
+                                  margin: const EdgeInsets.only(bottom: 8),
+                                  child: ListTile(
+                                    dense: true,
+                                    leading: const Icon(
+                                      Icons.card_giftcard,
+                                      color: AppTheme.primary,
+                                    ),
+                                    title: Text(
+                                      r.resultSummary.isNotEmpty
+                                          ? r.resultSummary
+                                          : r.rewardCode,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      '-${r.costCoins} Xu · ${_formatDateTime(r.createdAt)}',
+                                      style: const TextStyle(
+                                        color: AppTheme.textSecondary,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                    trailing: r.resultCode != null &&
+                                            r.resultCode!.startsWith('XU')
+                                        ? OutlinedButton.icon(
+                                            onPressed: () {
+                                              Clipboard.setData(
+                                                ClipboardData(
+                                                  text: r.resultCode!,
+                                                ),
+                                              );
+                                              ScaffoldMessenger.of(context)
+                                                  .showSnackBar(
+                                                SnackBar(
+                                                  content: Text(
+                                                    'Đã sao chép mã ${r.resultCode!}.',
+                                                  ),
+                                                ),
+                                              );
+                                            },
+                                            icon: const Icon(
+                                              Icons.copy,
+                                              size: 15,
+                                            ),
+                                            label: Text(r.resultCode!),
+                                          )
+                                        : null,
+                                  ),
+                                ),
+                            ],
+                            const SizedBox(height: 22),
+                            Text(
+                              'Lịch sử Xu gần đây',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                            const SizedBox(height: 10),
+                            if (wallet.transactions.isEmpty)
+                              const Card(
+                                child: Padding(
+                                  padding: EdgeInsets.all(16),
+                                  child: Text(
+                                    'Chưa có giao dịch Xu nào. Điểm danh hoặc xem quảng cáo để nhận Xu đầu tiên!',
+                                    style: TextStyle(
+                                      color: AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              )
+                            else
+                              for (final tx in wallet.transactions.take(15))
+                                Card(
+                                  margin: const EdgeInsets.only(bottom: 8),
+                                  child: ListTile(
+                                    dense: true,
+                                    leading: CircleAvatar(
+                                      radius: 17,
+                                      backgroundColor: tx.amount >= 0
+                                          ? Colors.green.withValues(alpha: 0.16)
+                                          : AppTheme.navIndicator,
+                                      child: Icon(
+                                        tx.amount >= 0
+                                            ? Icons.add_circle_outline
+                                            : Icons.remove_circle_outline,
+                                        size: 18,
+                                        color: tx.amount >= 0
+                                            ? Colors.greenAccent
+                                            : AppTheme.primary,
+                                      ),
+                                    ),
+                                    title: Text(
+                                      tx.description,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      '${_formatDateTime(tx.createdAt)} · Còn ${tx.balanceAfter} Xu',
+                                      style: const TextStyle(
+                                        color: AppTheme.textSecondary,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                    trailing: Text(
+                                      tx.amount >= 0
+                                          ? '+${tx.amount} Xu'
+                                          : '${tx.amount} Xu',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w800,
+                                        color: tx.amount >= 0
+                                            ? Colors.greenAccent
+                                            : AppTheme.primary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
