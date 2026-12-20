@@ -901,7 +901,7 @@ export async function synthesizeVietnameseSpeech(
   const normalizedPriority = priority === 'low' ? 'low' : 'high';
   const cacheKey = crypto
     .createHash('sha1')
-    .update(`${safeLang}:${voiceProfile.id}:${ssmlRate}:${maxDurKey}:${speechText}`)
+    .update(`p2:${safeLang}:${voiceProfile.id}:${ssmlRate}:${maxDurKey}:${speechText}`)
     .digest('hex');
 
   const cached = ttsAudioCache.get(cacheKey);

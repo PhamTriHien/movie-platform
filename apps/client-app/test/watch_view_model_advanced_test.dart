@@ -1601,7 +1601,7 @@ void main() {
       expect(fakeDubEngine.playedUrls.length, 1);
       expect(fakeDubEngine.playedUrls.single, contains('/v1/playback/ai-dub/tts'));
       expect(fakeDubEngine.playedUrls.single, contains('rate=1.00'));
-      expect(fakeDubEngine.playedUrls.single, contains('maxDuration=3.15'));
+      expect(fakeDubEngine.playedUrls.single, contains('maxDuration=3.45'));
       expect(fakeDubEngine.prefetchedUrls.length, greaterThanOrEqualTo(2));
       expect(fakeEngine.currentSnapshot.volume, closeTo(1.0 * vm.aiDubOriginalDuckRatio, 0.001));
 
@@ -1972,10 +1972,10 @@ void main() {
       expect(fakeDubEngine.playedUrls.single, contains('/v1/playback/ai-dub/tts'));
       expect(fakeDubEngine.playedUrls.single, contains('voice=female'));
       expect(fakeDubEngine.playedUrls.single, contains('rate=1.00'));
-      expect(fakeDubEngine.playedUrls.single, contains('maxDuration=4.15'));
+      expect(fakeDubEngine.playedUrls.single, contains('maxDuration=4.35'));
       expect(fakeDubEngine.rates.single, closeTo(1.0, 0.001));
       expect(fakeDubEngine.prefetchedUrls.length, greaterThanOrEqualTo(3));
-      expect(fakeDubEngine.prefetchedUrls.first, contains('maxDuration=4.15'));
+      expect(fakeDubEngine.prefetchedUrls.first, contains('maxDuration=4.35'));
       expect(fakeEngine.currentSnapshot.volume, closeTo(1.0 * vm.aiDubOriginalDuckRatio, 0.001));
 
       // Moving well past Cue 0 end while Cue 0 still speaks must NEVER cut it off mid-sentence

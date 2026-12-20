@@ -2723,3 +2723,65 @@ test('startAutoSubtitleJob retargets completed partial job when seeking outside 
     }
   }
 });
+
+test('Python neural TTS cadence helpers calibrate per-model length scale and balance cue tempo', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptDir = path.resolve(testDir, '../../../scripts');
+  const pythonBin = env.asrPythonBin || 'python';
+  const pyCode = [
+    'import json, sys',
+    `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+    'import neural_tts_worker as mod',
+    'medium_line = "Một hai ba bốn năm sáu bảy tám chín"',
+    'short_line = "Đi thôi"',
+    'mid_short_line = "Xin chào anh bạn"',
+    'long_line = " ".join(["từ"] * 20)',
+    'print(json.dumps({',
+    '  "scales": {',
+    '    "cake_v3": mod.resolve_piper_length_scale("cake_v3", medium_line),',
+    '    "diemdam": mod.resolve_piper_length_scale("diemdam", medium_line),',
+    '    "tramvang": mod.resolve_piper_length_scale("tramvang", medium_line),',
+    '    "thanhnien": mod.resolve_piper_length_scale("thanhnien", medium_line),',
+    '  },',
+    '  "shortLift": {',
+    '    "cake_v3_2w": mod.resolve_piper_length_scale("cake_v3", short_line),',
+    '    "tramvang_2w": mod.resolve_piper_length_scale("tramvang", short_line),',
+    '    "thanhnien_2w": mod.resolve_piper_length_scale("thanhnien", short_line),',
+    '    "cake_v3_4w": mod.resolve_piper_length_scale("cake_v3", mid_short_line),',
+    '    "diemdam_4w": mod.resolve_piper_length_scale("diemdam", mid_short_line),',
+    '  },',
+    '  "tempo": {',
+    '    "shortSlow": mod.compute_balanced_tempo(short_line, 0.60, 1.0, 2.5),',
+    '    "normal": mod.compute_balanced_tempo(medium_line, 1.80, 1.0, 2.2),',
+    '    "slightOverflow": mod.compute_balanced_tempo(medium_line, 2.24, 1.0, 2.0),',
+    '    "longOverflow": mod.compute_balanced_tempo(long_line, 4.20, 1.0, 1.8),',
+    '    "highRate": mod.compute_balanced_tempo(long_line, 5.0, 1.5, 1.5),',
+    '  },',
+    '}))',
+  ].join('\n');
+
+  const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
+  const result = JSON.parse(rawOut.trim());
+  assert.deepEqual(result.scales, {
+    cake_v3: 1.0,
+    diemdam: 0.9,
+    tramvang: 0.88,
+    thanhnien: 1.06,
+  });
+  assert.deepEqual(result.shortLift, {
+    cake_v3_2w: 0.92,
+    tramvang_2w: 0.81,
+    thanhnien_2w: 0.975,
+    cake_v3_4w: 0.96,
+    diemdam_4w: 0.864,
+  });
+  assert.ok(result.tempo.shortSlow > 1.05 && result.tempo.shortSlow <= 1.16);
+  assert.equal(result.tempo.normal, 1.0);
+  assert.equal(result.tempo.slightOverflow, 1.12);
+  assert.ok(result.tempo.longOverflow > 1.18 && result.tempo.longOverflow <= 1.28);
+  assert.ok(result.tempo.highRate <= 1.86);
+});

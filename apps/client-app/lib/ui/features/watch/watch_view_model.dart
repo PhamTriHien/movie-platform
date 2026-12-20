@@ -1552,11 +1552,12 @@ class WatchViewModel extends ChangeNotifier {
     final cue = _aiDubCues[cueIndex];
     final cueDur = cue.endSeconds - cue.startSeconds;
     if (cueDur <= 0.1) return null;
-    var available = cueDur + 0.25;
+    var available = cueDur + 0.45;
     if (cueIndex + 1 < _aiDubCues.length) {
-      final gapUntilNext = _aiDubCues[cueIndex + 1].startSeconds - cue.startSeconds;
+      final gapUntilNext =
+          _aiDubCues[cueIndex + 1].startSeconds - cue.startSeconds;
       available = gapUntilNext > 0.2
-          ? math.min(cueDur + 0.15, gapUntilNext - 0.10)
+          ? math.min(cueDur + 0.45, gapUntilNext - 0.15)
           : cueDur;
     }
     final clamped = available.clamp(0.45, 30.0);

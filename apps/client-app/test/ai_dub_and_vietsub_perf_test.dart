@@ -1307,6 +1307,102 @@ void main() {
         vm.dispose();
       },
     );
+
+    test(
+      'computeCueMaxDuration caps tight gaps and grants breathing room into silence',
+      () async {
+        for (final scenario in const [
+          (nextStart: 3.2, expectedMaxDuration: 'maxDuration=2.05'),
+          (nextStart: 5.5, expectedMaxDuration: 'maxDuration=2.45'),
+        ]) {
+          final client = MockClient((request) async {
+            final path = request.url.path;
+            if (path == '/v1/catalog/titles/perf-series') {
+              return _json(_titleJson());
+            }
+            if (path == '/v1/playback/session' && request.method == 'POST') {
+              return _json(_sessionJson(episodeId: 'ep-1'));
+            }
+            if (path.startsWith('/v1/playback/subtitles/episode/')) {
+              return _json({'subtitles': []});
+            }
+            if (path == '/v1/playback/subtitles/auto-generate' &&
+                request.method == 'POST') {
+              return _json({
+                'jobId': 'job-gap-${scenario.nextStart}',
+                'status': 'completed',
+                'language': 'zh',
+                'revision': 1,
+                'cueCount': 2,
+                'processedSeconds': 1200,
+                'durationSeconds': 1200,
+                'coveredRanges': [
+                  [0, 1200],
+                ],
+                'track': {
+                  'id': 'sub-asr-gap-${scenario.nextStart}',
+                  'languageCode': 'vi',
+                  'label': 'AI Vietsub',
+                  'format': 'vtt',
+                  'url': '/v1/playback/subtitles/cached/gap.vtt?rev=1',
+                  'isDefault': true,
+                },
+                'cues': [
+                  {
+                    'index': 0,
+                    'startSeconds': 1.0,
+                    'endSeconds': 3.0,
+                    'text': 'Lời thoại thứ nhất',
+                  },
+                  {
+                    'index': 1,
+                    'startSeconds': scenario.nextStart,
+                    'endSeconds': scenario.nextStart + 2.0,
+                    'text': 'Lời thoại thứ hai',
+                  },
+                ],
+              });
+            }
+            if (path.startsWith('/v1/playback/session/') &&
+                request.method == 'DELETE') {
+              return _json({'ok': true});
+            }
+            return _json({'message': 'Not found'}, 404);
+          });
+
+          final engine = _PerfPlayerEngine();
+          final dubEngine = _PerfAiDubbingEngine();
+          final vm = buildVm(
+            client: client,
+            engine: engine,
+            dubEngine: dubEngine,
+          );
+
+          await vm.initialize();
+          engine.emitSnapshot(
+            engine.currentSnapshot.copyWith(
+              status: PlayerStatus.playing,
+              position: const Duration(milliseconds: 1500),
+            ),
+          );
+
+          await vm.toggleAiDubbing(true);
+          await Future<void>.delayed(Duration.zero);
+
+          expect(dubEngine.playedUrls.length, 1);
+          expect(
+            dubEngine.playedUrls.single,
+            contains(scenario.expectedMaxDuration),
+          );
+          expect(
+            dubEngine.prefetchedUrls.first,
+            contains(scenario.expectedMaxDuration),
+          );
+
+          vm.dispose();
+        }
+      },
+    );
   });
 
   group('Image cache memory caps and pressure handling', () {

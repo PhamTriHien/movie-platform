@@ -7,6 +7,7 @@ import inspect
 import io
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -76,6 +77,58 @@ MODEL_SOURCES = {
         'https://huggingface.co/vongocanhthi/acut-piper-vietnamese/resolve/main/piper/vi/vi_VN/thanh_nien_tu_tin/medium/vi_VN-thanh_nien_tu_tin-medium.onnx.json',
     ),
 }
+
+MODEL_LENGTH_SCALE = {
+    'cake_v3': 1.00,
+    'diemdam': 0.90,
+    'tramvang': 0.88,
+    'thanhnien': 1.06,
+}
+MIN_NATURAL_WPS = 4.65
+
+
+def _count_spoken_words(text):
+    return len(re.findall(r'[\w\u00C0-\u1EF9]+', str(text or '')))
+
+
+def resolve_piper_length_scale(model_key, text):
+    base = MODEL_LENGTH_SCALE.get(str(model_key or '').strip(), 1.00)
+    words = _count_spoken_words(text)
+    if 1 <= words <= 3:
+        base *= 0.92
+    elif 4 <= words <= 5:
+        base *= 0.96
+    return round(min(1.12, max(0.80, base)), 3)
+
+
+def compute_balanced_tempo(text, raw_dur, safe_rate, max_duration=None):
+    safe_rate = min(2.25, max(0.75, float(safe_rate or 1.0)))
+    words = _count_spoken_words(text)
+    floor_tempo = safe_rate
+    if 1 <= words <= 8 and raw_dur > 0.05:
+        raw_wps = words / float(raw_dur)
+        desired_wps = MIN_NATURAL_WPS * safe_rate
+        if (raw_wps * safe_rate) < desired_wps and raw_wps > 0.1:
+            floor_tempo = min(safe_rate * 1.16, desired_wps / raw_wps)
+
+    effective_tempo = floor_tempo
+    if max_duration is not None and raw_dur > 0.0:
+        projected_dur = float(raw_dur) / floor_tempo
+        if projected_dur > float(max_duration):
+            ratio = projected_dur / float(max_duration)
+            max_rel_boost = max(0.12, min(0.28, 0.28 - max(0.0, safe_rate - 1.25) * 0.22))
+            abs_cap = min(2.25, safe_rate * (1.0 + max_rel_boost))
+            linear_knee = 1.16
+            if ratio <= linear_knee:
+                fit_tempo = floor_tempo * ratio
+            else:
+                excess = ratio - linear_knee
+                knee_base = floor_tempo * linear_knee
+                headroom = max(0.0, abs_cap - knee_base)
+                fit_tempo = knee_base + headroom * (excess / (excess + 0.45))
+            effective_tempo = min(abs_cap, max(floor_tempo, fit_tempo))
+
+    return round(min(2.25, max(0.75, effective_tempo)), 3)
 
 _WRITE_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
@@ -362,6 +415,7 @@ def _synthesize_piper(req, safe_rate, max_duration=None, req_id=None):
     if _is_cancelled(req_id):
         raise _RequestCancelled()
     model_key = str(req.get('modelKey') or 'cake_v3').strip()
+    text = str(req.get('text') or '').strip()
     raw_spk = req.get('speakerId')
     speaker_id = int(raw_spk) if raw_spk is not None else None
 
@@ -369,7 +423,7 @@ def _synthesize_piper(req, safe_rate, max_duration=None, req_id=None):
     noise_w = req.get('noiseW')
     cfg = SynthesisConfig(
         speaker_id=speaker_id,
-        length_scale=1.0,
+        length_scale=resolve_piper_length_scale(model_key, text),
         noise_scale=float(noise_scale) if noise_scale is not None else None,
         noise_w_scale=float(noise_w) if noise_w is not None else None,
     )
@@ -378,7 +432,6 @@ def _synthesize_piper(req, safe_rate, max_duration=None, req_id=None):
     if _is_cancelled(req_id):
         raise _RequestCancelled()
     sample_rate = int(voice.config.sample_rate)
-    text = str(req.get('text') or '').strip()
     chunks = []
     for chunk in voice.synthesize(text, cfg):
         if _is_cancelled(req_id):
@@ -389,11 +442,7 @@ def _synthesize_piper(req, safe_rate, max_duration=None, req_id=None):
         raise RuntimeError('Piper synthesized empty audio')
 
     raw_dur = pcm.size / float(sample_rate)
-    effective_tempo = safe_rate
-    if max_duration is not None and raw_dur > 0.0 and (raw_dur / safe_rate) > max_duration:
-        needed = raw_dur / max_duration
-        max_fit = min(2.15, max(safe_rate, safe_rate * 1.85))
-        effective_tempo = min(max_fit, max(safe_rate, needed))
+    effective_tempo = compute_balanced_tempo(text, raw_dur, safe_rate, max_duration)
 
     if _is_cancelled(req_id):
         raise _RequestCancelled()
@@ -494,19 +543,22 @@ async def _edge_fallback_async(text, voice_name, ssml_rate):
     return b''.join(parts)
 
 
-def _synthesize_edge_fallback(req, safe_rate):
+def _synthesize_edge_fallback(req, safe_rate, max_duration=None):
     if not HAS_EDGE_TTS:
         raise RuntimeError('Edge TTS dependencies are not installed')
     text = str(req.get('text') or '').strip()
     edge_voice = str(req.get('edgeVoice') or 'vi-VN-HoaiMyNeural').strip()
-    pct = round((safe_rate - 1.0) * 100)
+    words = _count_spoken_words(text)
+    est_dur = max(0.35, words / 4.8) if words > 0 else 1.0
+    balanced_rate = compute_balanced_tempo(text, est_dur, safe_rate, max_duration)
+    pct = round((balanced_rate - 1.0) * 100)
     ssml_rate = f'+{pct}%' if pct >= 0 else f'{pct}%'
     loop = _ensure_edge_loop()
     fut = asyncio.run_coroutine_threadsafe(
         _edge_fallback_async(text, edge_voice, ssml_rate),
         loop,
     )
-    return fut.result(timeout=20.0)
+    return fut.result(timeout=20.0), balanced_rate
 
 
 def process_request(req):
@@ -561,7 +613,11 @@ def process_request(req):
         return
 
     try:
-        edge_bytes = _synthesize_edge_fallback(req, safe_rate)
+        edge_bytes, edge_fit_rate = _synthesize_edge_fallback(
+            req,
+            safe_rate,
+            max_duration=max_duration,
+        )
         if _is_cancelled(req_id):
             return
         if edge_bytes:
@@ -570,7 +626,7 @@ def process_request(req):
                 'ok': True,
                 'engine': 'edge-neural',
                 'appliedRate': safe_rate,
-                'fitRate': safe_rate,
+                'fitRate': edge_fit_rate,
                 'audioBase64': base64.b64encode(edge_bytes).decode('ascii'),
             })
             return
