@@ -26,6 +26,7 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   SubtitleTrack? _pendingSubtitleTrack;
   int _subtitleOpSeq = 0;
   String? _activeExternalSubUrl;
+  PlayerBufferProfile _activeBufferProfile = PlayerBufferProfile.standard;
 
   @override
   PlayerSnapshot get currentSnapshot => _snapshot;
@@ -268,7 +269,20 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
         );
     _subtitleDelaySeconds = 0.0;
     if (player.platform is mk.NativePlayer) {
-      await (player.platform as mk.NativePlayer).setProperty('sub-delay', '0');
+      final platform = player.platform as mk.NativePlayer;
+      await platform.setProperty('sub-delay', '0');
+      if (source.bufferProfile != _activeBufferProfile) {
+        if (source.bufferProfile == PlayerBufferProfile.shorts) {
+          await platform.setProperty('demuxer-max-bytes', '8MiB');
+          await platform.setProperty('demuxer-max-back-bytes', '1MiB');
+          await platform.setProperty('cache-secs', '10');
+        } else {
+          await platform.setProperty('demuxer-max-bytes', '32MiB');
+          await platform.setProperty('demuxer-max-back-bytes', '12MiB');
+          await platform.setProperty('cache-secs', '30');
+        }
+        _activeBufferProfile = source.bufferProfile;
+      }
     }
 
     await player.open(

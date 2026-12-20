@@ -14,6 +14,7 @@ import 'features/plans/plans_screen.dart';
 import 'features/rewards/rewards_screen.dart';
 import 'features/schedule/schedule_screen.dart';
 import 'features/search/search_screen.dart';
+import 'features/shorts/shorts_screen.dart';
 import 'features/support/support_screen.dart';
 import 'features/title_detail/title_detail_screen.dart';
 import 'features/watch/watch_screen.dart';
@@ -26,6 +27,7 @@ bool isShellBranchPath(String route) {
       rawPath.length > 1 ? rawPath.replaceFirst(RegExp(r'/+$'), '') : rawPath;
   return cleanPath == '' ||
       cleanPath == '/' ||
+      cleanPath == '/shorts' ||
       cleanPath == '/search' ||
       cleanPath == '/library' ||
       cleanPath == '/account';
@@ -85,6 +87,7 @@ String? normalizeDeepLinkUri(Uri uri) {
           'rewards',
           'library',
           'search',
+          'shorts',
           'account',
           'admin',
           'schedule',
@@ -120,6 +123,7 @@ String? normalizeDeepLinkUri(Uri uri) {
     '/ho-tro': '/support',
     '/tai-khoan': '/account',
     '/tim-kiem': '/search',
+    '/phim-ngan': '/shorts',
     '/login': '/account',
     '/dang-nhap': '/account',
   };
@@ -147,6 +151,13 @@ String? normalizeDeepLinkUri(Uri uri) {
   return null;
 }
 
+bool _isShortsLocation(String route) {
+  final rawPath = Uri.tryParse(route)?.path ?? route;
+  final cleanPath =
+      rawPath.length > 1 ? rawPath.replaceFirst(RegExp(r'/+$'), '') : rawPath;
+  return cleanPath == '/shorts';
+}
+
 GoRouter createAppRouter(
   AppDependencies deps, {
   String? initialLocation,
@@ -154,10 +165,13 @@ GoRouter createAppRouter(
   GoRouter.optionURLReflectsImperativeAPIs = true;
   final rootNavigatorKey = GlobalKey<NavigatorState>();
   final homeRetapSignal = ValueNotifier<int>(0);
+  final shortsActiveSignal = ValueNotifier<bool>(
+    _isShortsLocation(initialLocation ?? '/'),
+  );
   String? lastTriggeredSearchUri;
   var searchRouteEpoch = 0;
 
-  return GoRouter(
+  final router = GoRouter(
     navigatorKey: rootNavigatorKey,
     initialLocation: initialLocation ?? '/',
     overridePlatformDefaultLocation: initialLocation != null,
@@ -242,6 +256,26 @@ GoRouter createAppRouter(
                     userSyncRepository: deps.userSyncRepository,
                     activityBus: deps.activityBus,
                     homeRetapSignal: homeRetapSignal,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/shorts',
+                pageBuilder: (context, state) => buildShellTabPage(
+                  key: state.pageKey,
+                  child: ShortsScreen(
+                    shortsRepository: deps.shortsRepository,
+                    catalogRepository: deps.catalogRepository,
+                    playbackRepository: deps.playbackRepository,
+                    reviewRepository: deps.reviewRepository,
+                    authSession: deps.authRepository,
+                    playerEngineFactory: deps.playerEngineFactory,
+                    isTabActiveListenable: shortsActiveSignal,
+                    activityBus: deps.activityBus,
                   ),
                 ),
               ),
@@ -455,6 +489,18 @@ GoRouter createAppRouter(
       ),
     ],
   );
+
+  void syncShortsActive() {
+    final currentPath = router.routerDelegate.currentConfiguration.uri.path;
+    final nextActive = _isShortsLocation(currentPath);
+    if (shortsActiveSignal.value != nextActive) {
+      shortsActiveSignal.value = nextActive;
+    }
+  }
+
+  router.routerDelegate.addListener(syncShortsActive);
+  syncShortsActive();
+  return router;
 }
 
 class _FocusSafeBranchContainer extends StatelessWidget {

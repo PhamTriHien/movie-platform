@@ -23,6 +23,7 @@ import { drmLicenseHandler, playbackRouter } from './modules/playback/playback.r
 import { reportsRouter } from './modules/reports/reports.routes.js';
 import { reviewsRouter } from './modules/reviews/reviews.routes.js';
 import { searchRouter } from './modules/search/search.routes.js';
+import { shortsRouter } from './modules/shorts/shorts.routes.js';
 import { telemetryRouter } from './modules/telemetry/telemetry.routes.js';
 import { watchPartyRouter } from './modules/watch-party/watch-party.routes.js';
 import { healthRouter } from './routes/health.routes.js';
@@ -123,6 +124,7 @@ export function createApp() {
   app.use('/v1/activity', activityRouter);
   app.use('/v1/offline', offlineRouter);
   app.use('/v1/reviews', writeRateLimiter, reviewsRouter);
+  app.use('/v1/shorts', writeRateLimiter, shortsRouter);
   app.use('/v1/reports', writeRateLimiter, reportsRouter);
   app.use('/v1/notifications', notificationsRouter);
   app.use('/v1/watch-party', watchPartyRouter);

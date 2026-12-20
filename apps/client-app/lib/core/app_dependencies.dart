@@ -10,6 +10,7 @@ import '../data/repositories/playback_repository.dart';
 import '../data/repositories/profile_repository.dart';
 import '../data/repositories/review_repository.dart';
 import '../data/repositories/settings_repository.dart';
+import '../data/repositories/shorts_repository.dart';
 import '../data/repositories/user_sync_repository.dart';
 import '../data/repositories/watch_party_repository.dart';
 import '../data/services/api_client.dart';
@@ -41,6 +42,7 @@ class AppDependencies {
     required this.userSyncRepository,
     required this.commercialRepository,
     required this.watchPartyRepository,
+    required this.shortsRepository,
     required this.deepLinkService,
     required this.windowControl,
     required this.playerEngineFactory,
@@ -140,6 +142,10 @@ class AppDependencies {
         activityBus: activityBus,
       ),
       watchPartyRepository: WatchPartyRepository(apiClient: apiClient),
+      shortsRepository: ShortsRepository(
+        apiClient: apiClient,
+        authSession: authRepository,
+      ),
       deepLinkService: deepLinkService,
       windowControl: windowControl,
       playerEngineFactory: createAppPlayerEngine,
@@ -159,6 +165,7 @@ class AppDependencies {
   final UserSyncRepository userSyncRepository;
   final CommercialRepository commercialRepository;
   final WatchPartyRepository watchPartyRepository;
+  final ShortsRepository shortsRepository;
   final DeepLinkService deepLinkService;
   final WindowControlPort windowControl;
   final AppPlayerEngine Function() playerEngineFactory;

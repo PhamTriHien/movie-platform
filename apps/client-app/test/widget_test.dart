@@ -13,7 +13,7 @@ import 'package:movie_client_app/ui/core/title_card.dart';
 
 void main() {
   testWidgets(
-      'AppShell renders 4-tab NavigationBar on mobile and NavigationRail on desktop',
+      'AppShell renders 5-tab NavigationBar on mobile and NavigationRail on desktop',
       (WidgetTester tester) async {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -30,9 +30,10 @@ void main() {
       ),
     );
     final navBar = tester.widget<NavigationBar>(find.byType(NavigationBar));
-    expect(navBar.destinations, hasLength(4));
-    expect(navBar.selectedIndex, 2);
+    expect(navBar.destinations, hasLength(5));
+    expect(navBar.selectedIndex, 3);
     expect(find.text('Khám phá'), findsOneWidget);
+    expect(find.text('Shorts'), findsOneWidget);
     expect(find.text('Tìm kiếm'), findsOneWidget);
     expect(find.text('Thư viện'), findsOneWidget);
     expect(find.text('Tài khoản'), findsOneWidget);
@@ -49,8 +50,8 @@ void main() {
       ),
     );
     final navRail = tester.widget<NavigationRail>(find.byType(NavigationRail));
-    expect(navRail.destinations, hasLength(4));
-    expect(navRail.selectedIndex, 3);
+    expect(navRail.destinations, hasLength(5));
+    expect(navRail.selectedIndex, 4);
     expect(find.byType(NavigationBar), findsNothing);
     expect(find.byType(AppBrandLogo), findsOneWidget);
   });

@@ -29,6 +29,7 @@ import {
   createEpisodeStoryBible,
   mergeStoryBibleGlossary,
 } from './subtitle-context-translator.js';
+import { resolveShortEpisodeById } from '../shorts/shorts.service.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ASR_SCRIPT_PATH = path.resolve(__dirname, '../../../scripts/asr_transcribe.py');
@@ -468,6 +469,20 @@ function buildFilmContext(baseContext = {}, cachedMeta = null, episode = null, f
 }
 
 async function resolveEpisodeStream({ episodeId, sourceId, titleSlug = null, context = null }) {
+  const shortEpisode = resolveShortEpisodeById(episodeId);
+  if (shortEpisode?.manifestUrl) {
+    const effectiveSlug =
+      shortEpisode.titleSlug || (typeof titleSlug === 'string' ? titleSlug.trim() : '');
+    const cachedMeta = effectiveSlug ? getCachedTitleMeta(effectiveSlug) : null;
+    return {
+      streamUrl: String(shortEpisode.manifestUrl).trim(),
+      streamType: shortEpisode.streamType === 'mp4' ? 'mp4' : 'hls',
+      headers: sanitizeUpstreamHeaders(shortEpisode.headers),
+      durationSeconds: Number(shortEpisode.durationSeconds || 0),
+      filmContext: buildFilmContext(context, cachedMeta, shortEpisode, effectiveSlug),
+    };
+  }
+
   const liveEpisode = await resolveAnyLiveEpisodeByIdAsync(episodeId, { titleSlug });
 
   if (liveEpisode) {

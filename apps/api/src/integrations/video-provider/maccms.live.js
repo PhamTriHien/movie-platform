@@ -37,6 +37,7 @@ const PROVIDERS = {
       movies: [1, 6, 7, 8, 9, 10, 11, 12],
       series: [2, 13, 14, 15, 16, 21, 22],
       animation: [4, 29, 30, 31, 32, 33],
+      shorts: [36],
     },
   },
   ikun: {
@@ -167,6 +168,7 @@ const PROVIDERS = {
       movies: [20, 21, 22, 23, 24, 25, 26, 27],
       series: [30, 31, 32, 33, 34, 35, 36, 37, 38],
       animation: [39, 40, 41, 42, 43, 44, 50],
+      shorts: [58],
     },
   },
   lzi: {
@@ -199,6 +201,7 @@ const PROVIDERS = {
       movies: [1, 6, 7, 8, 9, 10, 11, 12],
       series: [2, 13, 14, 15, 16, 21, 22, 23, 24],
       animation: [4, 29, 30, 31, 32, 33, 37],
+      shorts: [36],
     },
   },
   modu: {
@@ -492,6 +495,7 @@ const PROVIDERS = {
       movies: [1, 6, 7, 8, 9, 10, 11, 12, 23, 40, 41, 42],
       series: [2, 13, 14, 15, 16, 25, 26, 44],
       animation: [4, 23, 30, 31, 32, 43],
+      shorts: [22],
     },
   },
   tianya: {
@@ -606,6 +610,7 @@ const PROVIDERS = {
       series: [201, 203, 205, 2, 202, 204, 206, 207, 208, 5, 501, 502, 503, 504, 505, 506, 507, 508],
       animation: [401, 4, 108, 402, 403, 404, 405],
       china: [201, 203, 205, 401, 502],
+      shorts: [5],
     },
   },
   jiji: {
@@ -623,6 +628,7 @@ const PROVIDERS = {
       series: [13, 14, 21, 2, 15, 16, 22, 23, 24, 36],
       animation: [29, 4, 37, 30, 31, 32, 33],
       china: [13, 14, 21, 29, 36],
+      shorts: [36],
     },
   },
   zy360: {
@@ -689,6 +695,7 @@ const PROVIDERS = {
 };
 
 export const MACCMS_PROVIDER_KEYS = Object.keys(PROVIDERS);
+export const SHORT_DRAMA_PROVIDER_KEYS = ['ffzy', 'bfzy', 'dzzy', 'changzhang', 'dytt', 'jiji'];
 export const MACCMS_PROVIDERS_META = Object.values(PROVIDERS).map(({ key, label, envKey }) => ({
   key,
   label,
@@ -1251,6 +1258,157 @@ export async function getMacCmsTitleBySlug(slug) {
     seasons,
     episodes: episodeDtos,
   };
+}
+
+export async function getMacCmsShortDramas({ providerKey, page = 1, limit = 12 } = {}) {
+  const { cfg, baseUrl } = getProviderConfig(providerKey);
+  const typeIds = cfg.categories.shorts;
+  if (!Array.isArray(typeIds) || typeIds.length === 0) {
+    throw new HttpError(400, `Provider does not support shorts: ${providerKey}`);
+  }
+
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 12;
+  const typeId = typeIds[0];
+  const params = new URLSearchParams({
+    ac: 'detail',
+    t: String(typeId),
+    pg: String(safePage),
+  });
+
+  const payload = await fetchSafeJson(buildUrl(baseUrl, params), {
+    cache: responseCache,
+    cacheKey: `${cfg.key}:shorts:${typeId}:p${safePage}`,
+    ttlMs: LIST_CACHE_TTL_MS,
+    providerLabel: cfg.label,
+    preserveLargeIds: true,
+  });
+
+  const list = Array.isArray(payload?.list) ? payload.list : [];
+  const seenIds = new Set();
+  const items = [];
+
+  for (const rawItem of list) {
+    const vodId = String(rawItem?.vod_id ?? '').trim();
+    if (!vodId || seenIds.has(vodId) || !isQualifiedItem(rawItem, cfg)) {
+      continue;
+    }
+
+    const parsedEpisodes = parseMacCmsPlaySources(
+      rawItem.vod_play_from,
+      rawItem.vod_play_url,
+      cfg.label,
+      `${cfg.prefix}:${vodId}`,
+      { displayPrefix: cfg.label }
+    );
+
+    const directEpisodes = [];
+    for (const ep of parsedEpisodes) {
+      const directSources = prioritizePlayableSources(
+        cfg,
+        ep.sources.filter(
+          (src) =>
+            (src.streamType === 'hls' || src.streamType === 'mp4') &&
+            typeof src.manifestUrl === 'string' &&
+            src.manifestUrl.trim()
+        )
+      );
+      if (directSources.length === 0) {
+        continue;
+      }
+      directEpisodes.push({
+        episodeNumber: ep.episodeNumber,
+        slugSuffix: ep.slugSuffix,
+        isFreePreview: ep.isFreePreview,
+        sources: directSources,
+        defaultSource: directSources[0],
+      });
+    }
+
+    if (directEpisodes.length < 2) {
+      continue;
+    }
+
+    seenIds.add(vodId);
+    const titleId = deterministicUuid(`${cfg.key}:title:${vodId}`);
+    const titleSlug = `${cfg.prefix}:${vodId}`;
+    const thumb = resolveHttpsImage(rawItem.vod_pic);
+    const backdrop = resolveHttpsImage(rawItem.vod_pic_slide, thumb);
+    if (thumb || backdrop) {
+      summaryThumbCache.set(titleSlug, {
+        posterUrl: thumb || backdrop,
+        backdropUrl: backdrop || thumb,
+      });
+    }
+
+    const modifiedAt = parseMacCmsTime(rawItem.vod_time);
+    const parsedYear =
+      parseReleaseYear(rawItem.vod_year) ??
+      (modifiedAt ? parseReleaseYear(modifiedAt.slice(0, 4)) : null);
+    const durationMinutes = Number.parseInt(String(rawItem.vod_duration ?? ''), 10);
+    const durationSeconds =
+      Number.isInteger(durationMinutes) && durationMinutes > 0 && durationMinutes <= 600
+        ? durationMinutes * 60
+        : 0;
+    const is4k =
+      (cfg.fourKTypeIds?.has(Number(rawItem.type_id)) ?? false) ||
+      /4k/i.test(`${rawItem.type_name || ''} ${rawItem.vod_remarks || ''}`);
+    const maxResolution = is4k ? '2160p' : '1080p';
+
+    const episodes = directEpisodes.map((ep) => {
+      const episodeId = deterministicUuid(`${cfg.key}:episode:${vodId}:${ep.episodeNumber}`);
+      const episodeSlug = `${titleSlug}-${ep.slugSuffix}`;
+      macCmsEpisodeIndex.set(episodeId, {
+        episodeId,
+        titleId,
+        titleSlug,
+        titleType: 'series',
+        episodeSlug,
+        episodeNumber: ep.episodeNumber,
+        manifestUrl: ep.defaultSource.manifestUrl,
+        sources: ep.sources,
+        streamType: ep.defaultSource.streamType,
+        durationSeconds,
+        isFreePreview: ep.isFreePreview,
+        maxResolution,
+        headers: {},
+      });
+
+      return {
+        episodeId,
+        episodeNumber: ep.episodeNumber,
+        label: `Tập ${ep.episodeNumber}`,
+        manifestUrl: ep.defaultSource.manifestUrl,
+        streamType: ep.defaultSource.streamType,
+        headers: {},
+      };
+    });
+
+    items.push({
+      titleId,
+      titleSlug,
+      title: String(rawItem.vod_name).trim(),
+      originalTitle:
+        typeof rawItem.vod_en === 'string' && rawItem.vod_en.trim()
+          ? rawItem.vod_en.trim()
+          : typeof rawItem.vod_sub === 'string' && rawItem.vod_sub.trim()
+            ? rawItem.vod_sub.trim()
+            : null,
+      synopsis: normalizeSynopsis(rawItem.vod_content || rawItem.vod_blurb),
+      posterUrl: thumb,
+      backdropUrl: backdrop,
+      releaseYear: parsedYear,
+      countryCode: 'trung-quoc',
+      countryName: 'Trung Quốc',
+      episodes,
+    });
+
+    if (items.length >= safeLimit) {
+      break;
+    }
+  }
+
+  return items;
 }
 
 export function resolveMacCmsEpisodeById(episodeId) {

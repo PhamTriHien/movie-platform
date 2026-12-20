@@ -36,6 +36,12 @@ class _AppShellState extends State<AppShell> {
       selectedIcon: Icons.home,
     ),
     _NavDestination(
+      path: '/shorts',
+      label: 'Shorts',
+      icon: Icons.play_circle_outline_rounded,
+      selectedIcon: Icons.play_circle_rounded,
+    ),
+    _NavDestination(
       path: '/search',
       label: 'Tìm kiếm',
       icon: Icons.search_outlined,
@@ -68,16 +74,17 @@ class _AppShellState extends State<AppShell> {
     }
     final loc = widget.location ?? '/';
     if (loc == '/') return 0;
-    if (loc.startsWith('/search')) return 1;
+    if (loc.startsWith('/shorts')) return 1;
+    if (loc.startsWith('/search')) return 2;
     if (loc.startsWith('/library') || loc.startsWith('/downloads')) {
-      return 2;
+      return 3;
     }
     if (loc.startsWith('/account') ||
         loc.startsWith('/plans') ||
         loc.startsWith('/rewards') ||
         loc.startsWith('/admin') ||
         loc.startsWith('/support')) {
-      return 3;
+      return 4;
     }
     return 0;
   }
@@ -104,7 +111,7 @@ class _AppShellState extends State<AppShell> {
   void _openSearch() {
     final shell = widget.navigationShell;
     if (shell != null) {
-      shell.goBranch(1);
+      shell.goBranch(2);
     } else {
       context.go('/search');
     }

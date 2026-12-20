@@ -160,6 +160,7 @@ void main() {
     test('isShellBranchPath distinguishes shell tabs from pushed routes', () {
       expect(isShellBranchPath(''), isTrue);
       expect(isShellBranchPath('/'), isTrue);
+      expect(isShellBranchPath('/shorts'), isTrue);
       expect(isShellBranchPath('/search'), isTrue);
       expect(isShellBranchPath('/search?genre=action'), isTrue);
       expect(isShellBranchPath('/library/'), isTrue);
@@ -325,6 +326,16 @@ void main() {
                 StatefulShellBranch(
                   routes: [
                     GoRoute(
+                      path: '/shorts',
+                      builder: (_, _) => const Scaffold(
+                        body: Center(child: Text('SHORTS_PAGE')),
+                      ),
+                    ),
+                  ],
+                ),
+                StatefulShellBranch(
+                  routes: [
+                    GoRoute(
                       path: '/search',
                       builder: (_, _) => const Scaffold(
                         body: Center(child: Text('SEARCH_PAGE')),
@@ -365,6 +376,14 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+
+        router.go('/shorts');
+        await tester.pumpAndSettle();
+        expect(find.text('SHORTS_PAGE'), findsOneWidget);
+
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('HOME_PAGE'), findsOneWidget);
 
         router.go('/account');
         await tester.pumpAndSettle();

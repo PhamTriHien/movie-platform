@@ -128,6 +128,11 @@ class PlayerSnapshot {
   }
 }
 
+enum PlayerBufferProfile {
+  standard,
+  shorts,
+}
+
 class PlayerMediaSource {
   const PlayerMediaSource({
     required this.uri,
@@ -139,6 +144,7 @@ class PlayerMediaSource {
     this.offlineKeySetId,
     this.subtitles = const [],
     this.initialPosition = Duration.zero,
+    this.bufferProfile = PlayerBufferProfile.standard,
   });
 
   final String uri;
@@ -150,6 +156,7 @@ class PlayerMediaSource {
   final String? offlineKeySetId;
   final List<SubtitleTrack> subtitles;
   final Duration initialPosition;
+  final PlayerBufferProfile bufferProfile;
 }
 
 abstract class AppPlayerEngine {

@@ -464,15 +464,16 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
         _hlsIsSupported();
 
     if (shouldUseHlsJs) {
+      final isShortsProfile = source.bufferProfile == PlayerBufferProfile.shorts;
       final config = <String, Object?>{
         'enableWorker': true,
         'lowLatencyMode': false,
         'nudgeMaxRetry': 10,
         'maxBufferHole': 1.0,
-        'backBufferLength': 30,
-        'maxBufferLength': 30,
-        'maxMaxBufferLength': 60,
-        'maxBufferSize': 30 * 1000 * 1000,
+        'backBufferLength': isShortsProfile ? 0 : 30,
+        'maxBufferLength': isShortsProfile ? 10 : 30,
+        'maxMaxBufferLength': isShortsProfile ? 20 : 60,
+        'maxBufferSize': isShortsProfile ? 8 * 1000 * 1000 : 30 * 1000 * 1000,
       }.jsify();
       final hls = _hlsConstructor!.callAsConstructor<JSObject>(config);
       _hlsInstance = hls;
