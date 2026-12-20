@@ -33,7 +33,9 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   final List<void Function()> _listenerCleanups = [];
   Timer? _positionTicker;
   bool _recoveredNetworkOnce = false;
-  bool _recoveredMediaOnce = false;
+  int _mediaRecoverAttempts = 0;
+  int _lastMediaRecoverAtMs = 0;
+  final Map<int, int> _fragSkipCounts = <int, int>{};
   bool _seekedInitial = false;
   Duration _pendingInitialPosition = Duration.zero;
   BoxFit _fitMode = BoxFit.contain;
@@ -116,7 +118,9 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     _audioTrackIndexById.clear();
     _originalCueTimesByTrackUrl.clear();
     _recoveredNetworkOnce = false;
-    _recoveredMediaOnce = false;
+    _mediaRecoverAttempts = 0;
+    _lastMediaRecoverAtMs = 0;
+    _fragSkipCounts.clear();
     _seekedInitial = false;
 
     final hls = _hlsInstance;
@@ -458,6 +462,8 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
       final config = <String, Object?>{
         'enableWorker': true,
         'lowLatencyMode': false,
+        'nudgeMaxRetry': 10,
+        'maxBufferHole': 1.0,
       }.jsify();
       final hls = _hlsConstructor!.callAsConstructor<JSObject>(config);
       _hlsInstance = hls;
@@ -495,18 +501,64 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
         if (_disposed || rawData == null || !rawData.isA<JSObject>()) return;
         final data = rawData as JSObject;
         final isFatal = (data.getProperty('fatal'.toJS) as JSBoolean?)?.toDart ?? false;
+        final errType = (data.getProperty('type'.toJS) as JSString?)?.toDart ?? '';
+        final details = (data.getProperty('details'.toJS) as JSString?)?.toDart ?? '';
+
+        final rawFrag = data.getProperty('frag'.toJS);
+        int? fragSn;
+        double? fragEnd;
+        if (rawFrag != null && rawFrag.isA<JSObject>()) {
+          final frag = rawFrag as JSObject;
+          final rawSn = frag.getProperty('sn'.toJS);
+          if (rawSn != null && rawSn.isA<JSNumber>()) {
+            fragSn = (rawSn as JSNumber).toDartInt;
+          }
+          final rawEnd = frag.getProperty('end'.toJS);
+          if (rawEnd != null && rawEnd.isA<JSNumber>()) {
+            final endValue = (rawEnd as JSNumber).toDartDouble;
+            if (endValue.isFinite) {
+              fragEnd = endValue;
+            }
+          }
+        }
+
+        if (details == 'fragParsingError' && fragSn != null && fragEnd != null) {
+          final nextCount = (_fragSkipCounts[fragSn] ?? 0) + 1;
+          _fragSkipCounts[fragSn] = nextCount;
+          if ((nextCount >= 2 || isFatal) && nextCount <= 3) {
+            final skipTarget = fragEnd + 0.25;
+            final durSec = video.duration;
+            if (skipTarget.isFinite &&
+                (!durSec.isFinite || durSec <= 0 || skipTarget < durSec)) {
+              if (video.currentTime < fragEnd + 0.2) {
+                video.currentTime = skipTarget;
+              }
+              hls.callMethod('startLoad'.toJS, skipTarget.toJS);
+              return;
+            }
+          }
+        }
+
         if (!isFatal) return;
 
-        final errType = (data.getProperty('type'.toJS) as JSString?)?.toDart ?? '';
         if (errType == 'networkError' && !_recoveredNetworkOnce) {
           _recoveredNetworkOnce = true;
           hls.callMethod('startLoad'.toJS);
           return;
         }
-        if (errType == 'mediaError' && !_recoveredMediaOnce) {
-          _recoveredMediaOnce = true;
-          hls.callMethod('recoverMediaError'.toJS);
-          return;
+        if (errType == 'mediaError') {
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (_mediaRecoverAttempts < 2 &&
+              (nowMs - _lastMediaRecoverAtMs >= 2500 ||
+                  _lastMediaRecoverAtMs == 0)) {
+            _mediaRecoverAttempts += 1;
+            _lastMediaRecoverAtMs = nowMs;
+            if (_mediaRecoverAttempts == 2) {
+              hls.callMethod('swapAudioCodec'.toJS);
+            }
+            hls.callMethod('recoverMediaError'.toJS);
+            return;
+          }
         }
 
         _emit(

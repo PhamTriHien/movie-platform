@@ -108,15 +108,17 @@ function filterMasterVariantsByHeight(lines, maxResolutionHeight) {
     return lines;
   }
 
-  const withinCap = variants.filter((v) => v.height === null || v.height <= maxResolutionHeight);
+  const videoVariants = variants.filter((v) => v.height !== null);
+  const nonVideoVariants = variants.filter((v) => v.height === null);
+  const withinCap = videoVariants.filter((v) => v.height <= maxResolutionHeight);
   let keptSet;
   if (withinCap.length > 0) {
-    keptSet = new Set(withinCap);
+    keptSet = new Set([...withinCap, ...nonVideoVariants]);
+  } else if (videoVariants.length > 0) {
+    const sortedByHeight = [...videoVariants].sort((a, b) => a.height - b.height);
+    keptSet = new Set([sortedByHeight[0], ...nonVideoVariants]);
   } else {
-    const sortedByHeight = [...variants]
-      .filter((v) => v.height !== null)
-      .sort((a, b) => a.height - b.height);
-    keptSet = new Set(sortedByHeight.length > 0 ? [sortedByHeight[0]] : [variants[0]]);
+    keptSet = new Set(variants);
   }
 
   const out = [];
@@ -130,6 +132,35 @@ function filterMasterVariantsByHeight(lines, maxResolutionHeight) {
   return out;
 }
 
+function normalizeMediaDiscontinuities(lines) {
+  const out = [];
+  let seenSegment = false;
+  let lastWasDiscontinuity = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      out.push(line);
+      continue;
+    }
+    if (trimmed === '#EXT-X-DISCONTINUITY') {
+      if (!seenSegment || lastWasDiscontinuity) {
+        continue;
+      }
+      lastWasDiscontinuity = true;
+      out.push(line);
+      continue;
+    }
+    if (trimmed.startsWith('#EXTINF') || !trimmed.startsWith('#')) {
+      seenSegment = true;
+      lastWasDiscontinuity = false;
+    }
+    out.push(line);
+  }
+
+  return out;
+}
+
 export function rewriteHlsManifest({
   manifestText,
   baseUrl,
@@ -137,13 +168,14 @@ export function rewriteHlsManifest({
   maxResolutionHeight = null,
 }) {
   let lines = String(manifestText).split(/\r?\n/);
+  const isMasterPlaylist = lines.some((line) => line.trim().startsWith('#EXT-X-STREAM-INF'));
 
-  if (
-    Number.isInteger(maxResolutionHeight) &&
-    maxResolutionHeight > 0 &&
-    lines.some((line) => line.trim().startsWith('#EXT-X-STREAM-INF'))
-  ) {
-    lines = filterMasterVariantsByHeight(lines, maxResolutionHeight);
+  if (isMasterPlaylist) {
+    if (Number.isInteger(maxResolutionHeight) && maxResolutionHeight > 0) {
+      lines = filterMasterVariantsByHeight(lines, maxResolutionHeight);
+    }
+  } else {
+    lines = normalizeMediaDiscontinuities(lines);
   }
 
   const rewritten = lines.map((line) => {
@@ -182,6 +214,12 @@ export async function fetchWithSafeRedirects(
 ) {
   let currentUrl = rawUrl;
   const safeHeaders = sanitizeUpstreamHeaders(headers);
+  const hasAcceptEncoding = Object.keys(safeHeaders).some(
+    (k) => k.toLowerCase() === 'accept-encoding'
+  );
+  if (!hasAcceptEncoding) {
+    safeHeaders['accept-encoding'] = 'identity';
+  }
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     const validatedUrl = await assertSafeExternalUrl(currentUrl);

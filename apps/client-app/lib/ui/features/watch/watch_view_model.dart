@@ -2909,6 +2909,13 @@ class WatchViewModel extends ChangeNotifier {
     } catch (_) {}
   }
 
+  void prepareForSwitchOut() {
+    if (_disposed) return;
+    unawaited(_playerEngine.pause());
+    unawaited(_playerEngine.setVolume(0.0));
+    unawaited(_aiDubbingEngine.stop());
+  }
+
   Future<void> flushProgressBeforeExit() {
     final active = _inFlightExitFlush;
     if (active != null) {

@@ -42,6 +42,12 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     }
 
     final player = mk.Player();
+    final platform = player.platform;
+    if (platform is mk.NativePlayer) {
+      await platform.setProperty('audio-pitch-correction', 'yes');
+      await platform.setProperty('audio-channels', 'stereo');
+      await platform.setProperty('audio-buffer', '0.2');
+    }
     final controller = mkv.VideoController(player);
     _player = player;
     _videoController = controller;

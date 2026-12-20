@@ -37,6 +37,7 @@ class _FakePlayerEngine implements AppPlayerEngine {
   final List<SubtitleStyleConfig> subtitleStyles = [];
   final List<SubtitleTrack> externalSubtitles = [];
   final List<double> subtitleDelays = [];
+  final List<double> volumeCalls = [];
   int pauseCalls = 0;
   int playCalls = 0;
   bool disposed = false;
@@ -142,6 +143,7 @@ class _FakePlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> setVolume(double volume) async {
+    volumeCalls.add(volume);
     emitSnapshot(_snapshot.copyWith(volume: volume));
   }
 
@@ -2197,6 +2199,50 @@ void main() {
       expect(vm.aiDubActiveCueText, 'Câu đang hiển thị trên màn hình');
 
       vm.dispose();
+    });
+
+    test('prepareForSwitchOut pauses, mutes, stops AI dubbing, and is a no-op after dispose',
+        () async {
+      final fakeDubEngine = _FakeAiDubbingEngine();
+      final apiClient = ApiClient(
+        baseUrl: 'http://localhost:4000',
+        httpClient: MockClient((_) async => http.Response('Not found', 404)),
+      );
+      final authSession = _FakeAuthSession();
+      final vm = WatchViewModel(
+        slug: 'test-series',
+        catalogRepository: CatalogRepository(apiClient: apiClient),
+        playbackRepository: PlaybackRepository(
+          apiClient: apiClient,
+          authSession: authSession,
+        ),
+        offlineRepository: OfflineRepository(
+          apiClient: apiClient,
+          authSession: authSession,
+          localDb: LocalOfflineDb(
+            databaseFactoryOverride: databaseFactoryFfi,
+            databasePathOverride: inMemoryDatabasePath,
+          ),
+          desktopVault: DesktopOfflineVault(),
+          androidBridge: AndroidMedia3OfflineBridge(),
+        ),
+        authSession: authSession,
+        windowControl: fakeWindow,
+        playerEngine: fakeEngine,
+        aiDubbingEngine: fakeDubEngine,
+      );
+
+      vm.prepareForSwitchOut();
+      expect(fakeEngine.pauseCalls, 1);
+      expect(fakeEngine.volumeCalls, [0.0]);
+      expect(fakeEngine.currentSnapshot.volume, 0.0);
+      expect(fakeDubEngine.stopCalls, 1);
+
+      vm.dispose();
+      vm.prepareForSwitchOut();
+      expect(fakeEngine.pauseCalls, 1);
+      expect(fakeEngine.volumeCalls, [0.0]);
+      expect(fakeDubEngine.stopCalls, 1);
     });
   });
 }

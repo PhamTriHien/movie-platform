@@ -163,6 +163,7 @@ class _WatchScreenState extends State<WatchScreen> {
         widget.episodeId != oldWidget.episodeId ||
         widget.offlineId != oldWidget.offlineId) {
       final outgoing = _viewModel;
+      outgoing.prepareForSwitchOut();
       unawaited(
         outgoing.flushProgressBeforeExit().whenComplete(outgoing.dispose),
       );

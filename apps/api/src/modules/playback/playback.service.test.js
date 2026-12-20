@@ -31,6 +31,7 @@ import {
 } from './playback-token.service.js';
 import {
   buildPlaybackCapabilities,
+  clearLiveLeasesForUser,
   createPlaybackSession,
   proxyHlsRequest,
   releasePlaybackSession,
@@ -931,5 +932,366 @@ test('Stage 3A: buildPlaybackCapabilities, signed embed-frame tokens, and GET /v
   } finally {
     env.playbackSigningSecret = originalSecret;
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('same-device live lease replacement keeps multi-device limit strict and ignores empty fingerprint', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'playback-lease-replace-'));
+  const originalFetch = globalThis.fetch;
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSupabaseRest = env.supabaseRestEnabled;
+  const originalSecret = env.playbackSigningSecret;
+  const originalBase = env.phimApiBaseUrl;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  clearPhimApiCache();
+
+  globalThis.fetch = async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === '/phim/lease-replace-film') {
+      return jsonResponse({
+        status: true,
+        movie: {
+          slug: 'lease-replace-film',
+          name: 'Lease Replace Film',
+          type: 'single',
+          quality: 'FHD',
+          category: [],
+          country: [],
+        },
+        episodes: [
+          {
+            server_name: 'Vietsub #1',
+            server_data: [
+              {
+                slug: 'full',
+                name: 'Full',
+                link_m3u8: 'https://cdn.example.com/lease/master.m3u8',
+              },
+            ],
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  const user = { id: 'lease-replace-user-1', role: 'viewer' };
+  try {
+    const detail = await getLiveTitleBySlug('lease-replace-film');
+    const episodeId = detail.episodes[0].id;
+
+    const first = await createPlaybackSession({
+      user,
+      episodeId,
+      deviceFingerprint: 'device-alpha',
+      platform: 'web',
+    });
+
+    const replaced = await createPlaybackSession({
+      user,
+      episodeId,
+      deviceFingerprint: 'device-alpha',
+      platform: 'web',
+    });
+    assert.notEqual(replaced.sessionId, first.sessionId);
+
+    await assert.rejects(
+      () =>
+        createPlaybackSession({
+          user,
+          episodeId,
+          deviceFingerprint: 'device-beta',
+          platform: 'web',
+        }),
+      (err) =>
+        err instanceof HttpError &&
+        err.statusCode === 429 &&
+        err.message === 'Concurrent stream limit (1) reached'
+    );
+
+    await assert.rejects(
+      () =>
+        createPlaybackSession({
+          user,
+          episodeId,
+          deviceFingerprint: '   ',
+          platform: 'web',
+        }),
+      (err) => err instanceof HttpError && err.statusCode === 400
+    );
+
+    const renewedReplaced = await renewPlaybackSession({
+      user,
+      sessionId: replaced.sessionId,
+      positionSeconds: 12,
+      durationSeconds: 1200,
+    });
+    assert.equal(renewedReplaced.ok, true);
+
+    await assert.rejects(
+      () =>
+        createPlaybackSession({
+          user,
+          episodeId,
+          deviceFingerprint: 'device-beta',
+          platform: 'web',
+        }),
+      (err) =>
+        err instanceof HttpError &&
+        err.statusCode === 429 &&
+        err.message === 'Concurrent stream limit (1) reached'
+    );
+
+    await assert.rejects(
+      () =>
+        renewPlaybackSession({
+          user,
+          sessionId: first.sessionId,
+          positionSeconds: 10,
+          durationSeconds: 1200,
+        }),
+      (err) => err instanceof HttpError && err.statusCode === 404
+    );
+
+    const replacedAgain = await createPlaybackSession({
+      user,
+      episodeId,
+      deviceFingerprint: 'device-alpha',
+      platform: 'web',
+    });
+    assert.notEqual(replacedAgain.sessionId, replaced.sessionId);
+  } finally {
+    clearLiveLeasesForUser(user.id);
+    clearPhimApiCache();
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalSupabaseRest;
+    env.playbackSigningSecret = originalSecret;
+    env.phimApiBaseUrl = originalBase;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('rewriteHlsManifest normalizes discontinuities and keeps lowest video variant with audio-only variant', () => {
+  const mediaManifest = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-DISCONTINUITY-SEQUENCE:2',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:6.0,',
+    'seg0.ts',
+    '#EXT-X-DISCONTINUITY',
+    '',
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:6.0,',
+    'seg1.ts',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+
+  const rewrittenMedia = rewriteHlsManifest({
+    manifestText: mediaManifest,
+    baseUrl: 'https://cdn.example.com/hls/index.m3u8',
+    signUrl: (u) => `https://proxy.test/?u=${encodeURIComponent(u)}`,
+  });
+  const mediaLines = rewrittenMedia.split('\n');
+  assert.ok(mediaLines.includes('#EXT-X-DISCONTINUITY-SEQUENCE:2'));
+  const discontinuityIndices = mediaLines
+    .map((line, idx) => (line.trim() === '#EXT-X-DISCONTINUITY' ? idx : -1))
+    .filter((idx) => idx >= 0);
+  assert.equal(discontinuityIndices.length, 1);
+  const seg0Idx = mediaLines.findIndex((line) => line.includes('seg0.ts'));
+  const seg1Idx = mediaLines.findIndex((line) => line.includes('seg1.ts'));
+  assert.ok(discontinuityIndices[0] > seg0Idx && discontinuityIndices[0] < seg1Idx);
+
+  const mixedMaster = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"',
+    'audio/index.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080',
+    '1080p/index.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=3840x2160',
+    '2160p/index.m3u8',
+  ].join('\n');
+
+  const rewrittenMaster = rewriteHlsManifest({
+    manifestText: mixedMaster,
+    baseUrl: 'https://cdn.example.com/hls/master.m3u8',
+    maxResolutionHeight: 720,
+    signUrl: (u) => `https://proxy.test/?u=${encodeURIComponent(u)}`,
+  });
+  assert.ok(rewrittenMaster.includes(encodeURIComponent('https://cdn.example.com/hls/audio/index.m3u8')));
+  assert.ok(rewrittenMaster.includes('1920x1080'));
+  assert.equal(rewrittenMaster.includes('3840x2160'), false);
+});
+
+test('proxyHlsRequest enforces identity encoding, drops compressed content-length, sniffs text/plain m3u8, and strips PNG/JPEG TS prefixes', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalSecret = env.playbackSigningSecret;
+
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const tsPayload = Buffer.alloc(188 * 3, 0xaa);
+  tsPayload[0] = 0x47;
+  tsPayload[188] = 0x47;
+  tsPayload[376] = 0x47;
+
+  const pngDisguised = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from('IEND', 'ascii'),
+    Buffer.from([0xae, 0x42, 0x60, 0x82]),
+    tsPayload,
+  ]);
+  const jpegDisguised = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+    tsPayload,
+  ]);
+  const plainPlaylist = ['#EXTM3U', '#EXTINF:4.0,', 'part0.ts', '#EXT-X-ENDLIST'].join('\n');
+  const plainNonPlaylist = 'just plain text';
+
+  const seenHeaders = new Map();
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    seenHeaders.set(parsed.pathname, init?.headers || {});
+    if (parsed.pathname === '/hls/gzipped.ts') {
+      return new Response(tsPayload, {
+        status: 200,
+        headers: {
+          'content-type': 'video/mp2t',
+          'content-encoding': 'gzip',
+          'content-length': '42',
+        },
+      });
+    }
+    if (parsed.pathname === '/hls/custom-enc.ts') {
+      return new Response(tsPayload, {
+        status: 200,
+        headers: {
+          'content-type': 'video/mp2t',
+        },
+      });
+    }
+    if (parsed.pathname === '/hls/disguised.png') {
+      return new Response(pngDisguised, {
+        status: 200,
+        headers: {
+          'content-type': 'image/png',
+          'content-length': String(pngDisguised.byteLength),
+        },
+      });
+    }
+    if (parsed.pathname === '/hls/disguised.jpg') {
+      return new Response(jpegDisguised, {
+        status: 200,
+        headers: {
+          'content-type': 'image/jpeg',
+          'content-length': String(jpegDisguised.byteLength),
+        },
+      });
+    }
+    if (parsed.pathname === '/hls/manifest-blob') {
+      return new Response(plainPlaylist, {
+        status: 200,
+        headers: {
+          'content-type': 'text/plain; charset=utf-8',
+          'content-length': String(Buffer.byteLength(plainPlaylist)),
+        },
+      });
+    }
+    if (parsed.pathname === '/hls/plain.txt') {
+      return new Response(plainNonPlaylist, {
+        status: 200,
+        headers: {
+          'content-type': 'text/plain',
+          'content-length': String(Buffer.byteLength(plainNonPlaylist)),
+        },
+      });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  try {
+    const gzipToken = signHlsProxyToken({
+      url: 'https://cdn.example.com/hls/gzipped.ts',
+      sessionId: 's-gzip',
+      episodeId: 'e-gzip',
+    });
+    const gzipBuffered = await proxyHlsRequest({ token: gzipToken, stream: false });
+    assert.equal(seenHeaders.get('/hls/gzipped.ts')['accept-encoding'], 'identity');
+    assert.equal(gzipBuffered.contentLength, null);
+    assert.equal(Buffer.compare(gzipBuffered.body, tsPayload), 0);
+
+    const gzipStreamed = await proxyHlsRequest({ token: gzipToken, stream: true });
+    assert.equal(gzipStreamed.contentLength, null);
+    assert.ok(gzipStreamed.stream);
+
+    const customEncToken = signHlsProxyToken({
+      url: 'https://cdn.example.com/hls/custom-enc.ts',
+      headers: { 'Accept-Encoding': 'br' },
+      sessionId: 's-enc',
+      episodeId: 'e-enc',
+    });
+    await proxyHlsRequest({ token: customEncToken, stream: false });
+    assert.equal(seenHeaders.get('/hls/custom-enc.ts')['Accept-Encoding'], 'br');
+    assert.equal(seenHeaders.get('/hls/custom-enc.ts')['accept-encoding'], undefined);
+
+    const pngToken = signHlsProxyToken({
+      url: 'https://cdn.example.com/hls/disguised.png',
+      sessionId: 's-png',
+      episodeId: 'e-png',
+    });
+    const pngRes = await proxyHlsRequest({ token: pngToken, stream: true });
+    assert.equal(pngRes.contentType, 'video/mp2t');
+    assert.equal(pngRes.contentLength, String(tsPayload.byteLength));
+    assert.equal(pngRes.contentRange, null);
+    assert.equal(pngRes.acceptRanges, null);
+    assert.equal(Buffer.compare(pngRes.body, tsPayload), 0);
+
+    const jpgToken = signHlsProxyToken({
+      url: 'https://cdn.example.com/hls/disguised.jpg',
+      sessionId: 's-jpg',
+      episodeId: 'e-jpg',
+    });
+    const jpgRes = await proxyHlsRequest({ token: jpgToken, stream: true });
+    assert.equal(jpgRes.contentType, 'video/mp2t');
+    assert.equal(jpgRes.contentLength, String(tsPayload.byteLength));
+    assert.equal(Buffer.compare(jpgRes.body, tsPayload), 0);
+
+    const sniffToken = signHlsProxyToken({
+      url: 'https://cdn.example.com/hls/manifest-blob',
+      sessionId: 's-sniff',
+      episodeId: 'e-sniff',
+    });
+    const sniffRes = await proxyHlsRequest({ token: sniffToken, stream: true });
+    assert.equal(sniffRes.isPlaylist, true);
+    assert.equal(sniffRes.contentType, 'application/vnd.apple.mpegurl; charset=utf-8');
+    assert.equal(sniffRes.cacheControl, 'no-store');
+    assert.equal(sniffRes.contentRange, null);
+    assert.equal(sniffRes.acceptRanges, null);
+    assert.ok(sniffRes.body.includes('/v1/playback/hls-proxy?token='));
+
+    const plainToken = signHlsProxyToken({
+      url: 'https://cdn.example.com/hls/plain.txt',
+      sessionId: 's-plain',
+      episodeId: 'e-plain',
+    });
+    const plainRes = await proxyHlsRequest({ token: plainToken, stream: true });
+    assert.equal(plainRes.isPlaylist, false);
+    assert.equal(plainRes.contentType, 'text/plain');
+    assert.equal(plainRes.contentLength, String(Buffer.byteLength(plainNonPlaylist)));
+    assert.equal(plainRes.body.toString('utf8'), plainNonPlaylist);
+  } finally {
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.playbackSigningSecret = originalSecret;
   }
 });

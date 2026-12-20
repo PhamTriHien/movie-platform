@@ -294,6 +294,12 @@ async function acquirePlaybackLease({
   await withTransaction(async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [userId]);
     await client.query(`DELETE FROM movie.playback_leases WHERE expires_at <= now()`);
+    if (deviceId) {
+      await client.query(
+        `DELETE FROM movie.playback_leases WHERE user_id = $1 AND device_id = $2`,
+        [userId, deviceId]
+      );
+    }
 
     const countResult = await client.query(
       `SELECT count(*)::int AS active_count
@@ -576,7 +582,17 @@ async function createLivePlaybackSession({
     }
   }
 
+  const normalizedDeviceFp =
+    typeof deviceFingerprint === 'string' ? deviceFingerprint.trim() : '';
+
   if (user?.id) {
+    if (normalizedDeviceFp) {
+      for (const [existingSessionId, lease] of liveLeases.entries()) {
+        if (lease.userId === user.id && lease.deviceFingerprint === normalizedDeviceFp) {
+          liveLeases.delete(existingSessionId);
+        }
+      }
+    }
     let activeForUser = 0;
     for (const lease of liveLeases.values()) {
       if (lease.userId === user.id) {
@@ -600,6 +616,7 @@ async function createLivePlaybackSession({
   storeLiveLease(sessionId, {
     sessionId,
     userId: user?.id ?? null,
+    deviceFingerprint: normalizedDeviceFp || null,
     profileId,
     episodeId,
     titleId: resolvedEpisode.titleId,
@@ -1294,6 +1311,45 @@ export async function releasePlaybackSession({ user, sessionId }) {
   return { released: true };
 }
 
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+const PNG_IEND = Buffer.from('IEND', 'ascii');
+const TS_SYNC_BYTE = 0x47;
+const TS_PACKET_SIZE = 188;
+const IMAGE_TS_SCAN_WINDOW = 65536;
+const PLAYLIST_SNIFF_MAX_BYTES = 524288;
+
+function findDisguisedMpegTsOffset(rawBuf) {
+  let startOffset = -1;
+  if (rawBuf.length >= 8 && rawBuf.subarray(0, 4).equals(PNG_MAGIC)) {
+    const iendIdx = rawBuf.indexOf(PNG_IEND, 8);
+    startOffset = iendIdx !== -1 ? iendIdx + 8 : 8;
+  } else if (
+    rawBuf.length >= 3 &&
+    rawBuf[0] === 0xff &&
+    rawBuf[1] === 0xd8 &&
+    rawBuf[2] === 0xff
+  ) {
+    startOffset = 2;
+  }
+  if (startOffset < 0) {
+    return -1;
+  }
+  const maxOffset = Math.min(
+    rawBuf.length - (TS_PACKET_SIZE * 2 + 1),
+    startOffset + IMAGE_TS_SCAN_WINDOW
+  );
+  for (let p = startOffset; p <= maxOffset; p += 1) {
+    if (
+      rawBuf[p] === TS_SYNC_BYTE &&
+      rawBuf[p + TS_PACKET_SIZE] === TS_SYNC_BYTE &&
+      rawBuf[p + TS_PACKET_SIZE * 2] === TS_SYNC_BYTE
+    ) {
+      return p;
+    }
+  }
+  return -1;
+}
+
 export async function proxyHlsRequest({
   token,
   rangeHeader = null,
@@ -1324,12 +1380,19 @@ export async function proxyHlsRequest({
   }
 
   const contentType = response.headers.get('content-type') || '';
+  const lowerContentType = contentType.trim().toLowerCase();
+  const mimeType = lowerContentType.split(';')[0].trim();
   const isPlaylist =
-    contentType.toLowerCase().includes('mpegurl') ||
+    lowerContentType.includes('mpegurl') ||
     finalUrl.toLowerCase().split('?')[0].endsWith('.m3u8');
 
-  if (isPlaylist) {
-    const manifestText = await response.text();
+  const upstreamEncoding = (response.headers.get('content-encoding') || '').trim().toLowerCase();
+  const safeContentLength =
+    upstreamEncoding && upstreamEncoding !== 'identity'
+      ? null
+      : response.headers.get('content-length') || null;
+
+  const rewritePlaylist = (manifestText) => {
     const rewritten = rewriteHlsManifest({
       manifestText,
       baseUrl: finalUrl,
@@ -1357,22 +1420,77 @@ export async function proxyHlsRequest({
       acceptRanges: null,
       body: rewritten,
     };
+  };
+
+  if (isPlaylist) {
+    return rewritePlaylist(await response.text());
   }
 
   const acceptRanges =
     response.headers.get('accept-ranges') ||
     (response.status === 206 ||
-    contentType.toLowerCase().includes('mp4') ||
-    contentType.toLowerCase().includes('webm')
+    lowerContentType.includes('mp4') ||
+    lowerContentType.includes('webm')
       ? 'bytes'
       : null);
+
+  const parsedLength = safeContentLength !== null ? Number.parseInt(safeContentLength, 10) : null;
+  const canSniffLength =
+    parsedLength === null ||
+    (!Number.isNaN(parsedLength) && parsedLength >= 0 && parsedLength <= PLAYLIST_SNIFF_MAX_BYTES);
+
+  if ((mimeType === '' || mimeType === 'text/plain') && canSniffLength) {
+    const buf = Buffer.from(await response.arrayBuffer());
+    const textCandidate = buf.toString('utf8');
+    if (textCandidate.trimStart().startsWith('#EXTM3U')) {
+      return rewritePlaylist(textCandidate);
+    }
+    return {
+      status: response.status === 206 ? 206 : 200,
+      isPlaylist: false,
+      contentType: contentType || 'application/octet-stream',
+      contentLength: String(buf.byteLength),
+      cacheControl: response.headers.get('cache-control') || null,
+      contentRange: response.headers.get('content-range') || null,
+      acceptRanges,
+      body: buf,
+    };
+  }
+
+  if (lowerContentType.startsWith('image/')) {
+    const rawBuf = Buffer.from(await response.arrayBuffer());
+    const tsOffset = findDisguisedMpegTsOffset(rawBuf);
+    if (tsOffset !== -1) {
+      const tsBuf = rawBuf.subarray(tsOffset);
+      return {
+        status: response.status === 206 ? 206 : 200,
+        isPlaylist: false,
+        contentType: 'video/mp2t',
+        contentLength: String(tsBuf.byteLength),
+        cacheControl: response.headers.get('cache-control') || null,
+        contentRange: null,
+        acceptRanges: null,
+        body: tsBuf,
+      };
+    }
+    return {
+      status: response.status === 206 ? 206 : 200,
+      isPlaylist: false,
+      contentType: contentType || 'application/octet-stream',
+      contentLength: String(rawBuf.byteLength),
+      cacheControl: response.headers.get('cache-control') || null,
+      contentRange: response.headers.get('content-range') || null,
+      acceptRanges,
+      body: rawBuf,
+    };
+  }
 
   if (stream && response.body) {
     return {
       status: response.status === 206 ? 206 : 200,
       isPlaylist: false,
       contentType: contentType || 'application/octet-stream',
-      contentLength: response.headers.get('content-length') || null,
+      contentLength: safeContentLength,
       cacheControl: response.headers.get('cache-control') || null,
       contentRange: response.headers.get('content-range') || null,
       acceptRanges,
@@ -1385,7 +1503,7 @@ export async function proxyHlsRequest({
     status: response.status === 206 ? 206 : 200,
     isPlaylist: false,
     contentType: contentType || 'application/octet-stream',
-    contentLength: response.headers.get('content-length') || null,
+    contentLength: safeContentLength,
     cacheControl: response.headers.get('cache-control') || null,
     contentRange: response.headers.get('content-range') || null,
     acceptRanges,
