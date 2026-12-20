@@ -161,6 +161,7 @@ class WatchViewModel extends ChangeNotifier {
   String? _activeAiSubtitleJobId;
   int _aiSubtitleJobEpoch = 0;
   int _lastAppliedAiSubRevision = 0;
+  String? _lastAppliedAiSubJobId;
   int _lastAiSubCueCount = 0;
   int _lastAiSubProcessedSeconds = 0;
   int _consecutiveAiSubPollErrors = 0;
@@ -1116,6 +1117,7 @@ class WatchViewModel extends ChangeNotifier {
     _aiSubtitlePollTimer = null;
     _activeAiSubtitleJobId = null;
     _lastAppliedAiSubRevision = 0;
+    _lastAppliedAiSubJobId = null;
     _lastAiSubCueCount = 0;
     _lastAiSubProcessedSeconds = 0;
     _consecutiveAiSubPollErrors = 0;
@@ -1170,6 +1172,7 @@ class WatchViewModel extends ChangeNotifier {
     _cancelAiSubtitleGeneration(clearStatus: false);
     final jobEpoch = _aiSubtitleJobEpoch;
     _activeAiSubtitleJobId = snapshot.jobId;
+    _lastAppliedAiSubJobId = snapshot.jobId;
     _lastAppliedAiSubRevision = snapshot.revision;
     _lastAiSubCueCount = snapshot.cueCount;
     _lastAiSubProcessedSeconds = snapshot.processedSeconds;
@@ -1379,10 +1382,17 @@ class WatchViewModel extends ChangeNotifier {
     }
 
     final track = snapshot.track;
-    if (!snapshot.cuesUnchanged &&
+    final isNewJob =
+        snapshot.jobId.isNotEmpty && snapshot.jobId != _lastAppliedAiSubJobId;
+    final needsApplyTrack = !snapshot.cuesUnchanged &&
         track != null &&
         snapshot.cueCount > 0 &&
-        snapshot.revision > _lastAppliedAiSubRevision) {
+        (isNewJob ||
+            snapshot.revision > _lastAppliedAiSubRevision ||
+            selectedSubtitle == null ||
+            (isAiDubbingEnabled && _aiDubCues.isEmpty));
+    if (needsApplyTrack) {
+      _lastAppliedAiSubJobId = snapshot.jobId;
       _lastAppliedAiSubRevision = snapshot.revision;
       final isSameTrack = selectedSubtitle?.id == track.id;
       final preservedDelay = isSameTrack ? subtitleDelaySeconds : 0.0;
@@ -1404,6 +1414,24 @@ class WatchViewModel extends ChangeNotifier {
         aiDubError = null;
         _prefetchUpcomingAiDubCues();
         _syncAiDubWithSnapshot(playerSnapshot);
+      }
+    }
+
+    if (!_disposed &&
+        isAiDubbingEnabled &&
+        aiDubState == AiDubState.loading &&
+        (snapshot.status == 'completed' || snapshot.status == 'paused')) {
+      if (_aiDubCues.isNotEmpty) {
+        aiDubState = AiDubState.active;
+        aiDubError = null;
+        _prefetchUpcomingAiDubCues();
+        _syncAiDubWithSnapshot(playerSnapshot);
+      } else if (selectedSubtitle != null) {
+        unawaited(_loadCuesForSelectedSubtitle());
+      } else {
+        aiDubState = AiDubState.noSubtitles;
+        aiDubError =
+            'Chưa có phụ đề để đọc. Hãy bấm Tìm Vietsub hoặc Nạp phụ đề ngoài.';
       }
     }
 
@@ -1448,12 +1476,14 @@ class WatchViewModel extends ChangeNotifier {
       _retargetCooldownTimer = null;
     }
     final priorRevision = _lastAppliedAiSubRevision;
+    final priorJobId = _lastAppliedAiSubJobId;
     final priorRanges = _coveredAiSubtitleRanges;
     final priorCueCount = _lastAiSubCueCount;
     final priorProcessedSeconds = _lastAiSubProcessedSeconds;
     _cancelAiSubtitleGeneration(clearStatus: false);
     final jobEpoch = _aiSubtitleJobEpoch;
     _lastAppliedAiSubRevision = priorRevision;
+    _lastAppliedAiSubJobId = priorJobId;
     _coveredAiSubtitleRanges = priorRanges;
     _lastAiSubCueCount = priorCueCount;
     _lastAiSubProcessedSeconds = priorProcessedSeconds;

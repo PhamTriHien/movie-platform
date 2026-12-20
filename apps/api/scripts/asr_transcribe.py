@@ -614,32 +614,31 @@ def _find_covering_range(ts, skip_ranges):
 
 
 def build_hls_windows(segments, start_sec, first_win_sec, win_sec, max_dur_sec, skip_ranges=None):
-    limited = [s for s in segments if s['start'] < max_dur_sec]
-    if not limited:
+    if not segments:
         return []
 
     clean_skip = normalize_skip_ranges(skip_ranges)
 
     start_idx = 0
-    for i, seg in enumerate(limited):
+    for i, seg in enumerate(segments):
         if seg['end'] > start_sec:
             start_idx = i
             break
     else:
-        start_idx = max(0, len(limited) - 1)
+        start_idx = max(0, len(segments) - 1)
 
     def group_range(begin_i, end_i):
         windows = []
         cursor = begin_i
         target_dur = first_win_sec
         while cursor < end_i:
-            if clean_skip and is_segment_covered(limited[cursor]['start'], limited[cursor]['end'], clean_skip):
+            if clean_skip and is_segment_covered(segments[cursor]['start'], segments[cursor]['end'], clean_skip):
                 cursor += 1
                 continue
             group = []
             acc = 0.0
             while cursor < end_i and (acc < target_dur or not group):
-                seg = limited[cursor]
+                seg = segments[cursor]
                 if clean_skip and is_segment_covered(seg['start'], seg['end'], clean_skip):
                     break
                 group.append(seg)
@@ -650,18 +649,32 @@ def build_hls_windows(segments, start_sec, first_win_sec, win_sec, max_dur_sec, 
                 target_dur = win_sec
         return windows
 
-    ordered = group_range(start_idx, len(limited))
+    ordered = group_range(start_idx, len(segments))
     if start_idx > 0:
         ordered.extend(group_range(0, start_idx))
 
-    if not clean_skip:
+    if clean_skip:
+        ordered = [
+            group
+            for group in ordered
+            if not is_window_covered(float(group[0]['start']), float(group[-1]['end']), clean_skip)
+        ]
+
+    budget_limit = float(max_dur_sec or 0.0)
+    if not ordered or budget_limit <= 0.0:
         return ordered
 
-    return [
-        group
-        for group in ordered
-        if not is_window_covered(float(group[0]['start']), float(group[-1]['end']), clean_skip)
-    ]
+    budgeted = []
+    budget_acc = 0.0
+    for group in ordered:
+        if budgeted and budget_acc >= budget_limit:
+            break
+        budgeted.append(group)
+        window_dur = sum(float(s.get('dur', 0.0)) for s in group)
+        if window_dur <= 0.0:
+            window_dur = max(0.0, float(group[-1]['end']) - float(group[0]['start']))
+        budget_acc += window_dur
+    return budgeted
 
 
 def decode_segment_bytes(raw_bytes):
@@ -1186,13 +1199,14 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
     if not segments:
         raise ValueError('No playable segments found in HLS playlist')
 
-    effective_total = min(total_duration, float(cfg.get('maxDurationSeconds', 5400)))
+    max_dur = float(cfg.get('maxDurationSeconds', 21600))
+    effective_total = total_duration
     windows = build_hls_windows(
         segments,
         float(cfg.get('startSeconds', 0)),
         float(cfg.get('firstWindowSeconds', 16)),
         float(cfg.get('windowSeconds', 45)),
-        float(cfg.get('maxDurationSeconds', 5400)),
+        max_dur,
         skip_ranges=cfg.get('skipRanges'),
     )
 
@@ -1362,7 +1376,7 @@ def run_direct_media_pipeline(cfg, state, beam_size=None, glossary_terms=None):
     header_blob = ''.join(f'{k}: {v}\r\n' for k, v in headers.items())
     first_win = float(cfg.get('firstWindowSeconds', 16))
     next_win = float(cfg.get('windowSeconds', 45))
-    max_dur = float(cfg.get('maxDurationSeconds', 5400))
+    max_dur = float(cfg.get('maxDurationSeconds', 21600))
     start_sec = max(0.0, float(cfg.get('startSeconds', 0) or 0.0))
     clean_skip = normalize_skip_ranges(cfg.get('skipRanges'))
 

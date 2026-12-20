@@ -2557,3 +2557,169 @@ test('Python asr_transcribe helpers resolve model/beam, word-level splits, and w
   assert.equal(cues[2].text, '快点');
   assert.equal(cues[2].start, 15.1);
 });
+
+test('Python build_hls_windows keeps uncovered windows past max_dur_sec and enforces cumulative budget', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptDir = path.resolve(testDir, '../../../scripts');
+  const pythonBin = env.asrPythonBin || 'python';
+  const pyCode = [
+    'import json, sys',
+    `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+    'import asr_transcribe as mod',
+    'segs = [{"seq": i, "url": f"https://cdn.example/{i}.ts", "start": float(i * 10), "end": float(min(10535, (i + 1) * 10)), "dur": float(min(10, 10535 - i * 10))} for i in range(1054)]',
+    'wins = mod.build_hls_windows(segs, 5691.0, 16.0, 45.0, 5400.0, skip_ranges=[[0.0, 5402.44]])',
+    'capped = mod.build_hls_windows(segs, 5691.0, 16.0, 45.0, 100.0, skip_ranges=[[0.0, 5402.44]])',
+    'first_kept = mod.build_hls_windows(segs, 5691.0, 120.0, 45.0, 50.0, skip_ranges=[[0.0, 5402.44]])',
+    'win_dur = lambda g: sum(float(s["dur"]) for s in g)',
+    'print(json.dumps({',
+    '  "count": len(wins),',
+    '  "firstStart": wins[0][0]["start"] if wins else -1,',
+    '  "maxEnd": max((g[-1]["end"] for g in wins), default=0),',
+    '  "anyCovered": any(mod.is_window_covered(g[0]["start"], g[-1]["end"], [(0.0, 5402.44)]) for g in wins),',
+    '  "totalDur": sum(win_dur(g) for g in wins),',
+    '  "cappedCount": len(capped),',
+    '  "cappedTotal": sum(win_dur(g) for g in capped),',
+    '  "cappedPrevTotal": sum(win_dur(g) for g in capped[:-1]),',
+    '  "firstKeptCount": len(first_kept),',
+    '  "firstKeptDur": win_dur(first_kept[0]) if first_kept else 0,',
+    '}))',
+  ].join('\n');
+
+  const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
+  const result = JSON.parse(rawOut.trim());
+  assert.ok(result.count > 0);
+  assert.ok(result.firstStart >= 5685);
+  assert.equal(result.maxEnd, 10535);
+  assert.equal(result.anyCovered, false);
+  assert.ok(result.totalDur > 5000 && result.totalDur < 5400);
+  assert.ok(result.cappedCount >= 2);
+  assert.ok(result.cappedTotal >= 100);
+  assert.ok(result.cappedPrevTotal < 100);
+  assert.equal(result.firstKeptCount, 1);
+  assert.ok(result.firstKeptDur > 50);
+});
+
+test('startAutoSubtitleJob retargets completed partial job when seeking outside coveredRanges', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedMacCmsEnv = Object.fromEntries(
+    MACCMS_PROVIDER_ENV_KEYS.map((key) => [key, env[key]])
+  );
+
+  for (const key of MACCMS_PROVIDER_ENV_KEYS) {
+    env[key] = '';
+  }
+  env.ffzyBaseUrl = 'https://ffzy-retarget.test/api.php/provide/vod';
+  clearSubtitleCaches();
+  clearMacCmsCache();
+  clearAggregatorCache();
+  clearAsrSubtitleJobs();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const capturedConfigs = [];
+  const spawnedProcs = [];
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'ffzy-retarget.test') {
+      return jsonResponse({
+        list: [
+          {
+            vod_id: 99456,
+            type_id: 1,
+            type_name: '电影',
+            vod_name: 'Long Movie Retarget Test',
+            vod_year: '2026',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.ffzy-retarget.test/poster.jpg',
+            vod_play_from: 'ffm3u8',
+            vod_play_url: 'Full$https://cdn.ffzy-retarget.test/long.m3u8',
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  _setAsrWorkerFactoryForTests((cfg) => {
+    capturedConfigs.push(cfg);
+    const proc = new EventEmitter();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.stdin = new PassThrough();
+    proc.killed = false;
+    proc.kill = () => {
+      proc.killed = true;
+    };
+    spawnedProcs.push(proc);
+    return proc;
+  });
+
+  try {
+    const detail = await getMacCmsTitleBySlug('ff:99456');
+    const episodeId = detail.episodes[0].id;
+    const job1 = await startAutoSubtitleJob({
+      episodeId,
+      startSeconds: 0,
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(capturedConfigs.length, 1);
+    assert.equal(capturedConfigs[0].maxDurationSeconds, Number(env.asrMaxDurationSeconds || 21600));
+
+    spawnedProcs[0].stdout.write(
+      `${JSON.stringify({
+        type: 'batch',
+        language: 'vi',
+        windowStart: 0,
+        windowEnd: 5402.44,
+        duration: 10535.04,
+        processedSeconds: 5402.44,
+        segments: [{ start: 10, end: 12, text: 'Xin chào.' }],
+      })}\n`
+    );
+    spawnedProcs[0].stdout.write(
+      `${JSON.stringify({
+        type: 'done',
+        language: 'vi',
+        duration: 10535.04,
+        processedSeconds: 5402.44,
+      })}\n`
+    );
+
+    let settled = null;
+    for (let i = 0; i < 40; i += 1) {
+      settled = await getAutoSubtitleJobStatus(job1.jobId);
+      if (settled?.status === 'completed') break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(settled?.status, 'completed');
+    assert.deepEqual(settled?.coveredRanges, [[0, 5402.44]]);
+    assert.equal(settled?.durationSeconds, 10535);
+
+    const job2 = await startAutoSubtitleJob({
+      episodeId,
+      startSeconds: 5691,
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(job2.jobId, job1.jobId);
+    assert.equal(job2.status, 'ready');
+    assert.equal(capturedConfigs.length, 2);
+    assert.equal(capturedConfigs[1].startSeconds, 5691);
+    assert.deepEqual(capturedConfigs[1].skipRanges, [[0, 5402.44]]);
+  } finally {
+    _setAsrWorkerFactoryForTests(null);
+    clearAsrSubtitleJobs();
+    clearSubtitleCaches();
+    clearMacCmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(savedMacCmsEnv)) {
+      env[key] = value;
+    }
+  }
+});

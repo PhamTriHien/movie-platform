@@ -1056,7 +1056,7 @@ function buildWorkerConfig({ resolved, job, safeStart, skipRanges }) {
     lockedLanguage: job.language && job.language !== 'und' ? job.language : null,
     firstWindowSeconds: FIRST_WINDOW_SECONDS,
     windowSeconds: SUBSEQUENT_WINDOW_SECONDS,
-    maxDurationSeconds: Number(env.asrMaxDurationSeconds || 5400),
+    maxDurationSeconds: Number(env.asrMaxDurationSeconds || 21600),
   };
 }
 
@@ -1184,6 +1184,27 @@ export async function startAutoSubtitleJob({
     };
     jobsById.set(jobId, hydratedJob);
     jobsByKey.set(jobKey, hydratedJob);
+    const needsMoreCoverage =
+      hydratedJob.coveredRanges.length > 0 &&
+      !isTimeCovered(hydratedJob.coveredRanges, safeStart) &&
+      (hydratedJob.durationSeconds <= 0 || safeStart < hydratedJob.durationSeconds - 2);
+    if (needsMoreCoverage) {
+      ensureWorkerSlot();
+      hydratedJob.status = hydratedJob.cues.length > 0 ? 'ready' : 'processing';
+      hydratedJob.stage = 'initializing';
+      const retargetConfig = buildWorkerConfig({
+        resolved,
+        job: hydratedJob,
+        safeStart,
+        skipRanges: hydratedJob.coveredRanges,
+      });
+      wireJobWorker(hydratedJob, retargetConfig);
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, 120);
+        t.unref?.();
+      });
+      await settleBriefly(hydratedJob.queue, 250);
+    }
     return formatJobSnapshot(hydratedJob);
   }
 

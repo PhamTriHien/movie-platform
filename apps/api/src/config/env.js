@@ -264,7 +264,7 @@ export const env = {
   asrDevice: (process.env.ASR_DEVICE || 'auto').trim(),
   asrComputeType: (process.env.ASR_COMPUTE_TYPE || 'int8').trim(),
   asrBeamSize: Number(process.env.ASR_BEAM_SIZE || 0),
-  asrMaxDurationSeconds: Number(process.env.ASR_MAX_DURATION_SECONDS || 5400),
+  asrMaxDurationSeconds: Number(process.env.ASR_MAX_DURATION_SECONDS || 21600),
   ttsNeuralEnabled: (process.env.TTS_NEURAL_ENABLED || 'true').trim().toLowerCase() !== 'false',
   ttsNeuralTimeoutMs: Number(process.env.TTS_NEURAL_TIMEOUT_MS || 18000),
   ttsWorkerIdleTimeoutMs,

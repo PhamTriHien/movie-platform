@@ -256,7 +256,11 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       el.muted = true;
       el.src =
           'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+      final primeToken = _playToken;
       await el.play().toDart.catchError((_) => null);
+      if (_disposed || _playToken != primeToken || _activeAudioToken != 0) {
+        return;
+      }
       el.pause();
       el.muted = false;
       el.removeAttribute('src');
@@ -322,6 +326,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       el.playbackRate = effective;
       el.preservesPitchFlag = preservePitch;
       if (_isPaused) {
+        _completeActiveAudio();
         return;
       }
       await el.play().toDart;
@@ -448,9 +453,6 @@ class WebAiDubbingEngine implements AiDubbingEngine {
   @override
   Future<void> releaseIdleResources() async {
     await stop();
-    try {
-      _audio?.load();
-    } catch (_) {}
     final entries = _blobUrlCache.values.toList(growable: false);
     _blobUrlCache.clear();
     for (final entry in entries) {

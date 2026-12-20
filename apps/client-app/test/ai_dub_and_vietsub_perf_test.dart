@@ -1107,6 +1107,206 @@ void main() {
         vm.dispose();
       },
     );
+
+    test(
+      'New ASR jobId with lower revision after prior revision 13 applies track, activates dub, and speaks immediately',
+      () async {
+        var generateCalls = 0;
+        final client = MockClient((request) async {
+          final path = request.url.path;
+          if (path == '/v1/catalog/titles/perf-series') {
+            return _json(_titleJson());
+          }
+          if (path == '/v1/playback/session' && request.method == 'POST') {
+            return _json(_sessionJson(episodeId: 'ep-1'));
+          }
+          if (path.startsWith('/v1/playback/subtitles/episode/')) {
+            return _json({'subtitles': []});
+          }
+          if (path == '/v1/playback/subtitles/auto-generate' &&
+              request.method == 'POST') {
+            generateCalls += 1;
+            if (generateCalls == 1) {
+              return _json({
+                'jobId': 'job-prior-13',
+                'status': 'ready',
+                'language': 'zh',
+                'revision': 13,
+                'cueCount': 1,
+                'processedSeconds': 615,
+                'durationSeconds': 1200,
+                'coveredRanges': [
+                  [600, 615],
+                ],
+                'track': {
+                  'id': 'sub-asr-prior',
+                  'languageCode': 'vi',
+                  'label': 'AI Vietsub',
+                  'format': 'vtt',
+                  'url': '/v1/playback/subtitles/cached/prior.vtt?rev=13',
+                  'isDefault': true,
+                },
+                'cues': [
+                  {
+                    'index': 0,
+                    'startSeconds': 600.0,
+                    'endSeconds': 602.0,
+                    'text': 'Câu cũ ở phút thứ 10',
+                  },
+                ],
+              });
+            }
+            return _json({
+              'jobId': 'job-rehydrated-1',
+              'status': 'completed',
+              'language': 'zh',
+              'revision': 1,
+              'cueCount': 2,
+              'processedSeconds': 1200,
+              'durationSeconds': 1200,
+              'coveredRanges': [
+                [0, 1200],
+              ],
+              'track': {
+                'id': 'sub-asr-rehydrated',
+                'languageCode': 'vi',
+                'label': 'AI Vietsub',
+                'format': 'vtt',
+                'url': '/v1/playback/subtitles/cached/rehydrated.vtt?rev=1',
+                'isDefault': true,
+              },
+              'cues': [
+                {
+                  'index': 0,
+                  'startSeconds': 5.0,
+                  'endSeconds': 7.0,
+                  'text': 'Câu tái nạp một',
+                },
+                {
+                  'index': 1,
+                  'startSeconds': 8.0,
+                  'endSeconds': 10.0,
+                  'text': 'Câu tái nạp hai',
+                },
+              ],
+            });
+          }
+          if (path.startsWith('/v1/playback/session/') &&
+              request.method == 'DELETE') {
+            return _json({'ok': true});
+          }
+          return _json({'message': 'Not found'}, 404);
+        });
+
+        final engine = _PerfPlayerEngine();
+        final dubEngine = _PerfAiDubbingEngine();
+        final vm = buildVm(client: client, engine: engine, dubEngine: dubEngine);
+
+        await vm.initialize();
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 5),
+          ),
+        );
+
+        await vm.generateAutoVietsubFromAudio(
+          autoEnableDub: false,
+          forceStartSeconds: 600,
+        );
+        expect(vm.selectedSubtitle?.id, 'sub-asr-prior');
+        expect(vm.aiDubCueCount, 0);
+
+        await vm.toggleAiDubbing(true);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(generateCalls, 2);
+        expect(vm.selectedSubtitle?.id, 'sub-asr-rehydrated');
+        expect(vm.aiDubCueCount, 2);
+        expect(vm.aiDubState, AiDubState.active);
+        expect(vm.aiDubError, isNull);
+        expect(vm.aiDubActiveCueText, 'Câu tái nạp một');
+        expect(dubEngine.playedUrls.length, 1);
+
+        vm.dispose();
+      },
+    );
+
+    test(
+      'toggleAiDubbing(true) with no selectedSubtitle activates when auto-generate completes with cues',
+      () async {
+        final client = MockClient((request) async {
+          final path = request.url.path;
+          if (path == '/v1/catalog/titles/perf-series') {
+            return _json(_titleJson());
+          }
+          if (path == '/v1/playback/session' && request.method == 'POST') {
+            return _json(_sessionJson(episodeId: 'ep-1'));
+          }
+          if (path.startsWith('/v1/playback/subtitles/episode/')) {
+            return _json({'subtitles': []});
+          }
+          if (path == '/v1/playback/subtitles/auto-generate' &&
+              request.method == 'POST') {
+            return _json({
+              'jobId': 'job-completed-direct',
+              'status': 'completed',
+              'language': 'zh',
+              'revision': 1,
+              'cueCount': 2,
+              'processedSeconds': 1200,
+              'durationSeconds': 1200,
+              'coveredRanges': [
+                [0, 1200],
+              ],
+              'track': {
+                'id': 'sub-asr-completed',
+                'languageCode': 'vi',
+                'label': 'AI Vietsub',
+                'format': 'vtt',
+                'url': '/v1/playback/subtitles/cached/completed.vtt?rev=1',
+                'isDefault': true,
+              },
+              'cues': [
+                {
+                  'index': 0,
+                  'startSeconds': 1.0,
+                  'endSeconds': 3.0,
+                  'text': 'Lời thoại đầu tiên',
+                },
+                {
+                  'index': 1,
+                  'startSeconds': 4.0,
+                  'endSeconds': 6.0,
+                  'text': 'Lời thoại thứ hai',
+                },
+              ],
+            });
+          }
+          if (path.startsWith('/v1/playback/session/') &&
+              request.method == 'DELETE') {
+            return _json({'ok': true});
+          }
+          return _json({'message': 'Not found'}, 404);
+        });
+
+        final engine = _PerfPlayerEngine();
+        final dubEngine = _PerfAiDubbingEngine();
+        final vm = buildVm(client: client, engine: engine, dubEngine: dubEngine);
+
+        await vm.initialize();
+        expect(vm.selectedSubtitle, isNull);
+
+        await vm.toggleAiDubbing(true);
+
+        expect(vm.aiDubState, AiDubState.active);
+        expect(vm.aiDubError, isNull);
+        expect(vm.aiDubCueCount, greaterThan(0));
+        expect(vm.aiDubCueCount, 2);
+
+        vm.dispose();
+      },
+    );
   });
 
   group('Image cache memory caps and pressure handling', () {
