@@ -19,20 +19,26 @@ import 'package:movie_client_app/data/services/api_client.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
 import 'package:movie_client_app/data/services/secure_key_value_store.dart';
 import 'package:movie_client_app/domain/models/auth_models.dart';
+import 'package:movie_client_app/domain/models/short_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/domain/ports/auth_session_port.dart';
 import 'package:movie_client_app/offline/desktop_offline_vault.dart';
 import 'package:movie_client_app/player/android_media3_offline_bridge.dart';
+import 'package:movie_client_app/ui/app_router.dart';
 import 'package:movie_client_app/ui/core/app_brand_logo.dart';
+import 'package:movie_client_app/ui/core/app_motion.dart';
+import 'package:movie_client_app/ui/core/app_shell.dart';
 import 'package:movie_client_app/ui/core/app_theme.dart';
 import 'package:movie_client_app/ui/core/app_transitions.dart';
 import 'package:movie_client_app/ui/core/fade_in_network_image.dart';
 import 'package:movie_client_app/ui/core/proxied_image_url.dart';
 import 'package:movie_client_app/ui/core/skeleton_box.dart';
 import 'package:movie_client_app/ui/core/title_card.dart';
+import 'package:movie_client_app/ui/core/tv_focus_utils.dart';
 import 'package:movie_client_app/ui/features/home/home_screen.dart';
 import 'package:movie_client_app/ui/features/home/home_view_model.dart';
 import 'package:movie_client_app/ui/features/schedule/schedule_screen.dart';
+import 'package:movie_client_app/ui/features/shorts/shorts_action_rail.dart';
 import 'package:movie_client_app/ui/features/title_detail/title_detail_screen.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -1391,6 +1397,428 @@ void main() {
         expect(find.byTooltip('Làm mới'), findsOneWidget);
         expect(find.byKey(const ValueKey('home-content')), findsOneWidget);
         expect(find.text('Phim Sau Làm Mới'), findsOneWidget);
+      },
+    );
+  });
+
+  group('Unified AppMotion system', () {
+    testWidgets('AppMotion.duration honors disableAnimations', (tester) async {
+      Duration? resolvedNormal;
+      Duration? resolvedReduced;
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(disableAnimations: false),
+          child: Builder(
+            builder: (context) {
+              resolvedNormal = AppMotion.duration(context, AppMotion.medium);
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      );
+      expect(resolvedNormal, AppMotion.medium);
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(disableAnimations: true),
+          child: Builder(
+            builder: (context) {
+              resolvedReduced = AppMotion.duration(context, AppMotion.medium);
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      );
+      expect(resolvedReduced, Duration.zero);
+    });
+
+    testWidgets(
+      'showAppDialog animates with ScaleTransition + FadeTransition and bypasses when disabled',
+      (tester) async {
+        Future<void> openAndVerify({required bool disableAnimations}) async {
+          await tester.pumpWidget(
+            MediaQuery(
+              data: MediaQueryData(disableAnimations: disableAnimations),
+              child: MaterialApp(
+                theme: AppTheme.dark(),
+                home: Builder(
+                  builder: (context) => Scaffold(
+                    body: TextButton(
+                      onPressed: () {
+                        showAppDialog<void>(
+                          context: context,
+                          builder: (dialogCtx) => AlertDialog(
+                            title: const Text('Motion Dialog Title'),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.of(dialogCtx).pop(),
+                                child: const Text('Đóng'),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                      child: const Text('Open Dialog'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          await tester.tap(find.text('Open Dialog'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 90));
+          expect(find.text('Motion Dialog Title'), findsOneWidget);
+
+          final scaleFinder = find.ancestor(
+            of: find.text('Motion Dialog Title'),
+            matching: find.byType(ScaleTransition),
+          );
+          final fadeFinder = find.ancestor(
+            of: find.text('Motion Dialog Title'),
+            matching: find.byType(FadeTransition),
+          );
+          if (disableAnimations) {
+            expect(scaleFinder, findsNothing);
+          } else {
+            expect(scaleFinder, findsWidgets);
+            expect(fadeFinder, findsWidgets);
+          }
+
+          await tester.tap(find.text('Đóng'));
+          await tester.pumpAndSettle();
+          expect(find.text('Motion Dialog Title'), findsNothing);
+        }
+
+        await openAndVerify(disableAnimations: false);
+        await openAndVerify(disableAnimations: true);
+      },
+    );
+
+    testWidgets(
+      'AppStateSwitcher transitions cleanly and bypasses motion when disabled',
+      (tester) async {
+        Future<void> check({required bool disableAnimations}) async {
+          await tester.pumpWidget(
+            MediaQuery(
+              data: MediaQueryData(disableAnimations: disableAnimations),
+              child: const MaterialApp(
+                home: Scaffold(
+                  body: AppStateSwitcher(
+                    child: Text('State A', key: ValueKey('a')),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpWidget(
+            MediaQuery(
+              data: MediaQueryData(disableAnimations: disableAnimations),
+              child: const MaterialApp(
+                home: Scaffold(
+                  body: AppStateSwitcher(
+                    child: Text('State B', key: ValueKey('b')),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 80));
+
+          final translationFinder = find.descendant(
+            of: find.byType(AppStateSwitcher),
+            matching: find.byType(FractionalTranslation),
+          );
+          if (disableAnimations) {
+            expect(translationFinder, findsNothing);
+          } else {
+            final translations = tester
+                .widgetList<FractionalTranslation>(translationFinder)
+                .toList();
+            expect(translations, isNotEmpty);
+            expect(translations.any((t) => t.translation.dy > 0), isTrue);
+          }
+          await tester.pumpAndSettle();
+          expect(find.text('State B'), findsOneWidget);
+        }
+
+        await check(disableAnimations: false);
+        await check(disableAnimations: true);
+      },
+    );
+
+    testWidgets(
+      'FocusSafeBranchContainer animates 5-tab switches, preserves state, excludes inactive focus, and drops opacity layer after settle',
+      (tester) async {
+        Future<void> runShellSwitchTest({required bool disableAnimations}) async {
+          final counters = <int, int>{};
+          final router = GoRouter(
+            initialLocation: '/',
+            routes: [
+              StatefulShellRoute(
+                navigatorContainerBuilder: (context, navigationShell, children) {
+                  return FocusSafeBranchContainer(
+                    currentIndex: navigationShell.currentIndex,
+                    children: children,
+                  );
+                },
+                builder: (context, state, navigationShell) => AppShell(
+                  navigationShell: navigationShell,
+                ),
+                branches: [
+                  for (final entry in const <(int, String, String)>[
+                    (0, '/', 'Tab Home Body'),
+                    (1, '/shorts', 'Tab Shorts Body'),
+                    (2, '/search', 'Tab Search Body'),
+                    (3, '/library', 'Tab Library Body'),
+                    (4, '/account', 'Tab Account Body'),
+                  ])
+                    StatefulShellBranch(
+                      routes: [
+                        GoRoute(
+                          path: entry.$2,
+                          builder: (_, _) {
+                            final id = counters.putIfAbsent(
+                              entry.$1,
+                              () => entry.$1 + 10,
+                            );
+                            return Center(child: Text('${entry.$3} #$id'));
+                          },
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ],
+          );
+          addTearDown(router.dispose);
+
+          await tester.pumpWidget(
+            MediaQuery(
+              data: MediaQueryData(disableAnimations: disableAnimations),
+              child: MaterialApp.router(
+                theme: AppTheme.dark(),
+                routerConfig: router,
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.text('Tab Home Body #10'), findsOneWidget);
+          await tester.tap(find.text('Shorts'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 60));
+
+          if (!disableAnimations) {
+            expect(
+              find.descendant(
+                of: find.byType(FocusSafeBranchContainer),
+                matching: find.byType(Opacity),
+              ),
+              findsWidgets,
+            );
+          } else {
+            expect(
+              find.descendant(
+                of: find.byType(FocusSafeBranchContainer),
+                matching: find.byType(Opacity),
+              ),
+              findsNothing,
+            );
+          }
+
+          await tester.pumpAndSettle();
+          expect(
+            find.descendant(
+              of: find.byType(FocusSafeBranchContainer),
+              matching: find.byType(Opacity),
+            ),
+            findsNothing,
+          );
+          final excludeFocusWidgets = tester
+              .widgetList<ExcludeFocus>(
+                find.descendant(
+                  of: find.byType(FocusSafeBranchContainer),
+                  matching: find.byType(ExcludeFocus),
+                ),
+              )
+              .toList();
+          expect(excludeFocusWidgets.where((w) => !w.excluding), hasLength(1));
+
+          await tester.tap(find.text('Tìm kiếm'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Thư viện'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Tài khoản'));
+          await tester.pumpAndSettle();
+          expect(find.text('Tab Account Body #14'), findsOneWidget);
+
+          await tester.tap(find.text('Khám phá'));
+          await tester.pumpAndSettle();
+          expect(find.text('Tab Home Body #10'), findsOneWidget);
+        }
+
+        await runShellSwitchTest(disableAnimations: false);
+        await runShellSwitchTest(disableAnimations: true);
+      },
+    );
+
+    testWidgets(
+      'TitleCard animates hover with AnimatedContainer/AnimatedScale and keeps zero BoxShadow, while TvFocusable scales on press',
+      (tester) async {
+        var tapped = 0;
+        const sample = TitleSummary(
+          id: 't-hover',
+          slug: 'hover-motion',
+          type: TitleType.movie,
+          title: 'Phim Hover Mượt',
+          posterUrl: 'https://cdn.example.com/poster-hover.jpg',
+          genres: [],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: Scaffold(
+              body: Center(
+                child: TitleCard(
+                  title: sample,
+                  width: 148,
+                  onTap: () => tapped++,
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        addTearDown(gesture.removePointer);
+        await gesture.addPointer(location: Offset.zero);
+        await tester.pump();
+        await gesture.moveTo(tester.getCenter(find.byType(TitleCard)));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        expect(
+          find.descendant(
+            of: find.byType(TitleCard),
+            matching: find.byType(AnimatedContainer),
+          ),
+          findsWidgets,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(TitleCard),
+            matching: find.byType(AnimatedScale),
+          ),
+          findsWidgets,
+        );
+        final decoratedBoxes = tester.widgetList<DecoratedBox>(
+          find.descendant(
+            of: find.byType(TitleCard),
+            matching: find.byType(DecoratedBox),
+          ),
+        );
+        for (final box in decoratedBoxes) {
+          final dec = box.decoration as BoxDecoration;
+          expect(dec.boxShadow, isNull);
+        }
+
+        final tapGesture = await tester.startGesture(
+          tester.getCenter(find.byType(TitleCard)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          find.descendant(
+            of: find.byType(TvFocusable),
+            matching: find.byType(AnimatedScale),
+          ),
+          findsWidgets,
+        );
+        await tapGesture.up();
+        await tester.pumpAndSettle();
+        expect(tapped, 1);
+      },
+    );
+
+    testWidgets(
+      'ShortsActionRail animates like and bookmark toggles cleanly',
+      (tester) async {
+        const baseItem = ShortVideoItem(
+          shortId: 'short-1',
+          titleId: 'title-1',
+          titleSlug: 'short-slug',
+          episodeId: 'ep-1',
+          episodeNumber: 1,
+          episodeTotal: 3,
+          episodeLabel: 'Tập 1',
+          tab: 'drama',
+          title: 'Short Demo',
+          aspectRatio: 9 / 16,
+          isVertical: true,
+          durationSeconds: 90,
+          likeCount: 10,
+          likedByMe: false,
+        );
+
+        Widget buildRail(ShortVideoItem item, {required bool saved}) {
+          return MaterialApp(
+            theme: AppTheme.dark(),
+            home: Scaffold(
+              body: ShortsActionRail(
+                item: item,
+                isSaved: saved,
+                isMuted: false,
+                isAiEnabled: false,
+                isAiLoading: false,
+                onToggleLike: () {},
+                onOpenComments: () {},
+                onToggleBookmark: () {},
+                onOpenEpisodes: () {},
+                onToggleAi: () {},
+                onToggleMute: () {},
+              ),
+            ),
+          );
+        }
+
+        await tester.pumpWidget(buildRail(baseItem, saved: false));
+        expect(find.byType(AnimatedContainer), findsWidgets);
+        expect(find.byType(AnimatedSwitcher), findsWidgets);
+        expect(find.byIcon(Icons.favorite_border_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.bookmark_border_rounded), findsOneWidget);
+
+        await tester.pumpWidget(
+          buildRail(
+            const ShortVideoItem(
+              shortId: 'short-1',
+              titleId: 'title-1',
+              titleSlug: 'short-slug',
+              episodeId: 'ep-1',
+              episodeNumber: 1,
+              episodeTotal: 3,
+              episodeLabel: 'Tập 1',
+              tab: 'drama',
+              title: 'Short Demo',
+              aspectRatio: 9 / 16,
+              isVertical: true,
+              durationSeconds: 90,
+              likeCount: 11,
+              likedByMe: true,
+            ),
+            saved: true,
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        expect(find.byIcon(Icons.favorite_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.bookmark_rounded), findsOneWidget);
+        await tester.pumpAndSettle();
       },
     );
   });

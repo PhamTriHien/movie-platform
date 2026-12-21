@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../core/app_dependencies.dart';
+import 'core/app_motion.dart';
 import 'core/app_shell.dart';
 import 'core/app_theme.dart';
 import 'core/app_transitions.dart';
@@ -229,7 +230,7 @@ GoRouter createAppRouter(
     routes: [
       StatefulShellRoute(
         navigatorContainerBuilder: (context, navigationShell, children) {
-          return _FocusSafeBranchContainer(
+          return FocusSafeBranchContainer(
             currentIndex: navigationShell.currentIndex,
             children: children,
           );
@@ -503,8 +504,9 @@ GoRouter createAppRouter(
   return router;
 }
 
-class _FocusSafeBranchContainer extends StatelessWidget {
-  const _FocusSafeBranchContainer({
+class FocusSafeBranchContainer extends StatefulWidget {
+  const FocusSafeBranchContainer({
+    super.key,
     required this.currentIndex,
     required this.children,
   });
@@ -513,19 +515,125 @@ class _FocusSafeBranchContainer extends StatelessWidget {
   final List<Widget> children;
 
   @override
+  State<FocusSafeBranchContainer> createState() =>
+      _FocusSafeBranchContainerState();
+}
+
+class _FocusSafeBranchContainerState extends State<FocusSafeBranchContainer>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 190),
+    value: 1.0,
+  )..addStatusListener(_handleStatus);
+
+  int? _previousIndex;
+  int _direction = 1;
+  bool _reduceMotion = false;
+
+  void _handleStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && _previousIndex != null) {
+      if (mounted) {
+        setState(() => _previousIndex = null);
+      } else {
+        _previousIndex = null;
+      }
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduceMotion = AppMotion.isReduced(context);
+    if (_reduceMotion && _previousIndex != null) {
+      _previousIndex = null;
+      _controller.value = 1.0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant FocusSafeBranchContainer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.currentIndex == oldWidget.currentIndex) return;
+    if (_reduceMotion) {
+      _previousIndex = null;
+      _controller.value = 1.0;
+      return;
+    }
+    _previousIndex = oldWidget.currentIndex;
+    _direction = widget.currentIndex > oldWidget.currentIndex ? 1 : -1;
+    _controller.forward(from: 0.0);
+  }
+
+  @override
+  void dispose() {
+    _controller.removeStatusListener(_handleStatus);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return IndexedStack(
-      index: currentIndex,
+    final isDesktop = MediaQuery.sizeOf(context).width >= 720;
+    final isAnimating = _controller.isAnimating && !_reduceMotion;
+
+    return Stack(
+      fit: StackFit.expand,
       children: [
-        for (var i = 0; i < children.length; i++)
-          ExcludeFocus(
-            excluding: i != currentIndex,
-            child: TickerMode(
-              enabled: i == currentIndex,
-              child: children[i],
-            ),
+        for (var i = 0; i < widget.children.length; i++)
+          _buildBranchSlot(
+            index: i,
+            child: widget.children[i],
+            isDesktop: isDesktop,
+            isAnimating: isAnimating,
           ),
       ],
+    );
+  }
+
+  Widget _buildBranchSlot({
+    required int index,
+    required Widget child,
+    required bool isDesktop,
+    required bool isAnimating,
+  }) {
+    final isCurrent = index == widget.currentIndex;
+    final isLeaving = index == _previousIndex && isAnimating;
+    final isVisible = isCurrent || isLeaving;
+
+    final wrapped = isAnimating && isVisible
+        ? AnimatedBuilder(
+            animation: _controller,
+            child: child,
+            builder: (context, innerChild) {
+              final t = AppMotion.easeOut.transform(_controller.value);
+              final opacity = isCurrent ? t : (1.0 - t).clamp(0.0, 1.0);
+              final shift = isCurrent
+                  ? _direction * 10.0 * (1.0 - t)
+                  : -_direction * 10.0 * t;
+              return Opacity(
+                opacity: opacity,
+                child: Transform.translate(
+                  offset: isDesktop ? Offset(0, shift) : Offset(shift, 0),
+                  child: innerChild,
+                ),
+              );
+            },
+          )
+        : child;
+
+    return Offstage(
+      offstage: !isVisible,
+      child: TickerMode(
+        enabled: isCurrent,
+        child: ExcludeFocus(
+          excluding: !isCurrent,
+          child: IgnorePointer(
+            ignoring: !isCurrent,
+            child: wrapped,
+          ),
+        ),
+      ),
     );
   }
 }

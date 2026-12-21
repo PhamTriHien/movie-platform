@@ -197,7 +197,8 @@ class _AppShellState extends State<AppShell> {
                           child: TvFocusable(
                             borderRadius: BorderRadius.circular(12),
                             ensureVisible: false,
-                            trackHover: false,
+                            scaleOnHover: 1.05,
+                            trackHover: true,
                             semanticLabel: 'Trang chủ',
                             onTap: () => _onSelect(context, 0),
                             builder: (_, _, _) => const AppBrandLogo(

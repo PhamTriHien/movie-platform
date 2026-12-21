@@ -47,10 +47,13 @@ Future<void> showInlineTrailerDialog(
     ..id = _modalElementId
     ..setAttribute('role', 'dialog')
     ..setAttribute('aria-modal', 'true');
+  final reduceMotion =
+      web.window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   overlay.style.cssText =
       'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,0.78);'
       'backdrop-filter:blur(4px);display:flex;align-items:center;'
-      'justify-content:center;padding:24px;box-sizing:border-box;';
+      'justify-content:center;padding:24px;box-sizing:border-box;'
+      '${reduceMotion ? '' : 'opacity:0;transition:opacity 200ms cubic-bezier(0.22,1,0.36,1);'}';
 
   final card = web.document.createElement('div') as web.HTMLDivElement;
   card.style.cssText =
@@ -58,7 +61,8 @@ Future<void> showInlineTrailerDialog(
       'background:#131724;border:1px solid rgba(255,255,255,0.08);'
       'border-radius:16px;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,0.65);'
       'display:flex;flex-direction:column;color:#F8FAFC;'
-      'font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;';
+      'font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;'
+      '${reduceMotion ? '' : 'opacity:0;transform:scale(0.96);transition:opacity 200ms cubic-bezier(0.22,1,0.36,1),transform 200ms cubic-bezier(0.22,1,0.36,1);'}';
 
   final header = web.document.createElement('div') as web.HTMLDivElement;
   header.style.cssText =
@@ -231,6 +235,15 @@ Future<void> showInlineTrailerDialog(
   web.window.addEventListener('popstate', onPopState);
 
   body.appendChild(overlay);
+  if (!reduceMotion) {
+    web.window.requestAnimationFrame(
+      ((JSNumber _) {
+        overlay.style.opacity = '1';
+        card.style.opacity = '1';
+        card.style.transform = 'scale(1)';
+      }).toJS,
+    );
+  }
   closeBtn.focus();
 
   await completer.future;

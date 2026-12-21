@@ -27,6 +27,7 @@ import '../../../domain/ports/window_control_port.dart';
 import '../../../player/ai_dubbing_models.dart';
 import '../../../player/app_player_engine.dart';
 import '../../app_router.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/fade_in_network_image.dart';
 import '../../core/inline_embed_player.dart';
@@ -391,7 +392,7 @@ class _WatchScreenState extends State<WatchScreen> {
 
   Future<void> _showShortcutsDialog() async {
     await _runWithModalGuard(() async {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (context) {
           const shortcuts = [
@@ -462,7 +463,7 @@ class _WatchScreenState extends State<WatchScreen> {
 
   Future<void> _showExternalSubtitleDialog({bool autoEnableDub = false}) async {
     await _runWithModalGuard(() async {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (_) => _ExternalSubtitleImportDialog(
           viewModel: _viewModel,
@@ -1502,7 +1503,7 @@ class _WatchScreenState extends State<WatchScreen> {
 
   Future<void> _showQualityUpgradePrompt(String label) async {
     await _runWithModalGuard(() async {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
           title: const Text('Chất lượng dành cho gói nâng cấp'),
@@ -2259,7 +2260,11 @@ class _WatchScreenState extends State<WatchScreen> {
                       excluding: !showHud,
                       child: AnimatedOpacity(
                         opacity: showHud ? 1.0 : 0.0,
-                        duration: const Duration(milliseconds: 200),
+                        duration: AppMotion.duration(
+                          context,
+                          const Duration(milliseconds: 200),
+                        ),
+                        curve: AppMotion.easeOut,
                         child: _TopCinemaBar(
                           title: _primaryTitle(),
                           subtitle: _secondarySubtitle(),
@@ -2289,7 +2294,11 @@ class _WatchScreenState extends State<WatchScreen> {
                       excluding: !showHud,
                       child: AnimatedOpacity(
                         opacity: showHud ? 1.0 : 0.0,
-                        duration: const Duration(milliseconds: 200),
+                        duration: AppMotion.duration(
+                          context,
+                          const Duration(milliseconds: 200),
+                        ),
+                        curve: AppMotion.easeOut,
                         child: _BottomCinemaBar(
                           snapshot: snapshot,
                           playbackSnapshotListenable:
@@ -2378,7 +2387,11 @@ class _WatchScreenState extends State<WatchScreen> {
                           excluding: !showUnlock || hasPanelOpen,
                           child: AnimatedOpacity(
                             opacity: showUnlock ? 1.0 : 0.0,
-                            duration: const Duration(milliseconds: 200),
+                            duration: AppMotion.duration(
+                              context,
+                              const Duration(milliseconds: 200),
+                            ),
+                            curve: AppMotion.easeOut,
                             child: ActionChip(
                               avatar: const Icon(
                                 Icons.lock_open,
@@ -2658,7 +2671,7 @@ class _WatchScreenState extends State<WatchScreen> {
     final sources = _viewModel.availableSources;
     if (sources.length <= 1) return;
     await _runWithModalGuard(() async {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
           title: const Text('Đổi máy chủ phát'),
@@ -2738,7 +2751,7 @@ class _WatchScreenState extends State<WatchScreen> {
 
     try {
       await _runWithModalGuard(() async {
-        await showDialog<void>(
+        await showAppDialog<void>(
           context: context,
           builder: (dialogContext) {
           return StatefulBuilder(
@@ -3584,9 +3597,8 @@ class _WatchScreenState extends State<WatchScreen> {
                         onTap: _closePanel,
                         child: AnimatedOpacity(
                           opacity: hasPanelOpen ? 1.0 : 0.0,
-                          duration: MediaQuery.disableAnimationsOf(context)
-                              ? Duration.zero
-                              : const Duration(milliseconds: 160),
+                          duration: AppMotion.duration(context, AppMotion.fast),
+                          curve: AppMotion.easeOut,
                           child: const ColoredBox(color: Color(0x4D000000)),
                         ),
                       ),
@@ -3603,14 +3615,15 @@ class _WatchScreenState extends State<WatchScreen> {
                         child: FocusScope(
                           node: _panelFocusScopeNode,
                           child: AnimatedSwitcher(
-                            duration: MediaQuery.disableAnimationsOf(context)
-                                ? Duration.zero
-                                : const Duration(milliseconds: 180),
-                            reverseDuration:
-                                MediaQuery.disableAnimationsOf(context)
-                                    ? Duration.zero
-                                    : const Duration(milliseconds: 160),
-                            switchInCurve: Curves.easeOutCubic,
+                            duration: AppMotion.duration(
+                              context,
+                              AppMotion.medium,
+                            ),
+                            reverseDuration: AppMotion.duration(
+                              context,
+                              const Duration(milliseconds: 170),
+                            ),
+                            switchInCurve: AppMotion.drawer,
                             switchOutCurve: Curves.easeInCubic,
                             layoutBuilder: (currentChild, previousChildren) {
                               return Stack(
@@ -3622,6 +3635,7 @@ class _WatchScreenState extends State<WatchScreen> {
                               );
                             },
                             transitionBuilder: (child, animation) {
+                              if (AppMotion.isReduced(context)) return child;
                               return SlideTransition(
                                 position: Tween<Offset>(
                                   begin: const Offset(1.0, 0.0),

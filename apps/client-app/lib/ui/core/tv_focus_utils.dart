@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'app_motion.dart';
 import 'app_theme.dart';
 
 typedef TvFocusableBuilder = Widget Function(
@@ -20,6 +21,8 @@ class TvFocusable extends StatefulWidget {
     this.focusBorderWidth = 2.5,
     this.focusBorderColor = AppTheme.primary,
     this.scaleOnFocus = 1.0,
+    this.scaleOnHover = 1.0,
+    this.scaleOnPress = 0.97,
     this.ensureVisible = true,
     this.ensureVisibleAlignment = 0.4,
     this.semanticLabel,
@@ -36,6 +39,8 @@ class TvFocusable extends StatefulWidget {
   final double focusBorderWidth;
   final Color focusBorderColor;
   final double scaleOnFocus;
+  final double scaleOnHover;
+  final double scaleOnPress;
   final bool ensureVisible;
   final double ensureVisibleAlignment;
   final String? semanticLabel;
@@ -51,7 +56,9 @@ class _TvFocusableState extends State<TvFocusable> {
   FocusNode? _ownedFocusNode;
   bool _isFocused = false;
   bool _isHovered = false;
+  bool _isPressed = false;
   bool _hasEverFocused = false;
+  bool _hasEverAnimated = false;
   late final Map<Type, Action<Intent>> _activateActions =
       <Type, Action<Intent>>{
     ActivateIntent: CallbackAction<ActivateIntent>(
@@ -84,20 +91,45 @@ class _TvFocusableState extends State<TvFocusable> {
   }
 
   void _handleMouseEnter(PointerEnterEvent _) {
+    if (widget.scaleOnHover != 1.0) {
+      _hasEverAnimated = true;
+    }
     if (!_isHovered) {
       setState(() => _isHovered = true);
     }
   }
 
   void _handleMouseExit(PointerExitEvent _) {
-    if (_isHovered) {
-      setState(() => _isHovered = false);
+    if (_isHovered || _isPressed) {
+      setState(() {
+        _isHovered = false;
+        _isPressed = false;
+      });
+    }
+  }
+
+  void _handleTapDown(TapDownDetails _) {
+    if (widget.onTap == null) return;
+    if (widget.scaleOnPress != 1.0) {
+      _hasEverAnimated = true;
+      if (!_isPressed) {
+        setState(() => _isPressed = true);
+      }
+    }
+  }
+
+  void _handleTapRelease() {
+    if (_isPressed && mounted) {
+      setState(() => _isPressed = false);
     }
   }
 
   void _handleFocusChange(bool focused) {
     if (focused) {
       _hasEverFocused = true;
+      if (widget.scaleOnFocus != 1.0) {
+        _hasEverAnimated = true;
+      }
     }
     if (_isFocused != focused) {
       setState(() => _isFocused = focused);
@@ -140,34 +172,54 @@ class _TvFocusableState extends State<TvFocusable> {
     final radius = widget.borderRadius ?? BorderRadius.circular(10);
     Widget content = widget.builder(context, _isFocused, _isHovered);
 
-    if (widget.showFocusRing && _isFocused && enabled) {
-      content = DecoratedBox(
-        position: DecorationPosition.foreground,
-        decoration: BoxDecoration(
-          borderRadius: radius,
-          border: Border.all(
-            color: widget.focusBorderColor,
-            width: widget.focusBorderWidth,
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: widget.focusBorderColor.withValues(alpha: 0.28),
-              blurRadius: 10,
-              spreadRadius: 0.5,
-            ),
-          ],
-        ),
+    if (widget.showFocusRing && _hasEverFocused) {
+      final showRing = _isFocused && enabled;
+      content = AnimatedContainer(
+        duration: AppMotion.duration(context, AppMotion.fast),
+        curve: AppMotion.easeOut,
+        foregroundDecoration: showRing
+            ? BoxDecoration(
+                borderRadius: radius,
+                border: Border.all(
+                  color: widget.focusBorderColor,
+                  width: widget.focusBorderWidth,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: widget.focusBorderColor.withValues(alpha: 0.28),
+                    blurRadius: 10,
+                    spreadRadius: 0.5,
+                  ),
+                ],
+              )
+            : BoxDecoration(
+                borderRadius: radius,
+                border: Border.all(
+                  color: Colors.transparent,
+                  width: widget.focusBorderWidth,
+                ),
+              ),
         child: content,
       );
     }
 
-    if (widget.scaleOnFocus != 1.0 && _hasEverFocused) {
+    if (_hasEverAnimated) {
+      final targetScale = !enabled
+          ? 1.0
+          : _isPressed
+              ? widget.scaleOnPress
+              : _isFocused
+                  ? widget.scaleOnFocus
+                  : _isHovered
+                      ? widget.scaleOnHover
+                      : 1.0;
       content = AnimatedScale(
-        scale: (_isFocused && enabled) ? widget.scaleOnFocus : 1.0,
-        duration: MediaQuery.disableAnimationsOf(context)
-            ? Duration.zero
-            : const Duration(milliseconds: 140),
-        curve: Curves.easeOutCubic,
+        scale: targetScale,
+        duration: AppMotion.duration(
+          context,
+          _isPressed ? AppMotion.instant : AppMotion.fast,
+        ),
+        curve: AppMotion.easeOut,
         child: content,
       );
     }
@@ -192,6 +244,9 @@ class _TvFocusableState extends State<TvFocusable> {
             onExit: trackHover ? _handleMouseExit : null,
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
+              onTapDown: enabled ? _handleTapDown : null,
+              onTapUp: enabled ? (_) => _handleTapRelease() : null,
+              onTapCancel: enabled ? _handleTapRelease : null,
               onTap: widget.onTap,
               child: content,
             ),

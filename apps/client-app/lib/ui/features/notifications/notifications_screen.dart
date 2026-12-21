@@ -5,6 +5,7 @@ import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../domain/models/commercial_models.dart';
 import '../../app_router.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
 
@@ -195,13 +196,14 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
           ),
         ],
       ),
-      body: _buildBody(),
+      body: AppStateSwitcher(child: _buildBody()),
     );
   }
 
   Widget _buildBody() {
     if (_isLoading && _items.isEmpty) {
       return SkeletonPulseScope(
+        key: const ValueKey('notifications-loading'),
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 760),
@@ -222,6 +224,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
 
     if (_errorMessage != null && _items.isEmpty) {
       return Center(
+        key: const ValueKey('notifications-error'),
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
@@ -247,6 +250,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
 
     if (_items.isEmpty) {
       return const Center(
+        key: ValueKey('notifications-empty'),
         child: Padding(
           padding: EdgeInsets.all(24),
           child: Column(
@@ -269,6 +273,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     }
 
     return Center(
+      key: const ValueKey('notifications-list'),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 760),
         child: RefreshIndicator(
@@ -279,75 +284,86 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
             separatorBuilder: (_, _) => const SizedBox(height: 10),
             itemBuilder: (context, index) {
               final item = _items[index];
-              return Card(
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  side: BorderSide(
-                    color: item.isRead
-                        ? AppTheme.borderSubtle
-                        : AppTheme.primary.withValues(alpha: 0.55),
-                  ),
-                ),
-                child: ListTile(
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 8,
-                  ),
-                  onTap: () => _onTapItem(item),
-                  leading: CircleAvatar(
-                    backgroundColor: item.isRead
-                        ? AppTheme.surfaceElevated
-                        : AppTheme.navIndicator,
-                    child: Icon(
-                      _categoryIcon(item.category),
+              return Semantics(
+                container: true,
+                child: AnimatedContainer(
+                  duration: AppMotion.duration(context, AppMotion.medium),
+                  curve: AppMotion.easeOut,
+                  decoration: BoxDecoration(
+                    color: AppTheme.surface,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
                       color: item.isRead
-                          ? AppTheme.textSecondary
-                          : AppTheme.primary,
+                          ? AppTheme.borderSubtle
+                          : AppTheme.primary.withValues(alpha: 0.55),
                     ),
                   ),
-                  title: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          item.title,
-                          style: TextStyle(
-                            fontWeight:
-                                item.isRead ? FontWeight.w600 : FontWeight.w800,
+                  clipBehavior: Clip.antiAlias,
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 8,
+                      ),
+                      onTap: () => _onTapItem(item),
+                      leading: CircleAvatar(
+                        backgroundColor: item.isRead
+                            ? AppTheme.surfaceElevated
+                            : AppTheme.navIndicator,
+                        child: Icon(
+                          _categoryIcon(item.category),
+                          color: item.isRead
+                              ? AppTheme.textSecondary
+                              : AppTheme.primary,
+                        ),
+                      ),
+                      title: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              item.title,
+                              style: TextStyle(
+                                fontWeight: item.isRead
+                                    ? FontWeight.w600
+                                    : FontWeight.w800,
+                              ),
+                            ),
                           ),
-                        ),
+                          if (!item.isRead)
+                            Container(
+                              width: 8,
+                              height: 8,
+                              margin: const EdgeInsets.only(left: 8),
+                              decoration: const BoxDecoration(
+                                color: AppTheme.primary,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                        ],
                       ),
-                      if (!item.isRead)
-                        Container(
-                          width: 8,
-                          height: 8,
-                          margin: const EdgeInsets.only(left: 8),
-                          decoration: const BoxDecoration(
-                            color: AppTheme.primary,
-                            shape: BoxShape.circle,
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const SizedBox(height: 4),
+                          Text(
+                            item.body,
+                            style: const TextStyle(
+                              color: AppTheme.textSecondary,
+                              height: 1.35,
+                            ),
                           ),
-                        ),
-                    ],
-                  ),
-                  subtitle: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const SizedBox(height: 4),
-                      Text(
-                        item.body,
-                        style: const TextStyle(
-                          color: AppTheme.textSecondary,
-                          height: 1.35,
-                        ),
+                          const SizedBox(height: 6),
+                          Text(
+                            _formatDate(item.createdAt),
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 6),
-                      Text(
-                        _formatDate(item.createdAt),
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: AppTheme.textSecondary,
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               );

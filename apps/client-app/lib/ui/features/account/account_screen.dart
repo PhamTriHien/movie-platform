@@ -15,6 +15,7 @@ import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../core/app_brand_logo.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
@@ -183,7 +184,7 @@ class _AccountScreenState extends State<AccountScreen> {
   }) async {
     final pinController = TextEditingController();
     try {
-      return await showDialog<String>(
+      return await showAppDialog<String>(
         context: context,
         builder: (dialogContext) {
           return AlertDialog(
@@ -269,7 +270,7 @@ class _AccountScreenState extends State<AccountScreen> {
     final messenger = ScaffoldMessenger.of(context);
 
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return StatefulBuilder(
@@ -387,7 +388,7 @@ class _AccountScreenState extends State<AccountScreen> {
     final messenger = ScaffoldMessenger.of(context);
 
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return StatefulBuilder(
@@ -678,7 +679,7 @@ class _AccountScreenState extends State<AccountScreen> {
   Future<void> _openServerSettingsDialog() async {
     _serverUrlController.text = _viewModel.apiBaseUrl;
     final messenger = ScaffoldMessenger.of(context);
-    await showDialog<void>(
+    await showAppDialog<void>(
       context: context,
       builder: (dialogContext) {
         return AlertDialog(
@@ -731,7 +732,7 @@ class _AccountScreenState extends State<AccountScreen> {
     var isSubmitting = false;
 
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return StatefulBuilder(
@@ -822,7 +823,7 @@ class _AccountScreenState extends State<AccountScreen> {
     var isSaving = false;
 
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return StatefulBuilder(
@@ -904,7 +905,7 @@ class _AccountScreenState extends State<AccountScreen> {
     var isSaving = false;
 
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return StatefulBuilder(
@@ -1004,7 +1005,7 @@ class _AccountScreenState extends State<AccountScreen> {
     var isDeleting = false;
 
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return StatefulBuilder(
@@ -1497,8 +1498,10 @@ class _AccountScreenState extends State<AccountScreen> {
       body: ListenableBuilder(
         listenable: _viewModel,
         builder: (context, _) {
+          final Widget body;
           if (_viewModel.isLoading && !_viewModel.isSignedIn) {
-            return SkeletonPulseScope(
+            body = SkeletonPulseScope(
+              key: const ValueKey('account-loading'),
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 460),
@@ -1518,10 +1521,9 @@ class _AccountScreenState extends State<AccountScreen> {
                 ),
               ),
             );
-          }
-
-          if (!_viewModel.isSignedIn) {
-            return Center(
+          } else if (!_viewModel.isSignedIn) {
+            body = Center(
+              key: const ValueKey('account-guest'),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 760),
                 child: ListView(
@@ -1531,34 +1533,49 @@ class _AccountScreenState extends State<AccountScreen> {
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 460),
                         child: Card(
-                          child: Padding(
-                            padding: const EdgeInsets.all(22),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Row(
-                                  children: [
-                                    const AppBrandLogo(
-                                      size: 40,
-                                      borderRadius: 10,
-                                      showBorder: true,
-                                    ),
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Text(
-                                        _isRegisterMode
-                                            ? 'Tạo tài khoản mới'
-                                            : 'Đăng nhập',
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .headlineSmall
-                                            ?.copyWith(
-                                              fontWeight: FontWeight.w700,
-                                            ),
+                          clipBehavior: Clip.antiAlias,
+                          child: AnimatedSize(
+                            duration: AppMotion.duration(
+                              context,
+                              AppMotion.medium,
+                            ),
+                            curve: AppMotion.easeOut,
+                            alignment: Alignment.topCenter,
+                            child: Padding(
+                              padding: const EdgeInsets.all(22),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Row(
+                                    children: [
+                                      const AppBrandLogo(
+                                        size: 40,
+                                        borderRadius: 10,
+                                        showBorder: true,
                                       ),
-                                    ),
-                                  ],
-                                ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: AppStateSwitcher(
+                                          duration: AppMotion.fast,
+                                          child: Align(
+                                            key: ValueKey(_isRegisterMode),
+                                            alignment: Alignment.centerLeft,
+                                            child: Text(
+                                              _isRegisterMode
+                                                  ? 'Tạo tài khoản mới'
+                                                  : 'Đăng nhập',
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .headlineSmall
+                                                  ?.copyWith(
+                                                    fontWeight: FontWeight.w700,
+                                                  ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 const SizedBox(height: 18),
                                 AutofillGroup(
                                   child: Column(
@@ -1912,6 +1929,7 @@ class _AccountScreenState extends State<AccountScreen> {
                               ],
                             ),
                           ),
+                          ),
                         ),
                       ),
                     ),
@@ -1932,11 +1950,11 @@ class _AccountScreenState extends State<AccountScreen> {
                 ),
               ),
             );
-          }
-
-          final profile = _viewModel.profile;
-          return Center(
-            child: ConstrainedBox(
+          } else {
+            final profile = _viewModel.profile;
+            body = Center(
+              key: const ValueKey('account-signed-in'),
+              child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 960),
               child: ListView(
                 padding: const EdgeInsets.all(16),
@@ -2121,7 +2139,10 @@ class _AccountScreenState extends State<AccountScreen> {
                 ],
               ),
             ),
-          );
+            );
+          }
+
+          return AppStateSwitcher(child: body);
         },
       ),
     );

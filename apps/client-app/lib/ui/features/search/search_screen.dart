@@ -9,6 +9,7 @@ import '../../../domain/models/title_models.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
@@ -575,13 +576,7 @@ class _SearchScreenState extends State<SearchScreen> {
                   );
                 }
 
-                return AnimatedSwitcher(
-                  duration: MediaQuery.disableAnimationsOf(context)
-                      ? Duration.zero
-                      : const Duration(milliseconds: 220),
-                  switchInCurve: Curves.easeOut,
-                  child: stateChild,
-                );
+                return AppStateSwitcher(child: stateChild);
               },
             ),
           ),

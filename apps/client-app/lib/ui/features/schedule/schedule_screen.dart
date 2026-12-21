@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../domain/models/commercial_models.dart';
 import '../../app_router.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
@@ -220,13 +221,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       );
     }
 
-    return AnimatedSwitcher(
-      duration: MediaQuery.disableAnimationsOf(context)
-          ? Duration.zero
-          : const Duration(milliseconds: 220),
-      switchInCurve: Curves.easeOut,
-      child: body,
-    );
+    return AppStateSwitcher(child: body);
   }
 
   Widget _buildBroadcastSchedule() {

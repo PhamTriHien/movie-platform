@@ -8,6 +8,7 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_win_floating/webview_win_floating.dart';
 
 import '../../player/app_player_engine.dart';
+import 'app_motion.dart';
 import 'trailer_url_helper.dart';
 import 'tv_focus_utils.dart';
 
@@ -37,7 +38,7 @@ Future<void> showInlineTrailerDialog(
         )
       : null;
 
-  await showDialog<void>(
+  await showAppDialog<void>(
     context: context,
     barrierDismissible: true,
     barrierColor: Colors.black.withValues(alpha: 0.78),

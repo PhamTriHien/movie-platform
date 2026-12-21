@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../domain/models/commercial_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/tv_focus_utils.dart';
 
@@ -285,37 +286,51 @@ class _SupportScreenState extends State<SupportScreen> {
                             ),
                           ],
                         ),
-                        if (_isLoadingReports && _myReports.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.all(12),
-                            child: Center(child: CircularProgressIndicator()),
-                          )
-                        else if (_myReports.isEmpty)
-                          const Text(
-                            'Bạn chưa gửi yêu cầu hỗ trợ nào.',
-                            style: TextStyle(color: AppTheme.textSecondary),
-                          )
-                        else
-                          for (final item in _myReports)
-                            ListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: Text(
-                                item.reason,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              subtitle: Text(
-                                item.resolutionNote != null &&
-                                        item.resolutionNote!.isNotEmpty
-                                    ? '${_statusLabel(item.status)} · ${item.resolutionNote}'
-                                    : _statusLabel(item.status),
-                                style: const TextStyle(
-                                  color: AppTheme.textSecondary,
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ),
+                        AppStateSwitcher(
+                          child: _isLoadingReports && _myReports.isEmpty
+                              ? const Padding(
+                                  key: ValueKey('support-loading'),
+                                  padding: EdgeInsets.all(12),
+                                  child: Center(
+                                    child: CircularProgressIndicator(),
+                                  ),
+                                )
+                              : _myReports.isEmpty
+                                  ? const Text(
+                                      'Bạn chưa gửi yêu cầu hỗ trợ nào.',
+                                      key: ValueKey('support-empty'),
+                                      style: TextStyle(
+                                        color: AppTheme.textSecondary,
+                                      ),
+                                    )
+                                  : Column(
+                                      key: const ValueKey('support-list'),
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        for (final item in _myReports)
+                                          ListTile(
+                                            contentPadding: EdgeInsets.zero,
+                                            title: Text(
+                                              item.reason,
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                            subtitle: Text(
+                                              item.resolutionNote != null &&
+                                                      item.resolutionNote!
+                                                          .isNotEmpty
+                                                  ? '${_statusLabel(item.status)} · ${item.resolutionNote}'
+                                                  : _statusLabel(item.status),
+                                              style: const TextStyle(
+                                                color: AppTheme.textSecondary,
+                                                fontSize: 13,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                        ),
                       ],
                     ),
                   ),

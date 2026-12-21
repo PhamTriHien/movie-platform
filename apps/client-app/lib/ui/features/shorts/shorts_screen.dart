@@ -15,6 +15,7 @@ import '../../../domain/models/short_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../../player/app_player_engine.dart';
 import '../../app_router.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/fade_in_network_image.dart';
 import '../../core/proxied_image_url.dart';
@@ -389,18 +390,38 @@ class _ShortsScreenState extends State<ShortsScreen>
                       Positioned.fill(
                         child: Opacity(
                           opacity: 0.16,
-                          child: FadeInNetworkImage(
-                            url: _resolvePosterUrl(
-                              vm.currentItem!.displayPosterUrl,
-                              maxWidth: 480,
+                          child: AnimatedSwitcher(
+                            duration: AppMotion.duration(
+                              context,
+                              const Duration(milliseconds: 280),
                             ),
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, _, _) =>
-                                const ColoredBox(color: AppTheme.background),
+                            switchInCurve: AppMotion.easeOut,
+                            switchOutCurve: Curves.easeOut,
+                            layoutBuilder: (currentChild, previousChildren) =>
+                                Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                ...previousChildren,
+                                ?currentChild,
+                              ],
+                            ),
+                            child: FadeInNetworkImage(
+                              key: ValueKey(vm.currentItem!.displayPosterUrl),
+                              url: _resolvePosterUrl(
+                                vm.currentItem!.displayPosterUrl,
+                                maxWidth: 480,
+                              ),
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) =>
+                                  const ColoredBox(color: AppTheme.background),
+                            ),
                           ),
                         ),
                       ),
-                    _buildMainBody(vm, constraints, isWide),
+                    AppStateSwitcher(
+                      slideOffsetY: 0.0,
+                      child: _buildMainBody(vm, constraints, isWide),
+                    ),
                     Positioned(
                       top: 0,
                       left: 0,
@@ -434,13 +455,15 @@ class _ShortsScreenState extends State<ShortsScreen>
     bool isWide,
   ) {
     if (vm.isLoading && vm.items.isEmpty) {
-      return const Center(
-        child: CircularProgressIndicator(color: AppTheme.primary),
+      return Center(
+        key: ValueKey('shorts-loading-${vm.activeTab}'),
+        child: const CircularProgressIndicator(color: AppTheme.primary),
       );
     }
 
     if (vm.errorMessage != null && vm.items.isEmpty) {
       return Center(
+        key: ValueKey('shorts-error-${vm.activeTab}'),
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
@@ -473,6 +496,7 @@ class _ShortsScreenState extends State<ShortsScreen>
 
     if (vm.items.isEmpty) {
       return Center(
+        key: ValueKey('shorts-empty-${vm.activeTab}'),
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
@@ -500,6 +524,7 @@ class _ShortsScreenState extends State<ShortsScreen>
     }
 
     return PageView.builder(
+      key: const ValueKey('shorts-feed'),
       controller: _pageController,
       scrollDirection: Axis.vertical,
       allowImplicitScrolling: true,
@@ -757,23 +782,45 @@ class _ShortsScreenState extends State<ShortsScreen>
                   return const SizedBox.shrink();
                 },
               ),
-            if (isActivePage && vm.showPlayPauseFeedback)
-              Center(
-                child: Container(
-                  width: 68,
-                  height: 68,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: Colors.black.withValues(alpha: 0.56),
-                  ),
-                  child: Icon(
-                    vm.isUserPaused
-                        ? Icons.pause_rounded
-                        : Icons.play_arrow_rounded,
-                    size: 38,
-                    color: Colors.white,
-                  ),
+            if (isActivePage)
+              AnimatedSwitcher(
+                duration: AppMotion.duration(
+                  context,
+                  const Duration(milliseconds: 170),
                 ),
+                switchInCurve: AppMotion.easeOut,
+                switchOutCurve: Curves.easeOut,
+                transitionBuilder: (child, animation) {
+                  if (AppMotion.isReduced(context)) return child;
+                  return FadeTransition(
+                    opacity: animation,
+                    child: ScaleTransition(
+                      scale: Tween<double>(begin: 0.85, end: 1.0)
+                          .animate(animation),
+                      child: child,
+                    ),
+                  );
+                },
+                child: vm.showPlayPauseFeedback
+                    ? Center(
+                        key: ValueKey('pp-${vm.isUserPaused ? 'pause' : 'play'}'),
+                        child: Container(
+                          width: 68,
+                          height: 68,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: Colors.black.withValues(alpha: 0.56),
+                          ),
+                          child: Icon(
+                            vm.isUserPaused
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                            size: 38,
+                            color: Colors.white,
+                          ),
+                        ),
+                      )
+                    : const SizedBox.shrink(key: ValueKey('pp-off')),
               ),
             if (isActivePage &&
                 (vm.isAutoplayMutedFallback || (vm.isMuted && vm.aiAutoplayBlocked)))
@@ -991,14 +1038,19 @@ class _ShortsScreenState extends State<ShortsScreen>
           const SizedBox(height: 8),
           GestureDetector(
             onTap: () => setState(() => _synopsisExpanded = !_synopsisExpanded),
-            child: Text(
-              synopsis,
-              maxLines: _synopsisExpanded ? 6 : 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 13,
-                height: 1.38,
-                color: Colors.white.withValues(alpha: 0.9),
+            child: AnimatedSize(
+              duration: AppMotion.duration(context, AppMotion.medium),
+              curve: AppMotion.easeOut,
+              alignment: Alignment.topLeft,
+              child: Text(
+                synopsis,
+                maxLines: _synopsisExpanded ? 6 : 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.38,
+                  color: Colors.white.withValues(alpha: 0.9),
+                ),
               ),
             ),
           ),
@@ -1094,7 +1146,9 @@ class _TopShortsBar extends StatelessWidget {
           ensureVisible: false,
           semanticLabel: 'Làm mới',
           onTap: isLoading ? null : onRefresh,
-          builder: (_, _, isHovered) => Container(
+          builder: (_, _, isHovered) => AnimatedContainer(
+            duration: AppMotion.duration(context, AppMotion.fast),
+            curve: AppMotion.easeOut,
             width: 36,
             height: 36,
             decoration: BoxDecoration(
@@ -1103,10 +1157,18 @@ class _TopShortsBar extends StatelessWidget {
               border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
             ),
             alignment: Alignment.center,
-            child: const Icon(
-              Icons.refresh_rounded,
-              size: 18,
-              color: Colors.white,
+            child: AnimatedRotation(
+              turns: isLoading ? 1.0 : 0.0,
+              duration: AppMotion.duration(
+                context,
+                const Duration(milliseconds: 420),
+              ),
+              curve: AppMotion.easeOut,
+              child: const Icon(
+                Icons.refresh_rounded,
+                size: 18,
+                color: Colors.white,
+              ),
             ),
           ),
         ),
@@ -1132,19 +1194,26 @@ class _TabPill extends StatelessWidget {
       borderRadius: BorderRadius.circular(999),
       ensureVisible: false,
       onTap: onTap,
-      builder: (_, _, _) => Container(
+      builder: (_, _, _) => AnimatedContainer(
+        duration: AppMotion.duration(context, const Duration(milliseconds: 200)),
+        curve: AppMotion.easeOut,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
         decoration: BoxDecoration(
           color: selected ? AppTheme.primary : Colors.transparent,
           borderRadius: BorderRadius.circular(999),
         ),
-        child: Text(
-          label,
+        child: AnimatedDefaultTextStyle(
+          duration: AppMotion.duration(
+            context,
+            const Duration(milliseconds: 200),
+          ),
+          curve: AppMotion.easeOut,
           style: TextStyle(
             fontSize: 13,
             fontWeight: FontWeight.w700,
             color: selected ? AppTheme.onPrimary : Colors.white,
           ),
+          child: Text(label),
         ),
       ),
     );

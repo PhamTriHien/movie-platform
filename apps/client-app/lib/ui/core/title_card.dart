@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import '../../domain/models/title_models.dart';
+import 'app_motion.dart';
 import 'app_theme.dart';
 import 'fade_in_network_image.dart';
 import 'proxied_image_url.dart';
@@ -75,6 +76,7 @@ class TitleCard extends StatefulWidget {
 
 class _TitleCardState extends State<TitleCard> {
   final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
+  bool _hasEverHovered = false;
 
   @override
   void dispose() {
@@ -312,7 +314,21 @@ class _TitleCardState extends State<TitleCard> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  buildPosterImage(resolvedWidth),
+                  ValueListenableBuilder<bool>(
+                    valueListenable: _hovered,
+                    builder: (context, isHovered, imageChild) {
+                      if (!_hasEverHovered && !isFocused) {
+                        return imageChild!;
+                      }
+                      return AnimatedScale(
+                        scale: (isFocused || isHovered) ? 1.045 : 1.0,
+                        duration: AppMotion.duration(context, AppMotion.medium),
+                        curve: AppMotion.easeOut,
+                        child: imageChild,
+                      );
+                    },
+                    child: buildPosterImage(resolvedWidth),
+                  ),
                   ...posterOverlays,
                 ],
               ),
@@ -322,48 +338,76 @@ class _TitleCardState extends State<TitleCard> {
                 valueListenable: _hovered,
                 builder: (context, isHovered, _) {
                   final isActive = isFocused || isHovered;
+                  final decoration = BoxDecoration(
+                    color: isActive
+                        ? Colors.black.withValues(alpha: 0.14)
+                        : Colors.transparent,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: isActive
+                          ? AppTheme.primary
+                          : AppTheme.borderSubtle,
+                      width: isFocused ? 2.5 : 1.5,
+                    ),
+                    boxShadow: isFocused
+                        ? [
+                            BoxShadow(
+                              color: AppTheme.primary.withValues(alpha: 0.28),
+                              blurRadius: 10,
+                              spreadRadius: 0.5,
+                            ),
+                          ]
+                        : null,
+                  );
+                  if (!_hasEverHovered && !isFocused) {
+                    return IgnorePointer(
+                      child: DecoratedBox(decoration: decoration),
+                    );
+                  }
+                  final reduced = AppMotion.isReduced(context);
                   return IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: isActive
-                              ? AppTheme.primary
-                              : AppTheme.borderSubtle,
-                          width: isFocused ? 2.5 : 1.5,
-                        ),
-                        boxShadow: isFocused
-                            ? [
-                                BoxShadow(
-                                  color:
-                                      AppTheme.primary.withValues(alpha: 0.28),
-                                  blurRadius: 10,
-                                  spreadRadius: 0.5,
-                                ),
-                              ]
-                            : null,
-                      ),
-                      child: isActive
-                          ? Center(
-                              child: Container(
-                                width: 44,
-                                height: 44,
-                                decoration: BoxDecoration(
-                                  color: Colors.black.withValues(alpha: 0.76),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
+                    child: AnimatedContainer(
+                      duration: AppMotion.duration(context, AppMotion.fast),
+                      curve: AppMotion.easeOut,
+                      decoration: decoration,
+                      child: AnimatedSwitcher(
+                        duration: AppMotion.duration(context, AppMotion.fast),
+                        switchInCurve: AppMotion.easeOut,
+                        switchOutCurve: Curves.easeOut,
+                        transitionBuilder: (child, animation) {
+                          if (reduced) return child;
+                          return FadeTransition(
+                            opacity: animation,
+                            child: ScaleTransition(
+                              scale: Tween<double>(begin: 0.86, end: 1.0)
+                                  .animate(animation),
+                              child: child,
+                            ),
+                          );
+                        },
+                        child: isActive
+                            ? Center(
+                                key: const ValueKey('play-on'),
+                                child: Container(
+                                  width: 44,
+                                  height: 44,
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.76),
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: AppTheme.primary,
+                                      width: 1.5,
+                                    ),
+                                  ),
+                                  child: const Icon(
+                                    Icons.play_arrow_rounded,
                                     color: AppTheme.primary,
-                                    width: 1.5,
+                                    size: 28,
                                   ),
                                 ),
-                                child: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  color: AppTheme.primary,
-                                  size: 28,
-                                ),
-                              ),
-                            )
-                          : null,
+                              )
+                            : const SizedBox.shrink(key: ValueKey('play-off')),
+                      ),
                     ),
                   );
                 },
@@ -377,7 +421,10 @@ class _TitleCardState extends State<TitleCard> {
     return SizedBox(
       width: widget.width,
       child: MouseRegion(
-        onEnter: (_) => _hovered.value = true,
+        onEnter: (_) {
+          _hasEverHovered = true;
+          _hovered.value = true;
+        },
         onExit: (_) => _hovered.value = false,
         child: TvFocusable(
           borderRadius: BorderRadius.circular(10),

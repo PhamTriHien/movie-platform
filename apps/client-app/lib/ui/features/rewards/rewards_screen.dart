@@ -7,6 +7,7 @@ import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../domain/models/coin_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
 import 'rewards_view_model.dart';
@@ -70,7 +71,7 @@ class _RewardsScreenState extends State<RewardsScreen> {
 
     if (res == null) {
       if (_viewModel.needsSignInForReward) {
-        await showDialog<void>(
+        await showAppDialog<void>(
           context: context,
           builder: (dialogContext) => AlertDialog(
             title: const Text('Cần đăng nhập tài khoản'),
@@ -106,7 +107,7 @@ class _RewardsScreenState extends State<RewardsScreen> {
 
     if (res.resultCode != null && res.resultCode!.startsWith('XU')) {
       final code = res.resultCode!;
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
           title: const Text('Đổi mã ưu đãi thành công'),
@@ -215,8 +216,10 @@ class _RewardsScreenState extends State<RewardsScreen> {
       body: ListenableBuilder(
         listenable: _viewModel,
         builder: (context, _) {
+          final Widget body;
           if (_viewModel.isLoading && _viewModel.wallet == null) {
-            return SkeletonPulseScope(
+            body = SkeletonPulseScope(
+              key: const ValueKey('rewards-loading'),
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 960),
@@ -233,10 +236,10 @@ class _RewardsScreenState extends State<RewardsScreen> {
                 ),
               ),
             );
-          }
-
-          if (_viewModel.errorMessage != null && _viewModel.wallet == null) {
-            return Center(
+          } else if (_viewModel.errorMessage != null &&
+              _viewModel.wallet == null) {
+            body = Center(
+              key: const ValueKey('rewards-error'),
               child: Padding(
                 padding: const EdgeInsets.all(24),
                 child: Column(
@@ -258,14 +261,15 @@ class _RewardsScreenState extends State<RewardsScreen> {
                 ),
               ),
             );
-          }
+          } else {
+            final wallet =
+                _viewModel.wallet ?? const CoinWalletSummary(balance: 0);
+            final policy = wallet.policy;
+            final isWide = MediaQuery.sizeOf(context).width >= 820;
 
-          final wallet = _viewModel.wallet ?? const CoinWalletSummary(balance: 0);
-          final policy = wallet.policy;
-          final isWide = MediaQuery.sizeOf(context).width >= 820;
-
-          return RefreshIndicator(
-            onRefresh: _viewModel.load,
+            body = RefreshIndicator(
+              key: const ValueKey('rewards-content'),
+              onRefresh: _viewModel.load,
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 980),
@@ -529,7 +533,10 @@ class _RewardsScreenState extends State<RewardsScreen> {
                 ),
               ),
             ),
-          );
+            );
+          }
+
+          return AppStateSwitcher(child: body);
         },
       ),
     );

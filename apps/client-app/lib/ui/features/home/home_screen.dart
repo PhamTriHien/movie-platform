@@ -17,6 +17,7 @@ import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
 import '../../core/app_brand_logo.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/fade_in_network_image.dart';
 import '../../core/proxied_image_url.dart';
@@ -56,6 +57,7 @@ class _HomeScreenState extends State<HomeScreen> {
   late final HomeViewModel _viewModel;
   final ScrollController _scrollController = ScrollController();
   final ValueNotifier<bool> _heroVisible = ValueNotifier<bool>(true);
+  final ValueNotifier<bool> _headerScrolled = ValueNotifier<bool>(false);
   double _heroHeight = 440.0;
 
   @override
@@ -121,6 +123,10 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_heroVisible.value != visible) {
       _heroVisible.value = visible;
     }
+    final scrolled = _scrollController.offset > 36;
+    if (_headerScrolled.value != scrolled) {
+      _headerScrolled.value = scrolled;
+    }
   }
 
   @override
@@ -129,6 +135,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _scrollController.removeListener(_onHomeScroll);
     _scrollController.dispose();
     _heroVisible.dispose();
+    _headerScrolled.dispose();
     _viewModel.dispose();
     super.dispose();
   }
@@ -379,11 +386,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 );
               }
 
-              return AnimatedSwitcher(
-                duration: MediaQuery.disableAnimationsOf(context)
-                    ? Duration.zero
-                    : const Duration(milliseconds: 240),
-                switchInCurve: Curves.easeOut,
+              return AppStateSwitcher(
+                slideOffsetY: 0.0,
                 child: body,
               );
             },
@@ -396,6 +400,7 @@ class _HomeScreenState extends State<HomeScreen> {
               child: ListenableBuilder(
                 listenable: _viewModel.headerStateVersion,
                 builder: (context, _) => _FloatingHomeHeader(
+                  headerScrolledListenable: _headerScrolled,
                   isKidsMode: _viewModel.isKidsMode,
                   isSignedIn: _viewModel.isSignedIn,
                   isRefreshing: _viewModel.isRefreshing,
@@ -432,6 +437,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
 class _FloatingHomeHeader extends StatelessWidget {
   const _FloatingHomeHeader({
+    required this.headerScrolledListenable,
     required this.isKidsMode,
     required this.isSignedIn,
     this.isRefreshing = false,
@@ -448,6 +454,7 @@ class _FloatingHomeHeader extends StatelessWidget {
     required this.onRefresh,
   });
 
+  final ValueListenable<bool> headerScrolledListenable;
   final bool isKidsMode;
   final bool isSignedIn;
   final bool isRefreshing;
@@ -477,17 +484,34 @@ class _FloatingHomeHeader extends StatelessWidget {
 
     return Stack(
       children: [
-        DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                AppTheme.background.withValues(alpha: 0.88),
-                AppTheme.background.withValues(alpha: 0.45),
-                Colors.transparent,
-              ],
+        ValueListenableBuilder<bool>(
+          valueListenable: headerScrolledListenable,
+          builder: (context, scrolled, child) => AnimatedContainer(
+            duration: AppMotion.duration(context, AppMotion.medium),
+            curve: AppMotion.easeOut,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: scrolled
+                    ? [
+                        AppTheme.background.withValues(alpha: 0.92),
+                        AppTheme.background.withValues(alpha: 0.92),
+                        AppTheme.background.withValues(alpha: 0.92),
+                      ]
+                    : [
+                        AppTheme.background.withValues(alpha: 0.88),
+                        AppTheme.background.withValues(alpha: 0.45),
+                        Colors.transparent,
+                      ],
+              ),
+              border: Border(
+                bottom: BorderSide(
+                  color: scrolled ? AppTheme.borderSubtle : Colors.transparent,
+                ),
+              ),
             ),
+            child: child,
           ),
           child: SafeArea(
             bottom: false,
@@ -1065,7 +1089,11 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                             vertical: 6,
                           ),
                           child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 200),
+                            duration: AppMotion.duration(
+                              context,
+                              AppMotion.medium,
+                            ),
+                            curve: AppMotion.easeOut,
                             width: i == _currentIndex ? 22 : 8,
                             height: 6,
                             decoration: BoxDecoration(
@@ -1966,11 +1994,8 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
           ),
         ),
         const SizedBox(height: 12),
-        AnimatedSwitcher(
-          duration: MediaQuery.disableAnimationsOf(context)
-              ? Duration.zero
-              : const Duration(milliseconds: 200),
-          switchInCurve: Curves.easeOut,
+        AppStateSwitcher(
+          slideOffsetY: 0.0,
           child: latestContent,
         ),
       ],

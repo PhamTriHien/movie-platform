@@ -12,6 +12,7 @@ import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/fade_in_network_image.dart';
 import '../../core/proxied_image_url.dart';
@@ -160,12 +161,14 @@ class _LibraryScreenState extends State<LibraryScreen>
       body: ListenableBuilder(
         listenable: _viewModel,
         builder: (context, _) {
+          final Widget body;
           if (_viewModel.isLoading &&
               _viewModel.continueWatching.isEmpty &&
               _viewModel.watchHistory.isEmpty &&
               _viewModel.watchlist.isEmpty &&
               _viewModel.downloads.isEmpty) {
-            return SkeletonPulseScope(
+            body = SkeletonPulseScope(
+              key: const ValueKey('library-loading'),
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 960),
@@ -182,17 +185,20 @@ class _LibraryScreenState extends State<LibraryScreen>
                 ),
               ),
             );
+          } else {
+            body = TabBarView(
+              key: const ValueKey('library-tabs'),
+              controller: _tabController,
+              children: [
+                _buildContinueWatchingTab(),
+                _buildWatchHistoryTab(),
+                _buildWatchlistTab(),
+                if (_showDownloadsTab) _buildDownloadsTab(),
+              ],
+            );
           }
 
-          return TabBarView(
-            controller: _tabController,
-            children: [
-              _buildContinueWatchingTab(),
-              _buildWatchHistoryTab(),
-              _buildWatchlistTab(),
-              if (_showDownloadsTab) _buildDownloadsTab(),
-            ],
-          );
+          return AppStateSwitcher(child: body);
         },
       ),
     );

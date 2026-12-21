@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../domain/models/review_models.dart';
 import '../../../domain/models/short_models.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/tv_focus_utils.dart';
 import 'shorts_view_model.dart';
@@ -19,7 +20,7 @@ Future<void> showShortsEpisodesSheet({
       barrierDismissible: true,
       barrierLabel: 'Đóng danh sách tập',
       barrierColor: Colors.black54,
-      transitionDuration: const Duration(milliseconds: 220),
+      transitionDuration: AppMotion.duration(context, AppMotion.emphasis),
       pageBuilder: (dialogContext, _, _) => Align(
         alignment: Alignment.centerRight,
         child: Material(
@@ -39,13 +40,21 @@ Future<void> showShortsEpisodesSheet({
           ),
         ),
       ),
-      transitionBuilder: (_, animation, _, child) => SlideTransition(
-        position: Tween<Offset>(
-          begin: const Offset(1, 0),
-          end: Offset.zero,
-        ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-        child: child,
-      ),
+      transitionBuilder: (_, animation, _, child) {
+        if (AppMotion.isReduced(context)) return child;
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: AppMotion.drawer,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(1, 0),
+            end: Offset.zero,
+          ).animate(curved),
+          child: FadeTransition(opacity: curved, child: child),
+        );
+      },
     );
     return;
   }
@@ -280,7 +289,7 @@ Future<void> showShortsCommentsSheet({
       barrierDismissible: true,
       barrierLabel: 'Đóng bình luận',
       barrierColor: Colors.black54,
-      transitionDuration: const Duration(milliseconds: 220),
+      transitionDuration: AppMotion.duration(context, AppMotion.emphasis),
       pageBuilder: (dialogContext, _, _) => Align(
         alignment: Alignment.centerRight,
         child: Material(
@@ -296,13 +305,21 @@ Future<void> showShortsCommentsSheet({
           ),
         ),
       ),
-      transitionBuilder: (_, animation, _, child) => SlideTransition(
-        position: Tween<Offset>(
-          begin: const Offset(1, 0),
-          end: Offset.zero,
-        ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-        child: child,
-      ),
+      transitionBuilder: (_, animation, _, child) {
+        if (AppMotion.isReduced(context)) return child;
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: AppMotion.drawer,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(1, 0),
+            end: Offset.zero,
+          ).animate(curved),
+          child: FadeTransition(opacity: curved, child: child),
+        );
+      },
     );
     return;
   }

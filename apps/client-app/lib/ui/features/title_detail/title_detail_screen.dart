@@ -17,6 +17,7 @@ import '../../../domain/models/review_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/fade_in_network_image.dart';
 import '../../core/payos_checkout_dialog.dart';
@@ -155,7 +156,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
       for (final ep in undownloaded.take(10)) ep.id,
     };
 
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       builder: (context) {
         return StatefulBuilder(
@@ -327,7 +328,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
     final voucherController = TextEditingController();
     String? voucherCode;
     try {
-      final confirmed = await showDialog<bool>(
+      final confirmed = await showAppDialog<bool>(
         context: context,
         builder: (dialogContext) {
           final status = _viewModel.rentalStatus;
@@ -387,7 +388,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
     final checkout = _viewModel.latestRentalCheckout;
     if (checkout == null) return;
 
-    final paid = await showDialog<bool>(
+    final paid = await showAppDialog<bool>(
       context: context,
       builder: (context) => PayOsCheckoutDialog(
         title: 'Thuê phim ${detail.title}',
@@ -412,7 +413,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
     final messenger = ScaffoldMessenger.of(context);
 
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return StatefulBuilder(
@@ -1135,13 +1136,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
             );
           }
 
-          return AnimatedSwitcher(
-            duration: MediaQuery.disableAnimationsOf(context)
-                ? Duration.zero
-                : const Duration(milliseconds: 240),
-            switchInCurve: Curves.easeOut,
-            child: body,
-          );
+          return AppStateSwitcher(child: body);
         },
       ),
     );

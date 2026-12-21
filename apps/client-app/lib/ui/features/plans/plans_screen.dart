@@ -11,6 +11,7 @@ import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/billing_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/payos_checkout_dialog.dart';
 import '../../core/skeleton_box.dart';
@@ -122,7 +123,7 @@ class _PlansScreenState extends State<PlansScreen> {
   }
 
   Future<void> _cancelSubscription() async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Hủy gia hạn gói'),
@@ -183,7 +184,7 @@ class _PlansScreenState extends State<PlansScreen> {
     final checkout = _viewModel.latestCheckout;
     if (checkout == null) return;
 
-    final paid = await showDialog<bool>(
+    final paid = await showAppDialog<bool>(
       context: context,
       builder: (context) {
         return PayOsCheckoutDialog(
@@ -277,8 +278,10 @@ class _PlansScreenState extends State<PlansScreen> {
       body: ListenableBuilder(
         listenable: _viewModel,
         builder: (context, _) {
+          final Widget body;
           if (_viewModel.isLoading && _viewModel.plans.isEmpty) {
-            return SkeletonPulseScope(
+            body = SkeletonPulseScope(
+              key: const ValueKey('plans-loading'),
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 960),
@@ -295,10 +298,10 @@ class _PlansScreenState extends State<PlansScreen> {
                 ),
               ),
             );
-          }
-
-          if (_viewModel.errorMessage != null && _viewModel.plans.isEmpty) {
-            return Center(
+          } else if (_viewModel.errorMessage != null &&
+              _viewModel.plans.isEmpty) {
+            body = Center(
+              key: const ValueKey('plans-error'),
               child: Padding(
                 padding: const EdgeInsets.all(24),
                 child: Column(
@@ -320,12 +323,12 @@ class _PlansScreenState extends State<PlansScreen> {
                 ),
               ),
             );
-          }
+          } else {
+            final isWideDesktop = MediaQuery.sizeOf(context).width >= 900;
 
-          final isWideDesktop = MediaQuery.sizeOf(context).width >= 900;
-
-          return Center(
-            child: ConstrainedBox(
+            body = Center(
+              key: const ValueKey('plans-content'),
+              child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: isWideDesktop ? 1140 : 960),
               child: ListView(
                 padding: const EdgeInsets.all(16),
@@ -506,7 +509,10 @@ class _PlansScreenState extends State<PlansScreen> {
                 ],
               ),
             ),
-          );
+            );
+          }
+
+          return AppStateSwitcher(child: body);
         },
       ),
     );

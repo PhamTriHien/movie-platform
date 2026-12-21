@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../domain/models/review_models.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/tv_focus_utils.dart';
 import 'watch_view_model.dart';
@@ -129,7 +130,7 @@ class _WatchCommunitySectionState extends State<WatchCommunitySection> {
     final messenger = ScaffoldMessenger.of(context);
 
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return StatefulBuilder(

@@ -12,6 +12,7 @@ import '../../../domain/models/review_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/tv_focus_utils.dart';
@@ -84,7 +85,7 @@ class _AdminScreenState extends State<AdminScreen> {
   }
 
   Future<void> _confirmDeleteReview(UserReviewItem review) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       builder: (dialogContext) {
         return AlertDialog(
@@ -153,8 +154,10 @@ class _AdminScreenState extends State<AdminScreen> {
         body: ListenableBuilder(
           listenable: _viewModel,
           builder: (context, _) {
+            final Widget body;
             if (_viewModel.isLoading && _viewModel.reviews.isEmpty) {
-              return SkeletonPulseScope(
+              body = SkeletonPulseScope(
+                key: const ValueKey('admin-loading'),
                 child: Center(
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 960),
@@ -171,12 +174,11 @@ class _AdminScreenState extends State<AdminScreen> {
                   ),
                 ),
               );
-            }
-
-            if (_viewModel.errorMessage != null &&
+            } else if (_viewModel.errorMessage != null &&
                 _viewModel.reviews.isEmpty &&
                 _viewModel.sources.isEmpty) {
-              return Center(
+              body = Center(
+                key: const ValueKey('admin-error'),
                 child: Padding(
                   padding: const EdgeInsets.all(24),
                   child: Column(
@@ -201,16 +203,19 @@ class _AdminScreenState extends State<AdminScreen> {
                   ),
                 ),
               );
+            } else {
+              body = TabBarView(
+                key: const ValueKey('admin-tabs'),
+                children: [
+                  _buildReviewsTab(),
+                  _buildReportsTab(),
+                  _buildAnalyticsTab(),
+                  _buildSourcesAndDataTab(),
+                ],
+              );
             }
 
-            return TabBarView(
-              children: [
-                _buildReviewsTab(),
-                _buildReportsTab(),
-                _buildAnalyticsTab(),
-                _buildSourcesAndDataTab(),
-              ],
-            );
+            return AppStateSwitcher(child: body);
           },
         ),
       ),
@@ -706,7 +711,7 @@ class _AdminScreenState extends State<AdminScreen> {
     final messenger = ScaffoldMessenger.of(context);
 
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return StatefulBuilder(
@@ -1063,7 +1068,7 @@ class _AdminScreenState extends State<AdminScreen> {
     var discountType = 'percent';
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return StatefulBuilder(
@@ -1154,7 +1159,7 @@ class _AdminScreenState extends State<AdminScreen> {
     final clickUrlCtrl = TextEditingController();
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return AlertDialog(
@@ -1225,7 +1230,7 @@ class _AdminScreenState extends State<AdminScreen> {
     final bodyCtrl = TextEditingController();
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) {
           return AlertDialog(

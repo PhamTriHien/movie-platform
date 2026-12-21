@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../domain/models/short_models.dart';
+import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/tv_focus_utils.dart';
 
@@ -147,6 +148,8 @@ class _RailActionButton extends StatelessWidget {
           focusNode: focusNode,
           borderRadius: BorderRadius.circular(999),
           ensureVisible: false,
+          scaleOnHover: 1.06,
+          scaleOnPress: 0.90,
           semanticLabel: semanticLabel,
           onTap: onTap,
           builder: (context, isFocused, isHovered) {
@@ -154,7 +157,11 @@ class _RailActionButton extends StatelessWidget {
                 (isHovered
                     ? Colors.white.withValues(alpha: 0.42)
                     : Colors.white.withValues(alpha: 0.16));
-            return Container(
+            final isActiveToggle =
+                icon == Icons.favorite_rounded || icon == Icons.bookmark_rounded;
+            return AnimatedContainer(
+              duration: AppMotion.duration(context, AppMotion.fast),
+              curve: AppMotion.easeOut,
               width: 46,
               height: 46,
               decoration: BoxDecoration(
@@ -166,16 +173,42 @@ class _RailActionButton extends StatelessWidget {
                 ),
               ),
               alignment: Alignment.center,
-              child: isLoading
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: AppTheme.primary,
+              child: AnimatedSwitcher(
+                duration: AppMotion.duration(
+                  context,
+                  const Duration(milliseconds: 180),
+                ),
+                switchInCurve:
+                    isActiveToggle ? AppMotion.springBack : AppMotion.easeOut,
+                switchOutCurve: Curves.easeOut,
+                transitionBuilder: (child, animation) {
+                  if (AppMotion.isReduced(context)) return child;
+                  return FadeTransition(
+                    opacity: animation,
+                    child: ScaleTransition(
+                      scale: Tween<double>(begin: 0.78, end: 1.0)
+                          .animate(animation),
+                      child: child,
+                    ),
+                  );
+                },
+                child: isLoading
+                    ? const SizedBox(
+                        key: ValueKey('rail-loading'),
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: AppTheme.primary,
+                        ),
+                      )
+                    : Icon(
+                        icon,
+                        key: ValueKey((icon, iconColor.toARGB32(), isLoading)),
+                        size: 22,
+                        color: iconColor,
                       ),
-                    )
-                  : Icon(icon, size: 22, color: iconColor),
+              ),
             );
           },
         ),
