@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -52,12 +53,17 @@ class ShortsScreen extends StatefulWidget {
 
 class _ShortsScreenState extends State<ShortsScreen>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+  static const int _maxPrecachedPosters = 60;
+
   late final ShortsViewModel _viewModel;
   late final bool _ownsViewModel;
   late final PageController _pageController;
   final FocusNode _stageFocusNode = FocusNode(debugLabel: 'shorts-stage');
   final FocusNode _railFirstFocusNode = FocusNode(debugLabel: 'shorts-rail-0');
   final FocusScopeNode _railScopeNode = FocusScopeNode(debugLabel: 'shorts-rail');
+  final LinkedHashSet<String> _precachedPosters = LinkedHashSet<String>();
+  int _lastPrecacheIndex = -1;
+  int _lastPrecacheItemCount = -1;
 
   late final AnimationController _heartAnimController;
   Offset? _doubleTapPosition;
@@ -318,6 +324,45 @@ class _ShortsScreenState extends State<ShortsScreen>
         '';
   }
 
+  void _scheduleNeighborPosterPrecache(ShortsViewModel vm) {
+    if (vm.items.isEmpty) return;
+    if (_lastPrecacheIndex == vm.currentIndex &&
+        _lastPrecacheItemCount == vm.items.length) {
+      return;
+    }
+    _lastPrecacheIndex = vm.currentIndex;
+    _lastPrecacheItemCount = vm.items.length;
+
+    final urls = <String>[];
+    for (var offset = 1; offset <= 2; offset += 1) {
+      final nextIdx = vm.currentIndex + offset;
+      if (nextIdx >= vm.items.length) break;
+      final rawUrl = vm.items[nextIdx].displayPosterUrl;
+      if (rawUrl.isEmpty) continue;
+      final resolved = _resolvePosterUrl(rawUrl, maxWidth: 720);
+      if (resolved.isEmpty || _precachedPosters.contains(resolved)) continue;
+      urls.add(resolved);
+    }
+    if (urls.isEmpty) return;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      for (final url in urls) {
+        if (!_precachedPosters.add(url)) continue;
+        while (_precachedPosters.length > _maxPrecachedPosters) {
+          _precachedPosters.remove(_precachedPosters.first);
+        }
+        unawaited(
+          precacheImage(
+            NetworkImage(url),
+            context,
+            onError: (_, _) {},
+          ),
+        );
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return ColoredBox(
@@ -330,6 +375,7 @@ class _ShortsScreenState extends State<ShortsScreen>
             _lastExpandedItemIndex = vm.currentIndex;
             _synopsisExpanded = false;
           }
+          _scheduleNeighborPosterPrecache(vm);
 
           return LayoutBuilder(
             builder: (context, constraints) {
@@ -456,23 +502,31 @@ class _ShortsScreenState extends State<ShortsScreen>
     return PageView.builder(
       controller: _pageController,
       scrollDirection: Axis.vertical,
+      allowImplicitScrolling: true,
       itemCount: vm.items.length,
       onPageChanged: vm.onPageChanged,
       itemBuilder: (context, index) {
         final item = vm.items[index];
         final isActivePage = index == vm.currentIndex;
-        final isVideoMounted =
-            isActivePage && vm.activeLoadedIndex == index && vm.playerEngine != null;
+        final pageEngine = vm.engineForIndex(index);
+        final pageSlotId = vm.engineSlotIdForIndex(index);
 
         if (!isWide) {
-          return _buildMobilePage(vm, item, isActivePage, isVideoMounted);
+          return _buildMobilePage(
+            vm,
+            item,
+            isActivePage,
+            pageEngine,
+            pageSlotId,
+          );
         }
         return _buildDesktopPage(
           vm,
           item,
           constraints,
           isActivePage,
-          isVideoMounted,
+          pageEngine,
+          pageSlotId,
         );
       },
     );
@@ -482,7 +536,8 @@ class _ShortsScreenState extends State<ShortsScreen>
     ShortsViewModel vm,
     ShortVideoItem item,
     bool isActivePage,
-    bool isVideoMounted,
+    AppPlayerEngine? pageEngine,
+    int? pageSlotId,
   ) {
     final mediaFit = item.isVertical ? BoxFit.cover : BoxFit.contain;
     return Stack(
@@ -493,7 +548,8 @@ class _ShortsScreenState extends State<ShortsScreen>
           item: item,
           mediaFit: mediaFit,
           isActivePage: isActivePage,
-          isVideoMounted: isVideoMounted,
+          pageEngine: pageEngine,
+          pageSlotId: pageSlotId,
         ),
         _buildBottomScrim(),
         Positioned(
@@ -529,7 +585,8 @@ class _ShortsScreenState extends State<ShortsScreen>
     ShortVideoItem item,
     BoxConstraints constraints,
     bool isActivePage,
-    bool isVideoMounted,
+    AppPlayerEngine? pageEngine,
+    int? pageSlotId,
   ) {
     final isLandscapeClip = vm.activeTab == 'clips' || !item.isVertical;
     final maxStageHeight = (constraints.maxHeight - 88).clamp(320.0, 960.0);
@@ -587,7 +644,8 @@ class _ShortsScreenState extends State<ShortsScreen>
                     item: item,
                     mediaFit: mediaFit,
                     isActivePage: isActivePage,
-                    isVideoMounted: isVideoMounted,
+                    pageEngine: pageEngine,
+                    pageSlotId: pageSlotId,
                   ),
                   _buildBottomScrim(),
                   Positioned(
@@ -622,7 +680,8 @@ class _ShortsScreenState extends State<ShortsScreen>
     required ShortVideoItem item,
     required BoxFit mediaFit,
     required bool isActivePage,
-    required bool isVideoMounted,
+    required AppPlayerEngine? pageEngine,
+    required int? pageSlotId,
   }) {
     final posterUrl = _resolvePosterUrl(item.displayPosterUrl, maxWidth: 720);
     return Focus(
@@ -646,10 +705,13 @@ class _ShortsScreenState extends State<ShortsScreen>
                 errorBuilder: (_, _, _) =>
                     const ColoredBox(color: AppTheme.surfaceElevated),
               ),
-            if (isVideoMounted)
-              vm.playerEngine!.buildVideoView(
-                key: ValueKey<String>('shorts-video-${item.shortId}'),
-                fit: mediaFit,
+            if (pageEngine != null && pageSlotId != null)
+              IgnorePointer(
+                ignoring: !isActivePage,
+                child: pageEngine.buildVideoView(
+                  key: ValueKey<String>('shorts-slot-$pageSlotId'),
+                  fit: mediaFit,
+                ),
               ),
             if (isActivePage)
               ValueListenableBuilder<PlayerSnapshot>(

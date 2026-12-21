@@ -29,6 +29,7 @@ import {
 import {
   buildProxiedHlsUrl,
   fetchWithSafeRedirects,
+  findDisguisedMpegTsOffset,
   normalizeExternalHlsAsset,
   parseResolutionHeight,
   rewriteHlsManifest,
@@ -45,6 +46,15 @@ import {
   renderEmbedFrameHtml,
   resolveTrailerEmbedUrl,
 } from '../catalog/trailer-embed.service.js';
+import {
+  MAX_SINGLE_SEGMENT_BYTES,
+  getCachedPlaylist,
+  getCachedSegment,
+  getOrFetchPlaylist,
+  setCachedPlaylist,
+  setCachedSegment,
+  waitForInFlightSegment,
+} from './hls-prewarm.cache.js';
 import {
   signDrmToken,
   signEmbedFrameToken,
@@ -1311,44 +1321,9 @@ export async function releasePlaybackSession({ user, sessionId }) {
   return { released: true };
 }
 
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
-const PNG_IEND = Buffer.from('IEND', 'ascii');
-const TS_SYNC_BYTE = 0x47;
-const TS_PACKET_SIZE = 188;
-const IMAGE_TS_SCAN_WINDOW = 65536;
 const PLAYLIST_SNIFF_MAX_BYTES = 524288;
-
-function findDisguisedMpegTsOffset(rawBuf) {
-  let startOffset = -1;
-  if (rawBuf.length >= 8 && rawBuf.subarray(0, 4).equals(PNG_MAGIC)) {
-    const iendIdx = rawBuf.indexOf(PNG_IEND, 8);
-    startOffset = iendIdx !== -1 ? iendIdx + 8 : 8;
-  } else if (
-    rawBuf.length >= 3 &&
-    rawBuf[0] === 0xff &&
-    rawBuf[1] === 0xd8 &&
-    rawBuf[2] === 0xff
-  ) {
-    startOffset = 2;
-  }
-  if (startOffset < 0) {
-    return -1;
-  }
-  const maxOffset = Math.min(
-    rawBuf.length - (TS_PACKET_SIZE * 2 + 1),
-    startOffset + IMAGE_TS_SCAN_WINDOW
-  );
-  for (let p = startOffset; p <= maxOffset; p += 1) {
-    if (
-      rawBuf[p] === TS_SYNC_BYTE &&
-      rawBuf[p + TS_PACKET_SIZE] === TS_SYNC_BYTE &&
-      rawBuf[p + TS_PACKET_SIZE * 2] === TS_SYNC_BYTE
-    ) {
-      return p;
-    }
-  }
-  return -1;
-}
+const SHORT_PLAYLIST_CACHE_CONTROL = 'private, max-age=30';
+const SHORT_SEGMENT_CACHE_CONTROL = 'private, max-age=60';
 
 export async function proxyHlsRequest({
   token,
@@ -1367,8 +1342,85 @@ export async function proxyHlsRequest({
   }
 
   const cleanRange = sanitizeRangeHeader(rangeHeader);
+  const claimHeaders = claims.headers || {};
+  const isShortProxy = typeof claims.sessionId === 'string' && claims.sessionId.startsWith('short:');
+  const playlistCacheControl = isShortProxy ? SHORT_PLAYLIST_CACHE_CONTROL : 'no-store';
+
+  const rewritePlaylist = (manifestText, baseUrl) => {
+    const rewritten = rewriteHlsManifest({
+      manifestText,
+      baseUrl,
+      maxResolutionHeight: parseResolutionHeight(claims.maxResolution),
+      signUrl: (resolvedUrl) => {
+        const childToken = signHlsProxyToken({
+          url: resolvedUrl,
+          headers: claimHeaders,
+          sessionId: claims.sessionId,
+          episodeId: claims.episodeId,
+          maxResolution: claims.maxResolution ?? null,
+        });
+        return buildProxiedHlsUrl({
+          apiPublicUrl: apiPublicUrl || env.apiPublicUrl,
+          token: childToken,
+        });
+      },
+    });
+    return {
+      status: 200,
+      isPlaylist: true,
+      contentType: 'application/vnd.apple.mpegurl; charset=utf-8',
+      cacheControl: playlistCacheControl,
+      contentRange: null,
+      acceptRanges: null,
+      body: rewritten,
+    };
+  };
+
+  if (isShortProxy) {
+    if (!cleanRange) {
+      const cachedPlaylist = getCachedPlaylist(claims.url, claimHeaders);
+      if (cachedPlaylist) {
+        return rewritePlaylist(cachedPlaylist.manifestText, cachedPlaylist.finalUrl);
+      }
+      if (claims.url.toLowerCase().split('?')[0].endsWith('.m3u8')) {
+        const playlistEntry = await getOrFetchPlaylist({
+          url: claims.url,
+          headers: claimHeaders,
+          signal,
+        });
+        return rewritePlaylist(playlistEntry.manifestText, playlistEntry.finalUrl);
+      }
+    }
+
+    let cachedSegment = getCachedSegment(claims.url, claimHeaders, cleanRange);
+    if (!cachedSegment) {
+      const inFlight = waitForInFlightSegment(claims.url, claimHeaders, cleanRange, signal);
+      if (inFlight) {
+        try {
+          cachedSegment = await inFlight;
+        } catch (err) {
+          if (signal?.aborted) {
+            throw err;
+          }
+        }
+      }
+    }
+    if (cachedSegment) {
+      return {
+        status: cachedSegment.status,
+        isPlaylist: false,
+        contentType: cachedSegment.contentType,
+        contentLength: String(cachedSegment.body.byteLength),
+        cacheControl: SHORT_SEGMENT_CACHE_CONTROL,
+        contentRange: cachedSegment.contentRange,
+        acceptRanges: cachedSegment.acceptRanges,
+        body: cachedSegment.body,
+      };
+    }
+  }
+
   const upstreamHeaders = {
-    ...(claims.headers || {}),
+    ...claimHeaders,
     ...(cleanRange ? { range: cleanRange } : {}),
   };
 
@@ -1392,38 +1444,12 @@ export async function proxyHlsRequest({
       ? null
       : response.headers.get('content-length') || null;
 
-  const rewritePlaylist = (manifestText) => {
-    const rewritten = rewriteHlsManifest({
-      manifestText,
-      baseUrl: finalUrl,
-      maxResolutionHeight: parseResolutionHeight(claims.maxResolution),
-      signUrl: (resolvedUrl) => {
-        const childToken = signHlsProxyToken({
-          url: resolvedUrl,
-          headers: claims.headers || {},
-          sessionId: claims.sessionId,
-          episodeId: claims.episodeId,
-          maxResolution: claims.maxResolution ?? null,
-        });
-        return buildProxiedHlsUrl({
-          apiPublicUrl: apiPublicUrl || env.apiPublicUrl,
-          token: childToken,
-        });
-      },
-    });
-    return {
-      status: 200,
-      isPlaylist: true,
-      contentType: 'application/vnd.apple.mpegurl; charset=utf-8',
-      cacheControl: 'no-store',
-      contentRange: null,
-      acceptRanges: null,
-      body: rewritten,
-    };
-  };
-
   if (isPlaylist) {
-    return rewritePlaylist(await response.text());
+    const manifestText = await response.text();
+    if (isShortProxy && !cleanRange && manifestText.trimStart().startsWith('#EXTM3U')) {
+      setCachedPlaylist(claims.url, claimHeaders, { finalUrl, manifestText });
+    }
+    return rewritePlaylist(manifestText, finalUrl);
   }
 
   const acceptRanges =
@@ -1443,15 +1469,32 @@ export async function proxyHlsRequest({
     const buf = Buffer.from(await response.arrayBuffer());
     const textCandidate = buf.toString('utf8');
     if (textCandidate.trimStart().startsWith('#EXTM3U')) {
-      return rewritePlaylist(textCandidate);
+      if (isShortProxy && !cleanRange) {
+        setCachedPlaylist(claims.url, claimHeaders, { finalUrl, manifestText: textCandidate });
+      }
+      return rewritePlaylist(textCandidate, finalUrl);
+    }
+    const status = response.status === 206 ? 206 : 200;
+    const resolvedType = contentType || 'application/octet-stream';
+    const contentRange = response.headers.get('content-range') || null;
+    if (isShortProxy && buf.byteLength <= MAX_SINGLE_SEGMENT_BYTES) {
+      setCachedSegment(claims.url, claimHeaders, cleanRange, {
+        status,
+        contentType: resolvedType,
+        body: buf,
+        acceptRanges,
+        contentRange,
+      });
     }
     return {
-      status: response.status === 206 ? 206 : 200,
+      status,
       isPlaylist: false,
-      contentType: contentType || 'application/octet-stream',
+      contentType: resolvedType,
       contentLength: String(buf.byteLength),
-      cacheControl: response.headers.get('cache-control') || null,
-      contentRange: response.headers.get('content-range') || null,
+      cacheControl: isShortProxy
+        ? SHORT_SEGMENT_CACHE_CONTROL
+        : response.headers.get('cache-control') || null,
+      contentRange,
       acceptRanges,
       body: buf,
     };
@@ -1461,13 +1504,25 @@ export async function proxyHlsRequest({
     const rawBuf = Buffer.from(await response.arrayBuffer());
     const tsOffset = findDisguisedMpegTsOffset(rawBuf);
     if (tsOffset !== -1) {
-      const tsBuf = rawBuf.subarray(tsOffset);
+      const tsBuf = isShortProxy ? Buffer.from(rawBuf.subarray(tsOffset)) : rawBuf.subarray(tsOffset);
+      const status = response.status === 206 ? 206 : 200;
+      if (isShortProxy && tsBuf.byteLength <= MAX_SINGLE_SEGMENT_BYTES) {
+        setCachedSegment(claims.url, claimHeaders, cleanRange, {
+          status,
+          contentType: 'video/mp2t',
+          body: tsBuf,
+          acceptRanges: null,
+          contentRange: null,
+        });
+      }
       return {
-        status: response.status === 206 ? 206 : 200,
+        status,
         isPlaylist: false,
         contentType: 'video/mp2t',
         contentLength: String(tsBuf.byteLength),
-        cacheControl: response.headers.get('cache-control') || null,
+        cacheControl: isShortProxy
+          ? SHORT_SEGMENT_CACHE_CONTROL
+          : response.headers.get('cache-control') || null,
         contentRange: null,
         acceptRanges: null,
         body: tsBuf,
@@ -1485,7 +1540,18 @@ export async function proxyHlsRequest({
     };
   }
 
-  if (stream && response.body) {
+  const isTsSegment =
+    lowerContentType.includes('mp2t') || finalUrl.toLowerCase().split('?')[0].endsWith('.ts');
+  const shouldCacheShortTs =
+    isShortProxy &&
+    !cleanRange &&
+    isTsSegment &&
+    parsedLength !== null &&
+    !Number.isNaN(parsedLength) &&
+    parsedLength >= 0 &&
+    parsedLength <= MAX_SINGLE_SEGMENT_BYTES;
+
+  if (stream && response.body && !shouldCacheShortTs) {
     return {
       status: response.status === 206 ? 206 : 200,
       isPlaylist: false,
@@ -1498,16 +1564,30 @@ export async function proxyHlsRequest({
     };
   }
 
-  const arrayBuffer = await response.arrayBuffer();
+  const body = Buffer.from(await response.arrayBuffer());
+  const status = response.status === 206 ? 206 : 200;
+  const resolvedType = contentType || 'application/octet-stream';
+  const contentRange = response.headers.get('content-range') || null;
+  if (isShortProxy && body.byteLength <= MAX_SINGLE_SEGMENT_BYTES) {
+    setCachedSegment(claims.url, claimHeaders, cleanRange, {
+      status,
+      contentType: resolvedType,
+      body,
+      acceptRanges,
+      contentRange,
+    });
+  }
   return {
-    status: response.status === 206 ? 206 : 200,
+    status,
     isPlaylist: false,
-    contentType: contentType || 'application/octet-stream',
-    contentLength: safeContentLength,
-    cacheControl: response.headers.get('cache-control') || null,
-    contentRange: response.headers.get('content-range') || null,
+    contentType: resolvedType,
+    contentLength: isShortProxy ? String(body.byteLength) : safeContentLength,
+    cacheControl: isShortProxy
+      ? SHORT_SEGMENT_CACHE_CONTROL
+      : response.headers.get('cache-control') || null,
+    contentRange,
     acceptRanges,
-    body: Buffer.from(arrayBuffer),
+    body,
   };
 }
 

@@ -24,6 +24,9 @@ class ShortsRepository {
 
   static const int maxStreamCacheEntries = 40;
   static const Duration streamCacheTtl = Duration(minutes: 15);
+  static const int maxPrewarmCacheEntries = 80;
+  static const Duration prewarmCooldown = Duration(seconds: 60);
+  static const int maxPrewarmBatchSize = 3;
 
   final ApiClient _apiClient;
   final AuthSessionPort _authSession;
@@ -31,6 +34,8 @@ class ShortsRepository {
 
   final LinkedHashMap<String, _CachedShortStream> _streamCache =
       LinkedHashMap<String, _CachedShortStream>();
+  final LinkedHashMap<String, DateTime> _prewarmedAt =
+      LinkedHashMap<String, DateTime>();
   final Map<String, Future<ShortStreamPayload>> _inFlightStreams =
       <String, Future<ShortStreamPayload>>{};
 
@@ -165,6 +170,44 @@ class ShortsRepository {
       return;
     }
     unawaited(fetchStream(key).then((_) {}, onError: (_) {}));
+  }
+
+  void prewarmShorts(List<String> shortIds) {
+    if (shortIds.isEmpty) return;
+    final now = _clock();
+    final toWarm = <String>[];
+    final seen = <String>{};
+
+    for (final rawId in shortIds) {
+      if (toWarm.length >= maxPrewarmBatchSize) break;
+      final id = rawId.trim();
+      if (id.isEmpty || !seen.add(id)) continue;
+
+      final lastWarmed = _prewarmedAt.remove(id);
+      if (lastWarmed != null && now.difference(lastWarmed) < prewarmCooldown) {
+        _prewarmedAt[id] = lastWarmed;
+        continue;
+      }
+      while (_prewarmedAt.length >= maxPrewarmCacheEntries) {
+        _prewarmedAt.remove(_prewarmedAt.keys.first);
+      }
+      _prewarmedAt[id] = now;
+      toWarm.add(id);
+    }
+
+    if (toWarm.isEmpty) return;
+
+    unawaited(
+      _apiClient
+          .postJson(
+            '/v1/shorts/prewarm',
+            body: {
+              'shortIds': toWarm,
+              'platform': _authSession.getPlatformName(),
+            },
+          )
+          .then((_) {}, onError: (_) {}),
+    );
   }
 
   Future<ShortEpisodesResponse> fetchEpisodes(String shortId) async {

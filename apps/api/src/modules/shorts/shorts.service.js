@@ -34,6 +34,7 @@ import {
   resolveHttpsImage,
   runWithProviderCacheBypass,
 } from '../../integrations/video-provider/provider-utils.js';
+import { prewarmHlsStream, prewarmMp4Stream } from '../playback/hls-prewarm.cache.js';
 import { signHlsProxyToken } from '../playback/playback-token.service.js';
 
 const SHORT_FEED_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -724,6 +725,15 @@ export async function getShortsFeed({
       : buildClipFeedItem(entry, stats);
   });
 
+  if (process.env.NODE_ENV !== 'test' && items.length > 0) {
+    const prewarmTargets = items.slice(0, 2);
+    setImmediate(() => {
+      for (const item of prewarmTargets) {
+        prewarmShortById(item.shortId, { segmentsToWarm: 2 }).catch(() => {});
+      }
+    });
+  }
+
   return {
     tab: cleanTab,
     page: safePage,
@@ -843,6 +853,155 @@ function pickDirectSourceFromEpisode(resolvedEpisode, streamPatch = null) {
   );
 }
 
+async function resolveClipUpstream(cleanShortId) {
+  const detail = await getAggregatedTitleBySlug(cleanShortId);
+  const firstEpisode = Array.isArray(detail?.episodes) ? detail.episodes[0] : null;
+  if (!firstEpisode?.id) {
+    throw new HttpError(404, 'Short clip episode not found');
+  }
+
+  const liveEpisode = await resolveAnyLiveEpisodeByIdAsync(firstEpisode.id, {
+    titleSlug: detail.slug || cleanShortId,
+  });
+  if (!liveEpisode) {
+    throw new HttpError(404, 'Short clip stream not found');
+  }
+
+  let resolvedEpisode = liveEpisode;
+  let streamPatch = null;
+  if (typeof liveEpisode.resolveLiveStream === 'function') {
+    streamPatch = await liveEpisode.resolveLiveStream();
+    resolvedEpisode = {
+      ...liveEpisode,
+      ...(streamPatch && typeof streamPatch === 'object' ? streamPatch : {}),
+    };
+  }
+
+  const picked = pickDirectSourceFromEpisode(resolvedEpisode, streamPatch);
+  if (!picked) {
+    throw new HttpError(
+      422,
+      'Nguồn phát hiện tại là trình phát nhúng, không hỗ trợ phát trực tiếp.',
+      'Unprocessable Entity'
+    );
+  }
+
+  await assertSafeExternalUrl(picked.manifestUrl);
+  const mergedHeaders = sanitizeUpstreamHeaders({
+    ...(resolvedEpisode.headers && typeof resolvedEpisode.headers === 'object'
+      ? resolvedEpisode.headers
+      : {}),
+    ...picked.headers,
+  });
+  const durationSeconds = Number(resolvedEpisode.durationSeconds || firstEpisode.durationSeconds || 0);
+  const canonicalSlug = detail.slug || cleanShortId;
+
+  return {
+    detail,
+    firstEpisode,
+    picked,
+    mergedHeaders,
+    durationSeconds,
+    canonicalSlug,
+  };
+}
+
+async function lookupShortUpstream(cleanShortId) {
+  const dramaMatch = cleanShortId.match(DRAMA_SHORT_ID_RE);
+  if (dramaMatch) {
+    const titleSlug = dramaMatch[1].trim();
+    const episodeNumber = Number.parseInt(dramaMatch[2], 10);
+    if (!isMacCmsSlug(titleSlug) || !Number.isInteger(episodeNumber) || episodeNumber < 1) {
+      return null;
+    }
+    const cachedDrama = shortDramaDetailCache.get(titleSlug);
+    const drama =
+      cachedDrama && Array.isArray(cachedDrama.episodes) && cachedDrama.episodes.length > 0
+        ? cachedDrama
+        : await loadAndCacheShortDrama(titleSlug);
+    const ep = drama.episodes.find((entry) => entry.episodeNumber === episodeNumber);
+    if (!ep?.manifestUrl) {
+      return null;
+    }
+    return {
+      manifestUrl: ep.manifestUrl,
+      streamType: ep.streamType === 'mp4' ? 'mp4' : 'hls',
+      headers: sanitizeUpstreamHeaders(ep.headers),
+    };
+  }
+
+  if (!CLIP_SLUG_RE.test(cleanShortId)) {
+    return null;
+  }
+  const { picked, mergedHeaders } = await resolveClipUpstream(cleanShortId);
+  return {
+    manifestUrl: picked.manifestUrl,
+    streamType: picked.streamType === 'mp4' ? 'mp4' : 'hls',
+    headers: mergedHeaders,
+  };
+}
+
+async function prewarmShortById(shortId, { segmentsToWarm = 2 } = {}) {
+  try {
+    const cleanShortId = validateShortId(shortId);
+    const upstream = await lookupShortUpstream(cleanShortId);
+    if (!upstream?.manifestUrl || !isHttpsUrl(upstream.manifestUrl)) {
+      return null;
+    }
+    if (upstream.streamType === 'hls') {
+      return await prewarmHlsStream({
+        url: upstream.manifestUrl,
+        headers: upstream.headers,
+        maxResolutionHeight: 1080,
+        segmentsToWarm,
+      });
+    }
+    if (upstream.streamType === 'mp4') {
+      return await prewarmMp4Stream({
+        url: upstream.manifestUrl,
+        headers: upstream.headers,
+      });
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function prewarmShorts({ shortIds = [], platform = 'web' } = {}) {
+  const cleanPlatform = normalizePlatform(platform);
+  const rawList = Array.isArray(shortIds) ? shortIds : [];
+  const accepted = [];
+  const seen = new Set();
+  for (const candidate of rawList) {
+    if (typeof candidate !== 'string') {
+      continue;
+    }
+    const trimmed = candidate.trim();
+    if (!trimmed || trimmed.length > 160 || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    accepted.push(trimmed);
+    if (accepted.length >= 3) {
+      break;
+    }
+  }
+
+  if (accepted.length > 0 && process.env.NODE_ENV !== 'test') {
+    setImmediate(() => {
+      accepted.forEach((shortId, idx) => {
+        prewarmShortById(shortId, {
+          segmentsToWarm: idx === 0 ? 2 : 1,
+          platform: cleanPlatform,
+        }).catch(() => {});
+      });
+    });
+  }
+
+  return { accepted };
+}
+
 export async function resolveShortStream({
   shortId,
   platform = 'web',
@@ -913,47 +1072,14 @@ export async function resolveShortStream({
     throw new HttpError(400, 'Invalid shortId');
   }
 
-  const detail = await getAggregatedTitleBySlug(cleanShortId);
-  const firstEpisode = Array.isArray(detail?.episodes) ? detail.episodes[0] : null;
-  if (!firstEpisode?.id) {
-    throw new HttpError(404, 'Short clip episode not found');
-  }
-
-  const liveEpisode = await resolveAnyLiveEpisodeByIdAsync(firstEpisode.id, {
-    titleSlug: detail.slug || cleanShortId,
-  });
-  if (!liveEpisode) {
-    throw new HttpError(404, 'Short clip stream not found');
-  }
-
-  let resolvedEpisode = liveEpisode;
-  let streamPatch = null;
-  if (typeof liveEpisode.resolveLiveStream === 'function') {
-    streamPatch = await liveEpisode.resolveLiveStream();
-    resolvedEpisode = {
-      ...liveEpisode,
-      ...(streamPatch && typeof streamPatch === 'object' ? streamPatch : {}),
-    };
-  }
-
-  const picked = pickDirectSourceFromEpisode(resolvedEpisode, streamPatch);
-  if (!picked) {
-    throw new HttpError(
-      422,
-      'Nguồn phát hiện tại là trình phát nhúng, không hỗ trợ phát trực tiếp.',
-      'Unprocessable Entity'
-    );
-  }
-
-  await assertSafeExternalUrl(picked.manifestUrl);
-  const mergedHeaders = sanitizeUpstreamHeaders({
-    ...(resolvedEpisode.headers && typeof resolvedEpisode.headers === 'object'
-      ? resolvedEpisode.headers
-      : {}),
-    ...picked.headers,
-  });
-  const durationSeconds = Number(resolvedEpisode.durationSeconds || firstEpisode.durationSeconds || 0);
-  const canonicalSlug = detail.slug || cleanShortId;
+  const {
+    detail,
+    firstEpisode,
+    picked,
+    mergedHeaders,
+    durationSeconds,
+    canonicalSlug,
+  } = await resolveClipUpstream(cleanShortId);
 
   shortEpisodeRegistry.set(firstEpisode.id, {
     episodeId: firstEpisode.id,

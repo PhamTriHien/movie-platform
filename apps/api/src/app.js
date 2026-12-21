@@ -54,7 +54,11 @@ export function createApp() {
     windowMs: 60_000,
     max: 45,
     keyPrefix: 'write',
-    skip: (req) => req.method === 'GET' || req.method === 'HEAD',
+    skip: (req) =>
+      req.method === 'GET' ||
+      req.method === 'HEAD' ||
+      (req.baseUrl === '/v1/shorts' && req.path === '/prewarm') ||
+      (req.originalUrl || '').startsWith('/v1/shorts/prewarm'),
   });
   const generalApiLimiter = createRateLimiter({
     windowMs: 60_000,
@@ -73,6 +77,7 @@ export function createApp() {
         pathOnly.startsWith('/playback/ai-dub/tts') ||
         pathOnly.startsWith('/playback/subtitles/vtt') ||
         pathOnly.startsWith('/playback/subtitles/cached') ||
+        pathOnly.startsWith('/shorts/prewarm') ||
         (isGet && pathOnly.startsWith('/playback/subtitles/auto-generate')) ||
         original.startsWith('/v1/health') ||
         original.startsWith('/v1/billing/webhooks') ||
@@ -82,6 +87,7 @@ export function createApp() {
         original.startsWith('/v1/playback/ai-dub/tts') ||
         original.startsWith('/v1/playback/subtitles/vtt') ||
         original.startsWith('/v1/playback/subtitles/cached') ||
+        original.startsWith('/v1/shorts/prewarm') ||
         (isGet && original.startsWith('/v1/playback/subtitles/auto-generate'))
       );
     },

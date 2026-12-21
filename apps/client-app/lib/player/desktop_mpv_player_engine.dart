@@ -285,12 +285,17 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       }
     }
 
+    if (source.bufferProfile == PlayerBufferProfile.shorts &&
+        !source.autoPlay) {
+      await player.setVolume(0);
+    }
+
     await player.open(
       mk.Media(
         source.uri,
         httpHeaders: source.headers.isEmpty ? null : source.headers,
       ),
-      play: true,
+      play: source.autoPlay,
     );
   }
 

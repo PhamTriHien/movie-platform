@@ -155,7 +155,7 @@ class _FakePlayerEngine implements AppPlayerEngine {
     loadedSources.add(source);
     emit(
       _snapshot.copyWith(
-        status: PlayerStatus.playing,
+        status: source.autoPlay ? PlayerStatus.playing : PlayerStatus.ready,
         position: Duration.zero,
         duration: const Duration(seconds: 90),
       ),
@@ -558,6 +558,7 @@ void main() {
           aiDubbingEngineFactory: () => fakeDub,
           pageLoadDebounce: Duration.zero,
           isWebOverride: false,
+          enableStandbyEngineOverride: false,
         );
         addTearDown(vm.dispose);
 
@@ -619,6 +620,173 @@ void main() {
         await vm.setTabActive(false);
         expect(fakeEngine.pauseCalls, greaterThan(pausesBefore));
         expect(createdEngines, 1);
+      },
+    );
+
+    test(
+      'uses 2-slot standby preload for 0ms promotion, prewarms upcoming IDs, recycles slots across swipes, and disposes standby on deactivate',
+      () async {
+        final auth = _TestAuthSession();
+        addTearDown(auth.dispose);
+
+        final prewarmBatches = <List<String>>[];
+        final apiClient = ApiClient(
+          baseUrlProvider: () => auth.apiBaseUrl,
+          tokenProvider: auth.getValidAccessToken,
+          httpClient: MockClient((request) async {
+            if (request.url.path == '/v1/shorts/feed') {
+              return _jsonResponse({
+                'tab': 'drama',
+                'page': 1,
+                'limit': 12,
+                'hasMore': false,
+                'items': [
+                  _sampleShortJson(
+                    shortId: 's1',
+                    episodeId: 'ep-1',
+                    streamUrl: 'https://cdn.example.com/s1.m3u8',
+                    nextEpisodeShortId: 's1-ep2',
+                  ),
+                  _sampleShortJson(
+                    shortId: 's2',
+                    episodeId: 'ep-2',
+                    streamUrl: 'https://cdn.example.com/s2.m3u8',
+                  ),
+                  _sampleShortJson(
+                    shortId: 's3',
+                    episodeId: 'ep-3',
+                    streamUrl: 'https://cdn.example.com/s3.m3u8',
+                  ),
+                  _sampleShortJson(
+                    shortId: 's4',
+                    episodeId: 'ep-4',
+                    streamUrl: 'https://cdn.example.com/s4.m3u8',
+                  ),
+                ],
+              });
+            }
+            if (request.url.path == '/v1/shorts/prewarm' &&
+                request.method == 'POST') {
+              final decoded =
+                  jsonDecode(request.body) as Map<String, dynamic>;
+              final ids = (decoded['shortIds'] as List<dynamic>)
+                  .map((e) => e.toString())
+                  .toList(growable: false);
+              prewarmBatches.add(ids);
+              return _jsonResponse({'ok': true});
+            }
+            return _jsonResponse({});
+          }),
+        );
+
+        final localDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: inMemoryDatabasePath,
+        );
+        final shortsRepo = ShortsRepository(
+          apiClient: apiClient,
+          authSession: auth,
+        );
+        final catalogRepo = CatalogRepository(
+          apiClient: apiClient,
+          localDb: localDb,
+          activeProfileIdProvider: () => 'default',
+          authSession: auth,
+        );
+        final playbackRepo = PlaybackRepository(
+          apiClient: apiClient,
+          authSession: auth,
+          activeProfileIdProvider: () => 'default',
+        );
+        final reviewRepo = ReviewRepository(
+          apiClient: apiClient,
+          authSession: auth,
+        );
+
+        final engines = <_FakePlayerEngine>[];
+        final vm = ShortsViewModel(
+          shortsRepository: shortsRepo,
+          catalogRepository: catalogRepo,
+          playbackRepository: playbackRepo,
+          reviewRepository: reviewRepo,
+          authSession: auth,
+          playerEngineFactory: () {
+            final engine = _FakePlayerEngine();
+            engines.add(engine);
+            return engine;
+          },
+          aiDubbingEngineFactory: _FakeAiDubbingEngine.new,
+          pageLoadDebounce: const Duration(milliseconds: 120),
+          isWebOverride: false,
+          enableStandbyEngineOverride: true,
+        );
+        addTearDown(vm.dispose);
+
+        await vm.setTabActive(true);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(engines, hasLength(2));
+        expect(engines[0].loadedSources, hasLength(1));
+        expect(engines[0].loadedSources.first.uri, 'https://cdn.example.com/s1.m3u8');
+        expect(engines[0].loadedSources.first.autoPlay, isTrue);
+        expect(engines[0].loadedSources.first.bufferProfile, PlayerBufferProfile.shorts);
+
+        expect(engines[1].loadedSources, hasLength(1));
+        expect(engines[1].loadedSources.first.uri, 'https://cdn.example.com/s2.m3u8');
+        expect(engines[1].loadedSources.first.autoPlay, isFalse);
+        expect(engines[1].loadedSources.first.bufferProfile, PlayerBufferProfile.shorts);
+        expect(engines[1].playCalls, 0);
+        expect(vm.standbyLoadedIndex, 1);
+        expect(vm.engineSlotIdForIndex(0), 0);
+        expect(vm.engineSlotIdForIndex(1), 1);
+
+        expect(prewarmBatches, isNotEmpty);
+        expect(prewarmBatches.first, containsAll(['s2', 's3', 's1-ep2']));
+
+        // Swipe to index 1: instant 0ms promotion bypasses 120ms debounce and avoids re-calling load().
+        vm.onPageChanged(1);
+        expect(identical(vm.playerEngine, engines[1]), isTrue);
+        expect(vm.activeLoadedIndex, 1);
+        expect(vm.engineSlotIdForIndex(1), 1);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(engines[1].playCalls, 1);
+        expect(engines[1].loadedSources, hasLength(1));
+        expect(engines, hasLength(2));
+        expect(engines[0].loadedSources, hasLength(2));
+        expect(engines[0].loadedSources.last.uri, 'https://cdn.example.com/s3.m3u8');
+        expect(engines[0].loadedSources.last.autoPlay, isFalse);
+        expect(vm.standbyLoadedIndex, 2);
+
+        // Swipe to index 2: promotes recycled slot 0 and recycles slot 1 for s4.
+        vm.onPageChanged(2);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(engines, hasLength(2));
+        expect(identical(vm.playerEngine, engines[0]), isTrue);
+        expect(engines[0].playCalls, 1);
+        expect(engines[0].loadedSources, hasLength(2));
+        expect(engines[1].loadedSources, hasLength(2));
+        expect(engines[1].loadedSources.last.uri, 'https://cdn.example.com/s4.m3u8');
+        expect(engines[1].loadedSources.last.autoPlay, isFalse);
+        expect(vm.standbyLoadedIndex, 3);
+
+        // Swipe to index 3 (last item): promotes slot 1, clears standby, strictly <= 2 engines total.
+        vm.onPageChanged(3);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(engines, hasLength(2));
+        expect(identical(vm.playerEngine, engines[1]), isTrue);
+        expect(engines[1].playCalls, 2);
+        expect(engines[1].loadedSources, hasLength(2));
+        expect(vm.standbyLoadedIndex, isNull);
+
+        // Deactivating tab disposes standby and pauses active engine.
+        final activeEngine = engines[1];
+        final standbyEngine = engines[0];
+        final pausesBefore = activeEngine.pauseCalls;
+        await vm.setTabActive(false);
+        expect(activeEngine.pauseCalls, greaterThan(pausesBefore));
+        expect(standbyEngine.disposed, isTrue);
+        expect(vm.standbyLoadedIndex, isNull);
       },
     );
   });

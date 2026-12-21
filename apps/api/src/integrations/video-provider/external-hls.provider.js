@@ -161,6 +161,127 @@ function normalizeMediaDiscontinuities(lines) {
   return out;
 }
 
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+const PNG_IEND = Buffer.from('IEND', 'ascii');
+const TS_SYNC_BYTE = 0x47;
+const TS_PACKET_SIZE = 188;
+const IMAGE_TS_SCAN_WINDOW = 65536;
+
+export function findDisguisedMpegTsOffset(rawBuf) {
+  if (!rawBuf || rawBuf.length < 3) {
+    return -1;
+  }
+  const buf = Buffer.isBuffer(rawBuf)
+    ? rawBuf
+    : Buffer.from(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+  let startOffset = -1;
+  if (buf.length >= 8 && buf.subarray(0, 4).equals(PNG_MAGIC)) {
+    const iendIdx = buf.indexOf(PNG_IEND, 8);
+    startOffset = iendIdx !== -1 ? iendIdx + 8 : 8;
+  } else if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    startOffset = 2;
+  }
+  if (startOffset < 0) {
+    return -1;
+  }
+  const maxOffset = Math.min(
+    buf.length - (TS_PACKET_SIZE * 2 + 1),
+    startOffset + IMAGE_TS_SCAN_WINDOW
+  );
+  for (let p = startOffset; p <= maxOffset; p += 1) {
+    if (
+      buf[p] === TS_SYNC_BYTE &&
+      buf[p + TS_PACKET_SIZE] === TS_SYNC_BYTE &&
+      buf[p + TS_PACKET_SIZE * 2] === TS_SYNC_BYTE
+    ) {
+      return p;
+    }
+  }
+  return -1;
+}
+
+export function extractHlsPrimaryVariantUrl(manifestText, baseUrl, maxResolutionHeight = null) {
+  let lines = String(manifestText || '').split(/\r?\n/);
+  if (!lines.some((line) => line.trim().startsWith('#EXT-X-STREAM-INF'))) {
+    return null;
+  }
+  if (Number.isInteger(maxResolutionHeight) && maxResolutionHeight > 0) {
+    lines = filterMasterVariantsByHeight(lines, maxResolutionHeight);
+  }
+
+  const candidates = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed.startsWith('#EXT-X-STREAM-INF')) {
+      continue;
+    }
+    let uri = '';
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const candidate = lines[j].trim();
+      if (candidate !== '' && !candidate.startsWith('#')) {
+        uri = candidate;
+        i = j;
+        break;
+      }
+    }
+    if (!uri) {
+      continue;
+    }
+    try {
+      const resolved = new URL(uri, baseUrl).toString();
+      const resMatch = trimmed.match(/RESOLUTION=\s*\d+\s*x\s*(\d+)/i);
+      const bwMatch = trimmed.match(/BANDWIDTH=\s*(\d+)/i);
+      const height = resMatch ? Number.parseInt(resMatch[1], 10) : 0;
+      const bandwidth = bwMatch ? Number.parseInt(bwMatch[1], 10) : 0;
+      candidates.push({
+        url: resolved,
+        height: Number.isInteger(height) && height > 0 ? height : 0,
+        bandwidth: Number.isInteger(bandwidth) && bandwidth > 0 ? bandwidth : 0,
+      });
+    } catch {
+      // Skip malformed variant URI
+    }
+  }
+
+  if (candidates.length === 0) {
+    return null;
+  }
+  candidates.sort((a, b) => {
+    if (b.height !== a.height) return b.height - a.height;
+    if (b.bandwidth !== a.bandwidth) return b.bandwidth - a.bandwidth;
+    return 0;
+  });
+  return candidates[0].url;
+}
+
+export function extractFirstHlsSegmentUrls(manifestText, baseUrl, count = 2) {
+  const safeCount = Number.isInteger(count) && count > 0 ? count : 0;
+  if (safeCount === 0) {
+    return [];
+  }
+  const lines = String(manifestText || '').split(/\r?\n/);
+  if (lines.some((line) => line.trim().startsWith('#EXT-X-STREAM-INF'))) {
+    return [];
+  }
+
+  const urls = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      continue;
+    }
+    try {
+      urls.push(new URL(trimmed, baseUrl).toString());
+      if (urls.length >= safeCount) {
+        break;
+      }
+    } catch {
+      // Skip malformed segment URI
+    }
+  }
+  return urls;
+}
+
 export function rewriteHlsManifest({
   manifestText,
   baseUrl,

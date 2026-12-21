@@ -39,6 +39,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   final Map<int, int> _fragSkipCounts = <int, int>{};
   bool _seekedInitial = false;
   Duration _pendingInitialPosition = Duration.zero;
+  bool _autoPlay = true;
   BoxFit _fitMode = BoxFit.contain;
   SubtitleTrack? _activeSubtitleTrack;
   bool _subtitlesExplicitlyDisabled = false;
@@ -316,7 +317,25 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
           clearError: true,
         ),
       );
-      unawaited(video.play().toDart.catchError((_) => null));
+      if (_autoPlay) {
+        unawaited(video.play().toDart.catchError((_) => null));
+      }
+    });
+
+    on('canplay', (_) {
+      if (_disposed) return;
+      if (_snapshot.status == PlayerStatus.loading ||
+          _snapshot.status == PlayerStatus.buffering) {
+        _emit(
+          _snapshot.copyWith(
+            status: video.paused ? PlayerStatus.ready : PlayerStatus.playing,
+            clearError: true,
+          ),
+        );
+      }
+      if (_autoPlay && video.paused && !video.ended) {
+        unawaited(video.play().toDart.catchError((_) => null));
+      }
     });
 
     on('playing', (_) {
@@ -392,6 +411,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     if (_disposed) return;
 
     _clearMediaElements();
+    _autoPlay = source.autoPlay;
     _pendingInitialPosition = source.initialPosition;
     _subtitleDelaySeconds = 0.0;
     _subtitlesExplicitlyDisabled = false;
@@ -438,13 +458,13 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
       ..style.objectFit = _mapFitToCss(_fitMode)
       ..style.pointerEvents = 'none'
       ..controls = false
-      ..autoplay = true
+      ..autoplay = source.autoPlay
       ..playsInline = true
       ..preload = 'auto'
       ..crossOrigin = 'anonymous';
     video.playbackRate = _snapshot.playbackSpeed;
     video.volume = _snapshot.volume;
-    video.muted = _snapshot.volume <= 0;
+    video.muted = !source.autoPlay || _snapshot.volume <= 0;
 
     for (final sub in source.subtitles) {
       if (sub.url.trim().isEmpty) continue;
@@ -465,16 +485,30 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
     if (shouldUseHlsJs) {
       final isShortsProfile = source.bufferProfile == PlayerBufferProfile.shorts;
-      final config = <String, Object?>{
-        'enableWorker': true,
-        'lowLatencyMode': false,
-        'nudgeMaxRetry': 10,
-        'maxBufferHole': 1.0,
-        'backBufferLength': isShortsProfile ? 0 : 30,
-        'maxBufferLength': isShortsProfile ? 10 : 30,
-        'maxMaxBufferLength': isShortsProfile ? 20 : 60,
-        'maxBufferSize': isShortsProfile ? 8 * 1000 * 1000 : 30 * 1000 * 1000,
-      }.jsify();
+      final config = (isShortsProfile
+              ? <String, Object?>{
+                  'enableWorker': true,
+                  'lowLatencyMode': false,
+                  'nudgeMaxRetry': 10,
+                  'maxBufferHole': 1.0,
+                  'startFragPrefetch': true,
+                  'backBufferLength': 0,
+                  'maxBufferLength': source.autoPlay ? 8 : 4,
+                  'maxMaxBufferLength': source.autoPlay ? 16 : 6,
+                  'maxBufferSize': (source.autoPlay ? 8 : 4) * 1000 * 1000,
+                  'abrEwmaDefaultEstimate': 2500000,
+                }
+              : <String, Object?>{
+                  'enableWorker': true,
+                  'lowLatencyMode': false,
+                  'nudgeMaxRetry': 10,
+                  'maxBufferHole': 1.0,
+                  'backBufferLength': 30,
+                  'maxBufferLength': 30,
+                  'maxMaxBufferLength': 60,
+                  'maxBufferSize': 30 * 1000 * 1000,
+                })
+          .jsify();
       final hls = _hlsConstructor!.callAsConstructor<JSObject>(config);
       _hlsInstance = hls;
 
@@ -499,7 +533,17 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
         _syncHlsLevels(hls);
         _syncHlsAudioTracks(hls);
         _syncActiveSubtitleSelection();
-        unawaited(video.play().toDart.catchError((_) => null));
+        if (_autoPlay) {
+          unawaited(video.play().toDart.catchError((_) => null));
+        } else if (_snapshot.status == PlayerStatus.loading ||
+            _snapshot.status == PlayerStatus.buffering) {
+          _emit(
+            _snapshot.copyWith(
+              status: PlayerStatus.ready,
+              clearError: true,
+            ),
+          );
+        }
       }
 
       void onAudioTracksUpdated(JSAny? _, JSAny? _) {
@@ -598,11 +642,14 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     }
 
     video.src = source.uri;
-    unawaited(video.play().toDart.catchError((_) => null));
+    if (_autoPlay) {
+      unawaited(video.play().toDart.catchError((_) => null));
+    }
   }
 
   @override
   Future<void> play() async {
+    _autoPlay = true;
     final video = _videoElement;
     if (video != null) {
       await video.play().toDart.catchError((_) => null);
@@ -611,6 +658,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> pause() async {
+    _autoPlay = false;
     _videoElement?.pause();
   }
 

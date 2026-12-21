@@ -13,7 +13,15 @@ import {
   resolveMacCmsEpisodeById,
 } from '../../integrations/video-provider/maccms.live.js';
 import { clearAggregatorCache } from '../../integrations/video-provider/multi-source.aggregator.js';
-import { verifyHlsProxyToken } from '../playback/playback-token.service.js';
+import {
+  clearHlsPrewarmCache,
+  getCachedSegment,
+  getHlsPrewarmStats,
+  prewarmHlsStream,
+  setCachedSegment,
+} from '../playback/hls-prewarm.cache.js';
+import { signHlsProxyToken, verifyHlsProxyToken } from '../playback/playback-token.service.js';
+import { proxyHlsRequest } from '../playback/playback.service.js';
 import {
   clearShortsCache,
   getShortEpisodes,
@@ -126,9 +134,11 @@ async function withTestEnv(fn) {
     acfunBaseUrl: env.acfunBaseUrl,
     fetch: globalThis.fetch,
     lookup: dns.lookup,
+    nodeEnv: process.env.NODE_ENV,
   };
 
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shorts-test-'));
+  process.env.NODE_ENV = 'test';
   env.dataDir = tempDir;
   env.hasDatabaseUrl = false;
   env.supabaseRestEnabled = false;
@@ -150,6 +160,7 @@ async function withTestEnv(fn) {
   clearMacCmsCache();
   clearAggregatorCache();
   clearShortsCache();
+  clearHlsPrewarmCache();
 
   try {
     await fn({ tempDir, originalFetch: original.fetch });
@@ -175,6 +186,12 @@ async function withTestEnv(fn) {
     clearMacCmsCache();
     clearAggregatorCache();
     clearShortsCache();
+    clearHlsPrewarmCache();
+    if (original.nodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = original.nodeEnv;
+    }
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 }
@@ -504,6 +521,250 @@ test('shorts HTTP routes serve feed, stream, episodes, and like endpoints withou
         method: 'POST',
       });
       assert.equal(missingActorRes.status, 400);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+function makeSyntheticTsBuffer(packetCount = 3) {
+  const buf = Buffer.alloc(packetCount * 188, 0xaa);
+  for (let i = 0; i < packetCount; i += 1) {
+    buf[i * 188] = 0x47;
+  }
+  return buf;
+}
+
+test('prewarmHlsStream warms master, child, and first two segments for zero-fetch short proxy hits', async () => {
+  await withTestEnv(async () => {
+    const masterUrl = 'https://cdn.example.com/short-ep1/master.m3u8';
+    const childUrl = 'https://cdn.example.com/short-ep1/1080p/index.m3u8';
+    const seg0Url = 'https://cdn.example.com/short-ep1/1080p/seg0.ts';
+    const seg1Url = 'https://cdn.example.com/short-ep1/1080p/seg1.ts';
+    const seg2Url = 'https://cdn.example.com/short-ep1/1080p/seg2.ts';
+
+    const masterManifest = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720',
+      '720p/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080',
+      '1080p/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=3840x2160',
+      '2160p/index.m3u8',
+    ].join('\n');
+
+    const childManifest = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXTINF:4.0,',
+      'seg0.ts',
+      '#EXTINF:4.0,',
+      'seg1.ts',
+      '#EXTINF:4.0,',
+      'seg2.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const seg0Bytes = makeSyntheticTsBuffer(4);
+    const seg1Bytes = makeSyntheticTsBuffer(5);
+    const fetchCalls = [];
+
+    globalThis.fetch = async (url) => {
+      const target = String(url);
+      fetchCalls.push(target);
+      if (target === masterUrl) {
+        return new Response(masterManifest, {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        });
+      }
+      if (target === childUrl) {
+        return new Response(childManifest, {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        });
+      }
+      if (target === seg0Url) {
+        return new Response(seg0Bytes, {
+          status: 200,
+          headers: { 'content-type': 'video/mp2t', 'content-length': String(seg0Bytes.byteLength) },
+        });
+      }
+      if (target === seg1Url) {
+        return new Response(seg1Bytes, {
+          status: 200,
+          headers: { 'content-type': 'video/mp2t', 'content-length': String(seg1Bytes.byteLength) },
+        });
+      }
+      if (target === seg2Url) {
+        return new Response(makeSyntheticTsBuffer(3), {
+          status: 200,
+          headers: { 'content-type': 'video/mp2t' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const summary = await prewarmHlsStream({
+      url: masterUrl,
+      headers: { Referer: 'https://origin.example.com' },
+      maxResolutionHeight: 1080,
+      segmentsToWarm: 2,
+    });
+    assert.deepEqual(summary, {
+      masterHit: false,
+      childWarmed: true,
+      segmentsWarmed: 2,
+    });
+    assert.deepEqual(fetchCalls.sort(), [masterUrl, childUrl, seg0Url, seg1Url].sort());
+
+    const callsAfterPrewarm = fetchCalls.length;
+    const sessionId = 'short:ff:1002::ep:1';
+    const headers = { Referer: 'https://origin.example.com' };
+
+    const masterToken = signHlsProxyToken({
+      url: masterUrl,
+      headers,
+      sessionId,
+      episodeId: 'ep-1',
+      maxResolution: '1080p',
+    });
+    const masterRes = await proxyHlsRequest({
+      token: masterToken,
+      stream: true,
+      apiPublicUrl: 'https://api.test',
+    });
+    assert.equal(masterRes.status, 200);
+    assert.equal(masterRes.cacheControl, 'private, max-age=30');
+    assert.match(masterRes.body, /\/v1\/playback\/hls-proxy\?token=/);
+
+    const childToken = signHlsProxyToken({
+      url: childUrl,
+      headers,
+      sessionId,
+      episodeId: 'ep-1',
+      maxResolution: '1080p',
+    });
+    const childRes = await proxyHlsRequest({
+      token: childToken,
+      stream: true,
+      apiPublicUrl: 'https://api.test',
+    });
+    assert.equal(childRes.status, 200);
+    assert.equal(childRes.cacheControl, 'private, max-age=30');
+
+    const seg0Token = signHlsProxyToken({
+      url: seg0Url,
+      headers,
+      sessionId,
+      episodeId: 'ep-1',
+      maxResolution: '1080p',
+    });
+    const seg0Res = await proxyHlsRequest({
+      token: seg0Token,
+      stream: true,
+      apiPublicUrl: 'https://api.test',
+    });
+    assert.equal(seg0Res.status, 200);
+    assert.equal(seg0Res.cacheControl, 'private, max-age=60');
+    assert.equal(seg0Res.contentType, 'video/mp2t');
+    assert.deepEqual(seg0Res.body, seg0Bytes);
+
+    const seg1Token = signHlsProxyToken({
+      url: seg1Url,
+      headers,
+      sessionId,
+      episodeId: 'ep-1',
+      maxResolution: '1080p',
+    });
+    const seg1Res = await proxyHlsRequest({
+      token: seg1Token,
+      stream: true,
+      apiPublicUrl: 'https://api.test',
+    });
+    assert.equal(seg1Res.status, 200);
+    assert.equal(seg1Res.cacheControl, 'private, max-age=60');
+    assert.deepEqual(seg1Res.body, seg1Bytes);
+
+    assert.equal(fetchCalls.length, callsAfterPrewarm);
+  });
+});
+
+test('hls-prewarm cache enforces 24 MiB LRU cap and unwraps PNG-disguised MPEG-TS segments', () => {
+  clearHlsPrewarmCache();
+
+  const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const iendChunk = Buffer.concat([Buffer.from('IEND', 'ascii'), Buffer.alloc(4)]);
+  const tsPayload = makeSyntheticTsBuffer(4);
+  const disguisedPng = Buffer.concat([pngHeader, Buffer.alloc(16, 0x01), iendChunk, tsPayload]);
+
+  const storedDisguised = setCachedSegment('https://cdn.example.com/disguised.png', {}, null, {
+    status: 200,
+    contentType: 'image/png',
+    body: disguisedPng,
+    acceptRanges: 'bytes',
+    contentRange: 'bytes 0-100/200',
+  });
+  assert.equal(storedDisguised, true);
+
+  const unwrapped = getCachedSegment('https://cdn.example.com/disguised.png', {}, null);
+  assert.ok(unwrapped);
+  assert.equal(unwrapped.contentType, 'video/mp2t');
+  assert.equal(unwrapped.acceptRanges, null);
+  assert.equal(unwrapped.contentRange, null);
+  assert.equal(unwrapped.body[0], 0x47);
+  assert.deepEqual(unwrapped.body, tsPayload);
+
+  const oversized = setCachedSegment('https://cdn.example.com/too-big.ts', {}, null, {
+    status: 200,
+    contentType: 'video/mp2t',
+    body: Buffer.alloc(2.5 * 1024 * 1024 + 1, 0x47),
+  });
+  assert.equal(oversized, false);
+
+  clearHlsPrewarmCache();
+  const twoMiB = 2 * 1024 * 1024;
+  for (let i = 0; i < 13; i += 1) {
+    const ok = setCachedSegment(`https://cdn.example.com/chunk-${i}.ts`, {}, null, {
+      status: 200,
+      contentType: 'video/mp2t',
+      body: Buffer.alloc(twoMiB, i),
+    });
+    assert.equal(ok, true);
+  }
+
+  const stats = getHlsPrewarmStats();
+  assert.ok(stats.segmentBytes <= 24 * 1024 * 1024);
+  assert.equal(stats.segments, 12);
+  assert.equal(getCachedSegment('https://cdn.example.com/chunk-0.ts', {}, null), null);
+  assert.ok(getCachedSegment('https://cdn.example.com/chunk-1.ts', {}, null));
+  assert.ok(getCachedSegment('https://cdn.example.com/chunk-12.ts', {}, null));
+  clearHlsPrewarmCache();
+});
+
+test('POST /v1/shorts/prewarm returns HTTP 202 and caps accepted deduped shortIds at 3', async () => {
+  await withTestEnv(async ({ originalFetch }) => {
+    const app = createApp();
+    const server = await new Promise((resolve) => {
+      const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+    });
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const res = await originalFetch(`${baseUrl}/v1/shorts/prewarm`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          shortIds: ['ff:1::ep:1', 'ff:1::ep:1', '', '  ', 'ff:2::ep:1', 'ff:3::ep:1', 'ff:4::ep:1'],
+          platform: 'web',
+        }),
+      });
+      assert.equal(res.status, 202);
+      const body = await res.json();
+      assert.deepEqual(body, {
+        accepted: ['ff:1::ep:1', 'ff:2::ep:1', 'ff:3::ep:1'],
+      });
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }

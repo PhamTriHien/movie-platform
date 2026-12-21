@@ -4,6 +4,7 @@ import { resolveRequestPublicUrl } from '../playback/playback.routes.js';
 import {
   getShortEpisodes,
   getShortsFeed,
+  prewarmShorts,
   resolveShortStream,
   toggleShortLike,
 } from './shorts.service.js';
@@ -41,6 +42,15 @@ shortsRouter.get('/feed', optionalAuth, async (req, res) => {
     refresh,
   });
   res.json(payload);
+});
+
+shortsRouter.post('/prewarm', optionalAuth, (req, res) => {
+  const body = req.body || {};
+  const payload = prewarmShorts({
+    shortIds: body.shortIds,
+    platform: typeof body.platform === 'string' ? body.platform : 'web',
+  });
+  res.status(202).json(payload);
 });
 
 shortsRouter.get('/:shortId/stream', optionalAuth, async (req, res) => {

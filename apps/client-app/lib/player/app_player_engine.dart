@@ -145,6 +145,7 @@ class PlayerMediaSource {
     this.subtitles = const [],
     this.initialPosition = Duration.zero,
     this.bufferProfile = PlayerBufferProfile.standard,
+    this.autoPlay = true,
   });
 
   final String uri;
@@ -157,6 +158,7 @@ class PlayerMediaSource {
   final List<SubtitleTrack> subtitles;
   final Duration initialPosition;
   final PlayerBufferProfile bufferProfile;
+  final bool autoPlay;
 }
 
 abstract class AppPlayerEngine {
