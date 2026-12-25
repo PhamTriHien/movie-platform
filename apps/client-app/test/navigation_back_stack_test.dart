@@ -602,10 +602,6 @@ void main() {
             );
           }),
         );
-        final localDb = LocalOfflineDb(
-          databaseFactoryOverride: databaseFactoryFfi,
-          databasePathOverride: inMemoryDatabasePath,
-        );
 
         final catalogRepo = CatalogRepository(
           apiClient: apiClient,
