@@ -34,6 +34,7 @@
 -keep class * implements com.google.gson.JsonDeserializer
 -keep class com.android.billingclient.** { *; }
 
+-dontwarn com.google.android.play.core.**
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn javax.annotation.**
 -dontwarn org.checkerframework.**
