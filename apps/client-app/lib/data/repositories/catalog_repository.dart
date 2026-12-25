@@ -5,11 +5,48 @@ import '../../core/user_activity_bus.dart';
 import '../../domain/models/commercial_models.dart';
 import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
+import '../../domain/models/user_collection.dart';
 import '../../domain/models/viewer_profile.dart';
 import '../../domain/ports/auth_session_port.dart';
 import '../services/api_client.dart';
 import '../services/local_offline_db.dart';
 import 'user_sync_repository.dart';
+
+class SearchSuggestionsResponse {
+  const SearchSuggestionsResponse({
+    this.suggestions = const [],
+    this.trending = const [],
+    this.didYouMean,
+  });
+
+  final List<String> suggestions;
+  final List<String> trending;
+  final String? didYouMean;
+
+  factory SearchSuggestionsResponse.fromJson(Map<String, dynamic> json) {
+    List<String> parseStrings(Object? raw) {
+      if (raw is! List) return const [];
+      final out = <String>[];
+      final seen = <String>{};
+      for (final item in raw) {
+        final text = item?.toString().trim() ?? '';
+        if (text.isNotEmpty && seen.add(text)) {
+          out.add(text);
+        }
+      }
+      return List<String>.unmodifiable(out);
+    }
+
+    final rawDidYouMean = json['didYouMean']?.toString().trim();
+    return SearchSuggestionsResponse(
+      suggestions: parseStrings(json['suggestions']),
+      trending: parseStrings(json['trending']),
+      didYouMean: (rawDidYouMean != null && rawDidYouMean.isNotEmpty)
+          ? rawDidYouMean
+          : null,
+    );
+  }
+}
 
 class CatalogRepository {
   CatalogRepository({
@@ -199,6 +236,33 @@ class CatalogRepository {
     return PagedTitlesResponse.fromJson(json as Map<String, dynamic>);
   }
 
+  Future<SearchSuggestionsResponse> fetchSearchSuggestions(
+    String query, {
+    int limit = 8,
+  }) async {
+    final safeLimit = limit.clamp(1, 20);
+    final trimmed = query.trim();
+    try {
+      final json = await _apiClient.getJson(
+        '/v1/search/suggestions',
+        queryParameters: {
+          if (trimmed.isNotEmpty) 'q': trimmed,
+          'limit': '$safeLimit',
+        },
+        authenticated: false,
+      );
+      if (json is Map<String, dynamic>) {
+        return SearchSuggestionsResponse.fromJson(json);
+      }
+      if (json is Map) {
+        return SearchSuggestionsResponse.fromJson(
+          Map<String, dynamic>.from(json),
+        );
+      }
+    } catch (_) {}
+    return const SearchSuggestionsResponse();
+  }
+
   Future<PagedTitlesResponse> fetchTopRatedTitles({
     int page = 1,
     int limit = 24,
@@ -223,12 +287,13 @@ class CatalogRepository {
     final json = await _apiClient.postJson(
       '/v1/catalog/recommendations',
       body: {
+        'profileId': _activeProfileId,
         'preferredGenres': preferredGenres,
         'preferredCountries': preferredCountries,
         'excludeSlugs': excludeSlugs,
         'limit': limit,
       },
-      authenticated: false,
+      authenticated: _isSignedIn,
     );
     return RecommendationResponse.fromJson(json as Map<String, dynamic>);
   }
@@ -507,6 +572,38 @@ class CatalogRepository {
     if (_isSignedIn) {
       unawaited(_deleteRemoteWatchProgress(episodeId, profileId));
     }
+  }
+
+  Future<bool> isWatchHistoryPaused() async {
+    return await _localDb?.isWatchHistoryPaused(profileId: _activeProfileId) ??
+        false;
+  }
+
+  Future<void> setWatchHistoryPaused(bool paused) async {
+    await _localDb?.setWatchHistoryPaused(
+      paused,
+      profileId: _activeProfileId,
+    );
+  }
+
+  Future<void> clearAllWatchHistory() async {
+    await _localDb?.clearAllWatchHistory(profileId: _activeProfileId);
+    activityBus?.notifyWatchProgressChanged();
+  }
+
+  Future<List<UserCollection>> listCollections() async {
+    return await _localDb?.listCollections(profileId: _activeProfileId) ??
+        const <UserCollection>[];
+  }
+
+  Future<UserCollection> upsertCollection(UserCollection collection) async {
+    final localDb = _localDb;
+    if (localDb == null) return collection;
+    return localDb.upsertCollection(collection, profileId: _activeProfileId);
+  }
+
+  Future<void> deleteCollection(String id) async {
+    await _localDb?.deleteCollection(id, profileId: _activeProfileId);
   }
 
   Future<List<TitleSummary>> fetchWatchlist({

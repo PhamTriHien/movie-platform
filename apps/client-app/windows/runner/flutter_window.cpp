@@ -1,10 +1,15 @@
 #include "flutter_window.h"
 
 #include <flutter/standard_method_codec.h>
+#include <flutter_windows.h>
+#include <windowsx.h>
 
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
 
 constexpr ULONG_PTR kDeepLinkCopyDataId = 0x4D50444C;
 constexpr wchar_t kWindowStateRegKey[] =
@@ -12,6 +17,8 @@ constexpr wchar_t kWindowStateRegKey[] =
 constexpr int kPipWidth = 480;
 constexpr int kPipHeight = 270;
 constexpr int kPipMargin = 20;
+constexpr int kPipGripHeightDip = 36;
+constexpr int kPipButtonZoneWidthDip = 112;
 constexpr int kMinRestoreWidth = 640;
 constexpr int kMinRestoreHeight = 360;
 
@@ -26,6 +33,27 @@ void WriteRegistryDword(HKEY key, const wchar_t* name, DWORD value) {
   ::RegSetValueExW(key, name, 0, REG_DWORD,
                    reinterpret_cast<const BYTE*>(&value), sizeof(value));
 }
+
+bool ExtractBoolArg(const flutter::EncodableValue* arguments, const char* key,
+                    bool default_value = false) {
+  if (arguments == nullptr) {
+    return default_value;
+  }
+  if (const auto* direct = std::get_if<bool>(arguments)) {
+    return *direct;
+  }
+  if (const auto* args = std::get_if<flutter::EncodableMap>(arguments)) {
+    auto it = args->find(flutter::EncodableValue(key));
+    if (it != args->end()) {
+      if (const auto* val = std::get_if<bool>(&it->second)) {
+        return *val;
+      }
+    }
+  }
+  return default_value;
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -44,11 +72,8 @@ bool FlutterWindow::OnCreate() {
 
   RECT frame = GetClientArea();
 
-  // The size here must match the window dimensions to avoid unnecessary surface
-  // creation / destruction in the startup path.
   flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
       frame.right - frame.left, frame.bottom - frame.top, project_);
-  // Ensure that basic setup of the controller was successful.
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     return false;
   }
@@ -63,29 +88,33 @@ bool FlutterWindow::OnCreate() {
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
-        bool enabled = false;
-        if (const auto* args =
-                std::get_if<flutter::EncodableMap>(call.arguments())) {
-          auto it = args->find(flutter::EncodableValue("enabled"));
-          if (it != args->end()) {
-            if (const auto* val = std::get_if<bool>(&it->second)) {
-              enabled = *val;
-            }
-          }
-        }
-
-        if (call.method_name() == "setAlwaysOnTop") {
-          SetAlwaysOnTop(enabled);
+        const std::string& method = call.method_name();
+        if (method == "setAlwaysOnTop") {
+          SetAlwaysOnTop(ExtractBoolArg(call.arguments(), "enabled"));
           result->Success();
-        } else if (call.method_name() == "setFullscreen") {
-          SetFullscreen(enabled);
+        } else if (method == "setFullscreen") {
+          SetFullscreen(ExtractBoolArg(call.arguments(), "enabled"));
           result->Success();
-        } else if (call.method_name() == "setKeepScreenOn") {
-          SetKeepScreenOn(enabled);
+        } else if (method == "setKeepScreenOn") {
+          SetKeepScreenOn(ExtractBoolArg(call.arguments(), "enabled"));
           result->Success();
-        } else if (call.method_name() == "enterPictureInPicture") {
+        } else if (method == "enterPictureInPicture") {
           const bool in_pip = TogglePictureInPicture();
           result->Success(flutter::EncodableValue(in_pip));
+        } else if (method == "exitPictureInPicture") {
+          const bool exited = ExitPictureInPicture();
+          result->Success(flutter::EncodableValue(exited));
+        } else if (method == "isFullscreen") {
+          result->Success(flutter::EncodableValue(is_fullscreen_));
+        } else if (method == "isPictureInPicture") {
+          result->Success(flutter::EncodableValue(is_pip_));
+        } else if (method == "startWindowDrag") {
+          StartWindowDrag();
+          result->Success(flutter::EncodableValue(true));
+        } else if (method == "setPipPlaybackState") {
+          result->Success(flutter::EncodableValue(true));
+        } else if (method == "updateMediaMetadata") {
+          result->Success(flutter::EncodableValue(true));
         } else {
           result->NotImplemented();
         }
@@ -127,9 +156,6 @@ bool FlutterWindow::OnCreate() {
     this->Show();
   });
 
-  // Flutter can complete the first frame before the "show window" callback is
-  // registered. The following call ensures a frame is pending to ensure the
-  // window is shown. It is a no-op if the first frame hasn't completed yet.
   flutter_controller_->ForceRedraw();
 
   return true;
@@ -138,8 +164,8 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::SetAlwaysOnTop(bool enabled) {
   HWND hwnd = GetHandle();
   if (!hwnd) return;
-  SetWindowPos(hwnd, enabled ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  ::SetWindowPos(hwnd, enabled ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 void FlutterWindow::SetFullscreen(bool enabled) {
@@ -147,14 +173,17 @@ void FlutterWindow::SetFullscreen(bool enabled) {
   if (!hwnd || enabled == is_fullscreen_) return;
 
   if (enabled) {
-    saved_style_ = GetWindowLong(hwnd, GWL_STYLE);
+    if (is_pip_) {
+      ExitPictureInPicture();
+    }
+    saved_style_ = ::GetWindowLong(hwnd, GWL_STYLE);
     saved_placement_.length = sizeof(WINDOWPLACEMENT);
-    if (GetWindowPlacement(hwnd, &saved_placement_)) {
+    if (::GetWindowPlacement(hwnd, &saved_placement_)) {
       MONITORINFO mi{sizeof(MONITORINFO)};
-      if (GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                         &mi)) {
-        SetWindowLong(hwnd, GWL_STYLE, saved_style_ & ~WS_OVERLAPPEDWINDOW);
-        SetWindowPos(
+      if (::GetMonitorInfo(::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                           &mi)) {
+        ::SetWindowLong(hwnd, GWL_STYLE, saved_style_ & ~WS_OVERLAPPEDWINDOW);
+        ::SetWindowPos(
             hwnd, nullptr, mi.rcMonitor.left, mi.rcMonitor.top,
             mi.rcMonitor.right - mi.rcMonitor.left,
             mi.rcMonitor.bottom - mi.rcMonitor.top,
@@ -163,12 +192,12 @@ void FlutterWindow::SetFullscreen(bool enabled) {
       }
     }
   } else {
-    SetWindowLong(hwnd, GWL_STYLE,
-                  saved_style_ != 0 ? saved_style_ : WS_OVERLAPPEDWINDOW);
-    SetWindowPlacement(hwnd, &saved_placement_);
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
-                     SWP_FRAMECHANGED);
+    ::SetWindowLong(hwnd, GWL_STYLE,
+                    saved_style_ != 0 ? saved_style_ : WS_OVERLAPPEDWINDOW);
+    ::SetWindowPlacement(hwnd, &saved_placement_);
+    ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                       SWP_FRAMECHANGED);
     is_fullscreen_ = false;
   }
 }
@@ -186,36 +215,68 @@ bool FlutterWindow::TogglePictureInPicture() {
     if (is_fullscreen_) {
       SetFullscreen(false);
     }
-    saved_pip_style_ = GetWindowLong(hwnd, GWL_STYLE);
+    saved_pip_style_ = ::GetWindowLong(hwnd, GWL_STYLE);
     saved_pip_topmost_ =
-        (GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        (::GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     saved_pip_placement_.length = sizeof(WINDOWPLACEMENT);
-    if (!GetWindowPlacement(hwnd, &saved_pip_placement_)) {
+    if (!::GetWindowPlacement(hwnd, &saved_pip_placement_)) {
       return false;
     }
 
     MONITORINFO mi{sizeof(MONITORINFO)};
-    if (!GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                        &mi)) {
+    if (!::GetMonitorInfo(::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                          &mi)) {
       return false;
     }
 
     const int x = mi.rcWork.right - kPipWidth - kPipMargin;
     const int y = mi.rcWork.bottom - kPipHeight - kPipMargin;
-    SetWindowLong(hwnd, GWL_STYLE, WS_POPUP | WS_THICKFRAME | WS_VISIBLE);
-    SetWindowPos(hwnd, HWND_TOPMOST, x, y, kPipWidth, kPipHeight,
-                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    ::SetWindowLong(hwnd, GWL_STYLE, WS_POPUP | WS_THICKFRAME | WS_VISIBLE);
+    ::SetWindowPos(hwnd, HWND_TOPMOST, x, y, kPipWidth, kPipHeight,
+                   SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     is_pip_ = true;
+    EmitPictureInPictureChanged(true);
     return true;
   }
 
-  SetWindowLong(hwnd, GWL_STYLE,
-                saved_pip_style_ != 0 ? saved_pip_style_ : WS_OVERLAPPEDWINDOW);
-  SetWindowPlacement(hwnd, &saved_pip_placement_);
-  SetWindowPos(hwnd, saved_pip_topmost_ ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0,
-               0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
-  is_pip_ = false;
+  ExitPictureInPicture();
   return false;
+}
+
+bool FlutterWindow::ExitPictureInPicture() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || !is_pip_) return false;
+
+  ::SetWindowLong(
+      hwnd, GWL_STYLE,
+      saved_pip_style_ != 0 ? saved_pip_style_ : WS_OVERLAPPEDWINDOW);
+  ::SetWindowPlacement(hwnd, &saved_pip_placement_);
+  ::SetWindowPos(hwnd, saved_pip_topmost_ ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0,
+                 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+  is_pip_ = false;
+  EmitPictureInPictureChanged(false);
+  return true;
+}
+
+void FlutterWindow::StartWindowDrag() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  ::ReleaseCapture();
+  ::SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+}
+
+void FlutterWindow::EmitPictureInPictureChanged(bool in_pip) {
+  if (!window_channel_) return;
+  window_channel_->InvokeMethod(
+      "onPictureInPictureModeChanged",
+      std::make_unique<flutter::EncodableValue>(in_pip));
+}
+
+void FlutterWindow::EmitMediaCommand(const char* command) {
+  if (!window_channel_ || command == nullptr) return;
+  window_channel_->InvokeMethod(
+      "onMediaCommand",
+      std::make_unique<flutter::EncodableValue>(std::string(command)));
 }
 
 void FlutterWindow::RestoreWindowState() {
@@ -247,8 +308,8 @@ void FlutterWindow::RestoreWindowState() {
     return;
   }
 
-  SetWindowPos(hwnd, nullptr, x, y, width, height,
-               SWP_NOZORDER | SWP_NOACTIVATE);
+  ::SetWindowPos(hwnd, nullptr, x, y, width, height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
   pending_maximize_ = (raw_max != 0);
 }
 
@@ -261,7 +322,7 @@ void FlutterWindow::SaveWindowState() {
     placement = saved_pip_placement_;
   } else if (is_fullscreen_) {
     placement = saved_placement_;
-  } else if (!GetWindowPlacement(hwnd, &placement)) {
+  } else if (!::GetWindowPlacement(hwnd, &placement)) {
     return;
   }
 
@@ -278,8 +339,10 @@ void FlutterWindow::SaveWindowState() {
                         nullptr) != ERROR_SUCCESS) {
     return;
   }
-  WriteRegistryDword(key, L"X", static_cast<DWORD>(static_cast<INT32>(rect.left)));
-  WriteRegistryDword(key, L"Y", static_cast<DWORD>(static_cast<INT32>(rect.top)));
+  WriteRegistryDword(key, L"X",
+                     static_cast<DWORD>(static_cast<INT32>(rect.left)));
+  WriteRegistryDword(key, L"Y",
+                     static_cast<DWORD>(static_cast<INT32>(rect.top)));
   WriteRegistryDword(key, L"Width", static_cast<DWORD>(width));
   WriteRegistryDword(key, L"Height", static_cast<DWORD>(height));
   WriteRegistryDword(key, L"Maximized",
@@ -309,7 +372,6 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
-  // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
@@ -320,6 +382,63 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_NCHITTEST: {
+      if (is_pip_) {
+        const LRESULT hit = ::DefWindowProcW(hwnd, message, wparam, lparam);
+        if (hit == HTCLIENT) {
+          POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+          ::ScreenToClient(hwnd, &pt);
+          RECT client_rect{};
+          ::GetClientRect(hwnd, &client_rect);
+          const UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+          const int effective_dpi = dpi > 0 ? static_cast<int>(dpi) : 96;
+          const int grip_height =
+              ::MulDiv(kPipGripHeightDip, effective_dpi, 96);
+          const int button_zone_width =
+              ::MulDiv(kPipButtonZoneWidthDip, effective_dpi, 96);
+          if (pt.y >= 0 && pt.y < grip_height &&
+              pt.x < (client_rect.right - button_zone_width)) {
+            return HTCAPTION;
+          }
+        }
+        return hit;
+      }
+      break;
+    }
+    case WM_APPCOMMAND: {
+      const int command = GET_APPCOMMAND_LPARAM(lparam);
+      const char* media_command = nullptr;
+      switch (command) {
+        case APPCOMMAND_MEDIA_PLAY_PAUSE:
+          media_command = "togglePlayPause";
+          break;
+        case APPCOMMAND_MEDIA_PLAY:
+          media_command = "play";
+          break;
+        case APPCOMMAND_MEDIA_PAUSE:
+          media_command = "pause";
+          break;
+        case APPCOMMAND_MEDIA_NEXTTRACK:
+          media_command = "next";
+          break;
+        case APPCOMMAND_MEDIA_PREVIOUSTRACK:
+          media_command = "previous";
+          break;
+        case APPCOMMAND_MEDIA_FAST_FORWARD:
+          media_command = "seekForward";
+          break;
+        case APPCOMMAND_MEDIA_REWIND:
+          media_command = "seekBackward";
+          break;
+        default:
+          break;
+      }
+      if (media_command != nullptr) {
+        EmitMediaCommand(media_command);
+        return TRUE;
+      }
+      break;
+    }
     case WM_COPYDATA: {
       if (lparam != 0) {
         const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
@@ -339,7 +458,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     }
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

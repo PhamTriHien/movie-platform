@@ -1,9 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
 import '../../core/platform/platform_info.dart';
-
 import '../../domain/models/offline_models.dart';
 import '../../domain/models/title_models.dart';
 import '../../domain/ports/auth_session_port.dart';
@@ -30,6 +30,46 @@ class PreparedOfflinePlayback {
   final VaultProxySession? vaultSession;
 }
 
+class PendingDownloadQueueEntry {
+  const PendingDownloadQueueEntry({
+    required this.episodeId,
+    required this.titleSlug,
+    required this.titleName,
+    required this.episodeTitle,
+    this.posterUrl,
+    required this.queuedAt,
+  });
+
+  final String episodeId;
+  final String titleSlug;
+  final String titleName;
+  final String episodeTitle;
+  final String? posterUrl;
+  final DateTime queuedAt;
+
+  Map<String, dynamic> toJson() => {
+        'episodeId': episodeId,
+        'titleSlug': titleSlug,
+        'titleName': titleName,
+        'episodeTitle': episodeTitle,
+        'posterUrl': posterUrl,
+        'queuedAt': queuedAt.toUtc().toIso8601String(),
+      };
+
+  factory PendingDownloadQueueEntry.fromJson(Map<String, dynamic> json) {
+    return PendingDownloadQueueEntry(
+      episodeId: (json['episodeId'] ?? '').toString(),
+      titleSlug: (json['titleSlug'] ?? '').toString(),
+      titleName: (json['titleName'] ?? '').toString(),
+      episodeTitle: (json['episodeTitle'] ?? '').toString(),
+      posterUrl: json['posterUrl']?.toString(),
+      queuedAt:
+          DateTime.tryParse(json['queuedAt']?.toString() ?? '')?.toUtc() ??
+              DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+    );
+  }
+}
+
 class OfflineRepository {
   OfflineRepository({
     required this._apiClient,
@@ -52,9 +92,14 @@ class OfflineRepository {
   final AndroidMedia3OfflineBridge _androidBridge;
 
   static const int _progressThrottleMs = 150;
+  static const String _pendingQueueStorageKey = 'pending_download_queue_v1';
 
   final ValueNotifier<Map<String, ActiveDownloadTask>> activeDownloads =
       ValueNotifier(const {});
+  final ValueNotifier<Map<String, String>> downloadErrors =
+      ValueNotifier(const {});
+  final ValueNotifier<String?> lastDownloadError = ValueNotifier<String?>(null);
+
   final Set<String> _cancelledEpisodeIds = {};
   final Map<String, Completer<void>> _pauseCompleters = {};
   final Map<String, String> _androidDownloadIdsByEpisode = {};
@@ -65,7 +110,83 @@ class OfflineRepository {
   void dispose() {
     _androidProgressSub?.cancel();
     _androidProgressWatches.clear();
+    activeDownloads.dispose();
+    downloadErrors.dispose();
+    lastDownloadError.dispose();
   }
+
+  void _setDownloadError(String episodeId, String message) {
+    final next = Map<String, String>.from(downloadErrors.value);
+    next[episodeId] = message;
+    downloadErrors.value = Map.unmodifiable(next);
+    lastDownloadError.value = message;
+  }
+
+  void clearDownloadError(String episodeId) {
+    if (!downloadErrors.value.containsKey(episodeId)) return;
+    final next = Map<String, String>.from(downloadErrors.value)
+      ..remove(episodeId);
+    downloadErrors.value = Map.unmodifiable(next);
+    if (next.isEmpty) {
+      lastDownloadError.value = null;
+    }
+  }
+
+  Future<List<PendingDownloadQueueEntry>> listPendingDownloadQueue() async {
+    final raw = await _localDb.getSetting(_pendingQueueStorageKey);
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map(
+              (item) => PendingDownloadQueueEntry.fromJson(
+                Map<String, dynamic>.from(item),
+              ),
+            )
+            .where((entry) => entry.episodeId.isNotEmpty)
+            .toList(growable: false);
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  Future<void> _savePendingDownloadQueue(
+    List<PendingDownloadQueueEntry> entries,
+  ) async {
+    await _localDb.setSetting(
+      _pendingQueueStorageKey,
+      jsonEncode(entries.map((e) => e.toJson()).toList(growable: false)),
+    );
+  }
+
+  Future<void> _upsertPendingQueueEntries(
+    List<PendingDownloadQueueEntry> newEntries,
+  ) async {
+    if (newEntries.isEmpty) return;
+    final existing = await listPendingDownloadQueue();
+    final byEpisodeId = <String, PendingDownloadQueueEntry>{
+      for (final item in existing) item.episodeId: item,
+    };
+    for (final entry in newEntries) {
+      byEpisodeId[entry.episodeId] = entry;
+    }
+    await _savePendingDownloadQueue(byEpisodeId.values.toList(growable: false));
+  }
+
+  Future<void> _removeFromPendingQueue(String episodeId) async {
+    final existing = await listPendingDownloadQueue();
+    final remaining = existing
+        .where((item) => item.episodeId != episodeId)
+        .toList(growable: false);
+    if (remaining.length != existing.length) {
+      await _savePendingDownloadQueue(remaining);
+    }
+  }
+
+  Future<void> clearPendingDownloadQueue() =>
+      _savePendingDownloadQueue(const []);
 
   void _onAndroidProgressEvent(AndroidMedia3OfflineProgressEvent event) {
     final episodeId = _episodeIdsByAndroidDownload[event.id];
@@ -80,6 +201,8 @@ class OfflineRepository {
       _androidProgressWatches.remove(episodeId);
       _removeTask(episodeId);
       if (event.status == 'completed') {
+        clearDownloadError(episodeId);
+        unawaited(_removeFromPendingQueue(episodeId));
         unawaited(
           _localDb.updateStatus(
             id: event.id,
@@ -87,6 +210,16 @@ class OfflineRepository {
             progressPercent: 100,
           ),
         );
+      } else if (event.status == 'failed') {
+        final label = current != null && current.episodeTitle.isNotEmpty
+            ? '${current.titleName} - ${current.episodeTitle}'
+            : 'tập phim';
+        _setDownloadError(
+          episodeId,
+          'Tải xuống "$label" thất bại. Vui lòng kiểm tra kết nối và thử lại.',
+        );
+      } else if (event.status == 'removing') {
+        unawaited(_removeFromPendingQueue(episodeId));
       }
       return;
     }
@@ -169,6 +302,7 @@ class OfflineRepository {
 
   void cancelDownload(String episodeId) {
     _cancelledEpisodeIds.add(episodeId);
+    unawaited(_removeFromPendingQueue(episodeId));
     final completer = _pauseCompleters.remove(episodeId);
     if (completer != null && !completer.isCompleted) {
       completer.complete();
@@ -207,8 +341,25 @@ class OfflineRepository {
 
     if (pending.isEmpty) return;
 
+    final queuedAt = DateTime.now().toUtc();
+    await _upsertPendingQueueEntries(
+      pending
+          .map(
+            (ep) => PendingDownloadQueueEntry(
+              episodeId: ep.id,
+              titleSlug: title.slug,
+              titleName: title.title,
+              episodeTitle: ep.title,
+              posterUrl: title.posterUrl,
+              queuedAt: queuedAt,
+            ),
+          )
+          .toList(growable: false),
+    );
+
     for (final ep in pending) {
       _cancelledEpisodeIds.remove(ep.id);
+      clearDownloadError(ep.id);
       _setTask(
         ActiveDownloadTask(
           episodeId: ep.id,
@@ -224,12 +375,15 @@ class OfflineRepository {
     for (final ep in pending) {
       if (_cancelledEpisodeIds.contains(ep.id)) {
         _cancelledEpisodeIds.remove(ep.id);
+        await _removeFromPendingQueue(ep.id);
         _removeTask(ep.id);
         continue;
       }
       try {
         await authorizeAndDownload(title: title, episode: ep);
+        await _removeFromPendingQueue(ep.id);
       } on DownloadCancelledException {
+        await _removeFromPendingQueue(ep.id);
         _removeTask(ep.id);
       } catch (_) {
         _removeTask(ep.id);
@@ -248,6 +402,7 @@ class OfflineRepository {
       );
     }
     _cancelledEpisodeIds.remove(episode.id);
+    clearDownloadError(episode.id);
     _setTask(
       ActiveDownloadTask(
         episodeId: episode.id,
@@ -417,6 +572,7 @@ class OfflineRepository {
         _androidDownloadIdsByEpisode.remove(episode.id);
         _episodeIdsByAndroidDownload.remove(authItem.id);
         _removeTask(episode.id);
+        await _removeFromPendingQueue(episode.id);
       }
       return record;
     } catch (_) {
@@ -566,12 +722,51 @@ class OfflineRepository {
       } catch (_) {}
     } else {
       await _desktopVault.deleteEpisodeVault(record.episodeId);
+      if (record.localManifestPath.isNotEmpty) {
+        await _desktopVault.deleteVaultDirectory(record.localManifestPath);
+      }
     }
 
     await _localDb.deleteDownload(record.id);
+    await _removeFromPendingQueue(record.episodeId);
+    clearDownloadError(record.episodeId);
   }
 
+  Future<int> purgeExpiredDownloads() async {
+    final records = await _localDb.listDownloads();
+    final nowUtc = DateTime.now().toUtc();
+    var purged = 0;
+
+    for (final record in records) {
+      final isExpired = record.status == OfflineDownloadStatus.expired ||
+          !nowUtc.isBefore(record.licenseExpiresAt.toUtc());
+      if (!isExpired) continue;
+
+      if (PlatformInfo.isAndroid) {
+        try {
+          await _androidBridge.removeDownload(record.id);
+        } catch (_) {}
+      } else {
+        await _desktopVault.deleteEpisodeVault(record.episodeId);
+        if (record.localManifestPath.isNotEmpty) {
+          await _desktopVault.deleteVaultDirectory(record.localManifestPath);
+        }
+      }
+      await _localDb.deleteDownload(record.id);
+      await _removeFromPendingQueue(record.episodeId);
+      clearDownloadError(record.episodeId);
+      purged++;
+    }
+
+    return purged;
+  }
+
+  Future<int> getTotalDownloadedBytes() => getTotalStorageBytes();
+
   Future<int> getTotalStorageBytes() async {
+    if (PlatformInfo.isWeb) {
+      return 0;
+    }
     if (!PlatformInfo.isAndroid) {
       try {
         return await _desktopVault.calculateTotalVaultSizeBytes();

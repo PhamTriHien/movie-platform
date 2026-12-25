@@ -8,6 +8,7 @@ import yaml from 'js-yaml';
 import swaggerUi from 'swagger-ui-express';
 import { errorHandler, notFoundHandler } from './common/errors.js';
 import { jsonCompressionMiddleware } from './common/compression.middleware.js';
+import { requestContextMiddleware } from './common/logger.js';
 import { createRateLimiter, securityHeadersMiddleware } from './common/security.middleware.js';
 import { env } from './config/env.js';
 import { activityRouter } from './modules/activity/activity.routes.js';
@@ -36,6 +37,17 @@ function loadOpenApiSpec() {
   return yaml.load(raw);
 }
 
+function isDocsEnabled() {
+  const flag = String(process.env.ENABLE_DOCS ?? '').trim().toLowerCase();
+  const currentNodeEnv = String(process.env.NODE_ENV || env.nodeEnv || 'development')
+    .trim()
+    .toLowerCase();
+  if (currentNodeEnv === 'production') {
+    return flag === 'true';
+  }
+  return flag !== 'false';
+}
+
 function clientIpKeyGenerator(req) {
   if (Boolean(req.app?.get?.('trust proxy'))) {
     const forwarded = req.get?.('x-forwarded-for');
@@ -50,6 +62,7 @@ export function createApp() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', env.trustProxy);
+  app.use(requestContextMiddleware);
   app.use(securityHeadersMiddleware);
 
   const authRateLimiter = createRateLimiter({
@@ -125,6 +138,7 @@ export function createApp() {
     cors({
       origin: corsOrigin,
       credentials: true,
+      exposedHeaders: ['X-Request-Id'],
     })
   );
 
@@ -143,8 +157,10 @@ export function createApp() {
   app.use('/v1/playback/ai-dub/cues', express.json({ limit: '4mb' }));
   app.use(express.json({ limit: '1mb' }));
 
-  const openApiDocument = loadOpenApiSpec();
-  app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiDocument));
+  if (isDocsEnabled()) {
+    const openApiDocument = loadOpenApiSpec();
+    app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiDocument));
+  }
 
   app.use('/v1/health', healthRouter);
   app.use('/v1/auth', authRateLimiter, authRouter);

@@ -15,6 +15,26 @@ constexpr wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 constexpr wchar_t kSingleInstanceMutex[] =
     L"Local\\MoviePlatformClientSingleInstanceMutex";
 constexpr ULONG_PTR kDeepLinkCopyDataId = 0x4D50444C;
+constexpr size_t kMaxExecutablePathChars = 32768;
+
+std::wstring GetCurrentExecutablePath() {
+  std::wstring buffer(MAX_PATH, L'\0');
+  while (true) {
+    const DWORD copied = ::GetModuleFileNameW(
+        nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (copied == 0) {
+      return {};
+    }
+    if (copied < buffer.size()) {
+      buffer.resize(copied);
+      return buffer;
+    }
+    if (buffer.size() >= kMaxExecutablePathChars) {
+      return {};
+    }
+    buffer.resize(buffer.size() * 2);
+  }
+}
 
 void SetRegistryStringValue(HKEY key, const wchar_t* name,
                             const std::wstring& value) {
@@ -60,27 +80,22 @@ std::string ExtractDeepLinkArg(const std::vector<std::string>& args) {
 }  // namespace
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
-                      _In_ wchar_t *command_line, _In_ int show_command) {
-  wchar_t exe_path[MAX_PATH] = {};
-  DWORD path_len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-  std::wstring full_exe_path;
-  if (path_len > 0 && path_len < MAX_PATH) {
-    full_exe_path.assign(exe_path, path_len);
-    wchar_t *last_slash = ::wcsrchr(exe_path, L'\\');
-    if (last_slash != nullptr) {
-      *last_slash = L'\0';
-      ::SetCurrentDirectoryW(exe_path);
+                      _In_ wchar_t* command_line, _In_ int show_command) {
+  const std::wstring full_exe_path = GetCurrentExecutablePath();
+  if (!full_exe_path.empty()) {
+    const size_t last_slash = full_exe_path.find_last_of(L"\\/");
+    if (last_slash != std::wstring::npos) {
+      const std::wstring exe_dir = full_exe_path.substr(0, last_slash);
+      ::SetCurrentDirectoryW(exe_dir.c_str());
     }
   }
 
   RegisterCustomUrlProtocol(full_exe_path);
 
-  std::vector<std::string> command_line_arguments =
-      GetCommandLineArguments();
+  std::vector<std::string> command_line_arguments = GetCommandLineArguments();
   std::string initial_deep_link = ExtractDeepLinkArg(command_line_arguments);
 
-  HANDLE instance_mutex =
-      ::CreateMutexW(nullptr, FALSE, kSingleInstanceMutex);
+  HANDLE instance_mutex = ::CreateMutexW(nullptr, FALSE, kSingleInstanceMutex);
   if (instance_mutex != nullptr &&
       ::GetLastError() == ERROR_ALREADY_EXISTS) {
     HWND existing = ::FindWindowW(kWindowClassName, kWindowTitle);
@@ -102,18 +117,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     return EXIT_SUCCESS;
   }
 
-  // Attach to console when present (e.g., 'flutter run') or create a
-  // new console when running with a debugger.
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {
     CreateAndAttachConsole();
   }
 
-  // Initialize COM, so that it is available for use in the library and/or
-  // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   flutter::DartProject project(L"data");
-
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);
@@ -126,6 +136,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     if (instance_mutex != nullptr) {
       ::CloseHandle(instance_mutex);
     }
+    ::CoUninitialize();
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

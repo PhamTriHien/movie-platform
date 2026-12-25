@@ -123,6 +123,181 @@ class _SearchScreenState extends State<SearchScreen> {
     }
   }
 
+  void _applySearchTerm(String term) {
+    final trimmed = term.trim();
+    _controller.value = TextEditingValue(
+      text: trimmed,
+      selection: TextSelection.collapsed(offset: trimmed.length),
+    );
+    _viewModel.selectSuggestion(trimmed);
+    _searchFocusNode.unfocus();
+  }
+
+  Widget _buildTypeaheadDropdown() {
+    final suggestions = _viewModel.suggestions;
+    if (suggestions.isEmpty || _viewModel.query.trim().isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Material(
+        color: AppTheme.surfaceElevated,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: AppTheme.borderHighlight),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var i = 0; i < suggestions.length; i++) ...[
+              if (i > 0)
+                const Divider(height: 1, color: AppTheme.borderSubtle),
+              InkWell(
+                onTap: () => _applySearchTerm(suggestions[i]),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 11,
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.search,
+                        size: 18,
+                        color: AppTheme.textSecondary,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          suggestions[i],
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            color: AppTheme.textPrimary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      const Icon(
+                        Icons.north_west_rounded,
+                        size: 16,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTrendingSection() {
+    final trending = _viewModel.trending;
+    if (_viewModel.query.trim().isNotEmpty ||
+        _viewModel.suggestions.isNotEmpty ||
+        trending.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Tìm kiếm phổ biến',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: AppTheme.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final term in trending)
+                ActionChip(
+                  avatar: const Icon(
+                    Icons.trending_up_rounded,
+                    size: 16,
+                    color: AppTheme.primary,
+                  ),
+                  label: Text(term),
+                  onPressed: () => _applySearchTerm(term),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDidYouMeanBanner() {
+    final suggestion = _viewModel.didYouMean;
+    final query = _viewModel.query.trim();
+    if (_viewModel.isLoading ||
+        suggestion == null ||
+        query.isEmpty ||
+        _viewModel.results.length >= 3 ||
+        suggestion.toLowerCase() == query.toLowerCase()) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Material(
+        color: AppTheme.surfaceElevated,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(color: AppTheme.primary.withValues(alpha: 0.45)),
+        ),
+        child: InkWell(
+          onTap: () => _applySearchTerm(suggestion),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.search_rounded,
+                  size: 18,
+                  color: AppTheme.primary,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text.rich(
+                    TextSpan(
+                      text: 'Có phải bạn muốn tìm: ',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: AppTheme.textSecondary,
+                      ),
+                      children: [
+                        TextSpan(
+                          text: suggestion,
+                          style: const TextStyle(
+                            color: AppTheme.primary,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const TextSpan(text: '?'),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _scrollController.removeListener(_onScroll);
@@ -423,6 +598,7 @@ class _SearchScreenState extends State<SearchScreen> {
                         ),
                       ],
                     ),
+                    _buildTypeaheadDropdown(),
                     if (activeChips.isNotEmpty ||
                         _viewModel.selectedSort != 'latest') ...[
                       const SizedBox(height: 10),
@@ -444,6 +620,8 @@ class _SearchScreenState extends State<SearchScreen> {
                         ),
                       ),
                     ],
+                    _buildTrendingSection(),
+                    _buildDidYouMeanBanner(),
                   ],
                 );
               },

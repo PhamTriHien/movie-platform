@@ -1,11 +1,102 @@
+import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 
+import 'package:flutter/foundation.dart';
 import 'package:web/web.dart' as web;
 
 import '../../domain/ports/window_control_port.dart';
 
 class PlatformWindowService implements WindowControlPort {
+  PlatformWindowService() {
+    _registerBrowserListeners();
+  }
+
+  final ValueNotifier<bool> _isInPictureInPicture = ValueNotifier<bool>(false);
+  final StreamController<String> _mediaCommandsController =
+      StreamController<String>.broadcast();
+  web.WakeLockSentinel? _wakeLockSentinel;
+  bool _keepScreenOn = false;
+  bool _wakeLockRequestInFlight = false;
+  bool _mediaSessionBound = false;
+  bool _disposed = false;
+
+  web.EventListener? _enterPipListener;
+  web.EventListener? _leavePipListener;
+  web.EventListener? _visibilityListener;
+
+  void _registerBrowserListeners() {
+    try {
+      _enterPipListener = ((web.Event _) {
+        if (!_disposed && !_isInPictureInPicture.value) {
+          _isInPictureInPicture.value = true;
+        }
+      }).toJS;
+      _leavePipListener = ((web.Event _) {
+        if (!_disposed && _isInPictureInPicture.value) {
+          _isInPictureInPicture.value = false;
+        }
+      }).toJS;
+      _visibilityListener = ((web.Event _) {
+        if (_disposed || !_keepScreenOn) return;
+        if (web.document.visibilityState == 'visible') {
+          unawaited(_acquireWakeLock());
+        }
+      }).toJS;
+
+      web.document.addEventListener(
+        'enterpictureinpicture',
+        _enterPipListener,
+        true.toJS,
+      );
+      web.document.addEventListener(
+        'leavepictureinpicture',
+        _leavePipListener,
+        true.toJS,
+      );
+      web.document.addEventListener('visibilitychange', _visibilityListener);
+    } catch (_) {
+      // Ignore listener failures in restricted browser environments.
+    }
+  }
+
+  void _emitMediaCommand(String command) {
+    if (_disposed || _mediaCommandsController.isClosed) return;
+    _mediaCommandsController.add(command);
+  }
+
+  void _ensureMediaSessionHandlers() {
+    if (_mediaSessionBound || _disposed) return;
+    try {
+      final navObj = web.window.navigator as JSObject;
+      if (!navObj.hasProperty('mediaSession'.toJS).toDart) return;
+      final session = web.window.navigator.mediaSession;
+      final actions = <String, String>{
+        'play': 'play',
+        'pause': 'pause',
+        'previoustrack': 'previous',
+        'nexttrack': 'next',
+        'seekbackward': 'seekBackward',
+        'seekforward': 'seekForward',
+      };
+      for (final entry in actions.entries) {
+        try {
+          session.setActionHandler(
+            entry.key,
+            ((JSAny? _) => _emitMediaCommand(entry.value)).toJS,
+          );
+        } catch (_) {}
+      }
+      _mediaSessionBound = true;
+    } catch (_) {}
+  }
+
+  @override
+  ValueListenable<bool> get isInPictureInPicture => _isInPictureInPicture;
+
+  @override
+  Stream<String> get mediaCommands => _mediaCommandsController.stream;
+
   @override
   Future<void> setAlwaysOnTop(bool enabled) async {}
 
@@ -39,6 +130,85 @@ class PlatformWindowService implements WindowControlPort {
       final promise =
           videoObj.callMethod<JSPromise>('requestPictureInPicture'.toJS);
       await promise.toDart;
+      if (!_disposed) {
+        _isInPictureInPicture.value = true;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> exitPictureInPicture() async {
+    try {
+      final docObj = web.document as JSObject;
+      final pipElement = docObj.getProperty<JSAny?>('pictureInPictureElement'.toJS);
+      if (pipElement == null || pipElement.isUndefinedOrNull) {
+        if (!_disposed) {
+          _isInPictureInPicture.value = false;
+        }
+        return false;
+      }
+      if (!docObj.hasProperty('exitPictureInPicture'.toJS).toDart) {
+        return false;
+      }
+      final promise = docObj.callMethod<JSPromise>('exitPictureInPicture'.toJS);
+      await promise.toDart;
+      if (!_disposed) {
+        _isInPictureInPicture.value = false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> startWindowDrag() async => false;
+
+  @override
+  Future<bool> setPipPlaybackState({
+    required bool isPlaying,
+    bool autoEnterEnabled = false,
+  }) async {
+    try {
+      final navObj = web.window.navigator as JSObject;
+      if (!navObj.hasProperty('mediaSession'.toJS).toDart) return false;
+      web.window.navigator.mediaSession.playbackState =
+          isPlaying ? 'playing' : 'paused';
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> updateMediaMetadata({
+    required String title,
+    String? subtitle,
+    String? artworkUrl,
+    required bool isPlaying,
+    bool canGoNext = false,
+    bool canGoPrevious = false,
+  }) async {
+    try {
+      final navObj = web.window.navigator as JSObject;
+      if (!navObj.hasProperty('mediaSession'.toJS).toDart) return false;
+      _ensureMediaSessionHandlers();
+      final session = web.window.navigator.mediaSession;
+      final trimmedArtwork = artworkUrl?.trim();
+      final artwork = (trimmedArtwork != null && trimmedArtwork.isNotEmpty)
+          ? <web.MediaImage>[web.MediaImage(src: trimmedArtwork)].toJS
+          : <web.MediaImage>[].toJS;
+      session.metadata = web.MediaMetadata(
+        web.MediaMetadataInit(
+          title: title,
+          artist: subtitle?.trim() ?? '',
+          artwork: artwork,
+        ),
+      );
+      session.playbackState = isPlaying ? 'playing' : 'paused';
       return true;
     } catch (_) {
       return false;
@@ -48,6 +218,85 @@ class PlatformWindowService implements WindowControlPort {
   @override
   Future<void> setScreenBrightness(double brightness) async {}
 
+  Future<void> _acquireWakeLock() async {
+    if (_disposed || !_keepScreenOn || _wakeLockRequestInFlight) return;
+    final current = _wakeLockSentinel;
+    if (current != null && !current.released) return;
+    _wakeLockRequestInFlight = true;
+    try {
+      final navObj = web.window.navigator as JSObject;
+      if (!navObj.hasProperty('wakeLock'.toJS).toDart) return;
+      final sentinel =
+          await web.window.navigator.wakeLock.request('screen').toDart;
+      if (_disposed || !_keepScreenOn) {
+        try {
+          await sentinel.release().toDart;
+        } catch (_) {}
+        return;
+      }
+      _wakeLockSentinel = sentinel;
+      sentinel.onrelease = ((web.Event _) {
+        if (identical(_wakeLockSentinel, sentinel)) {
+          _wakeLockSentinel = null;
+        }
+      }).toJS;
+    } catch (_) {
+      // Ignore if Screen Wake Lock API is unsupported or denied by browser policy.
+    } finally {
+      _wakeLockRequestInFlight = false;
+    }
+  }
+
+  Future<void> _releaseWakeLock() async {
+    final sentinel = _wakeLockSentinel;
+    _wakeLockSentinel = null;
+    if (sentinel == null) return;
+    try {
+      if (!sentinel.released) {
+        await sentinel.release().toDart;
+      }
+    } catch (_) {}
+  }
+
   @override
-  Future<void> setKeepScreenOn(bool enabled) async {}
+  Future<void> setKeepScreenOn(bool enabled) async {
+    if (_disposed) return;
+    _keepScreenOn = enabled;
+    if (enabled) {
+      await _acquireWakeLock();
+    } else {
+      await _releaseWakeLock();
+    }
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _keepScreenOn = false;
+    unawaited(_releaseWakeLock());
+    try {
+      if (_enterPipListener != null) {
+        web.document.removeEventListener(
+          'enterpictureinpicture',
+          _enterPipListener,
+          true.toJS,
+        );
+      }
+      if (_leavePipListener != null) {
+        web.document.removeEventListener(
+          'leavepictureinpicture',
+          _leavePipListener,
+          true.toJS,
+        );
+      }
+      if (_visibilityListener != null) {
+        web.document.removeEventListener(
+          'visibilitychange',
+          _visibilityListener,
+        );
+      }
+    } catch (_) {}
+    _isInPictureInPicture.dispose();
+    unawaited(_mediaCommandsController.close());
+  }
 }

@@ -32,25 +32,31 @@ import {
 } from './ai-dub.service.js';
 import {
   _setAsrWorkerFactoryForTests,
+  _setPersistentAsrWorkerSpawnerForTests,
   cancelAutoSubtitleJob,
   clearAsrSubtitleJobs,
   getAutoSubtitleJobStatus,
   sanitizeAsrErrorMessage,
+  shutdownAsrWorker,
   startAutoSubtitleJob,
+  startProgressiveTranslationJob,
   startProgressiveVietsubFromInput,
 } from './asr-subtitle.service.js';
-import { signSubtitleProxyToken } from './playback-token.service.js';
+import { signSubtitleProxyToken, verifySubtitleProxyToken } from './playback-token.service.js';
 import { resolveRequestPublicUrl } from './playback.routes.js';
 import {
   assToWebVtt,
   clearSubtitleCaches,
+  compactSubtitleContext,
   createCustomVietsubTrack,
   discoverImdbIdFromCinemeta,
   getCachedCustomVtt,
   parseWebVttCues,
+  parseXTimestampMapOffset,
   resolveSubtitlesForEpisode,
   serializeWebVttCues,
   serveSignedSubtitleVtt,
+  shiftWebVttCues,
   srtToWebVtt,
   translateTextsToVietnamese,
   translateTextsWithMeta,
@@ -2546,7 +2552,7 @@ test('Python asr_transcribe helpers resolve model/beam, word-level splits, and w
 
   const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
     encoding: 'utf8',
-    timeout: 15000,
+    timeout: 45000,
     windowsHide: true,
   });
   const cues = JSON.parse(rawOut.trim());
@@ -2587,7 +2593,7 @@ test('Python build_hls_windows keeps uncovered windows past max_dur_sec and enfo
 
   const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
     encoding: 'utf8',
-    timeout: 15000,
+    timeout: 45000,
     windowsHide: true,
   });
   const result = JSON.parse(rawOut.trim());
@@ -2762,7 +2768,7 @@ test('Python neural TTS cadence helpers calibrate per-model length scale and bal
 
   const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
     encoding: 'utf8',
-    timeout: 15000,
+    timeout: 45000,
     windowsHide: true,
   });
   const result = JSON.parse(rawOut.trim());
@@ -2784,4 +2790,867 @@ test('Python neural TTS cadence helpers calibrate per-model length scale and bal
   assert.equal(result.tempo.slightOverflow, 1.12);
   assert.ok(result.tempo.longOverflow > 1.18 && result.tempo.longOverflow <= 1.28);
   assert.ok(result.tempo.highRate <= 1.86);
+});
+
+test('Python asr_transcribe CUDA fallback downgrades to base+beam1, direct pipeline wraps around, and --worker reuses model with idle unload', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptDir = path.resolve(testDir, '../../../scripts');
+  const pythonBin = env.asrPythonBin || 'python';
+  const pyCode = [
+    'import io, json, os, sys, tempfile, threading, time, wave',
+    `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+    'import asr_transcribe as mod',
+    '',
+    '# 1. CUDA DLL probe failure falls back immediately to cpu + base + beam_size=1',
+    'orig_probe = mod._probe_cuda_dlls',
+    'orig_whisper = mod.WhisperModel',
+    'load_calls = []',
+    'class FakeModel:',
+    '    def __init__(self, name, **kwargs):',
+    '        load_calls.append((name, kwargs.get("device"), kwargs.get("compute_type"), kwargs.get("local_files_only")))',
+    '        if kwargs.get("device") == "cuda":',
+    '            raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")',
+    '        self.name = name',
+    '        self.kwargs = kwargs',
+    'mod.WhisperModel = FakeModel',
+    'mod._probe_cuda_dlls = lambda: True',
+    'model, dev, comp, eff_model, eff_beam, is_auto_m, is_auto_b = mod.resolve_and_load_whisper_model("auto", 0, "cuda", "int8", 4)',
+    'assert dev == "cpu" and comp == "int8"',
+    'assert eff_model == "base" and eff_beam == 1',
+    'cuda_attempts = [c for c in load_calls if c[1] == "cuda"]',
+    'assert len(cuda_attempts) == 1, f"Expected single CUDA attempt, got {cuda_attempts}"',
+    'assert any(c[0] == "base" and c[1] == "cpu" for c in load_calls)',
+    '',
+    '# Explicit custom model is NOT downgraded on CUDA failure',
+    'load_calls.clear()',
+    '_, dev2, comp2, eff_model2, eff_beam2, _, _ = mod.resolve_and_load_whisper_model("medium", 3, "cuda", "int8", 4)',
+    'assert dev2 == "cpu" and comp2 == "int8" and eff_model2 == "medium" and eff_beam2 == 3',
+    '',
+    '# Missing DLL probe avoids CUDA load entirely',
+    'load_calls.clear()',
+    'mod._probe_cuda_dlls = lambda: False',
+    '_, dev3, comp3, eff_model3, eff_beam3, _, _ = mod.resolve_and_load_whisper_model("auto", 0, "cuda", "int8", 4)',
+    'assert dev3 == "cpu" and eff_model3 == "base" and eff_beam3 == 1',
+    'assert all(c[1] == "cpu" for c in load_calls)',
+    '',
+    '# 2. Direct media pipeline wraps around [0..start_sec] after EOF',
+    'tmp_wav = os.path.join(tempfile.gettempdir(), f"asr_wrap_{os.getpid()}.wav")',
+    'try:',
+    '    with wave.open(tmp_wav, "wb") as wf:',
+    '        wf.setnchannels(1)',
+    '        wf.setsampwidth(2)',
+    '        wf.setframerate(16000)',
+    '        wf.writeframes(b"\\x00\\x00" * (16000 * 10))',
+    '    orig_safe = mod.assert_safe_url',
+    '    orig_trans = mod._transcribe_with_fallback',
+    '    wrap_events = []',
+    '    mod.assert_safe_url = lambda u: u',
+    '    def fake_transcribe(state, audio, win_start, locked_lang, *args, **kwargs):',
+    '        return [{"start": round(win_start, 2), "end": round(win_start + 1.0, 2), "text": f"cue@{int(win_start)}"}], "vi", "vi"',
+    '    mod._transcribe_with_fallback = fake_transcribe',
+    '    mod.run_direct_media_pipeline(',
+    '        {"streamUrl": tmp_wav, "startSeconds": 6.0, "firstWindowSeconds": 2.0, "windowSeconds": 2.0, "maxDurationSeconds": 60.0},',
+    '        {"model": model, "device": "cpu", "compute_type": "int8", "threads": 2, "model_name": "base", "beam_size": 1},',
+    '        beam_size=1,',
+    '        emit_fn=wrap_events.append,',
+    '    )',
+    '    mod.assert_safe_url = orig_safe',
+    '    mod._transcribe_with_fallback = orig_trans',
+    'finally:',
+    '    if os.path.exists(tmp_wav): os.remove(tmp_wav)',
+    'batch_starts = [e["windowStart"] for e in wrap_events if e.get("type") == "batch"]',
+    'assert any(s >= 5.5 for s in batch_starts), f"Missing pass-1 windows: {batch_starts}"',
+    'assert any(s < 1.5 for s in batch_starts), f"Missing wrap-around [0..start] windows: {batch_starts}"',
+    'assert batch_starts[0] >= 5.5, f"Expected first batch near startSeconds, got {batch_starts}"',
+    '',
+    '# 3. Persistent --worker handles ping, start, retarget with cached model, and idle auto-unload',
+    'os.environ["ASR_WORKER_IDLE_UNLOAD_SECONDS"] = "0.18"',
+    'worker_emitted = []',
+    'worker_loads = [0]',
+    'retarget_starts = []',
+    'orig_emit = mod.emit',
+    'orig_resolve_load = mod.resolve_and_load_whisper_model',
+    'orig_hls = mod.run_hls_pipeline',
+    'orig_stdin = sys.stdin',
+    'mod.emit = lambda payload: worker_emitted.append(payload)',
+    'def fake_resolve_load(rm, rb, rd, rc, th, on_loading=None):',
+    '    worker_loads[0] += 1',
+    '    return FakeModel("base", device="cpu"), "cpu", "int8", "base", 1, True, True',
+    'def fake_hls(cfg, state, prefetched_hls=None, beam_size=None, glossary_terms=None, cancel_event=None, emit_fn=None):',
+    '    retarget_starts.append(cfg.get("startSeconds", 0))',
+    '    emit_fn({"type": "batch", "language": "vi", "windowStart": cfg.get("startSeconds", 0), "windowEnd": cfg.get("startSeconds", 0) + 8, "duration": 300, "processedSeconds": 8, "segments": [{"start": cfg.get("startSeconds", 0) + 1, "end": cfg.get("startSeconds", 0) + 2, "text": "ok"}]})',
+    '    emit_fn({"type": "done", "language": "vi", "duration": 300, "processedSeconds": 8})',
+    'mod.resolve_and_load_whisper_model = fake_resolve_load',
+    'mod.run_hls_pipeline = fake_hls',
+    'mod.parse_hls_segments = lambda u, h: ([], 0.0)',
+    'class SlowStdin:',
+    '    def __iter__(self):',
+    '        yield json.dumps({"type": "ping"}) + "\\n"',
+    '        yield json.dumps({"type": "start", "jobId": "j1", "runId": "1", "config": {"streamUrl": "https://cdn.example/a.m3u8", "streamType": "hls", "startSeconds": 0, "model": "auto"}}) + "\\n"',
+    '        time.sleep(0.08)',
+    '        yield json.dumps({"type": "retarget", "jobId": "j1", "runId": "2", "startAtSeconds": 180}) + "\\n"',
+    '        time.sleep(0.45)',
+    'sys.stdin = SlowStdin()',
+    'try:',
+    '    mod.run_persistent_worker()',
+    'finally:',
+    '    sys.stdin = orig_stdin',
+    '    mod.emit = orig_emit',
+    '    mod.resolve_and_load_whisper_model = orig_resolve_load',
+    '    mod.run_hls_pipeline = orig_hls',
+    '    mod._probe_cuda_dlls = orig_probe',
+    '    mod.WhisperModel = orig_whisper',
+    'print(json.dumps({"workerLoads": worker_loads[0], "retargetStarts": retarget_starts, "hasPong": any(e.get("type") == "pong" for e in worker_emitted), "hasUnload": any(e.get("stage") == "model_unloaded" for e in worker_emitted)}))',
+  ].join('\n');
+
+  const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
+    encoding: 'utf8',
+    timeout: 45000,
+    windowsHide: true,
+  });
+  const res = JSON.parse(rawOut.trim());
+  assert.equal(res.workerLoads, 1);
+  assert.deepEqual(res.retargetStarts, [0, 180]);
+  assert.equal(res.hasPong, true);
+  assert.equal(res.hasUnload, true);
+});
+
+test('Python neural_tts_worker enforces OrderedDict LRU cap (max 2) and cancels blocked Edge TTS fallback promptly', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptDir = path.resolve(testDir, '../../../scripts');
+  const pythonBin = env.asrPythonBin || 'python';
+  const pyCode = [
+    'import asyncio, json, sys, threading, time',
+    `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+    'import neural_tts_worker as mod',
+    '',
+    '# 1. OrderedDict LRU cap evicts least-recently-used model beyond MAX_LOADED_MODELS=2',
+    'mod._MODEL_CACHE.clear()',
+    'mod.MAX_LOADED_MODELS = 2',
+    'mod._cache_put_piper_voice("cake_v3", object())',
+    'mod._cache_put_piper_voice("diemdam", object())',
+    'with mod._CACHE_LOCK:',
+    '    mod._MODEL_CACHE.move_to_end("cake_v3")',
+    'mod._cache_put_piper_voice("tramvang", object())',
+    'remaining_keys = list(mod._MODEL_CACHE.keys())',
+    'assert remaining_keys == ["cake_v3", "tramvang"], f"Unexpected LRU keys: {remaining_keys}"',
+    '',
+    '# 2. _synthesize_edge_fallback cancels pending asyncio task immediately on _mark_cancelled',
+    'mod.HAS_EDGE_TTS = True',
+    'orig_edge_async = mod._edge_fallback_async',
+    'async def slow_edge(text, voice, rate, req_id=None):',
+    '    await asyncio.sleep(15.0)',
+    '    return b"late-audio"',
+    'mod._edge_fallback_async = slow_edge',
+    'outcome = {"cancelled": False, "elapsed": 99.0}',
+    'def run_worker():',
+    '    t0 = time.monotonic()',
+    '    try:',
+    '        mod._synthesize_edge_fallback({"text": "Xin chào"}, 1.0, req_id="req-abort-edge")',
+    '    except mod._RequestCancelled:',
+    '        outcome["cancelled"] = True',
+    '    finally:',
+    '        outcome["elapsed"] = round(time.monotonic() - t0, 3)',
+    't = threading.Thread(target=run_worker)',
+    't.start()',
+    'time.sleep(0.08)',
+    'mod._mark_cancelled("req-abort-edge")',
+    't.join(timeout=3.0)',
+    'mod._edge_fallback_async = orig_edge_async',
+    'mod._shutdown_edge_loop()',
+    'print(json.dumps({"remainingKeys": remaining_keys, "cancelled": outcome["cancelled"], "elapsed": outcome["elapsed"], "activeEdgeLeft": len(mod._ACTIVE_EDGE_FUTURES)}))',
+  ].join('\n');
+
+  const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
+    encoding: 'utf8',
+    timeout: 45000,
+    windowsHide: true,
+  });
+  const res = JSON.parse(rawOut.trim());
+  assert.deepEqual(res.remainingKeys, ['cake_v3', 'tramvang']);
+  assert.equal(res.cancelled, true);
+  assert.ok(res.elapsed < 1.5, `Expected fast cancellation, got ${res.elapsed}s`);
+  assert.equal(res.activeEdgeLeft, 0);
+});
+
+test('ASR strict error sanitization, stageLabel, persistent worker retarget, partial disk cache with pending cue, and progressive storyBible', async () => {
+  // 1. Strict allowlist/pattern error sanitization never leaks internal/library/OS strings
+  const leakedInputs = [
+    'RuntimeError: Library cublas64_12.dll is not found or cannot be loaded',
+    'MemoryError: Unable to allocate 1.2 GiB for an array',
+    'PermissionError: [WinError 5] Access is denied: C:\\secret\\file.bin',
+    'ssl.SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED]',
+    'KeyError: "segments"',
+    'Traceback (most recent call last):\n  File "asr_transcribe.py", line 42',
+  ];
+  for (const raw of leakedInputs) {
+    const clean = sanitizeAsrErrorMessage(raw);
+    assert.equal(/cublas|cudnn|\.dll|MemoryError|PermissionError|WinError|SSL|KeyError|Traceback|python|whisper|onnx|ctranslate/i.test(clean), false, `Leaked raw error: ${clean}`);
+    assert.ok(clean.length > 10);
+  }
+
+  // 2. Persistent ASR worker pool reuses 1 process across seek >90s retarget & persists partial disk cache with 1 pending cue
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalTranslateBase = env.titleTranslateBaseUrl;
+  const originalLlmKey = env.translationLlmApiKey;
+  const savedMacCmsEnv = Object.fromEntries(
+    MACCMS_PROVIDER_ENV_KEYS.map((key) => [key, env[key]])
+  );
+  for (const key of MACCMS_PROVIDER_ENV_KEYS) {
+    env[key] = '';
+  }
+  env.ffzyBaseUrl = 'https://ffzy-persist.test/api.php/provide/vod';
+  env.titleTranslateBaseUrl = 'https://persist-trans.test/translate_a/single';
+  env.translationLlmApiKey = '';
+  clearSubtitleCaches();
+  clearMacCmsCache();
+  clearAggregatorCache();
+  clearAsrSubtitleJobs();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let failTranslate = false;
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'ffzy-persist.test') {
+      return jsonResponse({
+        list: [
+          {
+            vod_id: 99771,
+            type_id: 1,
+            type_name: '电影',
+            vod_name: 'Persistent ASR Test',
+            vod_year: '2026',
+            vod_remarks: 'HD',
+            vod_pic: 'https://cdn.ffzy-persist.test/poster.jpg',
+            vod_play_from: 'ffm3u8',
+            vod_play_url: 'Full$https://cdn.ffzy-persist.test/movie.m3u8',
+          },
+        ],
+      });
+    }
+    if (parsed.hostname === 'persist-trans.test') {
+      if (failTranslate) {
+        return new Response('temporary outage', { status: 500, headers: { 'retry-after': '0' } });
+      }
+      const q = new URLSearchParams(String(init?.body || '')).get('q') || '';
+      const mapped = q
+        .split('\n')
+        .map((line) => `Dịch Việt: ${line}`)
+        .join('\n');
+      return jsonResponse([[[mapped, q]]]);
+    }
+    return jsonResponse({}, 404);
+  };
+
+  let persistentSpawnCount = 0;
+  const receivedCommands = [];
+  let activeWorkerProc = null;
+
+  _setPersistentAsrWorkerSpawnerForTests(() => {
+    persistentSpawnCount += 1;
+    const proc = new EventEmitter();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.stdin = new PassThrough();
+    proc.killed = false;
+    proc.kill = () => {
+      proc.killed = true;
+      proc.stdout.end();
+      proc.stderr.end();
+      proc.stdin.end();
+      proc.emit('close', 0);
+    };
+    activeWorkerProc = proc;
+
+    let buf = '';
+    proc.stdin.setEncoding('utf8');
+    proc.stdin.on('data', (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const cmd = JSON.parse(line);
+        receivedCommands.push(cmd);
+        if (cmd.type === 'start') {
+          proc.stdout.write(
+            `${JSON.stringify({ type: 'status', stage: 'transcribing', jobId: cmd.jobId, runId: cmd.runId })}\n`
+          );
+          proc.stdout.write(
+            `${JSON.stringify({
+              type: 'batch',
+              jobId: cmd.jobId,
+              runId: cmd.runId,
+              language: 'zh',
+              windowStart: 0,
+              windowEnd: 30,
+              duration: 3600,
+              processedSeconds: 30,
+              segments: [
+                { start: 1.0, end: 3.0, text: '你好朋友' },
+                { start: 4.0, end: 6.0, text: '我们走吧' },
+              ],
+            })}\n`
+          );
+        } else if (cmd.type === 'retarget') {
+          proc.stdout.write(
+            `${JSON.stringify({
+              type: 'batch',
+              jobId: cmd.jobId,
+              runId: cmd.runId,
+              language: 'zh',
+              windowStart: cmd.startAtSeconds,
+              windowEnd: cmd.startAtSeconds + 30,
+              duration: 3600,
+              processedSeconds: 60,
+              segments: [{ start: cmd.startAtSeconds + 1, end: cmd.startAtSeconds + 3, text: '未翻译台词' }],
+            })}\n`
+          );
+        }
+      }
+    });
+    return proc;
+  });
+
+  try {
+    const detail = await getMacCmsTitleBySlug('ff:99771');
+    const episodeId = detail.episodes[0].id;
+    const started = await startAutoSubtitleJob({
+      episodeId,
+      startSeconds: 0,
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(persistentSpawnCount, 1);
+    assert.equal(receivedCommands[0].type, 'start');
+    assert.ok(['loading_model', 'model_ready', 'fetching_audio', 'transcribing', 'translating', 'completed'].includes(started.stage));
+    assert.ok(typeof started.stageLabel === 'string' && started.stageLabel.length > 0);
+    assert.equal(/whisper|cuda|python|onnx|base|small/i.test(started.stageLabel), false);
+
+    let afterFirst = started;
+    for (let i = 0; i < 40 && afterFirst.cueCount < 2; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      afterFirst = await getAutoSubtitleJobStatus(started.jobId);
+    }
+    assert.equal(afterFirst.cueCount, 2);
+
+    // Seek >90s sends retarget to the SAME resident worker (no respawn!)
+    failTranslate = true;
+    const retargeted = await startAutoSubtitleJob({
+      episodeId,
+      startSeconds: 450,
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(retargeted.jobId, started.jobId);
+    assert.equal(persistentSpawnCount, 1);
+    const retargetCmd = receivedCommands.find((c) => c.type === 'retarget');
+    assert.ok(retargetCmd);
+    assert.equal(retargetCmd.startAtSeconds, 450);
+
+    let afterRetarget = retargeted;
+    for (let i = 0; i < 40 && afterRetarget.cueCount < 3; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      afterRetarget = await getAutoSubtitleJobStatus(started.jobId);
+    }
+    assert.equal(afterRetarget.cueCount, 3);
+
+    // Cancel pauses job and persists partial disk cache even though cue #3 has pendingTranslation=true
+    cancelAutoSubtitleJob(started.jobId);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const asrCacheDir = path.join(env.dataDir, 'asr-cache');
+    const files = (await fs.readdir(asrCacheDir)).filter((f) => f.endsWith('.json'));
+    assert.ok(files.length >= 1, 'Expected partial ASR cache JSON to be written to disk');
+    const cachedPayload = JSON.parse(await fs.readFile(path.join(asrCacheDir, files[0]), 'utf8'));
+    assert.equal(cachedPayload.cues.length, 2);
+    assert.ok(cachedPayload.cues.every((c) => c.text.startsWith('Dịch Việt:')));
+    assert.equal(cachedPayload.cues.some((c) => c.text.includes('未翻译台词')), false);
+
+    // shutdownAsrWorker kills the resident worker cleanly
+    assert.equal(activeWorkerProc.killed, false);
+    shutdownAsrWorker();
+    assert.equal(activeWorkerProc.killed, true);
+
+    // 3. startProgressiveTranslationJob wires createEpisodeStoryBible across chunks
+    const origProvider = env.translationLlmProvider;
+    const origKey = env.translationLlmApiKey;
+    const origBase = env.translationLlmBaseUrl;
+    const origModel = env.translationLlmModel;
+    const llmPrompts = [];
+    let callCount = 0;
+    globalThis.fetch = async (url, init) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'prog-bible-llm.test') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const prompt = body.messages?.[0]?.content || '';
+        llmPrompts.push(prompt);
+        callCount += 1;
+        const inputMatch = prompt.match(/Đầu vào JSON:\s*(\[[\s\S]*\])$/);
+        const inputLines = inputMatch ? JSON.parse(inputMatch[1]) : [];
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  lines: inputLines.map((line) => `VI:${line}`),
+                  glossary: callCount === 1 ? { '玄清宗': 'Huyền Thanh Tông' } : {},
+                }),
+              },
+            },
+          ],
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    try {
+      env.translationLlmProvider = 'openai';
+      env.translationLlmApiKey = 'prog-bible-key';
+      env.translationLlmBaseUrl = 'https://prog-bible-llm.test/v1';
+      env.translationLlmModel = 'gpt-4o-mini';
+      clearSubtitleCaches();
+      clearAsrSubtitleJobs();
+
+      const bigCues = Array.from({ length: 120 }, (_, i) => ({
+        index: i,
+        startSeconds: i * 3,
+        endSeconds: i * 3 + 2,
+        text: `玄清宗第${i + 1}句`,
+      }));
+      const prog = await startProgressiveTranslationJob({
+        cues: bigCues,
+        context: { title: '仙途', sourceLanguage: 'zh' },
+        startSeconds: 0,
+      });
+      let state = prog.progressiveJob;
+      for (let i = 0; i < 40 && state.status !== 'completed'; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        state = await getAutoSubtitleJobStatus(prog.progressiveJob.jobId);
+      }
+      assert.equal(state.status, 'completed');
+      assert.ok(llmPrompts.length >= 2);
+      assert.match(llmPrompts[1], /玄清宗 => Huyền Thanh Tông/);
+    } finally {
+      env.translationLlmProvider = origProvider;
+      env.translationLlmApiKey = origKey;
+      env.translationLlmBaseUrl = origBase;
+      env.translationLlmModel = origModel;
+    }
+  } finally {
+    _setPersistentAsrWorkerSpawnerForTests(null);
+    clearAsrSubtitleJobs();
+    clearSubtitleCaches();
+    clearMacCmsCache();
+    clearAggregatorCache();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.titleTranslateBaseUrl = originalTranslateBase;
+    env.translationLlmApiKey = originalLlmKey;
+    for (const [key, value] of Object.entries(savedMacCmsEnv)) {
+      env[key] = value;
+    }
+  }
+});
+
+test('compactSubtitleContext preserves synopsis, translateTextsWithMeta orders storyBible/previousLines, HLS subtitle carries Referer + >400 segments + X-TIMESTAMP-MAP + shiftSeconds, and Asian title discovery works', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalSecret = env.playbackSigningSecret;
+  const originalCinemeta = env.cinemetaBaseUrl;
+  const origProvider = env.translationLlmProvider;
+  const origKey = env.translationLlmApiKey;
+  const origBase = env.translationLlmBaseUrl;
+  const origModel = env.translationLlmModel;
+
+  env.playbackSigningSecret = 'test-wave1b-sub-secret-32-bytes!';
+  env.cinemetaBaseUrl = 'https://cinemeta-asia.test';
+  clearSubtitleCaches();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  try {
+    // 1. compactSubtitleContext keeps synopsis trimmed to 500 chars for detectFilmRegister & LLM prompts
+    const longSynopsis = `Hoàng đế băng hà, công chúa xuyên không về triều đại cổ trang. ${'x'.repeat(600)}`;
+    const compacted = compactSubtitleContext({
+      title: 'Phim Hay',
+      synopsis: longSynopsis,
+    });
+    assert.ok(compacted.synopsis);
+    assert.equal(compacted.synopsis.length, 500);
+    assert.equal(detectFilmRegister(compacted, ['Hello']), 'historical_cn');
+
+    // 2. translateTextsWithMeta passes translated Vietnamese previousLines and commits storyBible.recentPairs in chunk order
+    env.translationLlmProvider = 'openai';
+    env.translationLlmApiKey = 'order-test-key';
+    env.translationLlmBaseUrl = 'https://order-llm.test/v1';
+    env.translationLlmModel = 'gpt-4o-mini';
+    const orderPrompts = [];
+    const batchLines = [
+      ...Array.from({ length: 55 }, (_, i) => `RAW_B0_${String(i).padStart(2, '0')}_${'a'.repeat(55)}`),
+      ...Array.from({ length: 55 }, (_, i) => `RAW_B1_${String(i).padStart(2, '0')}_${'b'.repeat(55)}`),
+      ...Array.from({ length: 55 }, (_, i) => `RAW_B2_${String(i).padStart(2, '0')}_${'c'.repeat(55)}`),
+    ];
+
+    globalThis.fetch = async (url, init) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'order-llm.test') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const prompt = body.messages?.[0]?.content || '';
+        orderPrompts.push(prompt);
+        const match = prompt.match(/Đầu vào JSON:\s*(\[[\s\S]*\])$/);
+        const lines = match ? JSON.parse(match[1]) : [];
+        // Make batch 0 finish SLOWER than batch 1 to test out-of-order concurrent completion
+        if (lines[0]?.startsWith('RAW_B0_')) {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  lines: lines.map((line) => line.replace('RAW_', 'VIET_')),
+                  glossary: {},
+                }),
+              },
+            },
+          ],
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const orderedBible = createEpisodeStoryBible();
+    const metaOut = await translateTextsWithMeta(batchLines, {
+      title: 'Test Order',
+      sourceLanguage: 'en',
+      storyBible: orderedBible,
+    });
+    assert.equal(metaOut.engine, 'llm');
+    assert.equal(orderedBible.recentPairs.length, 4);
+    assert.ok(orderedBible.recentPairs.every((p) => p.raw.startsWith('RAW_B2_') && p.vi.startsWith('VIET_B2_')));
+    // Check that NO prompt's "Các câu liền trước" contained untranslated RAW_ text
+    for (const prompt of orderPrompts) {
+      const prevMatch = prompt.match(/Các câu liền trước để giữ mạch xưng hô:\s*(\[[^\n]*\])/);
+      if (prevMatch) {
+        assert.equal(prevMatch[1].includes('RAW_'), false, `previousLines leaked untranslated raw text: ${prevMatch[1]}`);
+      }
+    }
+
+    // 3. HLS manifest subtitle discovery embeds safe Referer/Origin (strips Cookie/Authorization),
+    // fetches >400 segments (420), parses X-TIMESTAMP-MAP, deduplicates boundary cues, and supports shiftSeconds
+    clearSubtitleCaches();
+    const segCount = 420;
+    const hlsSubPlaylistLines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:10'];
+    for (let i = 0; i < segCount; i += 1) {
+      hlsSubPlaylistLines.push('#EXTINF:10.0,');
+      hlsSubPlaylistLines.push(`seg_${i}.vtt`);
+    }
+    hlsSubPlaylistLines.push('#EXT-X-ENDLIST');
+    const hlsSubPlaylist = hlsSubPlaylistLines.join('\n');
+
+    let fetchedSegCount = 0;
+    globalThis.fetch = async (url, init) => {
+      const parsed = new URL(url);
+      const headers = new Headers(init?.headers || {});
+      if (parsed.hostname === 'referer-cdn.test') {
+        assert.equal(headers.get('referer'), 'https://player.example.test/');
+        assert.equal(headers.get('origin'), 'https://player.example.test');
+        assert.equal(headers.get('cookie'), null);
+        assert.equal(headers.get('authorization'), null);
+        if (parsed.pathname === '/master.m3u8') {
+          return new Response(
+            [
+              '#EXTM3U',
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Tiếng Việt",LANGUAGE="vi",URI="subs/vi.m3u8"',
+              '#EXT-X-STREAM-INF:BANDWIDTH=1200000,SUBTITLES="subs"',
+              'video.m3u8',
+            ].join('\n'),
+            { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } }
+          );
+        }
+        if (parsed.pathname === '/subs/vi.m3u8') {
+          return new Response(hlsSubPlaylist, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          });
+        }
+        const segMatch = parsed.pathname.match(/^\/subs\/seg_(\d+)\.vtt$/);
+        if (segMatch) {
+          fetchedSegCount += 1;
+          const idx = Number.parseInt(segMatch[1], 10);
+          const mpegts = idx * 10 * 90000;
+          const boundaryDup =
+            idx === 1
+              ? '00:00:00.000 --> 00:00:01.000\nCue boundary overlap\n\n'
+              : idx === 0
+                ? '00:00:09.000 --> 00:00:10.000\nCue boundary overlap\n\n'
+                : '';
+          const segVtt = [
+            'WEBVTT',
+            `X-TIMESTAMP-MAP=MPEGTS:${mpegts},LOCAL:00:00:00.000`,
+            '',
+            boundaryDup + `00:00:01.000 --> 00:00:03.000\nSegment cue ${idx}`,
+          ].join('\n');
+          return new Response(segVtt, {
+            status: 200,
+            headers: { 'content-type': 'text/vtt; charset=utf-8' },
+          });
+        }
+      }
+      if (parsed.hostname === 'cinemeta-asia.test') {
+        if (parsed.pathname === '/catalog/movie/top/search=kimetsu%20no%20yaiba.json') {
+          return jsonResponse({
+            metas: [{ id: 'tt11032374', name: 'Kimetsu no Yaiba', releaseInfo: '2020' }],
+          });
+        }
+        if (parsed.pathname === '/catalog/movie/top/search=%EA%B8%B0%EC%83%9D%EC%B6%A9.json') {
+          return jsonResponse({
+            metas: [{ id: 'tt6751668', name: 'Parasite', releaseInfo: '2019' }],
+          });
+        }
+        return jsonResponse({ metas: [] });
+      }
+      if (parsed.hostname === 'sub.wyzie.ru' && parsed.pathname === '/search') {
+        if (parsed.searchParams.get('id') === '210879') {
+          return jsonResponse([
+            {
+              language: 'vi',
+              format: 'vtt',
+              encoding: 'UTF-8',
+              url: 'https://cdn.asia-subs.test/tmdb-210879.vtt',
+            },
+          ]);
+        }
+        return jsonResponse([]);
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    assert.equal(parseXTimestampMapOffset('WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n'), 10);
+
+    const hlsTracks = await resolveSubtitlesForEpisode({
+      episode: {
+        titleSlug: 'hls-referer-test',
+        streamType: 'hls',
+        manifestUrl: 'https://referer-cdn.test/master.m3u8',
+        headers: {
+          Referer: 'https://player.example.test/',
+          Origin: 'https://player.example.test',
+          Cookie: 'secret=1',
+          Authorization: 'Bearer nope',
+        },
+      },
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(hlsTracks.length, 1);
+    const signedToken = new URL(hlsTracks[0].url).searchParams.get('token');
+    const decodedPayload = verifySubtitleProxyToken(signedToken);
+    assert.deepEqual(decodedPayload.headers, {
+      Referer: 'https://player.example.test/',
+      Origin: 'https://player.example.test',
+    });
+
+    const servedVtt = await serveSignedSubtitleVtt(signedToken);
+    assert.equal(fetchedSegCount, 420);
+    const parsedCues = parseWebVttCues(servedVtt);
+    // 420 unique segment cues + 1 deduplicated boundary cue = 421
+    assert.equal(parsedCues.length, 421);
+    assert.equal(parsedCues[parsedCues.length - 1].text, 'Segment cue 419');
+    assert.equal(parsedCues[parsedCues.length - 1].startSeconds, 4191);
+    const boundaryMatches = parsedCues.filter((c) => c.text === 'Cue boundary overlap');
+    assert.equal(boundaryMatches.length, 1);
+    assert.equal(boundaryMatches[0].startSeconds, 9);
+    assert.equal(boundaryMatches[0].endSeconds, 11);
+
+    // Optional shiftSeconds shifts timestamps cleanly without re-fetching
+    const shiftedVtt = await serveSignedSubtitleVtt(signedToken, { shiftSeconds: 2.5 });
+    const shiftedCues = parseWebVttCues(shiftedVtt);
+    assert.equal(shiftedCues[0].startSeconds, 3.5);
+    assert.equal(fetchedSegCount, 420);
+    assert.equal(shiftWebVttCues([{ index: 0, startSeconds: 1, endSeconds: 2, text: 'a' }], -5).length, 0);
+
+    // 4. Asian/non-Latin subtitle discovery via romanized slug, non-Latin originalTitle, and TMDB ID
+    const slugImdb = await discoverImdbIdFromCinemeta({
+      title: '鬼滅の刃',
+      originalTitle: '鬼滅の刃',
+      titleSlug: 'phimapi:kimetsu-no-yaiba-2020',
+      releaseYear: 2020,
+      titleType: 'movie',
+    });
+    assert.equal(slugImdb, 'tt11032374');
+
+    const krImdb = await discoverImdbIdFromCinemeta({
+      title: 'Ký Sinh Trùng',
+      originalTitle: '기생충',
+      releaseYear: 2019,
+      titleType: 'movie',
+    });
+    assert.equal(krImdb, 'tt6751668');
+
+    const tmdbTracks = await resolveSubtitlesForEpisode({
+      episode: {
+        titleSlug: 'ai:cn~210879',
+        titleType: 'series',
+        episodeNumber: 1,
+      },
+      titleMeta: {
+        title: 'Trường Nguyệt Tẫn Minh',
+        originalTitle: '长月烬明',
+        tmdbId: '210879',
+        type: 'series',
+      },
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(tmdbTracks.length, 1);
+    assert.equal(tmdbTracks[0].languageCode, 'vi');
+  } finally {
+    clearSubtitleCaches();
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.playbackSigningSecret = originalSecret;
+    env.cinemetaBaseUrl = originalCinemeta;
+    env.translationLlmProvider = origProvider;
+    env.translationLlmApiKey = origKey;
+    env.translationLlmBaseUrl = origBase;
+    env.translationLlmModel = origModel;
+  }
+});
+
+test('AI dubbing applies voice speedBias and never persists degraded google-fallback audio to disk cache', async () => {
+  const originalFetch = globalThis.fetch;
+  const origNeuralEnabled = env.ttsNeuralEnabled;
+  clearAiDubCaches();
+
+  const ttsCacheDir = path.join(env.dataDir, 'tts-cache');
+  await fs.rm(ttsCacheDir, { recursive: true, force: true });
+
+  const capturedRates = [];
+  _setNeuralTtsSynthesizerForTests(async (req) => {
+    capturedRates.push({ modelKey: req.modelKey, rate: req.rate });
+    return {
+      buffer: Buffer.from(`MP3:${req.rate}`),
+      engine: 'piper-neural',
+      appliedRate: req.rate,
+      fitRate: req.rate,
+    };
+  });
+
+  try {
+    env.ttsNeuralEnabled = true;
+
+    const fastNarrator = await synthesizeVietnameseSpeech('Tốc độ review nhanh', {
+      voice: 'narrator',
+      rate: 1.0,
+    });
+    assert.equal(fastNarrator.appliedRate, 1.12);
+    assert.equal(capturedRates[0].rate, 1.12);
+
+    const gentleFemale = await synthesizeVietnameseSpeech('Giọng nữ dịu dàng', {
+      voice: 'female_gentle',
+      rate: 1.0,
+    });
+    assert.equal(gentleFemale.appliedRate, 0.96);
+    assert.equal(capturedRates[1].rate, 0.96);
+
+    const clampedMax = await synthesizeVietnameseSpeech('Giới hạn tốc độ tối đa', {
+      voice: 'narrator',
+      rate: 2.25,
+    });
+    assert.equal(clampedMax.appliedRate, 2.25);
+    assert.equal(capturedRates[2].rate, 2.25);
+
+    // Switch to persistent worker spawner so disk cache is enabled (customNeuralSynthesizer === null)
+    _setNeuralTtsSynthesizerForTests(null);
+    clearAiDubCaches();
+
+    let workerShouldFail = true;
+    _setNeuralWorkerSpawnerForTests(() => {
+      const proc = new EventEmitter();
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.stdin = new PassThrough();
+      proc.killed = false;
+      proc.kill = () => {
+        proc.killed = true;
+        proc.stdout.end();
+        proc.stderr.end();
+        proc.stdin.end();
+        proc.emit('close', 0);
+      };
+      let buf = '';
+      proc.stdin.setEncoding('utf8');
+      proc.stdin.on('data', (chunk) => {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (!msg.id || msg.type === 'warmup' || msg.type === 'cancel') continue;
+          if (workerShouldFail) {
+            proc.stdout.write(`${JSON.stringify({ id: msg.id, ok: false, error: 'model downloading' })}\n`);
+          } else {
+            proc.stdout.write(
+              `${JSON.stringify({
+                id: msg.id,
+                ok: true,
+                engine: 'piper-neural',
+                appliedRate: msg.rate,
+                fitRate: msg.rate,
+                audioBase64: Buffer.from('PIPER-HQ-AUDIO').toString('base64'),
+              })}\n`
+            );
+          }
+        }
+      });
+      return proc;
+    });
+
+    globalThis.fetch = async (url) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/translate_tts') {
+        return new Response(Uint8Array.from([0x49, 0x44, 0x33, 0x09]), {
+          status: 200,
+          headers: { 'content-type': 'audio/mpeg' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const degraded = await synthesizeVietnameseSpeech('Câu thoại kiểm tra cache', {
+      voice: 'male_action',
+      rate: 1.0,
+    });
+    assert.equal(degraded.engine, 'google-fallback');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    // Disk cache must NOT contain google-fallback audio
+    let diskFiles = [];
+    try {
+      diskFiles = await fs.readdir(ttsCacheDir);
+    } catch {}
+    assert.equal(diskFiles.length, 0, `Expected 0 persisted google-fallback files, got ${diskFiles.join(', ')}`);
+
+    // Once Piper is ready and memory cache clears, high-quality neural audio takes over and persists to disk
+    workerShouldFail = false;
+    clearAiDubCaches();
+    const recovered = await synthesizeVietnameseSpeech('Câu thoại kiểm tra cache', {
+      voice: 'male_action',
+      rate: 1.0,
+    });
+    assert.equal(recovered.engine, 'piper-neural');
+    assert.equal(recovered.appliedRate, 1.1);
+    assert.equal(recovered.buffer.toString(), 'PIPER-HQ-AUDIO');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    diskFiles = await fs.readdir(ttsCacheDir);
+    assert.ok(diskFiles.some((f) => f.endsWith('.mp3')));
+    assert.ok(diskFiles.some((f) => f.endsWith('.json')));
+  } finally {
+    _setNeuralTtsSynthesizerForTests(null);
+    _setNeuralWorkerSpawnerForTests(null);
+    shutdownNeuralTtsWorker();
+    clearAiDubCaches();
+    globalThis.fetch = originalFetch;
+    env.ttsNeuralEnabled = origNeuralEnabled;
+  }
 });

@@ -1,20 +1,45 @@
 import { createApp } from './app.js';
 import { closeRedis } from './cache/redis.js';
+import { logger } from './common/logger.js';
 import { env } from './config/env.js';
 import { closePool } from './database/db.js';
 import { flushTitleTranslationCache } from './integrations/metadata/title-translation.service.js';
 import { warmUpRatingsDatasets } from './integrations/ratings/ratings-dataset.service.js';
+import * as aggregatorState from './integrations/video-provider/aggregator.state.js';
 import { warmUpHomeCatalog } from './integrations/video-provider/multi-source.aggregator.js';
 import { shutdownNeuralTtsWorker } from './modules/playback/ai-dub.service.js';
-import { clearAsrSubtitleJobs } from './modules/playback/asr-subtitle.service.js';
+import { clearAsrSubtitleJobs, shutdownAsrWorker } from './modules/playback/asr-subtitle.service.js';
+import * as subtitleService from './modules/playback/subtitle.service.js';
 import { attachWatchPartyWebSocketServer } from './modules/watch-party/watch-party.ws.js';
+
+const SHUTDOWN_FLUSH_TIMEOUT_MS = 5000;
+const SHUTDOWN_FORCE_EXIT_MS = 10000;
+
+function withBoundedTimeout(promise, timeoutMs) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  });
+}
 
 const app = createApp();
 const server = app.listen(env.port, () => {
-  console.log(`Movie Platform API listening on port ${env.port}`);
+  logger.info('api_server_listening', { port: env.port, nodeEnv: env.nodeEnv });
   void warmUpRatingsDatasets();
   void warmUpHomeCatalog();
 });
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+server.requestTimeout = 120_000;
+
 const homeWarmTimer = setInterval(() => {
   void warmUpHomeCatalog({ forceRefresh: true });
 }, 4 * 60 * 1000);
@@ -28,23 +53,38 @@ async function shutdown(signal) {
     return;
   }
   shuttingDown = true;
-  console.log(`Received ${signal}, shutting down API server...`);
+  logger.info('api_server_shutdown_start', { signal });
   clearInterval(homeWarmTimer);
+
+  const flushTasks = [
+    flushTitleTranslationCache(),
+    typeof aggregatorState.flushEpisodeSlugIndex === 'function'
+      ? aggregatorState.flushEpisodeSlugIndex()
+      : Promise.resolve(),
+    typeof subtitleService.flushLineDiskCache === 'function'
+      ? subtitleService.flushLineDiskCache()
+      : Promise.resolve(),
+    closePool(),
+    closeRedis(),
+  ];
 
   server.close(async () => {
     try {
       watchPartyWs.close();
       shutdownNeuralTtsWorker();
+      shutdownAsrWorker();
       clearAsrSubtitleJobs();
-      await Promise.allSettled([flushTitleTranslationCache(), closePool(), closeRedis()]);
+      await withBoundedTimeout(Promise.allSettled(flushTasks), SHUTDOWN_FLUSH_TIMEOUT_MS);
     } finally {
       process.exit(0);
     }
   });
+  server.closeIdleConnections?.();
 
   setTimeout(() => {
+    logger.error('api_server_shutdown_forced', { signal });
     process.exit(1);
-  }, 10000).unref();
+  }, SHUTDOWN_FORCE_EXIT_MS).unref();
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));

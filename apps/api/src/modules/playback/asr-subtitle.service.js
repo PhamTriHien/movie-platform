@@ -36,6 +36,7 @@ const ASR_SCRIPT_PATH = path.resolve(__dirname, '../../../scripts/asr_transcribe
 
 const ASR_CACHE_VERSION = 2;
 const ASR_CACHE_MAX_FILES = 500;
+const ASR_PARTIAL_CACHE_FLUSH_CUES = 25;
 const MAX_CONCURRENT_WORKERS = 2;
 const WORKER_RECLAIM_IDLE_MS = 20_000;
 const MAX_STORED_JOBS = 120;
@@ -56,29 +57,82 @@ const VOLATILE_STREAM_PARAMS = new Set([
   'wssecret',
   'wstime',
 ]);
+
+const DEFAULT_ASR_ERROR_VI =
+  'Không thể khởi chạy bộ nhận diện lời thoại tự động lúc này. Vui lòng thử lại sau.';
+const ASR_STAGE_LABELS = Object.freeze({
+  loading_model: 'Đang chuẩn bị bộ nhận diện lời thoại...',
+  model_ready: 'Đã sẵn sàng phân tích âm thanh...',
+  fetching_audio: 'Đang tải âm thanh của tập phim...',
+  transcribing: 'Đang nhận diện lời thoại...',
+  translating: 'Đang dịch phụ đề sang tiếng Việt...',
+  completed: 'Đã hoàn tất phụ đề tiếng Việt',
+});
+
+const MEMORY_ASR_ERROR_RE =
+  /memoryerror|out\s*of\s*memory|outofmemory|\boom\b|cannot\s+allocate\s+memory|bad_alloc/i;
+const PERMISSION_ASR_ERROR_RE =
+  /permissionerror|\beacces\b|\beperm\b|access\s+is\s+denied|winerror\s*5\b/i;
+const SSL_ASR_ERROR_RE =
+  /sslcertverificationerror|certificate_verify_failed|unable_to_verify|\bssl\b|\btls\b|\bcert_/i;
+const NO_AUDIO_ASR_ERROR_RE = /no\s+audio\s+stream|no\s+playable\s+segments/i;
 const TECHNICAL_ASR_ERROR_RE =
-  /cublas|cudnn|\.dll\b|runtimeerror|traceback|cuda\b|onnx|ctranslate|whisper|python|ffmpeg|averror|exit\s+\d+|enoent|spawn\b/i;
+  /cublas|cudnn|cudart|\.dll\b|\.so(?:\.\d+)?\b|\.dylib\b|traceback|runtimeerror|valueerror|typeerror|keyerror|attributeerror|oserror|importerror|modulenotfounderror|cuda\b|onnx|ctranslate|whisper|python|ffmpeg|libav|averror|exit\s+\d+|\benoent\b|spawn\b|winerror|errno|file\s+"[^"]+",\s+line\s+\d+|[A-Z][a-z]+Error\b/i;
 const STREAM_ASR_ERROR_RE =
-  /timeout|timed\s*out|econnreset|enotfound|etimedout|403|404|429|5\d\d|http\s+\d+|invalid data|connection|network|stream|playlist|m3u8|unreachable/i;
+  /timeout|timed\s*out|econnreset|enotfound|etimedout|\b403\b|\b404\b|\b429\b|\b5\d\d\b|http\s+\d+|invalid\s+data|connection|network|stream|playlist|m3u8|unreachable|broken\s+pipe/i;
+const UNSAFE_UI_TOKEN_RE =
+  /[\\/{}[\]<>_=|]|\.[a-z0-9]{2,4}\b|[A-Z][a-z]+Error\b|\b(?:cuda|cudnn|cublas|dll|ssl|tls|http|https|python|whisper|onnx|ctranslate|ffmpeg|libav|hls|m3u8|mp4|mkv|api|json|stdin|stdout|stderr|worker|oom|pid|errno|winerror|traceback|exception|runtime|memory|permission|socket)\b/i;
+const SAFE_VI_USER_MESSAGE_RE =
+  /^(?:Không|Luồng|Phiên|Hệ thống|Tiến trình|Nguồn phát|Đã dừng|Tập phim|Phụ đề|Âm thanh|Vui lòng)\b/u;
 
 export function sanitizeAsrErrorMessage(raw) {
   const rawStr = String(raw || '').trim();
   if (!rawStr) {
-    return 'Không thể khởi chạy bộ nhận diện lời thoại tự động lúc này. Vui lòng thử lại sau.';
+    return DEFAULT_ASR_ERROR_VI;
   }
   if (process.env.NODE_ENV !== 'test') {
     console.error('[asr-worker]', rawStr);
   }
-  if (!TECHNICAL_ASR_ERROR_RE.test(rawStr) && !STREAM_ASR_ERROR_RE.test(rawStr)) {
-    return rawStr.slice(0, 240);
+  if (MEMORY_ASR_ERROR_RE.test(rawStr)) {
+    return 'Hệ thống tạm thời thiếu bộ nhớ để nhận diện lời thoại. Vui lòng thử lại sau.';
   }
-  if (
-    STREAM_ASR_ERROR_RE.test(rawStr) &&
-    !/cublas|cudnn|\.dll\b|traceback|runtimeerror|enoent|spawn\b/i.test(rawStr)
-  ) {
+  if (PERMISSION_ASR_ERROR_RE.test(rawStr)) {
+    return 'Hệ thống không đủ quyền truy cập tài nguyên xử lý âm thanh. Vui lòng thử lại sau.';
+  }
+  if (SSL_ASR_ERROR_RE.test(rawStr)) {
+    return 'Không thể kết nối an toàn tới nguồn phát để trích xuất âm thanh.';
+  }
+  if (NO_AUDIO_ASR_ERROR_RE.test(rawStr)) {
+    return 'Không tìm thấy luồng âm thanh hợp lệ trong video này.';
+  }
+  if (TECHNICAL_ASR_ERROR_RE.test(rawStr)) {
+    return DEFAULT_ASR_ERROR_VI;
+  }
+  if (STREAM_ASR_ERROR_RE.test(rawStr)) {
     return 'Luồng video tạm thời không phản hồi khi trích xuất âm thanh.';
   }
-  return 'Không thể khởi chạy bộ nhận diện lời thoại tự động lúc này. Vui lòng thử lại sau.';
+  if (
+    VI_DIACRITIC_RE.test(rawStr) &&
+    SAFE_VI_USER_MESSAGE_RE.test(rawStr) &&
+    !UNSAFE_UI_TOKEN_RE.test(rawStr)
+  ) {
+    return rawStr.slice(0, 240);
+  }
+  return DEFAULT_ASR_ERROR_VI;
+}
+
+function resolveJobStage(job) {
+  if (job?.status === 'completed') {
+    return 'completed';
+  }
+  const raw = typeof job?.stage === 'string' ? job.stage.trim() : '';
+  if (raw && Object.prototype.hasOwnProperty.call(ASR_STAGE_LABELS, raw)) {
+    return raw;
+  }
+  if (job?.isExternalTranslation) {
+    return 'translating';
+  }
+  return 'loading_model';
 }
 
 function normalizeStreamUrlForCache(rawUrl) {
@@ -212,6 +266,29 @@ async function pruneAsrDiskCache(cacheDir) {
   } catch {}
 }
 
+function collectPersistableCues(cues) {
+  if (!Array.isArray(cues) || cues.length === 0) {
+    return [];
+  }
+  const valid = [];
+  for (const cue of cues) {
+    if (!cue || cue.pendingTranslation === true) {
+      continue;
+    }
+    const text = typeof cue.text === 'string' ? cue.text.trim() : '';
+    if (!text) {
+      continue;
+    }
+    valid.push({
+      index: valid.length,
+      startSeconds: Number(cue.startSeconds || 0),
+      endSeconds: Number(cue.endSeconds || 0),
+      text,
+    });
+  }
+  return valid;
+}
+
 async function writeAsrDiskCache(job) {
   if (
     !shouldUseAsrDiskCache() ||
@@ -220,9 +297,12 @@ async function writeAsrDiskCache(job) {
     !job.episodeId ||
     !job.streamUrl ||
     !Array.isArray(job.cues) ||
-    job.cues.length === 0 ||
-    job.cues.some((cue) => cue?.pendingTranslation === true)
+    job.cues.length === 0
   ) {
+    return;
+  }
+  const persistableCues = collectPersistableCues(job.cues);
+  if (persistableCues.length === 0) {
     return;
   }
   try {
@@ -239,11 +319,12 @@ async function writeAsrDiskCache(job) {
       durationSeconds: job.durationSeconds || 0,
       processedSeconds: job.processedSeconds || 0,
       coveredRanges: job.coveredRanges || [],
-      cues: stripInternalCueFields(job.cues),
+      cues: persistableCues,
       updatedAt: Date.now(),
     };
     await fsp.writeFile(tempPath, JSON.stringify(payload), 'utf8');
     await fsp.rename(tempPath, filePath);
+    job.lastDiskPersistedCueCount = persistableCues.length;
     void pruneAsrDiskCache(cacheDir);
   } catch {
     // Non-fatal cache write failure
@@ -253,22 +334,68 @@ async function writeAsrDiskCache(job) {
 const jobsById = new Map();
 const jobsByKey = new Map();
 let customWorkerFactory = null;
+let customPersistentWorkerSpawner = null;
+let persistentWorkerProc = null;
+let persistentWorkerActiveJob = null;
+let persistentWorkerStderrLines = [];
 let exitHookRegistered = false;
 
 function registerExitCleanup() {
   if (exitHookRegistered) return;
   exitHookRegistered = true;
   process.once('exit', () => {
+    shutdownAsrWorker();
     for (const job of jobsById.values()) {
       terminateJobProcess(job);
     }
   });
 }
 
-function terminateJobProcess(job) {
+function sendPersistentCommand(proc, payload) {
+  if (!proc || proc.killed || !proc.stdin?.writable) {
+    return false;
+  }
+  try {
+    proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function shutdownAsrWorker() {
+  const activeJob = persistentWorkerActiveJob;
+  persistentWorkerActiveJob = null;
+  if (activeJob) {
+    activeJob.usingPersistentWorker = false;
+    if (activeJob.idleTimer) {
+      clearTimeout(activeJob.idleTimer);
+      activeJob.idleTimer = null;
+    }
+  }
+  const proc = persistentWorkerProc;
+  persistentWorkerProc = null;
+  persistentWorkerStderrLines = [];
+  if (proc && !proc.killed) {
+    try {
+      proc.kill();
+    } catch {}
+  }
+}
+
+function terminateJobProcess(job, { sendCancel = true } = {}) {
   if (job?.idleTimer) {
     clearTimeout(job.idleTimer);
     job.idleTimer = null;
+  }
+  if (job?.usingPersistentWorker) {
+    job.usingPersistentWorker = false;
+    if (persistentWorkerActiveJob === job) {
+      persistentWorkerActiveJob = null;
+      if (sendCancel && persistentWorkerProc) {
+        sendPersistentCommand(persistentWorkerProc, { type: 'cancel', jobId: job.jobId });
+      }
+    }
   }
   const proc = job?.process;
   if (proc && !proc.killed) {
@@ -312,7 +439,8 @@ function totalCoveredSeconds(ranges) {
 function isJobFullyCovered(job) {
   const dur = Number(job?.durationSeconds || 0);
   if (dur <= 0) return false;
-  const maxDur = Number(env.asrMaxDurationSeconds || 5400);
+  const parsedMax = Number(env.asrMaxDurationSeconds);
+  const maxDur = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : 21600;
   const effectiveDur = maxDur > 0 ? Math.min(dur, maxDur) : dur;
   return totalCoveredSeconds(job.coveredRanges) >= Math.max(0, effectiveDur - 10);
 }
@@ -320,10 +448,15 @@ function isJobFullyCovered(job) {
 function markJobInterruptedStatus(job, idleErrorMessage) {
   if (isJobFullyCovered(job) && job.cues.length > 0) {
     job.status = 'completed';
+    job.stage = 'completed';
     job.error = null;
+    void writeAsrDiskCache(job);
   } else if (job.cues.length > 0 || job.coveredRanges.length > 0) {
     job.status = 'paused';
     job.error = null;
+    if (job.cues.length > 0) {
+      void writeAsrDiskCache(job);
+    }
   } else {
     job.status = 'error';
     job.error = idleErrorMessage;
@@ -336,7 +469,7 @@ function resetJobIdleTimer(job) {
     job.idleTimer = null;
   }
   if (
-    (!job.process && !job.isExternalTranslation) ||
+    (!job.process && !job.usingPersistentWorker && !job.isExternalTranslation) ||
     job.status === 'completed' ||
     job.status === 'error' ||
     job.status === 'paused'
@@ -369,7 +502,10 @@ function evictOldestJobsIfNeeded() {
 function activeRunningJobs() {
   const running = [];
   for (const job of jobsById.values()) {
-    if (job.process && (job.status === 'processing' || job.status === 'ready')) {
+    if (
+      (job.process || job.usingPersistentWorker) &&
+      (job.status === 'processing' || job.status === 'ready')
+    ) {
       running.push(job);
     }
   }
@@ -714,10 +850,14 @@ function formatJobSnapshot(job, { sinceRevision = null } = {}) {
       : null;
   const cuesUnchanged =
     Number.isFinite(parsedSince) && parsedSince >= 0 && parsedSince >= job.revision;
+  const stage = resolveJobStage(job);
+  const stageLabel = ASR_STAGE_LABELS[stage] || ASR_STAGE_LABELS.loading_model;
 
   const snapshot = {
     jobId: job.jobId,
     status: job.status,
+    stage,
+    stageLabel,
     language: job.language || 'und',
     revision: job.revision,
     cueCount: job.cues.length,
@@ -753,10 +893,368 @@ function spawnDefaultWorker() {
   });
 }
 
-function wireJobWorker(job, configPayload) {
+function enqueueJobAction(job, workerSeq, fn) {
+  job.queue = job.queue.then(fn).catch((err) => {
+    if (workerSeq !== job.workerSeq) return;
+    if (job.status === 'processing' && job.cues.length === 0) {
+      job.status = 'error';
+      job.error = sanitizeAsrErrorMessage(err?.message);
+    }
+    terminateJobProcess(job);
+  });
+}
+
+async function handleJobWorkerEvent(job, event, workerSeq) {
+  if (
+    workerSeq !== job.workerSeq ||
+    job.cancelledByCapacity ||
+    job.cancelledByIdle ||
+    job.cancelledByClient
+  ) {
+    return;
+  }
+
+  if (event.type === 'status') {
+    if (typeof event.stage === 'string' && event.stage.trim()) {
+      job.stage = event.stage.trim();
+    }
+    if (
+      (job.stage === 'model_ready' || job.stage === 'loading_model') &&
+      typeof event.model === 'string' &&
+      event.model.trim()
+    ) {
+      job.asrModel = event.model.trim();
+    }
+    return;
+  }
+
+  if (event.type === 'batch') {
+    if (typeof event.language === 'string' && event.language.trim() && event.language !== 'und') {
+      job.language = event.language.trim();
+    }
+    if (Number(event.duration) > 0) {
+      job.durationSeconds = Number(event.duration);
+    }
+    if (Number.isFinite(Number(event.windowEnd))) {
+      job.activeCursorSeconds = Number(event.windowEnd);
+    }
+    const prevCoveredRanges = job.coveredRanges;
+    if (
+      !event.failedWindow &&
+      Number.isFinite(Number(event.windowStart)) &&
+      Number.isFinite(Number(event.windowEnd))
+    ) {
+      job.coveredRanges = mergeRanges(job.coveredRanges, event.windowStart, event.windowEnd);
+      job.processedSeconds = totalCoveredSeconds(job.coveredRanges);
+    } else if (Number(event.processedSeconds) >= 0) {
+      job.processedSeconds = Number(event.processedSeconds);
+    }
+
+    const rawSegs = Array.isArray(event.segments)
+      ? event.segments.filter((seg) => {
+          if (
+            !seg ||
+            typeof seg.text !== 'string' ||
+            !seg.text.trim() ||
+            !Number.isFinite(Number(seg.start)) ||
+            !Number.isFinite(Number(seg.end)) ||
+            Number(seg.end) <= Number(seg.start)
+          ) {
+            return false;
+          }
+          if (prevCoveredRanges.length > 0) {
+            const mid = (Number(seg.start) + Number(seg.end)) * 0.5;
+            if (isTimeCovered(prevCoveredRanges, mid)) {
+              return false;
+            }
+          }
+          return true;
+        })
+      : [];
+
+    const pendingIndices =
+      job.language !== 'vi'
+        ? collectPendingCueIndices(job.cues, MAX_PENDING_RETRY_PER_BATCH)
+        : [];
+
+    if (rawSegs.length > 0 || pendingIndices.length > 0) {
+      const rawTexts = rawSegs.map((seg) => seg.text.trim());
+      let finalNewTexts = rawTexts;
+      let translationSucceeded = job.language === 'vi';
+      let pendingUpdated = false;
+      const nextCues = pendingIndices.length > 0 ? [...job.cues] : job.cues;
+
+      if (job.language !== 'vi') {
+        job.stage = 'translating';
+        const pendingTexts = pendingIndices.map((idx) => job.cues[idx].text);
+        const combinedInputs = [...pendingTexts, ...rawTexts];
+        const translationContext = {
+          ...(job.filmContext || {}),
+          sourceLanguage: job.language,
+          previousLines: job.previousTranslatedLines || [],
+          storyBible: job.storyBible,
+        };
+        const translatedResult = await translateWithRetry(combinedInputs, translationContext);
+        translationSucceeded = translatedResult.succeeded;
+        if (translationSucceeded) {
+          updateJobTranslationEngine(job, translatedResult.engine);
+        }
+
+        for (let pos = 0; pos < pendingIndices.length; pos += 1) {
+          const cueIdx = pendingIndices[pos];
+          const existingCue = nextCues[cueIdx];
+          const resolved = String(translatedResult.texts[pos] || '').trim();
+          const stillNeeds = needsVietnameseTranslation(resolved || existingCue.text);
+          if (resolved && resolved !== existingCue.text && !stillNeeds) {
+            nextCues[cueIdx] = {
+              index: existingCue.index,
+              startSeconds: existingCue.startSeconds,
+              endSeconds: existingCue.endSeconds,
+              text: resolved,
+            };
+            pendingUpdated = true;
+          } else if (translationSucceeded && !stillNeeds) {
+            nextCues[cueIdx] = {
+              index: existingCue.index,
+              startSeconds: existingCue.startSeconds,
+              endSeconds: existingCue.endSeconds,
+              text: existingCue.text,
+            };
+          }
+        }
+
+        if (rawTexts.length > 0) {
+          finalNewTexts = translatedResult.texts.slice(pendingIndices.length);
+          if (translationSucceeded) {
+            job.previousTranslatedLines = finalNewTexts.slice(-4);
+          }
+        }
+      }
+
+      if (rawSegs.length > 0) {
+        const translatedCues = rawSegs.map((seg, idx) => {
+          const resolvedText = (finalNewTexts[idx] || seg.text).trim();
+          const pendingTranslation =
+            job.language !== 'vi' &&
+            (!translationSucceeded || needsVietnameseTranslation(resolvedText));
+          const cue = {
+            startSeconds: Number(seg.start),
+            endSeconds: Number(seg.end),
+            text: resolvedText,
+          };
+          if (pendingTranslation) {
+            cue.pendingTranslation = true;
+          }
+          return cue;
+        });
+        job.cues = mergeSortedCues(nextCues, translatedCues);
+      } else if (pendingUpdated) {
+        job.cues = nextCues;
+      }
+
+      if (rawSegs.length > 0 || pendingUpdated) {
+        const vtt = serializeWebVttCues(job.cues);
+        storeCustomVtt(job.cacheId, vtt);
+        job.revision += 1;
+        if (job.status === 'processing') {
+          job.status = 'ready';
+        }
+        const validCount = collectPersistableCues(job.cues).length;
+        if (validCount - (job.lastDiskPersistedCueCount || 0) >= ASR_PARTIAL_CACHE_FLUSH_CUES) {
+          job.lastDiskPersistedCueCount = validCount;
+          void writeAsrDiskCache(job);
+        }
+      }
+    }
+  } else if (event.type === 'done') {
+    if (typeof event.language === 'string' && event.language.trim() && event.language !== 'und') {
+      job.language = event.language.trim();
+    }
+    if (Number(event.duration) > 0) {
+      job.durationSeconds = Number(event.duration);
+    }
+    if (job.coveredRanges.length > 0) {
+      job.processedSeconds = totalCoveredSeconds(job.coveredRanges);
+    } else if (Number(event.processedSeconds) >= 0) {
+      job.processedSeconds = Number(event.processedSeconds);
+    }
+    if (job.language !== 'vi' && job.cues.length > 0) {
+      const remainingIndices = collectPendingCueIndices(job.cues, job.cues.length);
+      if (remainingIndices.length > 0) {
+        job.stage = 'translating';
+        const translationContext = {
+          ...(job.filmContext || {}),
+          sourceLanguage: job.language,
+          previousLines: job.previousTranslatedLines || [],
+          storyBible: job.storyBible,
+        };
+        const nextCues = [...job.cues];
+        let flushedAny = false;
+        for (let offset = 0; offset < remainingIndices.length; offset += MAX_PENDING_RETRY_PER_BATCH) {
+          if (job.cancelledByCapacity || job.cancelledByIdle || job.cancelledByClient) {
+            break;
+          }
+          const chunkIndices = remainingIndices.slice(offset, offset + MAX_PENDING_RETRY_PER_BATCH);
+          const chunkTexts = chunkIndices.map((idx) => nextCues[idx].text);
+          const chunkResult = await translateWithRetry(chunkTexts, translationContext);
+          if (chunkResult.succeeded) {
+            updateJobTranslationEngine(job, chunkResult.engine);
+          }
+          for (let pos = 0; pos < chunkIndices.length; pos += 1) {
+            const cueIdx = chunkIndices[pos];
+            const existingCue = nextCues[cueIdx];
+            const resolved = String(chunkResult.texts[pos] || '').trim();
+            const stillNeeds = needsVietnameseTranslation(resolved || existingCue.text);
+            if (resolved && resolved !== existingCue.text && !stillNeeds) {
+              nextCues[cueIdx] = {
+                index: existingCue.index,
+                startSeconds: existingCue.startSeconds,
+                endSeconds: existingCue.endSeconds,
+                text: resolved,
+              };
+              flushedAny = true;
+            } else if (chunkResult.succeeded && !stillNeeds) {
+              nextCues[cueIdx] = {
+                index: existingCue.index,
+                startSeconds: existingCue.startSeconds,
+                endSeconds: existingCue.endSeconds,
+                text: existingCue.text,
+              };
+            }
+          }
+          if (!chunkResult.succeeded) {
+            break;
+          }
+        }
+        if (flushedAny) {
+          job.cues = nextCues;
+          storeCustomVtt(job.cacheId, serializeWebVttCues(job.cues));
+          job.revision += 1;
+        }
+      }
+    }
+    if (job.cues.length > 0) {
+      job.status = 'completed';
+      job.stage = 'completed';
+      job.error = null;
+      void writeAsrDiskCache(job);
+    } else {
+      job.status = 'error';
+      job.error = 'Không phát hiện được lời thoại rõ ràng trong luồng video.';
+    }
+    terminateJobProcess(job, { sendCancel: false });
+  } else if (event.type === 'error') {
+    markJobInterruptedStatus(
+      job,
+      sanitizeAsrErrorMessage(event.message || 'Không thể nhận diện âm thanh video')
+    );
+    terminateJobProcess(job, { sendCancel: false });
+  }
+}
+
+function ensurePersistentAsrWorker() {
+  if (persistentWorkerProc && !persistentWorkerProc.killed && persistentWorkerProc.stdin?.writable) {
+    return persistentWorkerProc;
+  }
+  registerExitCleanup();
+  const pythonBin = env.asrPythonBin || 'python';
+  const proc = customPersistentWorkerSpawner
+    ? customPersistentWorkerSpawner(pythonBin, ASR_SCRIPT_PATH)
+    : spawn(pythonBin, [ASR_SCRIPT_PATH, '--worker'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+  persistentWorkerProc = proc;
+  persistentWorkerStderrLines = [];
+
+  if (proc.stderr) {
+    const errRl = readline.createInterface({ input: proc.stderr, crlfDelay: Infinity });
+    errRl.on('line', (line) => {
+      if (persistentWorkerProc !== proc) return;
+      const clean = String(line || '').trim();
+      if (clean) {
+        persistentWorkerStderrLines.push(clean);
+        if (persistentWorkerStderrLines.length > 8) {
+          persistentWorkerStderrLines.shift();
+        }
+      }
+    });
+  }
+
+  if (proc.stdout) {
+    const outRl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    outRl.on('line', (line) => {
+      if (persistentWorkerProc !== proc) return;
+      const trimmed = String(line || '').trim();
+      if (!trimmed || !trimmed.startsWith('{')) return;
+      let event;
+      try {
+        event = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (event.type === 'pong' || (event.type === 'status' && event.stage === 'model_unloaded')) {
+        return;
+      }
+      const targetJob =
+        (typeof event.jobId === 'string' && event.jobId ? jobsById.get(event.jobId) : null) ||
+        persistentWorkerActiveJob;
+      if (!targetJob || !targetJob.usingPersistentWorker) {
+        return;
+      }
+      if (event.runId !== undefined && event.runId !== null && String(event.runId) !== String(targetJob.workerSeq)) {
+        return;
+      }
+      const seq = targetJob.workerSeq;
+      enqueueJobAction(targetJob, seq, () => handleJobWorkerEvent(targetJob, event, seq));
+    });
+  }
+
+  const handleWorkerExit = (detailMessage) => {
+    const wasCurrent = persistentWorkerProc === proc;
+    if (wasCurrent) {
+      persistentWorkerProc = null;
+    }
+    const activeJob = persistentWorkerActiveJob;
+    if (wasCurrent) {
+      persistentWorkerActiveJob = null;
+    }
+    if (activeJob && activeJob.usingPersistentWorker) {
+      activeJob.usingPersistentWorker = false;
+      const seq = activeJob.workerSeq;
+      enqueueJobAction(activeJob, seq, async () => {
+        if (seq !== activeJob.workerSeq) return;
+        if (activeJob.idleTimer) {
+          clearTimeout(activeJob.idleTimer);
+          activeJob.idleTimer = null;
+        }
+        if (activeJob.status === 'processing' || activeJob.status === 'ready') {
+          markJobInterruptedStatus(activeJob, sanitizeAsrErrorMessage(detailMessage));
+        }
+      });
+    }
+  };
+
+  proc.on('error', (err) => {
+    handleWorkerExit(err?.message || 'spawn error');
+  });
+
+  proc.on('close', (code) => {
+    const detail =
+      persistentWorkerStderrLines.length > 0
+        ? persistentWorkerStderrLines[persistentWorkerStderrLines.length - 1]
+        : `exit ${code}`;
+    handleWorkerExit(detail);
+  });
+
+  return proc;
+}
+
+function wireOneShotJobWorker(job, configPayload) {
   registerExitCleanup();
   const workerSeq = (job.workerSeq || 0) + 1;
   job.workerSeq = workerSeq;
+  job.usingPersistentWorker = false;
   const proc = (customWorkerFactory || spawnDefaultWorker)(configPayload);
   job.process = proc;
   resetJobIdleTimer(job);
@@ -773,17 +1271,6 @@ function wireJobWorker(job, configPayload) {
     });
   }
 
-  const enqueue = (fn) => {
-    job.queue = job.queue.then(fn).catch((err) => {
-      if (workerSeq !== job.workerSeq) return;
-      if (job.status === 'processing' && job.cues.length === 0) {
-        job.status = 'error';
-        job.error = sanitizeAsrErrorMessage(err?.message);
-      }
-      terminateJobProcess(job);
-    });
-  };
-
   if (proc.stdout) {
     const outRl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
     outRl.on('line', (line) => {
@@ -795,251 +1282,12 @@ function wireJobWorker(job, configPayload) {
       } catch {
         return;
       }
-
-      enqueue(async () => {
-        if (
-          workerSeq !== job.workerSeq ||
-          job.cancelledByCapacity ||
-          job.cancelledByIdle ||
-          job.cancelledByClient
-        ) {
-          return;
-        }
-
-        if (event.type === 'status') {
-          if (typeof event.stage === 'string' && event.stage.trim()) {
-            job.stage = event.stage.trim();
-          }
-          if (
-            (job.stage === 'model_ready' || job.stage === 'loading_model') &&
-            typeof event.model === 'string' &&
-            event.model.trim()
-          ) {
-            job.asrModel = event.model.trim();
-          }
-          return;
-        }
-
-        if (event.type === 'batch') {
-          if (typeof event.language === 'string' && event.language.trim() && event.language !== 'und') {
-            job.language = event.language.trim();
-          }
-          if (Number(event.duration) > 0) {
-            job.durationSeconds = Number(event.duration);
-          }
-          if (Number.isFinite(Number(event.windowEnd))) {
-            job.activeCursorSeconds = Number(event.windowEnd);
-          }
-          const prevCoveredRanges = job.coveredRanges;
-          if (
-            !event.failedWindow &&
-            Number.isFinite(Number(event.windowStart)) &&
-            Number.isFinite(Number(event.windowEnd))
-          ) {
-            job.coveredRanges = mergeRanges(job.coveredRanges, event.windowStart, event.windowEnd);
-            job.processedSeconds = totalCoveredSeconds(job.coveredRanges);
-          } else if (Number(event.processedSeconds) >= 0) {
-            job.processedSeconds = Number(event.processedSeconds);
-          }
-
-          const rawSegs = Array.isArray(event.segments)
-            ? event.segments.filter((seg) => {
-                if (
-                  !seg ||
-                  typeof seg.text !== 'string' ||
-                  !seg.text.trim() ||
-                  !Number.isFinite(Number(seg.start)) ||
-                  !Number.isFinite(Number(seg.end)) ||
-                  Number(seg.end) <= Number(seg.start)
-                ) {
-                  return false;
-                }
-                if (prevCoveredRanges.length > 0) {
-                  const mid = (Number(seg.start) + Number(seg.end)) * 0.5;
-                  if (isTimeCovered(prevCoveredRanges, mid)) {
-                    return false;
-                  }
-                }
-                return true;
-              })
-            : [];
-
-          const pendingIndices =
-            job.language !== 'vi'
-              ? collectPendingCueIndices(job.cues, MAX_PENDING_RETRY_PER_BATCH)
-              : [];
-
-          if (rawSegs.length > 0 || pendingIndices.length > 0) {
-            const rawTexts = rawSegs.map((seg) => seg.text.trim());
-            let finalNewTexts = rawTexts;
-            let translationSucceeded = job.language === 'vi';
-            let pendingUpdated = false;
-            const nextCues = pendingIndices.length > 0 ? [...job.cues] : job.cues;
-
-            if (job.language !== 'vi') {
-              const pendingTexts = pendingIndices.map((idx) => job.cues[idx].text);
-              const combinedInputs = [...pendingTexts, ...rawTexts];
-              const translationContext = {
-                ...(job.filmContext || {}),
-                sourceLanguage: job.language,
-                previousLines: job.previousTranslatedLines || [],
-                storyBible: job.storyBible,
-              };
-              const translatedResult = await translateWithRetry(combinedInputs, translationContext);
-              translationSucceeded = translatedResult.succeeded;
-              if (translationSucceeded) {
-                updateJobTranslationEngine(job, translatedResult.engine);
-              }
-
-              for (let pos = 0; pos < pendingIndices.length; pos += 1) {
-                const cueIdx = pendingIndices[pos];
-                const existingCue = nextCues[cueIdx];
-                const resolved = String(translatedResult.texts[pos] || '').trim();
-                const stillNeeds = needsVietnameseTranslation(resolved || existingCue.text);
-                if (resolved && resolved !== existingCue.text && !stillNeeds) {
-                  nextCues[cueIdx] = {
-                    index: existingCue.index,
-                    startSeconds: existingCue.startSeconds,
-                    endSeconds: existingCue.endSeconds,
-                    text: resolved,
-                  };
-                  pendingUpdated = true;
-                } else if (translationSucceeded && !stillNeeds) {
-                  nextCues[cueIdx] = {
-                    index: existingCue.index,
-                    startSeconds: existingCue.startSeconds,
-                    endSeconds: existingCue.endSeconds,
-                    text: existingCue.text,
-                  };
-                }
-              }
-
-              if (rawTexts.length > 0) {
-                finalNewTexts = translatedResult.texts.slice(pendingIndices.length);
-                if (translationSucceeded) {
-                  job.previousTranslatedLines = finalNewTexts.slice(-4);
-                }
-              }
-            }
-
-            if (rawSegs.length > 0) {
-              const translatedCues = rawSegs.map((seg, idx) => {
-                const resolvedText = (finalNewTexts[idx] || seg.text).trim();
-                const pendingTranslation =
-                  job.language !== 'vi' &&
-                  (!translationSucceeded || needsVietnameseTranslation(resolvedText));
-                const cue = {
-                  startSeconds: Number(seg.start),
-                  endSeconds: Number(seg.end),
-                  text: resolvedText,
-                };
-                if (pendingTranslation) {
-                  cue.pendingTranslation = true;
-                }
-                return cue;
-              });
-              job.cues = mergeSortedCues(nextCues, translatedCues);
-            } else if (pendingUpdated) {
-              job.cues = nextCues;
-            }
-
-            if (rawSegs.length > 0 || pendingUpdated) {
-              const vtt = serializeWebVttCues(job.cues);
-              storeCustomVtt(job.cacheId, vtt);
-              job.revision += 1;
-              if (job.status === 'processing') {
-                job.status = 'ready';
-              }
-            }
-          }
-        } else if (event.type === 'done') {
-          if (typeof event.language === 'string' && event.language.trim() && event.language !== 'und') {
-            job.language = event.language.trim();
-          }
-          if (Number(event.duration) > 0) {
-            job.durationSeconds = Number(event.duration);
-          }
-          if (job.coveredRanges.length > 0) {
-            job.processedSeconds = totalCoveredSeconds(job.coveredRanges);
-          } else if (Number(event.processedSeconds) >= 0) {
-            job.processedSeconds = Number(event.processedSeconds);
-          }
-          if (job.language !== 'vi' && job.cues.length > 0) {
-            const remainingIndices = collectPendingCueIndices(job.cues, job.cues.length);
-            if (remainingIndices.length > 0) {
-              const translationContext = {
-                ...(job.filmContext || {}),
-                sourceLanguage: job.language,
-                previousLines: job.previousTranslatedLines || [],
-                storyBible: job.storyBible,
-              };
-              const nextCues = [...job.cues];
-              let flushedAny = false;
-              for (let offset = 0; offset < remainingIndices.length; offset += MAX_PENDING_RETRY_PER_BATCH) {
-                if (job.cancelledByCapacity || job.cancelledByIdle || job.cancelledByClient) {
-                  break;
-                }
-                const chunkIndices = remainingIndices.slice(offset, offset + MAX_PENDING_RETRY_PER_BATCH);
-                const chunkTexts = chunkIndices.map((idx) => nextCues[idx].text);
-                const chunkResult = await translateWithRetry(chunkTexts, translationContext);
-                if (chunkResult.succeeded) {
-                  updateJobTranslationEngine(job, chunkResult.engine);
-                }
-                for (let pos = 0; pos < chunkIndices.length; pos += 1) {
-                  const cueIdx = chunkIndices[pos];
-                  const existingCue = nextCues[cueIdx];
-                  const resolved = String(chunkResult.texts[pos] || '').trim();
-                  const stillNeeds = needsVietnameseTranslation(resolved || existingCue.text);
-                  if (resolved && resolved !== existingCue.text && !stillNeeds) {
-                    nextCues[cueIdx] = {
-                      index: existingCue.index,
-                      startSeconds: existingCue.startSeconds,
-                      endSeconds: existingCue.endSeconds,
-                      text: resolved,
-                    };
-                    flushedAny = true;
-                  } else if (chunkResult.succeeded && !stillNeeds) {
-                    nextCues[cueIdx] = {
-                      index: existingCue.index,
-                      startSeconds: existingCue.startSeconds,
-                      endSeconds: existingCue.endSeconds,
-                      text: existingCue.text,
-                    };
-                  }
-                }
-                if (!chunkResult.succeeded) {
-                  break;
-                }
-              }
-              if (flushedAny) {
-                job.cues = nextCues;
-                storeCustomVtt(job.cacheId, serializeWebVttCues(job.cues));
-                job.revision += 1;
-              }
-            }
-          }
-          if (job.cues.length > 0) {
-            job.status = 'completed';
-            job.error = null;
-            void writeAsrDiskCache(job);
-          } else {
-            job.status = 'error';
-            job.error = 'Không phát hiện được lời thoại rõ ràng trong luồng video.';
-          }
-          terminateJobProcess(job);
-        } else if (event.type === 'error') {
-          markJobInterruptedStatus(
-            job,
-            sanitizeAsrErrorMessage(event.message || 'Không thể nhận diện âm thanh video')
-          );
-          terminateJobProcess(job);
-        }
-      });
+      enqueueJobAction(job, workerSeq, () => handleJobWorkerEvent(job, event, workerSeq));
     });
   }
 
   proc.on('error', (err) => {
-    enqueue(async () => {
+    enqueueJobAction(job, workerSeq, async () => {
       if (workerSeq !== job.workerSeq) return;
       markJobInterruptedStatus(job, sanitizeAsrErrorMessage(err?.message || 'spawn error'));
       terminateJobProcess(job);
@@ -1047,7 +1295,7 @@ function wireJobWorker(job, configPayload) {
   });
 
   proc.on('close', (code) => {
-    enqueue(async () => {
+    enqueueJobAction(job, workerSeq, async () => {
       if (workerSeq !== job.workerSeq) return;
       if (job.process === proc) {
         job.process = null;
@@ -1059,9 +1307,6 @@ function wireJobWorker(job, configPayload) {
       if (job.status === 'processing' || job.status === 'ready') {
         const detail = stderrLines.length > 0 ? stderrLines[stderrLines.length - 1] : `exit ${code}`;
         markJobInterruptedStatus(job, sanitizeAsrErrorMessage(detail));
-        if (job.status === 'completed') {
-          void writeAsrDiskCache(job);
-        }
       }
     });
   });
@@ -1072,6 +1317,57 @@ function wireJobWorker(job, configPayload) {
       proc.stdin.end();
     } catch {}
   }
+}
+
+function wireJobWorker(job, configPayload, { isRetarget = false, startSeconds = 0 } = {}) {
+  if (customWorkerFactory !== null) {
+    wireOneShotJobWorker(job, configPayload);
+    return;
+  }
+
+  const canUsePersistent =
+    persistentWorkerActiveJob === null || persistentWorkerActiveJob === job;
+  if (canUsePersistent) {
+    try {
+      const proc = ensurePersistentAsrWorker();
+      const workerSeq = (job.workerSeq || 0) + 1;
+      job.workerSeq = workerSeq;
+      job.usingPersistentWorker = true;
+      job.process = null;
+      persistentWorkerActiveJob = job;
+      resetJobIdleTimer(job);
+
+      const cmd = isRetarget
+        ? {
+            type: 'retarget',
+            jobId: job.jobId,
+            runId: String(workerSeq),
+            startAtSeconds: Math.max(0, Number(startSeconds) || 0),
+            skipRanges: configPayload.skipRanges,
+            lockedLanguage: configPayload.lockedLanguage,
+            glossaryTerms: configPayload.glossaryTerms,
+            config: configPayload,
+          }
+        : {
+            type: 'start',
+            jobId: job.jobId,
+            runId: String(workerSeq),
+            config: configPayload,
+          };
+
+      if (sendPersistentCommand(proc, cmd)) {
+        return;
+      }
+    } catch {
+      // Fall back cleanly to one-shot spawn below
+    }
+    job.usingPersistentWorker = false;
+    if (persistentWorkerActiveJob === job) {
+      persistentWorkerActiveJob = null;
+    }
+  }
+
+  wireOneShotJobWorker(job, configPayload);
 }
 
 async function settleBriefly(queuePromise, maxWaitMs = 250) {
@@ -1155,12 +1451,27 @@ export async function startAutoSubtitleJob({
       return formatJobSnapshot(existing);
     }
 
-    // Retarget existing paused or uncovered job from safeStart while keeping prior cues/ranges
-    terminateJobProcess(existing);
-    await settleBriefly(existing.queue, 250);
-    ensureWorkerSlot();
+    if (existing.cues.length > 0) {
+      void writeAsrDiskCache(existing);
+    }
+
+    const canRetargetInPlace =
+      customWorkerFactory === null &&
+      existing.usingPersistentWorker &&
+      persistentWorkerActiveJob === existing &&
+      persistentWorkerProc &&
+      !persistentWorkerProc.killed &&
+      persistentWorkerProc.stdin?.writable;
+
+    if (!canRetargetInPlace) {
+      terminateJobProcess(existing);
+      await settleBriefly(existing.queue, 250);
+      ensureWorkerSlot();
+    }
+
     existing.apiPublicUrl = apiPublicUrl || existing.apiPublicUrl;
     existing.status = existing.cues.length > 0 ? 'ready' : 'processing';
+    existing.stage = canRetargetInPlace ? 'fetching_audio' : 'loading_model';
     existing.activeCursorSeconds = safeStart;
     existing.lastPolledAtMs = Date.now();
     existing.cancelledByIdle = false;
@@ -1174,7 +1485,10 @@ export async function startAutoSubtitleJob({
       safeStart,
       skipRanges: existing.coveredRanges,
     });
-    wireJobWorker(existing, retargetConfig);
+    wireJobWorker(existing, retargetConfig, {
+      isRetarget: true,
+      startSeconds: safeStart,
+    });
 
     await new Promise((resolve) => {
       const t = setTimeout(resolve, 120);
@@ -1225,9 +1539,11 @@ export async function startAutoSubtitleJob({
       coveredRanges: Array.isArray(diskHit.coveredRanges) ? diskHit.coveredRanges : [],
       error: null,
       cues: hydratedCues,
+      lastDiskPersistedCueCount: hydratedCues.length,
       lastPolledAtMs: Date.now(),
       idleTimer: null,
       process: null,
+      usingPersistentWorker: false,
       queue: Promise.resolve(),
       cancelledByIdle: false,
       cancelledByCapacity: false,
@@ -1243,14 +1559,17 @@ export async function startAutoSubtitleJob({
     if (needsMoreCoverage) {
       ensureWorkerSlot();
       hydratedJob.status = hydratedJob.cues.length > 0 ? 'ready' : 'processing';
-      hydratedJob.stage = 'initializing';
+      hydratedJob.stage = 'loading_model';
       const retargetConfig = buildWorkerConfig({
         resolved,
         job: hydratedJob,
         safeStart,
         skipRanges: hydratedJob.coveredRanges,
       });
-      wireJobWorker(hydratedJob, retargetConfig);
+      wireJobWorker(hydratedJob, retargetConfig, {
+        isRetarget: true,
+        startSeconds: safeStart,
+      });
       await new Promise((resolve) => {
         const t = setTimeout(resolve, 120);
         t.unref?.();
@@ -1276,7 +1595,7 @@ export async function startAutoSubtitleJob({
     trackLabel: 'Tiếng Việt (AI tự động)',
     apiPublicUrl: apiPublicUrl || env.apiPublicUrl || 'http://localhost:4000',
     status: 'processing',
-    stage: 'initializing',
+    stage: 'loading_model',
     language: 'und',
     revision: 0,
     processedSeconds: 0,
@@ -1290,9 +1609,11 @@ export async function startAutoSubtitleJob({
     coveredRanges: [],
     error: null,
     cues: [],
+    lastDiskPersistedCueCount: 0,
     lastPolledAtMs: Date.now(),
     idleTimer: null,
     process: null,
+    usingPersistentWorker: false,
     queue: Promise.resolve(),
     cancelledByIdle: false,
     cancelledByCapacity: false,
@@ -1310,7 +1631,10 @@ export async function startAutoSubtitleJob({
     skipRanges: [],
   });
 
-  wireJobWorker(job, configPayload);
+  wireJobWorker(job, configPayload, {
+    isRetarget: false,
+    startSeconds: safeStart,
+  });
 
   await new Promise((resolve) => {
     const t = setTimeout(resolve, 120);
@@ -1366,10 +1690,12 @@ export async function startProgressiveTranslationJob({
     ''
   );
 
+  const storyBible = createEpisodeStoryBible();
+
   if (cues.length <= PROGRESSIVE_SYNC_THRESHOLD) {
     const translatedTexts = await translateTextsToVietnamese(
       cues.map((cue) => cue.text),
-      compactCtx
+      { ...compactCtx, storyBible }
     );
     const translatedCues = cues.map((cue, idx) => ({
       ...cue,
@@ -1430,7 +1756,10 @@ export async function startProgressiveTranslationJob({
   const remainingWindows = windows.slice(1);
 
   const priorityTexts = priorityIndices.map((idx) => headCues[idx].text);
-  const translatedPriority = await translateTextsToVietnamese(priorityTexts, compactCtx);
+  const translatedPriority = await translateTextsToVietnamese(priorityTexts, {
+    ...compactCtx,
+    storyBible,
+  });
 
   const workingCues = [...headCues.map((c) => ({ ...c })), ...tailCues];
   for (let pos = 0; pos < priorityIndices.length; pos += 1) {
@@ -1467,6 +1796,7 @@ export async function startProgressiveTranslationJob({
     durationSeconds: workingCues[workingCues.length - 1]?.endSeconds || 0,
     filmContext: compactCtx,
     previousTranslatedLines: translatedPriority.slice(-4),
+    storyBible,
     activeCursorSeconds: Math.max(0, Number(startSeconds) || 0),
     coveredRanges: initialCovered,
     error: null,
@@ -1474,6 +1804,7 @@ export async function startProgressiveTranslationJob({
     lastPolledAtMs: Date.now(),
     idleTimer: null,
     process: null,
+    usingPersistentWorker: false,
     queue: Promise.resolve(),
     cancelledByIdle: false,
     cancelledByCapacity: false,
@@ -1499,6 +1830,7 @@ export async function startProgressiveTranslationJob({
             translatedChunk = await translateTextsToVietnamese(chunkTexts, {
               ...compactCtx,
               previousLines,
+              storyBible,
             });
             previousLines = translatedChunk.slice(-4);
           } catch {
@@ -1610,8 +1942,9 @@ export function cancelAutoSubtitleJob(jobId, { ownerKey = null } = {}) {
 }
 
 export function clearAsrSubtitleJobs() {
+  shutdownAsrWorker();
   for (const job of jobsById.values()) {
-    terminateJobProcess(job);
+    terminateJobProcess(job, { sendCancel: false });
   }
   jobsById.clear();
   jobsByKey.clear();
@@ -1619,4 +1952,9 @@ export function clearAsrSubtitleJobs() {
 
 export function _setAsrWorkerFactoryForTests(factory) {
   customWorkerFactory = typeof factory === 'function' ? factory : null;
+}
+
+export function _setPersistentAsrWorkerSpawnerForTests(spawner) {
+  customPersistentWorkerSpawner = typeof spawner === 'function' ? spawner : null;
+  shutdownAsrWorker();
 }

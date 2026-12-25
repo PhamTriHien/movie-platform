@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:js_interop';
 
 import 'package:web/web.dart' as web;
 
 import '../../domain/models/offline_models.dart';
 import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
+import '../../domain/models/user_collection.dart';
 import '../../domain/models/viewer_profile.dart';
 
 class LocalOfflineDb {
@@ -13,8 +16,413 @@ class LocalOfflineDb {
     String? databasePathOverride,
   });
 
+  static const _idbName = 'movie_platform_offline_db';
+  static const _idbVersion = 1;
+  static const _idbStoreName = 'kv';
   static const _prefix = 'movie_platform_db_v1_';
+  static const _legacyAltPrefix = 'mp_local_db_';
   static const String _syncDirtyEntitiesKey = 'sync_dirty_entities_v1';
+
+  final Map<String, String> _cache = <String, String>{};
+  final List<String> _cachedKeyOrder = <String>[];
+  web.IDBDatabase? _idb;
+  Future<void>? _initFuture;
+  bool _initialized = false;
+  bool _useLocalStorageFallback = false;
+
+  Future<void> init() => _ensureInitialized();
+
+  Future<void> _ensureInitialized() {
+    if (_initialized) {
+      return Future<void>.value();
+    }
+    return _initFuture ??= _initializeStore();
+  }
+
+  Future<void> _initializeStore() async {
+    try {
+      final db = await _openIndexedDb();
+      if (db != null) {
+        _idb = db;
+        await _loadAllFromIdb(db);
+        await _migrateFromLocalStorage(db);
+      } else {
+        _useLocalStorageFallback = true;
+        _hydrateFromLocalStorage();
+      }
+    } catch (_) {
+      _useLocalStorageFallback = true;
+      _hydrateFromLocalStorage();
+    } finally {
+      _initialized = true;
+    }
+  }
+
+  Future<web.IDBDatabase?> _openIndexedDb() async {
+    try {
+      final factory = web.window.indexedDB;
+      final openReq = factory.open(_idbName, _idbVersion);
+      final completer = Completer<web.IDBDatabase?>();
+
+      openReq.onupgradeneeded = ((web.Event _) {
+        try {
+          final db = openReq.result as web.IDBDatabase;
+          if (!db.objectStoreNames.contains(_idbStoreName)) {
+            db.createObjectStore(_idbStoreName);
+          }
+        } catch (_) {}
+      }).toJS;
+
+      openReq.onsuccess = ((web.Event _) {
+        if (!completer.isCompleted) {
+          final result = openReq.result;
+          completer.complete(
+            result != null && !result.isUndefinedOrNull
+                ? result as web.IDBDatabase
+                : null,
+          );
+        }
+      }).toJS;
+
+      openReq.onerror = ((web.Event _) {
+        if (!completer.isCompleted) {
+          completer.complete(null);
+        }
+      }).toJS;
+
+      openReq.onblocked = ((web.Event _) {
+        if (!completer.isCompleted) {
+          completer.complete(null);
+        }
+      }).toJS;
+
+      return await completer.future.timeout(
+        const Duration(seconds: 4),
+        onTimeout: () => null,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _loadAllFromIdb(web.IDBDatabase db) async {
+    final completer = Completer<void>();
+    try {
+      final tx = db.transaction(_idbStoreName.toJS, 'readonly');
+      final store = tx.objectStore(_idbStoreName);
+      final cursorReq = store.openCursor();
+
+      cursorReq.onsuccess = ((web.Event _) {
+        try {
+          final rawResult = cursorReq.result;
+          if (rawResult == null || rawResult.isUndefinedOrNull) {
+            if (!completer.isCompleted) completer.complete();
+            return;
+          }
+          final cursor = rawResult as web.IDBCursorWithValue;
+          final rawKey = cursor.key;
+          final rawVal = cursor.value;
+          if (rawKey != null &&
+              !rawKey.isUndefinedOrNull &&
+              rawVal != null &&
+              !rawVal.isUndefinedOrNull) {
+            final key = (rawKey as JSString).toDart;
+            final value = (rawVal as JSString).toDart;
+            _cache[key] = value;
+            if (_isCacheKey(key)) {
+              _touchCachedKey(key);
+            }
+          }
+          cursor.continue_();
+        } catch (_) {
+          if (!completer.isCompleted) completer.complete();
+        }
+      }).toJS;
+
+      cursorReq.onerror = ((web.Event _) {
+        if (!completer.isCompleted) completer.complete();
+      }).toJS;
+
+      tx.onabort = ((web.Event _) {
+        if (!completer.isCompleted) completer.complete();
+      }).toJS;
+    } catch (_) {
+      if (!completer.isCompleted) completer.complete();
+    }
+    await completer.future.timeout(
+      const Duration(seconds: 4),
+      onTimeout: () {},
+    );
+  }
+
+  Future<void> _migrateFromLocalStorage(web.IDBDatabase db) async {
+    try {
+      final storage = web.window.localStorage;
+      final length = storage.length;
+      final toMigrate = <String, String>{};
+      final rawKeysToRemove = <String>[];
+
+      for (var i = 0; i < length; i++) {
+        final rawKey = storage.key(i);
+        if (rawKey == null || rawKey.isEmpty) continue;
+        String? logicalKey;
+        var isAltLegacy = false;
+        if (rawKey.startsWith(_prefix)) {
+          logicalKey = rawKey.substring(_prefix.length);
+        } else if (rawKey.startsWith(_legacyAltPrefix)) {
+          logicalKey = rawKey.substring(_legacyAltPrefix.length);
+          isAltLegacy = true;
+        }
+        if (logicalKey == null || logicalKey.isEmpty) continue;
+        if (logicalKey == 'rev') continue;
+
+        final value = storage.getItem(rawKey);
+        if (value != null && !_cache.containsKey(logicalKey)) {
+          _cache[logicalKey] = value;
+          toMigrate[logicalKey] = value;
+          if (_isCacheKey(logicalKey)) {
+            _touchCachedKey(logicalKey);
+          }
+        }
+        if (_isCacheKey(logicalKey) || isAltLegacy) {
+          rawKeysToRemove.add(rawKey);
+        }
+      }
+
+      if (toMigrate.isNotEmpty) {
+        final migrated = await _putBatchIdb(db, toMigrate);
+        if (!migrated) {
+          return;
+        }
+      }
+
+      for (final rawKey in rawKeysToRemove) {
+        try {
+          storage.removeItem(rawKey);
+        } catch (_) {}
+      }
+    } catch (_) {
+      // Ignore restricted localStorage access during migration.
+    }
+  }
+
+  void _hydrateFromLocalStorage() {
+    try {
+      final storage = web.window.localStorage;
+      final length = storage.length;
+      for (var i = 0; i < length; i++) {
+        final rawKey = storage.key(i);
+        if (rawKey == null || rawKey.isEmpty) continue;
+        String? logicalKey;
+        if (rawKey.startsWith(_prefix)) {
+          logicalKey = rawKey.substring(_prefix.length);
+        } else if (rawKey.startsWith(_legacyAltPrefix)) {
+          logicalKey = rawKey.substring(_legacyAltPrefix.length);
+        }
+        if (logicalKey == null || logicalKey.isEmpty || logicalKey == 'rev') {
+          continue;
+        }
+        final value = storage.getItem(rawKey);
+        if (value != null) {
+          _cache[logicalKey] = value;
+          if (_isCacheKey(logicalKey)) {
+            _touchCachedKey(logicalKey);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<bool> _putBatchIdb(
+    web.IDBDatabase db,
+    Map<String, String> entries,
+  ) async {
+    final completer = Completer<bool>();
+    try {
+      final tx = db.transaction(_idbStoreName.toJS, 'readwrite');
+      final store = tx.objectStore(_idbStoreName);
+      for (final entry in entries.entries) {
+        store.put(entry.value.toJS, entry.key.toJS);
+      }
+      tx.oncomplete = ((web.Event _) {
+        if (!completer.isCompleted) completer.complete(true);
+      }).toJS;
+      tx.onerror = ((web.Event _) {
+        if (!completer.isCompleted) completer.complete(false);
+      }).toJS;
+      tx.onabort = ((web.Event _) {
+        if (!completer.isCompleted) completer.complete(false);
+      }).toJS;
+    } catch (_) {
+      if (!completer.isCompleted) completer.complete(false);
+    }
+    return completer.future.timeout(
+      const Duration(seconds: 4),
+      onTimeout: () => false,
+    );
+  }
+
+  Future<bool> _putIdb(String key, String value) async {
+    final db = _idb;
+    if (db == null) return false;
+    return _putBatchIdb(db, {key: value});
+  }
+
+  bool _isCacheKey(String key) =>
+      key.startsWith('setting_cached_') || key.startsWith('cached_');
+
+  void _touchCachedKey(String key) {
+    _cachedKeyOrder.remove(key);
+    _cachedKeyOrder.add(key);
+  }
+
+  bool _isQuotaExceededError(Object error) {
+    final text = error.toString().toLowerCase();
+    return text.contains('quota') ||
+        text.contains('ns_error_dom_quota_reached') ||
+        text.contains('exceeded');
+  }
+
+  List<String> _collectEvictableLocalStorageCacheKeys({String? excludeKey}) {
+    final ordered = <String>[];
+    final seen = <String>{};
+    for (final k in _cachedKeyOrder) {
+      if (k == excludeKey) continue;
+      if (seen.add(k)) {
+        ordered.add('$_prefix$k');
+      }
+    }
+    try {
+      final storage = web.window.localStorage;
+      for (var i = 0; i < storage.length; i++) {
+        final rawKey = storage.key(i);
+        if (rawKey == null) continue;
+        final matchesPrefix = rawKey.startsWith('$_prefix' 'setting_cached_') ||
+            rawKey.startsWith('$_prefix' 'cached_') ||
+            rawKey.startsWith('$_legacyAltPrefix' 'cached_');
+        if (!matchesPrefix) continue;
+        if (excludeKey != null && rawKey == '$_prefix$excludeKey') continue;
+        if (seen.add(rawKey)) {
+          ordered.add(rawKey);
+        }
+      }
+    } catch (_) {}
+    return ordered;
+  }
+
+  void _writeLocalStorageWithEviction(String key, String value) {
+    final fullKey = '$_prefix$key';
+    try {
+      web.window.localStorage.setItem(fullKey, value);
+      return;
+    } catch (error) {
+      if (!_isQuotaExceededError(error)) {
+        return;
+      }
+    }
+
+    final candidates = _collectEvictableLocalStorageCacheKeys(excludeKey: key);
+    for (final candidateRawKey in candidates) {
+      try {
+        web.window.localStorage.removeItem(candidateRawKey);
+        if (candidateRawKey.startsWith(_prefix)) {
+          final logical = candidateRawKey.substring(_prefix.length);
+          _cachedKeyOrder.remove(logical);
+          _cache.remove(logical);
+        }
+      } catch (_) {}
+
+      try {
+        web.window.localStorage.setItem(fullKey, value);
+        return;
+      } catch (retryError) {
+        if (!_isQuotaExceededError(retryError)) {
+          return;
+        }
+      }
+    }
+  }
+
+  String? _getRaw(String key) {
+    final cached = _cache[key];
+    if (cached != null) return cached;
+    if (_useLocalStorageFallback) {
+      try {
+        final fromStorage = web.window.localStorage.getItem('$_prefix$key');
+        if (fromStorage != null) {
+          _cache[key] = fromStorage;
+        }
+        return fromStorage;
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _setRawAsync(String key, String value) async {
+    _cache[key] = value;
+    if (_isCacheKey(key)) {
+      _touchCachedKey(key);
+    }
+    if (!_useLocalStorageFallback && _idb != null) {
+      final stored = await _putIdb(key, value);
+      if (stored) {
+        if (!_isCacheKey(key)) {
+          try {
+            web.window.localStorage.setItem(
+              '$_prefix' 'rev',
+              DateTime.now().millisecondsSinceEpoch.toString(),
+            );
+          } catch (_) {}
+        }
+        return;
+      }
+      _useLocalStorageFallback = true;
+    }
+    _writeLocalStorageWithEviction(key, value);
+  }
+
+  List<Map<String, dynamic>> _readList(String key) {
+    final raw = _getRaw(key);
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  Future<void> _writeListAsync(
+    String key,
+    List<Map<String, dynamic>> list,
+  ) async {
+    await _setRawAsync(key, jsonEncode(list));
+  }
+
+  Map<String, dynamic> _readMap(String key) {
+    final raw = _getRaw(key);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  Future<void> _writeMapAsync(String key, Map<String, dynamic> map) async {
+    await _setRawAsync(key, jsonEncode(map));
+  }
+
+  String _watchHistoryPausedKey(String profileId) =>
+      'watch_history_paused_$profileId';
 
   String _dirtyEntityKey(
     String entityType,
@@ -38,32 +446,32 @@ class LocalOfflineDb {
     return <String, String>{};
   }
 
-  void _writeDirtyMap(Map<String, String> dirtyMap) {
+  Future<void> _writeDirtyMap(Map<String, String> dirtyMap) async {
     final settings = _readMap('settings');
     if (dirtyMap.isEmpty) {
       settings.remove(_syncDirtyEntitiesKey);
     } else {
       settings[_syncDirtyEntitiesKey] = jsonEncode(dirtyMap);
     }
-    _writeMap('settings', settings);
+    await _writeMapAsync('settings', settings);
   }
 
-  void _markDirty(
+  Future<void> _markDirty(
     String entityType,
     String profileId,
     String entityId,
-  ) {
+  ) async {
     final dirtyMap = _readDirtyMap();
     dirtyMap[_dirtyEntityKey(entityType, profileId, entityId)] =
         DateTime.now().toUtc().toIso8601String();
-    _writeDirtyMap(dirtyMap);
+    await _writeDirtyMap(dirtyMap);
   }
 
-  void _removeDirtyEntities({
+  Future<void> _removeDirtyEntities({
     required String entityType,
     required String profileId,
     Iterable<String>? entityIds,
-  }) {
+  }) async {
     final dirtyMap = _readDirtyMap();
     if (dirtyMap.isEmpty) return;
     final targetIds = entityIds?.toSet();
@@ -84,7 +492,7 @@ class LocalOfflineDb {
       } catch (_) {}
     }
     if (changed) {
-      _writeDirtyMap(dirtyMap);
+      await _writeDirtyMap(dirtyMap);
     }
   }
 
@@ -119,6 +527,7 @@ class LocalOfflineDb {
     required String entityId,
     DateTime? upTo,
   }) async {
+    await _ensureInitialized();
     final dirtyMap = _readDirtyMap();
     final key = _dirtyEntityKey(entityType, profileId, entityId);
     final rawTs = dirtyMap[key];
@@ -130,10 +539,11 @@ class LocalOfflineDb {
       }
     }
     dirtyMap.remove(key);
-    _writeDirtyMap(dirtyMap);
+    await _writeDirtyMap(dirtyMap);
   }
 
   Future<void> clearSyncDirtyBefore(DateTime cutoff) async {
+    await _ensureInitialized();
     final dirtyMap = _readDirtyMap();
     if (dirtyMap.isEmpty) return;
     final cutoffUtc = cutoff.toUtc();
@@ -146,57 +556,8 @@ class LocalOfflineDb {
       }
     }
     if (changed) {
-      _writeDirtyMap(dirtyMap);
+      await _writeDirtyMap(dirtyMap);
     }
-  }
-
-  String? _getRaw(String key) {
-    try {
-      return web.window.localStorage.getItem('$_prefix$key');
-    } catch (_) {
-      return null;
-    }
-  }
-
-  void _setRaw(String key, String value) {
-    try {
-      web.window.localStorage.setItem('$_prefix$key', value);
-    } catch (_) {}
-  }
-
-  List<Map<String, dynamic>> _readList(String key) {
-    final raw = _getRaw(key);
-    if (raw == null || raw.isEmpty) return [];
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is List) {
-        return decoded
-            .whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList();
-      }
-    } catch (_) {}
-    return [];
-  }
-
-  void _writeList(String key, List<Map<String, dynamic>> list) {
-    _setRaw(key, jsonEncode(list));
-  }
-
-  Map<String, dynamic> _readMap(String key) {
-    final raw = _getRaw(key);
-    if (raw == null || raw.isEmpty) return {};
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is Map) {
-        return Map<String, dynamic>.from(decoded);
-      }
-    } catch (_) {}
-    return {};
-  }
-
-  void _writeMap(String key, Map<String, dynamic> map) {
-    _setRaw(key, jsonEncode(map));
   }
 
   Future<void> upsertDownload(LocalOfflineRecord record) async {
@@ -247,25 +608,29 @@ class LocalOfflineDb {
         'deleted_at': tombstone.deletedAt.toUtc().toIso8601String(),
       });
     }
-    _writeList('sync_tombstones', rows);
+    await _writeListAsync('sync_tombstones', rows);
   }
 
-  void _deleteTombstone({
+  Future<void> _deleteTombstone({
     required String entityType,
     required String profileId,
     required String entityId,
-  }) {
+  }) async {
     final rows = _readList('sync_tombstones');
+    final before = rows.length;
     rows.removeWhere(
       (r) =>
           r['entity_type'] == entityType &&
           r['profile_id'] == profileId &&
           r['entity_id'] == entityId,
     );
-    _writeList('sync_tombstones', rows);
+    if (rows.length != before) {
+      await _writeListAsync('sync_tombstones', rows);
+    }
   }
 
   Future<List<SyncTombstone>> listSyncTombstones() async {
+    await _ensureInitialized();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     final rows = _readList('sync_tombstones');
     rows.sort(
@@ -287,10 +652,83 @@ class LocalOfflineDb {
         .toList(growable: false);
   }
 
+  Future<bool> isWatchHistoryPaused({
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    await _ensureInitialized();
+    final map = _readMap('settings');
+    final raw = map[_watchHistoryPausedKey(profileId)]?.toString();
+    return raw == '1' || raw == 'true';
+  }
+
+  Future<void> setWatchHistoryPaused(
+    bool paused, {
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    await _ensureInitialized();
+    final map = _readMap('settings');
+    map[_watchHistoryPausedKey(profileId)] = paused ? '1' : '0';
+    await _writeMapAsync('settings', map);
+  }
+
+  Future<void> clearAllWatchHistory({
+    String profileId = ViewerProfile.defaultProfileId,
+  }) =>
+      clearAllWatchProgress(profileId: profileId);
+
+  Future<List<UserCollection>> listCollections({
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    await _ensureInitialized();
+    final rows = _readList('user_collections')
+        .where((r) => r['profile_id'] == profileId)
+        .toList();
+    rows.sort(
+      (a, b) => (b['updatedAt']?.toString() ?? b['updated_at']?.toString() ?? '')
+          .compareTo(
+        a['updatedAt']?.toString() ?? a['updated_at']?.toString() ?? '',
+      ),
+    );
+    return rows.map(UserCollection.fromJson).toList(growable: false);
+  }
+
+  Future<UserCollection> upsertCollection(
+    UserCollection collection, {
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    await _ensureInitialized();
+    final rows = _readList('user_collections');
+    rows.removeWhere(
+      (r) => r['profile_id'] == profileId && r['id'] == collection.id,
+    );
+    rows.add({
+      'profile_id': profileId,
+      ...collection.toJson(),
+    });
+    await _writeListAsync('user_collections', rows);
+    return collection;
+  }
+
+  Future<void> deleteCollection(
+    String id, {
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    await _ensureInitialized();
+    final rows = _readList('user_collections');
+    rows.removeWhere(
+      (r) => r['profile_id'] == profileId && r['id'] == id,
+    );
+    await _writeListAsync('user_collections', rows);
+  }
+
   Future<void> upsertWatchProgress(
     ContinueWatchingItem item, {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
+    if (await isWatchHistoryPaused(profileId: profileId)) {
+      return;
+    }
     final rows = _readList('watch_progress');
     rows.removeWhere(
       (r) => r['profile_id'] == profileId && r['episode_id'] == item.episodeId,
@@ -311,19 +749,20 @@ class LocalOfflineDb {
       'completed': item.completed,
       'updated_at': item.updatedAt.toUtc().toIso8601String(),
     });
-    _writeList('watch_progress', rows);
-    _deleteTombstone(
+    await _writeListAsync('watch_progress', rows);
+    await _deleteTombstone(
       entityType: SyncTombstone.typeWatchProgress,
       profileId: profileId,
       entityId: item.episodeId,
     );
-    _markDirty(SyncTombstone.typeWatchProgress, profileId, item.episodeId);
+    await _markDirty(SyncTombstone.typeWatchProgress, profileId, item.episodeId);
   }
 
   Future<List<ContinueWatchingItem>> listContinueWatching({
     int limit = 20,
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     final rows = _readList('watch_progress')
         .where((r) => r['profile_id'] == profileId && r['completed'] != true)
         .toList();
@@ -336,6 +775,7 @@ class LocalOfflineDb {
     int limit = 60,
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     final rows = _readList('watch_progress')
         .where((r) => r['profile_id'] == profileId)
         .toList();
@@ -348,6 +788,7 @@ class LocalOfflineDb {
     String episodeId, {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     for (final row in _readList('watch_progress')) {
       if (row['profile_id'] == profileId && row['episode_id'] == episodeId) {
         return _mapProgress(row);
@@ -360,6 +801,7 @@ class LocalOfflineDb {
     String titleSlug, {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     final rows = _readList('watch_progress')
         .where((r) => r['profile_id'] == profileId && r['title_slug'] == titleSlug)
         .toList();
@@ -373,11 +815,12 @@ class LocalOfflineDb {
     String episodeId, {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     final rows = _readList('watch_progress');
     rows.removeWhere(
       (r) => r['profile_id'] == profileId && r['episode_id'] == episodeId,
     );
-    _writeList('watch_progress', rows);
+    await _writeListAsync('watch_progress', rows);
     await _upsertTombstone(
       SyncTombstone(
         entityType: SyncTombstone.typeWatchProgress,
@@ -386,7 +829,7 @@ class LocalOfflineDb {
         deletedAt: DateTime.now().toUtc(),
       ),
     );
-    _removeDirtyEntities(
+    await _removeDirtyEntities(
       entityType: SyncTombstone.typeWatchProgress,
       profileId: profileId,
       entityIds: [episodeId],
@@ -398,6 +841,7 @@ class LocalOfflineDb {
     String profileId = ViewerProfile.defaultProfileId,
     DateTime? savedAt,
   }) async {
+    await _ensureInitialized();
     final rows = _readList('watchlist');
     rows.removeWhere(
       (r) => r['profile_id'] == profileId && r['title_id'] == title.id,
@@ -409,24 +853,25 @@ class LocalOfflineDb {
       'payload_json': title.toJson(),
       'saved_at': (savedAt ?? DateTime.now().toUtc()).toUtc().toIso8601String(),
     });
-    _writeList('watchlist', rows);
-    _deleteTombstone(
+    await _writeListAsync('watchlist', rows);
+    await _deleteTombstone(
       entityType: SyncTombstone.typeWatchlist,
       profileId: profileId,
       entityId: title.id,
     );
-    _markDirty(SyncTombstone.typeWatchlist, profileId, title.id);
+    await _markDirty(SyncTombstone.typeWatchlist, profileId, title.id);
   }
 
   Future<void> removeWatchlist(
     String titleId, {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     final rows = _readList('watchlist');
     rows.removeWhere(
       (r) => r['profile_id'] == profileId && r['title_id'] == titleId,
     );
-    _writeList('watchlist', rows);
+    await _writeListAsync('watchlist', rows);
     await _upsertTombstone(
       SyncTombstone(
         entityType: SyncTombstone.typeWatchlist,
@@ -435,7 +880,7 @@ class LocalOfflineDb {
         deletedAt: DateTime.now().toUtc(),
       ),
     );
-    _removeDirtyEntities(
+    await _removeDirtyEntities(
       entityType: SyncTombstone.typeWatchlist,
       profileId: profileId,
       entityIds: [titleId],
@@ -445,6 +890,7 @@ class LocalOfflineDb {
   Future<List<TimestampedWatchlistItem>> listWatchlistWithTimestamps({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     final rows = _readList('watchlist')
         .where((r) => r['profile_id'] == profileId)
@@ -485,6 +931,7 @@ class LocalOfflineDb {
     String titleId, {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     return _readList('watchlist').any(
       (r) => r['profile_id'] == profileId && r['title_id'] == titleId,
     );
@@ -495,6 +942,7 @@ class LocalOfflineDb {
     String profileId = ViewerProfile.defaultProfileId,
     DateTime? searchedAt,
   }) async {
+    await _ensureInitialized();
     final normalized = query.trim();
     if (normalized.isEmpty) return;
     final rows = _readList('search_history');
@@ -507,19 +955,20 @@ class LocalOfflineDb {
       'searched_at':
           (searchedAt ?? DateTime.now().toUtc()).toUtc().toIso8601String(),
     });
-    _writeList('search_history', rows);
-    _deleteTombstone(
+    await _writeListAsync('search_history', rows);
+    await _deleteTombstone(
       entityType: SyncTombstone.typeSearchHistory,
       profileId: profileId,
       entityId: normalized,
     );
-    _markDirty(SyncTombstone.typeSearchHistory, profileId, normalized);
+    await _markDirty(SyncTombstone.typeSearchHistory, profileId, normalized);
   }
 
   Future<List<TimestampedSearchHistoryItem>> listSearchHistoryWithTimestamps({
     int limit = 12,
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     final rows = _readList('search_history')
         .where((r) => r['profile_id'] == profileId)
@@ -555,13 +1004,14 @@ class LocalOfflineDb {
     String query, {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     final normalized = query.trim();
     if (normalized.isEmpty) return;
     final rows = _readList('search_history');
     rows.removeWhere(
       (r) => r['profile_id'] == profileId && r['query'] == normalized,
     );
-    _writeList('search_history', rows);
+    await _writeListAsync('search_history', rows);
     await _upsertTombstone(
       SyncTombstone(
         entityType: SyncTombstone.typeSearchHistory,
@@ -570,7 +1020,7 @@ class LocalOfflineDb {
         deletedAt: DateTime.now().toUtc(),
       ),
     );
-    _removeDirtyEntities(
+    await _removeDirtyEntities(
       entityType: SyncTombstone.typeSearchHistory,
       profileId: profileId,
       entityIds: [normalized],
@@ -580,6 +1030,7 @@ class LocalOfflineDb {
   Future<void> clearSearchHistory({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     final deletedAt = DateTime.now().toUtc();
     final rows = _readList('search_history');
     for (final row in rows) {
@@ -596,8 +1047,8 @@ class LocalOfflineDb {
       );
     }
     rows.removeWhere((r) => r['profile_id'] == profileId);
-    _writeList('search_history', rows);
-    _removeDirtyEntities(
+    await _writeListAsync('search_history', rows);
+    await _removeDirtyEntities(
       entityType: SyncTombstone.typeSearchHistory,
       profileId: profileId,
     );
@@ -606,6 +1057,7 @@ class LocalOfflineDb {
   Future<void> clearAllWatchProgress({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
+    await _ensureInitialized();
     final deletedAt = DateTime.now().toUtc();
     final rows = _readList('watch_progress');
     for (final row in rows) {
@@ -622,29 +1074,33 @@ class LocalOfflineDb {
       );
     }
     rows.removeWhere((r) => r['profile_id'] == profileId);
-    _writeList('watch_progress', rows);
-    _removeDirtyEntities(
+    await _writeListAsync('watch_progress', rows);
+    await _removeDirtyEntities(
       entityType: SyncTombstone.typeWatchProgress,
       profileId: profileId,
     );
   }
 
   Future<void> clearUserSyncData() async {
-    _writeList('watch_progress', const []);
-    _writeList('watchlist', const []);
-    _writeList('search_history', const []);
-    _writeList('viewer_profiles', const []);
-    _writeList('sync_tombstones', const []);
+    await _ensureInitialized();
+    await _writeListAsync('watch_progress', const []);
+    await _writeListAsync('watchlist', const []);
+    await _writeListAsync('search_history', const []);
+    await _writeListAsync('user_collections', const []);
+    await _writeListAsync('viewer_profiles', const []);
+    await _writeListAsync('sync_tombstones', const []);
     final settings = _readMap('settings');
     settings.remove('app_settings_v1');
     settings.remove('active_viewer_profile_id_v1');
     settings.remove('settings_updated_at_v1');
     settings.remove('cloud_sync_last_synced_at_v1');
     settings.remove(_syncDirtyEntitiesKey);
-    _writeMap('settings', settings);
+    settings.removeWhere((key, _) => key.startsWith('watch_history_paused_'));
+    await _writeMapAsync('settings', settings);
   }
 
   Future<void> replaceViewerProfiles(List<ViewerProfile> profiles) async {
+    await _ensureInitialized();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     final nextProfiles = profiles.isNotEmpty
         ? profiles
@@ -658,7 +1114,7 @@ class LocalOfflineDb {
               updatedAt: epochZero,
             ),
           ];
-    _writeList(
+    await _writeListAsync(
       'viewer_profiles',
       nextProfiles
           .map((p) => Map<String, dynamic>.from(p.toDbMap()))
@@ -672,6 +1128,7 @@ class LocalOfflineDb {
     List<SyncTombstone> tombstones = const [],
     bool pruneMissingBeforeSync = false,
   }) async {
+    await _ensureInitialized();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     for (final t in tombstones) {
       if (t.entityType == SyncTombstone.typeViewerProfile &&
@@ -702,23 +1159,28 @@ class LocalOfflineDb {
       if (deletedAt != null) {
         if (!entry.value.updatedAt.isAfter(deletedAt)) {
           localById.remove(entry.key);
-          _writeList(
+          await _writeListAsync(
             'watch_progress',
             _readList('watch_progress')
               ..removeWhere((r) => r['profile_id'] == entry.key),
           );
-          _writeList(
+          await _writeListAsync(
             'watchlist',
             _readList('watchlist')
               ..removeWhere((r) => r['profile_id'] == entry.key),
           );
-          _writeList(
+          await _writeListAsync(
             'search_history',
             _readList('search_history')
               ..removeWhere((r) => r['profile_id'] == entry.key),
           );
+          await _writeListAsync(
+            'user_collections',
+            _readList('user_collections')
+              ..removeWhere((r) => r['profile_id'] == entry.key),
+          );
         } else {
-          _deleteTombstone(
+          await _deleteTombstone(
             entityType: SyncTombstone.typeViewerProfile,
             profileId: ViewerProfile.defaultProfileId,
             entityId: entry.key,
@@ -747,7 +1209,7 @@ class LocalOfflineDb {
         continue;
       }
       if (deletedAt != null && remote.updatedAt.isAfter(deletedAt)) {
-        _deleteTombstone(
+        await _deleteTombstone(
           entityType: SyncTombstone.typeViewerProfile,
           profileId: ViewerProfile.defaultProfileId,
           entityId: remote.id,
@@ -780,7 +1242,7 @@ class LocalOfflineDb {
               );
     }
 
-    _writeList(
+    await _writeListAsync(
       'viewer_profiles',
       merged.values
           .map((p) => Map<String, dynamic>.from(p.toDbMap()))
@@ -792,6 +1254,7 @@ class LocalOfflineDb {
     String profileId,
     List<ContinueWatchingItem> items,
   ) async {
+    await _ensureInitialized();
     final rows = _readList('watch_progress')
       ..removeWhere((r) => r['profile_id'] == profileId);
     for (final item in items) {
@@ -812,7 +1275,7 @@ class LocalOfflineDb {
         'updated_at': item.updatedAt.toUtc().toIso8601String(),
       });
     }
-    _writeList('watch_progress', rows);
+    await _writeListAsync('watch_progress', rows);
   }
 
   Future<void> mergeProfileContinueWatching(
@@ -822,6 +1285,7 @@ class LocalOfflineDb {
     List<SyncTombstone> tombstones = const [],
     bool pruneMissingBeforeSync = false,
   }) async {
+    await _ensureInitialized();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     for (final t in tombstones) {
       if (t.entityType == SyncTombstone.typeWatchProgress &&
@@ -859,7 +1323,7 @@ class LocalOfflineDb {
         if (!entry.value.updatedAt.toUtc().isAfter(deletedAt)) {
           localById.remove(entry.key);
         } else {
-          _deleteTombstone(
+          await _deleteTombstone(
             entityType: SyncTombstone.typeWatchProgress,
             profileId: profileId,
             entityId: entry.key,
@@ -891,7 +1355,7 @@ class LocalOfflineDb {
         continue;
       }
       if (deletedAt != null && remoteUpdated.isAfter(deletedAt)) {
-        _deleteTombstone(
+        await _deleteTombstone(
           entityType: SyncTombstone.typeWatchProgress,
           profileId: profileId,
           entityId: remote.episodeId,
@@ -934,13 +1398,14 @@ class LocalOfflineDb {
         'updated_at': item.updatedAt.toUtc().toIso8601String(),
       });
     }
-    _writeList('watch_progress', otherRows);
+    await _writeListAsync('watch_progress', otherRows);
   }
 
   Future<void> replaceProfileWatchlist(
     String profileId,
     List<TitleSummary> items,
   ) async {
+    await _ensureInitialized();
     final rows = _readList('watchlist')
       ..removeWhere((r) => r['profile_id'] == profileId);
     final nowUtc = DateTime.now().toUtc();
@@ -954,7 +1419,7 @@ class LocalOfflineDb {
         'saved_at': nowUtc.subtract(Duration(milliseconds: i)).toIso8601String(),
       });
     }
-    _writeList('watchlist', rows);
+    await _writeListAsync('watchlist', rows);
   }
 
   Future<void> mergeProfileWatchlist(
@@ -964,6 +1429,7 @@ class LocalOfflineDb {
     List<SyncTombstone> tombstones = const [],
     bool pruneMissingBeforeSync = false,
   }) async {
+    await _ensureInitialized();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     for (final t in tombstones) {
       if (t.entityType == SyncTombstone.typeWatchlist &&
@@ -1016,7 +1482,7 @@ class LocalOfflineDb {
         if (!entry.value.savedAt.toUtc().isAfter(deletedAt)) {
           localById.remove(entry.key);
         } else {
-          _deleteTombstone(
+          await _deleteTombstone(
             entityType: SyncTombstone.typeWatchlist,
             profileId: profileId,
             entityId: entry.key,
@@ -1048,7 +1514,7 @@ class LocalOfflineDb {
         continue;
       }
       if (deletedAt != null && remoteSaved.isAfter(deletedAt)) {
-        _deleteTombstone(
+        await _deleteTombstone(
           entityType: SyncTombstone.typeWatchlist,
           profileId: profileId,
           entityId: remote.title.id,
@@ -1082,13 +1548,14 @@ class LocalOfflineDb {
         'saved_at': item.savedAt.toUtc().toIso8601String(),
       });
     }
-    _writeList('watchlist', otherRows);
+    await _writeListAsync('watchlist', otherRows);
   }
 
   Future<void> replaceProfileSearchHistory(
     String profileId,
     List<String> queries,
   ) async {
+    await _ensureInitialized();
     final rows = _readList('search_history')
       ..removeWhere((r) => r['profile_id'] == profileId);
     final nowUtc = DateTime.now().toUtc();
@@ -1106,7 +1573,7 @@ class LocalOfflineDb {
       });
       orderIndex++;
     }
-    _writeList('search_history', rows);
+    await _writeListAsync('search_history', rows);
   }
 
   Future<void> mergeProfileSearchHistory(
@@ -1116,6 +1583,7 @@ class LocalOfflineDb {
     List<SyncTombstone> tombstones = const [],
     bool pruneMissingBeforeSync = false,
   }) async {
+    await _ensureInitialized();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     for (final t in tombstones) {
       if (t.entityType == SyncTombstone.typeSearchHistory &&
@@ -1161,7 +1629,7 @@ class LocalOfflineDb {
         if (!entry.value.searchedAt.toUtc().isAfter(deletedAt)) {
           localByQuery.remove(entry.key);
         } else {
-          _deleteTombstone(
+          await _deleteTombstone(
             entityType: SyncTombstone.typeSearchHistory,
             profileId: profileId,
             entityId: entry.key,
@@ -1195,7 +1663,7 @@ class LocalOfflineDb {
         continue;
       }
       if (deletedAt != null && remoteSearched.isAfter(deletedAt)) {
-        _deleteTombstone(
+        await _deleteTombstone(
           entityType: SyncTombstone.typeSearchHistory,
           profileId: profileId,
           entityId: q,
@@ -1240,10 +1708,11 @@ class LocalOfflineDb {
         'searched_at': item.searchedAt.toUtc().toIso8601String(),
       });
     }
-    _writeList('search_history', otherRows);
+    await _writeListAsync('search_history', otherRows);
   }
 
   Future<List<ViewerProfile>> listViewerProfiles() async {
+    await _ensureInitialized();
     final raw = _readList('viewer_profiles');
     if (raw.isEmpty) {
       final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
@@ -1255,18 +1724,22 @@ class LocalOfflineDb {
         createdAt: epochZero,
         updatedAt: epochZero,
       );
-      _writeList('viewer_profiles', [Map<String, dynamic>.from(profile.toDbMap())]);
+      await _writeListAsync(
+        'viewer_profiles',
+        [Map<String, dynamic>.from(profile.toDbMap())],
+      );
       return [profile];
     }
     return raw.map(ViewerProfile.fromDbMap).toList(growable: false);
   }
 
   Future<void> upsertViewerProfile(ViewerProfile profile) async {
+    await _ensureInitialized();
     final rows = _readList('viewer_profiles');
     rows.removeWhere((r) => r['id'] == profile.id);
     rows.add(Map<String, dynamic>.from(profile.toDbMap()));
-    _writeList('viewer_profiles', rows);
-    _deleteTombstone(
+    await _writeListAsync('viewer_profiles', rows);
+    await _deleteTombstone(
       entityType: SyncTombstone.typeViewerProfile,
       profileId: ViewerProfile.defaultProfileId,
       entityId: profile.id,
@@ -1274,6 +1747,7 @@ class LocalOfflineDb {
   }
 
   Future<void> deleteViewerProfile(String profileId) async {
+    await _ensureInitialized();
     if (profileId == ViewerProfile.defaultProfileId) {
       throw StateError('Không thể xóa hồ sơ mặc định.');
     }
@@ -1287,35 +1761,45 @@ class LocalOfflineDb {
     );
     final profiles = _readList('viewer_profiles')
       ..removeWhere((r) => r['id'] == profileId);
-    _writeList('viewer_profiles', profiles);
+    await _writeListAsync('viewer_profiles', profiles);
 
     final progress = _readList('watch_progress')
       ..removeWhere((r) => r['profile_id'] == profileId);
-    _writeList('watch_progress', progress);
+    await _writeListAsync('watch_progress', progress);
 
     final watchlist = _readList('watchlist')
       ..removeWhere((r) => r['profile_id'] == profileId);
-    _writeList('watchlist', watchlist);
+    await _writeListAsync('watchlist', watchlist);
 
     final history = _readList('search_history')
       ..removeWhere((r) => r['profile_id'] == profileId);
-    _writeList('search_history', history);
+    await _writeListAsync('search_history', history);
 
-    _removeDirtyEntities(
+    final collections = _readList('user_collections')
+      ..removeWhere((r) => r['profile_id'] == profileId);
+    await _writeListAsync('user_collections', collections);
+
+    final settings = _readMap('settings');
+    if (settings.remove(_watchHistoryPausedKey(profileId)) != null) {
+      await _writeMapAsync('settings', settings);
+    }
+
+    await _removeDirtyEntities(
       entityType: SyncTombstone.typeWatchProgress,
       profileId: profileId,
     );
-    _removeDirtyEntities(
+    await _removeDirtyEntities(
       entityType: SyncTombstone.typeWatchlist,
       profileId: profileId,
     );
-    _removeDirtyEntities(
+    await _removeDirtyEntities(
       entityType: SyncTombstone.typeSearchHistory,
       profileId: profileId,
     );
   }
 
   Future<String?> getSetting(String key) async {
+    await _ensureInitialized();
     if (key.startsWith('cached_')) {
       final direct = _getRaw('setting_$key');
       if (direct != null) {
@@ -1327,13 +1811,14 @@ class LocalOfflineDb {
   }
 
   Future<void> setSetting(String key, String value) async {
+    await _ensureInitialized();
     if (key.startsWith('cached_')) {
-      _setRaw('setting_$key', value);
+      await _setRawAsync('setting_$key', value);
       return;
     }
     final map = _readMap('settings');
     map[key] = value;
-    _writeMap('settings', map);
+    await _writeMapAsync('settings', map);
   }
 
   ContinueWatchingItem _mapProgress(Map<String, dynamic> row) {
@@ -1354,5 +1839,12 @@ class LocalOfflineDb {
     );
   }
 
-  Future<void> close() async {}
+  Future<void> close() async {
+    try {
+      _idb?.close();
+    } catch (_) {}
+    _idb = null;
+    _initFuture = null;
+    _initialized = false;
+  }
 }

@@ -1,38 +1,6 @@
-class VaultCryptoException implements Exception {
-  const VaultCryptoException(this.message);
-  final String message;
+import '../domain/models/offline_vault_models.dart';
 
-  @override
-  String toString() => 'VaultCryptoException: $message';
-}
-
-class VaultLicenseExpiredException implements Exception {
-  const VaultLicenseExpiredException(this.message);
-  final String message;
-
-  @override
-  String toString() => 'VaultLicenseExpiredException: $message';
-}
-
-class DownloadCancelledException implements Exception {
-  const DownloadCancelledException([this.message = 'Đã hủy tải xuống.']);
-  final String message;
-
-  @override
-  String toString() => 'DownloadCancelledException: $message';
-}
-
-class VaultProxySession {
-  const VaultProxySession({
-    required this.playlistUrl,
-    required this.token,
-  });
-
-  final String playlistUrl;
-  final String token;
-
-  Future<void> close() async {}
-}
+export '../domain/models/offline_vault_models.dart';
 
 class DesktopOfflineVault {
   DesktopOfflineVault({
@@ -50,7 +18,9 @@ class DesktopOfflineVault {
     bool Function()? isCancelled,
     Future<void> Function()? waitIfPaused,
   }) async {
-    throw UnsupportedError('Tải ngoại tuyến chỉ khả dụng trên ứng dụng Windows và Android.');
+    throw UnsupportedError(
+      'Tải ngoại tuyến chỉ khả dụng trên ứng dụng Windows và Android.',
+    );
   }
 
   Future<String> downloadAndEncryptMp4({
@@ -61,7 +31,9 @@ class DesktopOfflineVault {
     bool Function()? isCancelled,
     Future<void> Function()? waitIfPaused,
   }) async {
-    throw UnsupportedError('Tải ngoại tuyến chỉ khả dụng trên ứng dụng Windows và Android.');
+    throw UnsupportedError(
+      'Tải ngoại tuyến chỉ khả dụng trên ứng dụng Windows và Android.',
+    );
   }
 
   Future<VaultProxySession> startProxy({
@@ -69,10 +41,14 @@ class DesktopOfflineVault {
     required DateTime licenseExpiresAt,
     String? manifestPathOverride,
   }) async {
-    throw UnsupportedError('Phát ngoại tuyến chỉ khả dụng trên ứng dụng Windows và Android.');
+    throw UnsupportedError(
+      'Phát ngoại tuyến chỉ khả dụng trên ứng dụng Windows và Android.',
+    );
   }
 
   Future<void> deleteEpisodeVault(String episodeId) async {}
+
+  Future<void> deleteVaultDirectory(String localManifestPath) async {}
 
   Future<int> calculateTotalVaultSizeBytes() async => 0;
 

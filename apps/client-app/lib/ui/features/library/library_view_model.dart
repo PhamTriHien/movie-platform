@@ -7,8 +7,10 @@ import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/title_models.dart';
+import '../../../domain/models/user_collection.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../core/user_error_formatter.dart';
+import '../../core/vi_text_matcher.dart';
 
 class LibraryViewModel extends ChangeNotifier {
   LibraryViewModel({
@@ -93,9 +95,13 @@ class LibraryViewModel extends ChangeNotifier {
   List<ContinueWatchingItem> continueWatching = const [];
   List<ContinueWatchingItem> watchHistory = const [];
   List<TitleSummary> watchlist = const [];
+  List<UserCollection> collections = const [];
   Map<String, WatchlistEpisodeUpdate> updatesBySlug = const {};
   List<LocalOfflineRecord> downloads = const [];
   int totalStorageBytes = 0;
+  String historySearchQuery = '';
+  bool isWatchHistoryPaused = false;
+  bool isPurgingExpired = false;
   bool _disposed = false;
   int _loadEpoch = 0;
   DateTime? _lastLoadStartedAt;
@@ -103,6 +109,37 @@ class LibraryViewModel extends ChangeNotifier {
 
   ValueListenable<Map<String, ActiveDownloadTask>> get activeDownloads =>
       _offlineRepository.activeDownloads;
+
+  List<ContinueWatchingItem> get filteredWatchHistory {
+    final query = historySearchQuery.trim();
+    if (query.isEmpty) return watchHistory;
+    return watchHistory
+        .where(
+          (item) => matchesViQuery(
+            query,
+            [item.displayTitle, item.displayEpisodeTitle, item.titleSlug],
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  int get expiredDownloadsCount => downloads
+      .where(
+        (d) =>
+            d.status == OfflineDownloadStatus.expired ||
+            d.status == OfflineDownloadStatus.revoked ||
+            !d.isPlayable,
+      )
+      .length;
+
+  List<TitleSummary> titlesInCollection(UserCollection collection) {
+    if (collection.titleSlugs.isEmpty || watchlist.isEmpty) return const [];
+    final bySlug = {for (final title in watchlist) title.slug: title};
+    return [
+      for (final slug in collection.titleSlugs)
+        if (bySlug[slug] != null) bySlug[slug]!,
+    ];
+  }
 
   Future<void> load({bool force = false}) async {
     final now = DateTime.now();
@@ -131,7 +168,9 @@ class LibraryViewModel extends ChangeNotifier {
         _catalogRepository.fetchWatchHistory(includeRemote: includeRemote),
         _catalogRepository.fetchWatchlist(includeRemote: includeRemote),
         _offlineRepository.syncAndListDownloads(),
-        _offlineRepository.getTotalStorageBytes(),
+        _offlineRepository.getTotalDownloadedBytes(),
+        _catalogRepository.listCollections(),
+        _catalogRepository.isWatchHistoryPaused(),
       ]);
       if (_disposed || epoch != _loadEpoch) return;
 
@@ -140,6 +179,8 @@ class LibraryViewModel extends ChangeNotifier {
       watchlist = results[2] as List<TitleSummary>;
       downloads = results[3] as List<LocalOfflineRecord>;
       totalStorageBytes = results[4] as int;
+      collections = results[5] as List<UserCollection>;
+      isWatchHistoryPaused = results[6] as bool;
 
       final seriesWatchlist = watchlist
           .where((item) => item.type == TitleType.series)
@@ -171,13 +212,153 @@ class LibraryViewModel extends ChangeNotifier {
     try {
       final results = await Future.wait<dynamic>([
         _offlineRepository.syncAndListDownloads(),
-        _offlineRepository.getTotalStorageBytes(),
+        _offlineRepository.getTotalDownloadedBytes(),
       ]);
       if (_disposed) return;
       downloads = results[0] as List<LocalOfflineRecord>;
       totalStorageBytes = results[1] as int;
       notifyListeners();
     } catch (_) {}
+  }
+
+  Future<int> purgeExpiredDownloads() async {
+    if (isPurgingExpired) return 0;
+    isPurgingExpired = true;
+    notifyListeners();
+    try {
+      final removed = await _offlineRepository.purgeExpiredDownloads();
+      if (_disposed) return removed;
+      await refreshDownloads();
+      return removed;
+    } finally {
+      if (!_disposed) {
+        isPurgingExpired = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  void setHistorySearchQuery(String query) {
+    if (historySearchQuery == query) return;
+    historySearchQuery = query;
+    notifyListeners();
+  }
+
+  Future<void> setWatchHistoryPaused(bool paused) async {
+    if (isWatchHistoryPaused == paused) return;
+    await _catalogRepository.setWatchHistoryPaused(paused);
+    if (_disposed) return;
+    isWatchHistoryPaused = paused;
+    notifyListeners();
+  }
+
+  Future<void> clearAllWatchHistory() async {
+    await _catalogRepository.clearAllWatchHistory();
+    if (_disposed) return;
+    continueWatching = const [];
+    watchHistory = const [];
+    notifyListeners();
+  }
+
+  Future<UserCollection?> createCollection(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return null;
+    final now = DateTime.now().toUtc();
+    final created = UserCollection(
+      id: 'col-${now.microsecondsSinceEpoch}',
+      name: trimmed,
+      titleSlugs: const [],
+      createdAt: now,
+      updatedAt: now,
+    );
+    final saved = await _catalogRepository.upsertCollection(created);
+    if (_disposed) return saved;
+    collections = [
+      saved,
+      ...collections.where((c) => c.id != saved.id),
+    ];
+    notifyListeners();
+    return saved;
+  }
+
+  Future<UserCollection?> renameCollection(String id, String nextName) async {
+    final trimmed = nextName.trim();
+    if (trimmed.isEmpty) return null;
+    final existing = collections.where((c) => c.id == id).firstOrNull;
+    if (existing == null) return null;
+    final updated = existing.copyWith(
+      name: trimmed,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    final saved = await _catalogRepository.upsertCollection(updated);
+    if (_disposed) return saved;
+    collections = [
+      saved,
+      ...collections.where((c) => c.id != saved.id),
+    ];
+    notifyListeners();
+    return saved;
+  }
+
+  Future<void> deleteCollection(String id) async {
+    await _catalogRepository.deleteCollection(id);
+    if (_disposed) return;
+    collections = collections.where((c) => c.id != id).toList(growable: false);
+    notifyListeners();
+  }
+
+  Future<void> addTitleToCollection(
+    String collectionId,
+    String titleSlug,
+  ) async {
+    final slug = titleSlug.trim();
+    if (slug.isEmpty) return;
+    final existing = collections.where((c) => c.id == collectionId).firstOrNull;
+    if (existing == null || existing.titleSlugs.contains(slug)) return;
+    final updated = existing.copyWith(
+      titleSlugs: [...existing.titleSlugs, slug],
+      updatedAt: DateTime.now().toUtc(),
+    );
+    final saved = await _catalogRepository.upsertCollection(updated);
+    if (_disposed) return;
+    collections = collections
+        .map((c) => c.id == saved.id ? saved : c)
+        .toList(growable: false);
+    notifyListeners();
+  }
+
+  Future<void> removeTitleFromCollection(
+    String collectionId,
+    String titleSlug,
+  ) async {
+    final slug = titleSlug.trim();
+    final existing = collections.where((c) => c.id == collectionId).firstOrNull;
+    if (existing == null || !existing.titleSlugs.contains(slug)) return;
+    final updated = existing.copyWith(
+      titleSlugs: existing.titleSlugs
+          .where((item) => item != slug)
+          .toList(growable: false),
+      updatedAt: DateTime.now().toUtc(),
+    );
+    final saved = await _catalogRepository.upsertCollection(updated);
+    if (_disposed) return;
+    collections = collections
+        .map((c) => c.id == saved.id ? saved : c)
+        .toList(growable: false);
+    notifyListeners();
+  }
+
+  Future<void> toggleTitleInCollection(
+    String collectionId,
+    String titleSlug,
+  ) async {
+    final existing = collections.where((c) => c.id == collectionId).firstOrNull;
+    if (existing == null) return;
+    if (existing.titleSlugs.contains(titleSlug.trim())) {
+      await removeTitleFromCollection(collectionId, titleSlug);
+    } else {
+      await addTitleToCollection(collectionId, titleSlug);
+    }
   }
 
   Future<void> dismissContinueWatching(String episodeId) async {

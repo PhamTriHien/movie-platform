@@ -1,16 +1,21 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { getJson, setJson } from '../../cache/redis.js';
 import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
 import { query } from '../../database/db.js';
+import { isSupabaseRestEnabled, supabaseRestRequest } from '../../database/supabase-rest.js';
 export { proxyRemoteImage } from '../../integrations/media-proxy/image-proxy.service.js';
 import {
   buildUpcomingGroups,
+  canonicalTitleSlug,
   checkWatchlistEpisodeUpdates,
   getAggregatedHomeCatalog,
   getAggregatedLatestTitles,
   getAggregatedTitleBySlug,
   getAggregatedTopRatedTitles,
   getAggregatedUpcomingCatalog,
+  getCachedTitleMeta,
   getCatalogSourcesStatus,
   getPersonalizedRecommendations,
   hasEpisodeProgressed,
@@ -22,12 +27,20 @@ import {
   deterministicUuid,
   getLiveSitemapEntries,
 } from '../../integrations/video-provider/phimapi.live.js';
-import { formatReleaseLabel } from '../../integrations/video-provider/provider-utils.js';
+import {
+  formatReleaseLabel,
+  slugifyVi,
+} from '../../integrations/video-provider/provider-utils.js';
 import {
   sanitizePublicHomeCatalog,
   sanitizePublicTitleDetail,
   sanitizePublicTitleSummary,
 } from '../../integrations/video-provider/source-normalizer.js';
+import {
+  listContinueWatching,
+  listWatchlist,
+  WATCH_COMPLETION_RATIO,
+} from '../activity/activity.service.js';
 
 const HOME_CACHE_KEY = 'catalog:home:v2';
 const HOME_CACHE_TTL_SECONDS = 60;
@@ -244,8 +257,244 @@ function normalizeStringArray(values, maxItems) {
   return out;
 }
 
+function addWeightedPreference(weightMap, rawKey, weight) {
+  if (typeof rawKey !== 'string' || !Number.isFinite(weight) || weight <= 0) return;
+  const key = rawKey.trim().toLowerCase();
+  if (!key) return;
+  weightMap.set(key, (weightMap.get(key) || 0) + weight);
+}
+
+function rankWeightedPreferences(weightMap, maxItems) {
+  return Array.from(weightMap.entries())
+    .sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      return a[0].localeCompare(b[0]);
+    })
+    .slice(0, maxItems)
+    .map(([key]) => key);
+}
+
+function extractGenreSlugsFromMeta(meta) {
+  if (!meta || typeof meta !== 'object') return [];
+  const out = [];
+  const seen = new Set();
+  const pushSlug = (candidate) => {
+    const clean = typeof candidate === 'string' ? candidate.trim().toLowerCase() : '';
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  if (Array.isArray(meta.genreSlugs)) {
+    for (const slug of meta.genreSlugs) {
+      pushSlug(slug);
+    }
+  }
+  if (Array.isArray(meta.genres)) {
+    for (const g of meta.genres) {
+      if (typeof g === 'string') {
+        pushSlug(slugifyVi(g));
+      } else if (g && typeof g === 'object') {
+        pushSlug(g.slug || (typeof g.name === 'string' ? slugifyVi(g.name) : ''));
+      }
+    }
+  }
+  return out;
+}
+
+function extractCountrySlugFromMeta(meta) {
+  if (!meta || typeof meta !== 'object') return null;
+  if (typeof meta.countryCode === 'string' && meta.countryCode.trim()) {
+    return meta.countryCode.trim().toLowerCase();
+  }
+  if (typeof meta.countryName === 'string' && meta.countryName.trim()) {
+    return slugifyVi(meta.countryName) || null;
+  }
+  return null;
+}
+
+function computeRecencyMultiplier(isoDate, nowMs = Date.now()) {
+  const ts = typeof isoDate === 'string' ? Date.parse(isoDate) : NaN;
+  if (!Number.isFinite(ts)) return 1.0;
+  const ageDays = Math.max(0, (nowMs - ts) / (24 * 60 * 60 * 1000));
+  if (ageDays <= 7) return 1.5;
+  if (ageDays <= 30) return 1.1;
+  return 0.7;
+}
+
+async function readLocalUserPositiveReviews(userId) {
+  if (!userId) return [];
+  try {
+    const raw = await fs.readFile(path.join(env.dataDir, 'user-reviews.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed?.reviews) ? parsed.reviews : [];
+    return list
+      .filter((entry) => entry && entry.userId === userId && Number(entry.rating) >= 4 && entry.titleSlug)
+      .map((entry) => ({
+        titleSlug: String(entry.titleSlug).trim(),
+        rating: Number(entry.rating),
+        updatedAt: entry.updatedAt || entry.createdAt || null,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function loadLiveUserPositiveReviews(userId, accessToken) {
+  if (!userId) return [];
+  const results = [];
+  const seen = new Set();
+
+  if (isSupabaseRestEnabled()) {
+    try {
+      const rows = await supabaseRestRequest('title_reviews', {
+        method: 'GET',
+        query: {
+          user_id: `eq.${userId}`,
+          rating: 'gte.4',
+          select: 'title_slug,rating,updated_at',
+          order: 'rating.desc,updated_at.desc',
+          limit: '30',
+        },
+        accessToken,
+      });
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          const slug = typeof row?.title_slug === 'string' ? row.title_slug.trim() : '';
+          const rating = Number(row?.rating);
+          if (!slug || !Number.isFinite(rating) || rating < 4 || seen.has(slug)) continue;
+          seen.add(slug);
+          results.push({ titleSlug: slug, rating, updatedAt: row.updated_at || null });
+        }
+      }
+    } catch {
+      // Non-fatal Supabase REST review lookup
+    }
+  }
+
+  const localReviews = await readLocalUserPositiveReviews(userId);
+  for (const review of localReviews) {
+    if (!seen.has(review.titleSlug)) {
+      seen.add(review.titleSlug);
+      results.push(review);
+    }
+  }
+  return results;
+}
+
+async function deriveLiveUserRecommendationSignals({
+  userId,
+  accessToken,
+  profileId,
+  preferredGenres,
+  preferredCountries,
+  excludeSlugs,
+}) {
+  const genreWeights = new Map();
+  const countryWeights = new Map();
+  const excludeSet = new Set(normalizeStringArray(excludeSlugs));
+
+  for (const g of normalizeStringArray(preferredGenres)) {
+    addWeightedPreference(genreWeights, g, 3.0);
+  }
+  for (const c of normalizeStringArray(preferredCountries)) {
+    addWeightedPreference(countryWeights, c, 3.0);
+  }
+
+  if (userId) {
+    const [watchRes, watchlistRes, reviewsRes] = await Promise.allSettled([
+      listContinueWatching({
+        userId,
+        profileId,
+        accessToken,
+        includeCompleted: true,
+        limit: 50,
+      }),
+      listWatchlist({ userId, profileId, accessToken }),
+      loadLiveUserPositiveReviews(userId, accessToken),
+    ]);
+
+    const watchlistItems =
+      watchlistRes.status === 'fulfilled' && Array.isArray(watchlistRes.value)
+        ? watchlistRes.value
+        : [];
+    const watchlistByCanonical = new Map();
+    for (const item of watchlistItems) {
+      if (!item?.slug) continue;
+      watchlistByCanonical.set(canonicalTitleSlug(item.slug), item);
+      const cached =
+        getCachedTitleMeta(item.slug) || getCachedTitleMeta(canonicalTitleSlug(item.slug));
+      const genres = extractGenreSlugsFromMeta(item);
+      const fallbackGenres = genres.length > 0 ? genres : extractGenreSlugsFromMeta(cached);
+      for (const g of fallbackGenres) {
+        addWeightedPreference(genreWeights, g, 2.0);
+      }
+      const country = extractCountrySlugFromMeta(item) || extractCountrySlugFromMeta(cached);
+      if (country) {
+        addWeightedPreference(countryWeights, country, 1.8);
+      }
+    }
+
+    const watchItems =
+      watchRes.status === 'fulfilled' && Array.isArray(watchRes.value) ? watchRes.value : [];
+    const nowMs = Date.now();
+    for (const entry of watchItems) {
+      const slug = typeof entry?.titleSlug === 'string' ? entry.titleSlug.trim() : '';
+      if (!slug) continue;
+      const duration = Number(entry.durationSeconds || 0);
+      const position = Number(entry.positionSeconds || 0);
+      const isCompleted =
+        Boolean(entry.completed) ||
+        (duration > 0 && position / duration >= WATCH_COMPLETION_RATIO);
+      if (isCompleted) {
+        excludeSet.add(slug.toLowerCase());
+      }
+      const canonical = canonicalTitleSlug(slug);
+      const meta =
+        getCachedTitleMeta(slug) ||
+        getCachedTitleMeta(canonical) ||
+        watchlistByCanonical.get(canonical);
+      if (!meta) continue;
+      const weight = computeRecencyMultiplier(entry.updatedAt, nowMs) * (isCompleted ? 2.2 : 1.4);
+      for (const g of extractGenreSlugsFromMeta(meta)) {
+        addWeightedPreference(genreWeights, g, weight);
+      }
+      const country = extractCountrySlugFromMeta(meta);
+      if (country) {
+        addWeightedPreference(countryWeights, country, weight * 0.8);
+      }
+    }
+
+    const positiveReviews =
+      reviewsRes.status === 'fulfilled' && Array.isArray(reviewsRes.value) ? reviewsRes.value : [];
+    for (const review of positiveReviews) {
+      const canonical = canonicalTitleSlug(review.titleSlug);
+      const meta =
+        getCachedTitleMeta(review.titleSlug) ||
+        getCachedTitleMeta(canonical) ||
+        watchlistByCanonical.get(canonical);
+      if (!meta) continue;
+      const weight = review.rating >= 5 ? 3.5 : 2.5;
+      for (const g of extractGenreSlugsFromMeta(meta)) {
+        addWeightedPreference(genreWeights, g, weight);
+      }
+      const country = extractCountrySlugFromMeta(meta);
+      if (country) {
+        addWeightedPreference(countryWeights, country, weight * 0.8);
+      }
+    }
+  }
+
+  return {
+    preferredGenres: rankWeightedPreferences(genreWeights, 2),
+    preferredCountries: rankWeightedPreferences(countryWeights, 1),
+    excludeSlugs: Array.from(excludeSet),
+  };
+}
+
 export async function getCatalogRecommendations({
   userId = null,
+  accessToken = null,
+  profileId = 'default',
   preferredGenres = [],
   preferredCountries = [],
   excludeSlugs = [],
@@ -254,10 +503,18 @@ export async function getCatalogRecommendations({
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 16;
 
   if (!env.hasDatabaseUrl) {
-    const res = await getPersonalizedRecommendations({
+    const signals = await deriveLiveUserRecommendationSignals({
+      userId,
+      accessToken,
+      profileId,
       preferredGenres,
       preferredCountries,
       excludeSlugs,
+    });
+    const res = await getPersonalizedRecommendations({
+      preferredGenres: signals.preferredGenres,
+      preferredCountries: signals.preferredCountries,
+      excludeSlugs: signals.excludeSlugs,
       limit: safeLimit,
     });
     return {
@@ -266,51 +523,198 @@ export async function getCatalogRecommendations({
     };
   }
 
-  let cleanGenres = normalizeStringArray(preferredGenres, 2);
-  const cleanCountries = normalizeStringArray(preferredCountries, 1);
+  const genreWeights = new Map();
+  const countryWeights = new Map();
   const excludedSet = new Set(
-    normalizeStringArray(excludeSlugs).map((s) => s.replace(/^nc:/i, ''))
+    normalizeStringArray(excludeSlugs).map((s) => canonicalTitleSlug(s))
   );
 
-  if (userId && cleanGenres.length === 0) {
-    try {
-      const userPrefsRes = await query(
-        `SELECT g.slug, count(*)::int AS cnt
-         FROM movie.watchlist w
-         JOIN movie.title_genres tg ON tg.title_id = w.title_id
-         JOIN movie.genres g ON g.id = tg.genre_id
-         WHERE w.user_id = $1
-         GROUP BY g.slug
-         ORDER BY cnt DESC, g.slug ASC
-         LIMIT 2`,
+  for (const g of normalizeStringArray(preferredGenres)) {
+    addWeightedPreference(genreWeights, g, 3.0);
+  }
+  for (const c of normalizeStringArray(preferredCountries)) {
+    addWeightedPreference(countryWeights, c, 3.0);
+  }
+
+  if (userId) {
+    const [watchPrefRes, reviewPrefRes, watchlistPrefRes] = await Promise.allSettled([
+      query(
+        `SELECT
+           lwp.title_slug,
+           lwp.completed,
+           lwp.updated_at,
+           t.country_code,
+           coalesce(
+             (
+               SELECT array_agg(DISTINCT g.slug)
+               FROM movie.title_genres tg
+               JOIN movie.genres g ON g.id = tg.genre_id
+               WHERE tg.title_id = t.id
+             ),
+             ARRAY[]::text[]
+           ) AS genre_slugs
+         FROM movie.live_watch_progress lwp
+         LEFT JOIN movie.titles t
+           ON t.slug = lwp.title_slug OR t.id::text = lwp.title_id
+         WHERE lwp.user_id = $1
+           AND lwp.profile_id = $2
+         ORDER BY lwp.updated_at DESC
+         LIMIT 50`,
+        [userId, profileId || 'default']
+      ),
+      query(
+        `SELECT
+           tr.title_slug,
+           tr.rating,
+           t.country_code,
+           coalesce(
+             (
+               SELECT array_agg(DISTINCT g.slug)
+               FROM movie.title_genres tg
+               JOIN movie.genres g ON g.id = tg.genre_id
+               WHERE tg.title_id = t.id
+             ),
+             ARRAY[]::text[]
+           ) AS genre_slugs
+         FROM movie.title_reviews tr
+         JOIN movie.titles t
+           ON t.id = tr.title_id OR t.slug = tr.title_slug
+         WHERE tr.user_id = $1
+           AND tr.rating >= 4
+         ORDER BY tr.rating DESC, tr.updated_at DESC
+         LIMIT 30`,
         [userId]
-      );
-      cleanGenres = userPrefsRes.rows.map((r) => String(r.slug).toLowerCase());
-    } catch {
-      // Non-fatal preference lookup
+      ),
+      query(
+        `SELECT
+           t.country_code,
+           coalesce(
+             (
+               SELECT array_agg(DISTINCT g.slug)
+               FROM movie.title_genres tg
+               JOIN movie.genres g ON g.id = tg.genre_id
+               WHERE tg.title_id = t.id
+             ),
+             ARRAY[]::text[]
+           ) AS genre_slugs
+         FROM movie.watchlist w
+         JOIN movie.titles t ON t.id = w.title_id
+         WHERE w.user_id = $1
+         LIMIT 50`,
+        [userId]
+      ),
+    ]);
+
+    const nowMs = Date.now();
+    if (watchPrefRes.status === 'fulfilled' && Array.isArray(watchPrefRes.value?.rows)) {
+      for (const row of watchPrefRes.value.rows) {
+        if (row.completed && typeof row.title_slug === 'string' && row.title_slug.trim()) {
+          excludedSet.add(canonicalTitleSlug(row.title_slug));
+        }
+        const weight =
+          computeRecencyMultiplier(
+            row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
+            nowMs
+          ) * (row.completed ? 2.2 : 1.4);
+        if (Array.isArray(row.genre_slugs)) {
+          for (const g of row.genre_slugs) {
+            addWeightedPreference(genreWeights, g, weight);
+          }
+        }
+        if (row.country_code) {
+          addWeightedPreference(countryWeights, row.country_code, weight * 0.8);
+        }
+      }
+    }
+
+    if (reviewPrefRes.status === 'fulfilled' && Array.isArray(reviewPrefRes.value?.rows)) {
+      for (const row of reviewPrefRes.value.rows) {
+        const weight = Number(row.rating) >= 5 ? 3.5 : 2.5;
+        if (Array.isArray(row.genre_slugs)) {
+          for (const g of row.genre_slugs) {
+            addWeightedPreference(genreWeights, g, weight);
+          }
+        }
+        if (row.country_code) {
+          addWeightedPreference(countryWeights, row.country_code, weight * 0.8);
+        }
+      }
+    }
+
+    if (watchlistPrefRes.status === 'fulfilled' && Array.isArray(watchlistPrefRes.value?.rows)) {
+      for (const row of watchlistPrefRes.value.rows) {
+        if (Array.isArray(row.genre_slugs)) {
+          for (const g of row.genre_slugs) {
+            addWeightedPreference(genreWeights, g, 2.0);
+          }
+        }
+        if (row.country_code) {
+          addWeightedPreference(countryWeights, row.country_code, 1.8);
+        }
+      }
     }
   }
 
-  const candidateResult = await query(
-    `${TITLE_SUMMARY_SELECT}
-     FROM movie.titles t
-     WHERE t.status = 'published'
-     ORDER BY
-       CASE
-         WHEN (t.seo_meta->>'rating') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (t.seo_meta->>'rating')::numeric
-         ELSE NULL
-       END DESC NULLS LAST,
-       t.release_year DESC NULLS LAST,
-       t.created_at DESC
-     LIMIT 120`
-  );
+  const cleanGenres = rankWeightedPreferences(genreWeights, 2);
+  const cleanCountries = rankWeightedPreferences(countryWeights, 1);
+  const excludedSlugsArray = Array.from(excludedSet);
+
+  const ratingOrderSql = `
+    ORDER BY
+      CASE
+        WHEN (t.seo_meta->>'rating') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (t.seo_meta->>'rating')::numeric
+        ELSE NULL
+      END DESC NULLS LAST,
+      t.release_year DESC NULLS LAST,
+      t.created_at DESC`;
+
+  let candidateRows = [];
+  if (cleanGenres.length > 0 || cleanCountries.length > 0) {
+    const targetedRes = await query(
+      `${TITLE_SUMMARY_SELECT}
+       FROM movie.titles t
+       WHERE t.status = 'published'
+         AND (
+           (cardinality($1::text[]) > 0 AND EXISTS (
+             SELECT 1
+             FROM movie.title_genres tg
+             JOIN movie.genres g ON g.id = tg.genre_id
+             WHERE tg.title_id = t.id AND g.slug = ANY($1::text[])
+           ))
+           OR (cardinality($2::text[]) > 0 AND t.country_code = ANY($2::text[]))
+         )
+         AND (cardinality($3::text[]) = 0 OR NOT (lower(t.slug) = ANY($3::text[])))
+       ${ratingOrderSql}
+       LIMIT 120`,
+      [cleanGenres, cleanCountries, excludedSlugsArray]
+    );
+    candidateRows = targetedRes.rows || [];
+  }
+
+  if (candidateRows.length < safeLimit) {
+    const backfillRes = await query(
+      `${TITLE_SUMMARY_SELECT}
+       FROM movie.titles t
+       WHERE t.status = 'published'
+       ${ratingOrderSql}
+       LIMIT 120`
+    );
+    const seenIds = new Set(candidateRows.map((r) => r.id || r.slug));
+    for (const row of backfillRes.rows || []) {
+      const key = row.id || row.slug;
+      if (!seenIds.has(key)) {
+        seenIds.add(key);
+        candidateRows.push(row);
+      }
+    }
+  }
 
   const genreSet = new Set(cleanGenres);
   const countrySet = new Set(cleanCountries);
 
-  const items = candidateResult.rows
+  const items = candidateRows
     .map(mapTitleSummaryRow)
-    .filter((item) => !excludedSet.has(item.slug.replace(/^nc:/i, '').toLowerCase()))
+    .filter((item) => !excludedSet.has(canonicalTitleSlug(item.slug)))
     .map((item) => {
       const genreMatches = item.genres.reduce((acc, g) => {
         const slug = g?.slug ? String(g.slug).trim().toLowerCase() : '';

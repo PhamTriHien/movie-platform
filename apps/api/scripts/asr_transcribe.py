@@ -1,4 +1,6 @@
 import concurrent.futures
+import ctypes
+import gc
 import http.client
 import io
 import ipaddress
@@ -66,6 +68,33 @@ def _register_windows_cuda_dll_dirs():
     cuda_path = os.environ.get('CUDA_PATH')
     if cuda_path:
         add_dir(os.path.join(cuda_path, 'bin'))
+
+    v12_env_keys = sorted(
+        (k for k in os.environ.keys() if k.upper().startswith('CUDA_PATH_V12_')),
+        reverse=True,
+    )
+    for env_key in v12_env_keys:
+        env_val = os.environ.get(env_key)
+        if env_val:
+            add_dir(os.path.join(env_val, 'bin'))
+
+    toolkit_roots = []
+    prog_files = os.environ.get('ProgramFiles')
+    if prog_files:
+        toolkit_roots.append(os.path.join(prog_files, 'NVIDIA GPU Computing Toolkit', 'CUDA'))
+    toolkit_roots.append(r'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA')
+    for toolkit_root in toolkit_roots:
+        if not os.path.isdir(toolkit_root):
+            continue
+        try:
+            entries = sorted(
+                (e for e in os.listdir(toolkit_root) if e.lower().startswith('v12.')),
+                reverse=True,
+            )
+        except OSError:
+            entries = []
+        for entry in entries:
+            add_dir(os.path.join(toolkit_root, entry, 'bin'))
 
     if not dll_dirs:
         return
@@ -174,14 +203,32 @@ SILENCE_BOILERPLATE_RE = re.compile(
 SAFE_HOST_CACHE_TTL_SEC = 60.0
 _SAFE_HOST_CACHE = {}
 _SAFE_HOST_CACHE_LOCK = threading.Lock()
+_EMIT_LOCK = threading.Lock()
 
 
 def emit(payload):
-    try:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + '\n')
-        sys.stdout.flush()
-    except BrokenPipeError:
-        sys.exit(0)
+    line = json.dumps(payload, ensure_ascii=False) + '\n'
+    with _EMIT_LOCK:
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            sys.exit(0)
+
+
+def _make_job_emitter(job_id=None, run_id=None):
+    if not job_id and not run_id:
+        return emit
+
+    def _emit_tagged(payload):
+        tagged = dict(payload)
+        if job_id and 'jobId' not in tagged:
+            tagged['jobId'] = job_id
+        if run_id and 'runId' not in tagged:
+            tagged['runId'] = run_id
+        emit(tagged)
+
+    return _emit_tagged
 
 
 def sanitize_headers(raw_headers):
@@ -1133,7 +1180,9 @@ def _transcribe_with_fallback(
     source_lang_hint='',
     glossary_terms=None,
     time_map_fn=None,
+    emit_fn=emit,
 ):
+    effective_beam = max(1, int(state.get('beam_size') or beam_size or 1))
     try:
         return transcribe_audio_chunk(
             state['model'],
@@ -1141,7 +1190,7 @@ def _transcribe_with_fallback(
             window_start,
             locked_lang,
             title_hint,
-            beam_size=beam_size,
+            beam_size=effective_beam,
             consecutive_mid_lang=consecutive_mid_lang,
             source_lang_hint=source_lang_hint,
             glossary_terms=glossary_terms,
@@ -1150,8 +1199,14 @@ def _transcribe_with_fallback(
     except Exception:
         if state.get('device') != 'cuda':
             raise
+        next_model_name = 'base' if state.get('is_auto_model') else state['model_name']
+        next_beam = 1 if (state.get('is_auto_model') or state.get('is_auto_beam')) else effective_beam
+        old_model = state.get('model')
+        state['model'] = None
+        del old_model
+        gc.collect()
         cpu_model, next_dev, next_comp = load_whisper_model(
-            state['model_name'],
+            next_model_name,
             'cpu',
             'int8',
             state['threads'],
@@ -1159,10 +1214,12 @@ def _transcribe_with_fallback(
         state['model'] = cpu_model
         state['device'] = next_dev
         state['compute_type'] = next_comp
-        emit({
+        state['model_name'] = next_model_name
+        state['beam_size'] = next_beam
+        emit_fn({
             'type': 'status',
             'stage': 'model_ready',
-            'model': state['model_name'],
+            'model': next_model_name,
             'device': next_dev,
         })
         return transcribe_audio_chunk(
@@ -1171,7 +1228,7 @@ def _transcribe_with_fallback(
             window_start,
             locked_lang,
             title_hint,
-            beam_size=beam_size,
+            beam_size=next_beam,
             consecutive_mid_lang=consecutive_mid_lang,
             source_lang_hint=source_lang_hint,
             glossary_terms=glossary_terms,
@@ -1179,7 +1236,21 @@ def _transcribe_with_fallback(
         )
 
 
-def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_terms=None):
+def run_hls_pipeline(
+    cfg,
+    state,
+    prefetched_hls=None,
+    beam_size=None,
+    glossary_terms=None,
+    cancel_event=None,
+    emit_fn=emit,
+):
+    def is_cancelled():
+        return cancel_event is not None and cancel_event.is_set()
+
+    if is_cancelled():
+        return
+
     headers = sanitize_headers(cfg.get('headers'))
     title_hint = str(cfg.get('titleHint') or '').strip()
     source_lang_hint = str(cfg.get('sourceLanguageHint') or '').strip()
@@ -1191,11 +1262,13 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
         beam_size = max(1, int(beam_size))
     if glossary_terms is None:
         glossary_terms = cfg.get('glossaryTerms')
-    emit({'type': 'status', 'stage': 'fetching_audio'})
+    emit_fn({'type': 'status', 'stage': 'fetching_audio'})
     if prefetched_hls is not None:
         segments, total_duration = prefetched_hls.result()
     else:
         segments, total_duration = parse_hls_segments(cfg['streamUrl'], headers)
+    if is_cancelled():
+        return
     if not segments:
         raise ValueError('No playable segments found in HLS playlist')
 
@@ -1252,6 +1325,8 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
         return fetched
 
     def fetch_and_decode(seg):
+        if is_cancelled():
+            return np.zeros(0, dtype=np.float32), False
         try:
             raw_bytes, _ = safe_fetch_bytes(
                 seg['url'],
@@ -1260,6 +1335,8 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
                 retries=3,
                 byterange=seg.get('byterange'),
             )
+            if is_cancelled():
+                return np.zeros(0, dtype=np.float32), False
             key_info = seg.get('key')
             if key_info and key_info.get('method') == 'AES-128':
                 key_bytes = get_key_bytes(key_info)
@@ -1277,6 +1354,8 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as seg_pool, \
                 concurrent.futures.ThreadPoolExecutor(max_workers=1) as prefetch_pool:
             def load_window(group):
+                if is_cancelled():
+                    return np.zeros(0, dtype=np.float32), True, []
                 decoded_results = list(seg_pool.map(fetch_and_decode, group))
                 ok_count = sum(1 for _, ok in decoded_results if ok)
                 all_failed = len(decoded_results) > 0 and ok_count == 0
@@ -1299,7 +1378,12 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
 
             next_future = prefetch_pool.submit(load_window, windows[0])
             for idx, group in enumerate(windows):
+                if is_cancelled():
+                    next_future.cancel()
+                    return
                 audio, all_failed, seg_map = next_future.result()
+                if is_cancelled():
+                    return
                 if idx + 1 < len(windows):
                     next_future = prefetch_pool.submit(load_window, windows[idx + 1])
 
@@ -1309,7 +1393,7 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
 
                 if all_failed:
                     consecutive_failed_windows += 1
-                    emit({
+                    emit_fn({
                         'type': 'batch',
                         'language': locked_lang or 'und',
                         'windowStart': round(win_start, 3),
@@ -1326,7 +1410,7 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
                 consecutive_failed_windows = 0
                 if not emitted_transcribing:
                     emitted_transcribing = True
-                    emit({'type': 'status', 'stage': 'transcribing'})
+                    emit_fn({'type': 'status', 'stage': 'transcribing'})
                 time_map_fn = make_window_time_map(win_start, seg_map)
                 cues, locked_lang, batch_lang = _transcribe_with_fallback(
                     state,
@@ -1339,10 +1423,13 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
                     source_lang_hint=source_lang_hint,
                     glossary_terms=glossary_terms,
                     time_map_fn=time_map_fn,
+                    emit_fn=emit_fn,
                 )
+                if is_cancelled():
+                    return
                 processed_sec = min(effective_total, processed_sec + win_dur)
 
-                emit({
+                emit_fn({
                     'type': 'batch',
                     'language': batch_lang,
                     'windowStart': round(win_start, 3),
@@ -1352,7 +1439,9 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
                     'segments': cues,
                 })
 
-    emit({
+    if is_cancelled():
+        return
+    emit_fn({
         'type': 'done',
         'language': locked_lang or 'und',
         'duration': round(total_duration, 3),
@@ -1360,7 +1449,38 @@ def run_hls_pipeline(cfg, state, prefetched_hls=None, beam_size=None, glossary_t
     })
 
 
-def run_direct_media_pipeline(cfg, state, beam_size=None, glossary_terms=None):
+def _has_uncovered_in_range(range_start, range_end, skip_ranges):
+    cur = max(0.0, float(range_start))
+    limit = float(range_end)
+    if limit - cur < 0.5:
+        return False
+    if not skip_ranges:
+        return True
+    for rs, re_end in skip_ranges:
+        if re_end <= cur:
+            continue
+        if rs > cur + 0.5:
+            return True
+        cur = max(cur, re_end)
+        if cur >= limit - 0.5:
+            return False
+    return cur < limit - 0.5
+
+
+def run_direct_media_pipeline(
+    cfg,
+    state,
+    beam_size=None,
+    glossary_terms=None,
+    cancel_event=None,
+    emit_fn=emit,
+):
+    def is_cancelled():
+        return cancel_event is not None and cancel_event.is_set()
+
+    if is_cancelled():
+        return
+
     headers = sanitize_headers(cfg.get('headers'))
     title_hint = str(cfg.get('titleHint') or '').strip()
     source_lang_hint = str(cfg.get('sourceLanguageHint') or '').strip()
@@ -1387,8 +1507,11 @@ def run_direct_media_pipeline(cfg, state, beam_size=None, glossary_terms=None):
     stop_event = threading.Event()
     meta = {'duration': 0.0, 'error': None}
 
+    def should_stop():
+        return stop_event.is_set() or is_cancelled()
+
     def put_item(item):
-        while not stop_event.is_set():
+        while not should_stop():
             try:
                 chunk_queue.put(item, timeout=0.2)
                 return True
@@ -1397,36 +1520,133 @@ def run_direct_media_pipeline(cfg, state, beam_size=None, glossary_terms=None):
         return False
 
     def decode_worker():
-        resampler = av.AudioResampler(format='fltp', layout='mono', rate=16000)
-        buffer_parts = []
-        buffered_samples = 0
-        window_start = None
         target_dur = first_win
 
-        def flush_buffer():
-            nonlocal buffer_parts, buffered_samples, window_start, target_dur
-            if buffered_samples <= 1600 or window_start is None:
-                buffer_parts = []
-                buffered_samples = 0
-                window_start = None
-                return True
-            chunk_sec = buffered_samples / 16000.0
-            win_end = window_start + chunk_sec
-            if not (clean_skip and is_segment_covered(window_start, win_end, clean_skip)):
-                audio = np.concatenate(buffer_parts)
-                if not put_item((window_start, win_end, chunk_sec, audio)):
-                    return False
-                target_dur = next_win
+        def decode_pass(container, stream, total_duration, pass_start, pass_end_limit):
+            nonlocal target_dur
+            resampler = av.AudioResampler(format='fltp', layout='mono', rate=16000)
             buffer_parts = []
             buffered_samples = 0
-            window_start = win_end
-            return True
+            window_start = None
+
+            def flush_buffer():
+                nonlocal buffer_parts, buffered_samples, window_start, target_dur
+                if buffered_samples <= 1600 or window_start is None:
+                    buffer_parts = []
+                    buffered_samples = 0
+                    window_start = None
+                    return True
+                chunk_sec = buffered_samples / 16000.0
+                win_end = window_start + chunk_sec
+                if pass_end_limit is not None and win_end > pass_end_limit:
+                    keep_sec = max(0.0, pass_end_limit - window_start)
+                    keep_samples = int(keep_sec * 16000)
+                    if keep_samples <= 1600:
+                        buffer_parts = []
+                        buffered_samples = 0
+                        window_start = None
+                        return True
+                    audio = np.concatenate(buffer_parts)[:keep_samples]
+                    chunk_sec = audio.shape[0] / 16000.0
+                    win_end = window_start + chunk_sec
+                else:
+                    audio = np.concatenate(buffer_parts)
+                if not (clean_skip and is_segment_covered(window_start, win_end, clean_skip)):
+                    if not put_item((window_start, win_end, chunk_sec, audio)):
+                        return False
+                    target_dur = next_win
+                buffer_parts = []
+                buffered_samples = 0
+                window_start = win_end
+                return True
+
+            initial_seek = pass_start
+            if clean_skip:
+                for _ in range(len(clean_skip)):
+                    covered = _find_covering_range(initial_seek, clean_skip)
+                    if covered is None:
+                        break
+                    _, re_end = covered
+                    if pass_end_limit is not None and re_end >= pass_end_limit - 0.5:
+                        return True
+                    if total_duration > 0 and re_end >= total_duration - 1.0:
+                        return True
+                    initial_seek = re_end
+
+            if pass_end_limit is not None and initial_seek >= pass_end_limit - 0.5:
+                return True
+
+            last_seek_target = pass_start
+            if initial_seek > 0.5 and (total_duration <= 0 or initial_seek < total_duration - 2.0):
+                try:
+                    container.seek(int(initial_seek * av.time_base))
+                    last_seek_target = initial_seek
+                except Exception:
+                    pass
+            elif total_duration > 0 and clean_skip and initial_seek >= total_duration - 1.0:
+                return True
+
+            fallback_ts = initial_seek
+            for frame in container.decode(stream):
+                if should_stop():
+                    return False
+                if frame.pts is not None and stream.time_base is not None:
+                    frame_ts = max(0.0, float(frame.pts * stream.time_base))
+                    fallback_ts = frame_ts
+                else:
+                    frame_ts = fallback_ts
+                sample_rate = float(frame.sample_rate or 48000)
+                fallback_ts += frame.samples / sample_rate
+
+                if pass_end_limit is not None and frame_ts >= pass_end_limit:
+                    break
+
+                if clean_skip:
+                    covered = _find_covering_range(frame_ts, clean_skip)
+                    if covered is not None:
+                        _, re_end = covered
+                        if buffered_samples > 1600 and window_start is not None:
+                            if not flush_buffer():
+                                return False
+                        buffer_parts = []
+                        buffered_samples = 0
+                        window_start = None
+                        if pass_end_limit is not None and re_end >= pass_end_limit - 0.5:
+                            break
+                        if (
+                            re_end - frame_ts > 2.0
+                            and re_end > last_seek_target + 1.0
+                            and (total_duration <= 0 or re_end < total_duration - 1.0)
+                        ):
+                            try:
+                                container.seek(int(re_end * av.time_base))
+                                last_seek_target = re_end
+                            except Exception:
+                                last_seek_target = re_end
+                        continue
+
+                if window_start is None:
+                    window_start = frame_ts
+                for resampled in resampler.resample(frame):
+                    arr = resampled.to_ndarray()
+                    if arr.size == 0:
+                        continue
+                    samples = arr[0].astype(np.float32, copy=False)
+                    buffer_parts.append(samples)
+                    buffered_samples += samples.shape[0]
+
+                if buffered_samples >= int(target_dur * 16000):
+                    if not flush_buffer():
+                        return False
+
+            if not should_stop() and buffered_samples > 1600 and window_start is not None:
+                if not flush_buffer():
+                    return False
+            return not should_stop()
 
         try:
-            with av.open(
-                validated_url,
-                options={'rw_timeout': '15000000', 'headers': header_blob},
-            ) as container:
+            open_opts = {'rw_timeout': '15000000', 'headers': header_blob}
+            with av.open(validated_url, options=open_opts) as container:
                 if not container.streams.audio:
                     raise ValueError('No audio stream found in media')
                 stream = container.streams.audio[0]
@@ -1435,92 +1655,47 @@ def run_direct_media_pipeline(cfg, state, beam_size=None, glossary_terms=None):
                 )
                 meta['duration'] = total_duration
 
-                initial_seek = start_sec
-                if clean_skip:
-                    for _ in range(len(clean_skip)):
-                        covered = _find_covering_range(initial_seek, clean_skip)
-                        if covered is None:
-                            break
-                        _, re_end = covered
-                        if total_duration > 0 and re_end >= total_duration - 1.0:
-                            initial_seek = total_duration
-                            break
-                        initial_seek = re_end
+                keep_going = decode_pass(container, stream, total_duration, start_sec, None)
 
-                last_seek_target = start_sec
-                if initial_seek > 0.5 and (total_duration <= 0 or initial_seek < total_duration - 2.0):
+                wrap_limit = min(start_sec, total_duration) if total_duration > 0 else start_sec
+                if (
+                    keep_going
+                    and not should_stop()
+                    and wrap_limit > 0.5
+                    and _has_uncovered_in_range(0.0, wrap_limit, clean_skip)
+                ):
+                    rewound = False
                     try:
-                        container.seek(int(initial_seek * av.time_base))
-                        last_seek_target = initial_seek
+                        container.seek(0)
+                        rewound = True
                     except Exception:
-                        pass
-                elif total_duration > 0 and clean_skip and initial_seek >= total_duration - 1.0:
-                    return
-
-                fallback_ts = initial_seek
-                for frame in container.decode(stream):
-                    if stop_event.is_set():
-                        break
-                    if frame.pts is not None and stream.time_base is not None:
-                        frame_ts = max(0.0, float(frame.pts * stream.time_base))
-                        fallback_ts = frame_ts
+                        rewound = False
+                    if rewound:
+                        decode_pass(container, stream, total_duration, 0.0, wrap_limit)
                     else:
-                        frame_ts = fallback_ts
-                    sample_rate = float(frame.sample_rate or 48000)
-                    fallback_ts += frame.samples / sample_rate
-
-                    if clean_skip:
-                        covered = _find_covering_range(frame_ts, clean_skip)
-                        if covered is not None:
-                            _, re_end = covered
-                            if buffered_samples > 1600 and window_start is not None:
-                                if not flush_buffer():
-                                    break
-                            buffer_parts = []
-                            buffered_samples = 0
-                            window_start = None
-                            if (
-                                re_end - frame_ts > 2.0
-                                and re_end > last_seek_target + 1.0
-                                and (total_duration <= 0 or re_end < total_duration - 1.0)
-                            ):
-                                try:
-                                    container.seek(int(re_end * av.time_base))
-                                    last_seek_target = re_end
-                                except Exception:
-                                    last_seek_target = re_end
-                            continue
-
-                    if window_start is None:
-                        window_start = frame_ts
-                    for resampled in resampler.resample(frame):
-                        arr = resampled.to_ndarray()
-                        if arr.size == 0:
-                            continue
-                        samples = arr[0].astype(np.float32, copy=False)
-                        buffer_parts.append(samples)
-                        buffered_samples += samples.shape[0]
-
-                    if buffered_samples >= int(target_dur * 16000):
-                        if not flush_buffer():
-                            break
-
-                if not stop_event.is_set() and buffered_samples > 1600 and window_start is not None:
-                    flush_buffer()
+                        with av.open(validated_url, options=open_opts) as wrap_container:
+                            if wrap_container.streams.audio:
+                                wrap_stream = wrap_container.streams.audio[0]
+                                decode_pass(wrap_container, wrap_stream, total_duration, 0.0, wrap_limit)
         except Exception as exc:
             meta['error'] = exc
         finally:
-            if not stop_event.is_set():
+            if not should_stop():
                 put_item(None)
 
-    emit({'type': 'status', 'stage': 'fetching_audio'})
+    emit_fn({'type': 'status', 'stage': 'fetching_audio'})
     decoder_thread = threading.Thread(target=decode_worker, daemon=True)
     decoder_thread.start()
     emitted_transcribing = False
 
     try:
-        while True:
-            item = chunk_queue.get()
+        while not should_stop():
+            try:
+                item = chunk_queue.get(timeout=0.2)
+            except queue.Empty:
+                if not decoder_thread.is_alive():
+                    break
+                continue
             if item is None:
                 break
             chunk_start, win_end, chunk_sec, audio = item
@@ -1528,7 +1703,7 @@ def run_direct_media_pipeline(cfg, state, beam_size=None, glossary_terms=None):
                 continue
             if not emitted_transcribing:
                 emitted_transcribing = True
-                emit({'type': 'status', 'stage': 'transcribing'})
+                emit_fn({'type': 'status', 'stage': 'transcribing'})
             cues, locked_lang, batch_lang = _transcribe_with_fallback(
                 state,
                 audio,
@@ -1540,10 +1715,14 @@ def run_direct_media_pipeline(cfg, state, beam_size=None, glossary_terms=None):
                 source_lang_hint=source_lang_hint,
                 glossary_terms=glossary_terms,
                 time_map_fn=None,
+                emit_fn=emit_fn,
             )
+            if is_cancelled():
+                stop_event.set()
+                break
             processed_sec += chunk_sec
             total_duration = meta['duration']
-            emit({
+            emit_fn({
                 'type': 'batch',
                 'language': batch_lang,
                 'windowStart': round(chunk_start, 3),
@@ -1559,15 +1738,67 @@ def run_direct_media_pipeline(cfg, state, beam_size=None, glossary_terms=None):
         stop_event.set()
         decoder_thread.join(timeout=2.0)
 
+    if is_cancelled():
+        return
     if meta['error'] is not None:
         raise meta['error']
 
-    emit({
+    emit_fn({
         'type': 'done',
         'language': locked_lang or 'und',
         'duration': round(max(meta['duration'], processed_sec), 3),
         'processedSeconds': round(processed_sec, 3),
     })
+
+
+def _probe_cuda_dlls():
+    if os.name == 'nt':
+        for dll_name in ('cublas64_12.dll', 'cublasLt64_12.dll'):
+            try:
+                ctypes.WinDLL(dll_name)
+            except OSError:
+                return False
+        return True
+    for lib_name in ('libcublas.so.12', 'libcublas.so'):
+        try:
+            ctypes.CDLL(lib_name)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_auto_model_spec(raw_model):
+    model = str(raw_model or '').strip()
+    return not model or model.lower() == 'auto'
+
+
+def _is_auto_beam_spec(raw_beam):
+    return (
+        raw_beam is None
+        or raw_beam == 0
+        or (isinstance(raw_beam, str) and raw_beam.strip().lower() in ('', '0', 'auto'))
+    )
+
+
+def _is_local_cache_miss(exc):
+    cls_name = type(exc).__name__
+    msg = str(exc or '').lower()
+    if any(tok in msg for tok in ('cublas', 'cudnn', 'cudart', 'cuda', '.dll', '.so', 'winerror', 'ctranslate')):
+        return False
+    if cls_name in ('LocalEntryNotFoundError', 'EntryNotFoundError', 'RepositoryNotFoundError'):
+        return True
+    return any(
+        phrase in msg
+        for phrase in (
+            'local_files_only',
+            'cannot find the requested files',
+            'not found in the local cache',
+            'offline mode',
+            'no cached',
+            'snapshot',
+        )
+    )
 
 
 def resolve_device_and_compute(raw_device, raw_compute):
@@ -1577,7 +1808,7 @@ def resolve_device_and_compute(raw_device, raw_compute):
         has_cuda = False
         try:
             import ctranslate2
-            has_cuda = ctranslate2.get_cuda_device_count() > 0
+            has_cuda = ctranslate2.get_cuda_device_count() > 0 and _probe_cuda_dlls()
         except Exception:
             has_cuda = False
         dev = 'cuda' if has_cuda else 'cpu'
@@ -1594,7 +1825,7 @@ def resolve_model_and_beam(raw_model, raw_beam, active_device):
     if not model or model.lower() == 'auto':
         model = 'small' if dev == 'cuda' else 'base'
 
-    if raw_beam is None or raw_beam == 0 or (isinstance(raw_beam, str) and raw_beam.strip().lower() in ('', '0', 'auto')):
+    if _is_auto_beam_spec(raw_beam):
         beam = 2 if dev == 'cuda' else 1
     else:
         beam = max(1, int(raw_beam))
@@ -1610,46 +1841,389 @@ def _probe_cuda_model(model):
     list(segs)
 
 
-def load_whisper_model(model_name, device, compute_type, threads):
-    cpu_cap = min(6, max(2, (os.cpu_count() or 4) // 2))
-    cpu_threads = min(cpu_cap, max(2, int(threads))) if threads else cpu_cap
-
-    candidates = []
-    seen = set()
-
-    def add_candidate(d, c):
-        pair = (d, c)
-        if pair not in seen:
-            seen.add(pair)
-            candidates.append(pair)
-
-    add_candidate(device, compute_type)
-    if device == 'cuda':
-        for fallback_comp in ('int8_float16', 'float16', 'int8'):
-            add_candidate('cuda', fallback_comp)
-    add_candidate('cpu', 'int8')
-
+def _load_single_device_model(model_name, device, compute_type, cpu_threads, probe_cuda=False):
     last_exc = None
     for local_only in (True, False):
-        for dev, comp in candidates:
-            kwargs = {
-                'device': dev,
-                'compute_type': comp,
-            }
-            if local_only:
-                kwargs['local_files_only'] = True
-            if dev == 'cpu':
-                kwargs['cpu_threads'] = cpu_threads
-            model = None
-            try:
-                model = WhisperModel(model_name, **kwargs)
-                if dev == 'cuda':
-                    _probe_cuda_model(model)
-                return model, dev, comp
-            except Exception as exc:
-                del model
-                last_exc = exc
+        kwargs = {
+            'device': device,
+            'compute_type': compute_type,
+        }
+        if local_only:
+            kwargs['local_files_only'] = True
+        if device == 'cpu':
+            kwargs['cpu_threads'] = cpu_threads
+        model = None
+        try:
+            model = WhisperModel(model_name, **kwargs)
+            if probe_cuda and device == 'cuda':
+                _probe_cuda_model(model)
+            return model
+        except Exception as exc:
+            del model
+            last_exc = exc
+            if local_only and device == 'cuda' and not _is_local_cache_miss(exc):
+                raise
     raise last_exc
+
+
+def resolve_and_load_whisper_model(
+    raw_model,
+    raw_beam,
+    raw_device,
+    raw_compute,
+    threads,
+    on_loading=None,
+):
+    cpu_cap = min(6, max(2, (os.cpu_count() or 4) // 2))
+    cpu_threads = min(cpu_cap, max(2, int(threads))) if threads else cpu_cap
+    is_auto_model = _is_auto_model_spec(raw_model)
+    is_auto_beam = _is_auto_beam_spec(raw_beam)
+
+    device, compute_type = resolve_device_and_compute(raw_device, raw_compute)
+    if device == 'cuda' and not _probe_cuda_dlls():
+        device = 'cpu'
+        compute_type = 'int8'
+
+    model_name, beam_size = resolve_model_and_beam(raw_model, raw_beam, device)
+    if on_loading is not None:
+        on_loading(model_name, device)
+
+    if device == 'cuda':
+        try:
+            model = _load_single_device_model(
+                model_name,
+                'cuda',
+                compute_type,
+                cpu_threads,
+                probe_cuda=True,
+            )
+            return model, 'cuda', compute_type, model_name, beam_size, is_auto_model, is_auto_beam
+        except Exception:
+            device = 'cpu'
+            compute_type = 'int8'
+            prev_model = model_name
+            if is_auto_model:
+                model_name = 'base'
+                beam_size = 1
+            elif is_auto_beam:
+                beam_size = 1
+            if on_loading is not None and model_name != prev_model:
+                on_loading(model_name, device)
+
+    model = _load_single_device_model(
+        model_name,
+        'cpu',
+        'int8',
+        cpu_threads,
+        probe_cuda=False,
+    )
+    return model, 'cpu', 'int8', model_name, beam_size, is_auto_model, is_auto_beam
+
+
+def load_whisper_model(model_name, device, compute_type, threads):
+    model, active_dev, active_comp, _, _, _, _ = resolve_and_load_whisper_model(
+        model_name,
+        None,
+        device,
+        compute_type,
+        threads,
+    )
+    return model, active_dev, active_comp
+
+
+def _execute_asr_job(cfg, model_state, cancel_event=None, emit_fn=emit):
+    stream_url = str(cfg.get('streamUrl') or '').strip()
+    stream_type = str(cfg.get('streamType') or '').strip().lower()
+    is_hls = stream_type == 'hls' or stream_url.split('?', 1)[0].lower().endswith('.m3u8')
+    glossary_terms = cfg.get('glossaryTerms')
+    threads = min(6, max(2, (os.cpu_count() or 4) // 2))
+
+    raw_model = cfg.get('model')
+    raw_beam = cfg.get('beamSize')
+    raw_device = cfg.get('device')
+    raw_compute = cfg.get('computeType')
+    is_auto_model = _is_auto_model_spec(raw_model)
+    is_auto_beam = _is_auto_beam_spec(raw_beam)
+
+    hls_executor = None
+    prefetched_hls = None
+    if is_hls and not (cancel_event is not None and cancel_event.is_set()):
+        hls_headers = sanitize_headers(cfg.get('headers'))
+        hls_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        prefetched_hls = hls_executor.submit(parse_hls_segments, stream_url, hls_headers)
+
+    try:
+        cached_model = model_state.get('model')
+        can_reuse_cached = False
+        if cached_model is not None:
+            if is_auto_model and model_state.get('is_auto_model'):
+                can_reuse_cached = True
+            elif not is_auto_model and str(raw_model or '').strip() == model_state.get('model_name'):
+                can_reuse_cached = True
+
+        if can_reuse_cached:
+            active_device = model_state['device']
+            active_compute = model_state['compute_type']
+            model_name = model_state['model_name']
+            if is_auto_model and active_device == 'cpu':
+                beam_size = 1
+            elif is_auto_beam:
+                beam_size = 2 if active_device == 'cuda' else 1
+            else:
+                beam_size = max(1, int(raw_beam))
+            model_state['beam_size'] = beam_size
+            model_state['is_auto_beam'] = is_auto_beam
+            emit_fn({
+                'type': 'status',
+                'stage': 'model_ready',
+                'model': model_name,
+                'device': active_device,
+            })
+        else:
+            if cached_model is not None:
+                model_state['model'] = None
+                del cached_model
+                gc.collect()
+
+            def _on_loading(m_name, dev):
+                emit_fn({
+                    'type': 'status',
+                    'stage': 'loading_model',
+                    'model': m_name,
+                    'device': dev,
+                })
+
+            (
+                model,
+                active_device,
+                active_compute,
+                model_name,
+                beam_size,
+                eff_auto_model,
+                eff_auto_beam,
+            ) = resolve_and_load_whisper_model(
+                raw_model,
+                raw_beam,
+                raw_device,
+                raw_compute,
+                threads,
+                on_loading=_on_loading,
+            )
+            model_state.update({
+                'model': model,
+                'device': active_device,
+                'compute_type': active_compute,
+                'threads': threads,
+                'model_name': model_name,
+                'beam_size': beam_size,
+                'is_auto_model': eff_auto_model,
+                'is_auto_beam': eff_auto_beam,
+            })
+            emit_fn({
+                'type': 'status',
+                'stage': 'model_ready',
+                'model': model_name,
+                'device': active_device,
+            })
+
+        if cancel_event is not None and cancel_event.is_set():
+            return
+
+        if is_hls:
+            run_hls_pipeline(
+                cfg,
+                model_state,
+                prefetched_hls=prefetched_hls,
+                beam_size=beam_size,
+                glossary_terms=glossary_terms,
+                cancel_event=cancel_event,
+                emit_fn=emit_fn,
+            )
+        else:
+            run_direct_media_pipeline(
+                cfg,
+                model_state,
+                beam_size=beam_size,
+                glossary_terms=glossary_terms,
+                cancel_event=cancel_event,
+                emit_fn=emit_fn,
+            )
+    finally:
+        if hls_executor is not None:
+            if prefetched_hls is not None:
+                prefetched_hls.cancel()
+            hls_executor.shutdown(wait=False)
+
+
+def _parse_idle_unload_seconds():
+    raw = os.environ.get('ASR_WORKER_IDLE_UNLOAD_SECONDS')
+    if raw is None or not str(raw).strip():
+        return 180.0
+    try:
+        val = float(str(raw).strip())
+        return max(0.0, val)
+    except (TypeError, ValueError):
+        return 180.0
+
+
+def run_persistent_worker():
+    idle_unload_sec = _parse_idle_unload_seconds()
+    cond = threading.Condition()
+    shutdown_flag = {'done': False}
+    pending_job = {'entry': None}
+    active_job = {'job_id': None, 'cancel_event': None}
+    job_configs = {}
+    model_state = {'model': None}
+
+    def worker_loop():
+        while True:
+            with cond:
+                while pending_job['entry'] is None and not shutdown_flag['done']:
+                    if model_state.get('model') is not None and idle_unload_sec > 0:
+                        notified = cond.wait(timeout=idle_unload_sec)
+                        if not notified and pending_job['entry'] is None and not shutdown_flag['done']:
+                            old_model = model_state.get('model')
+                            if old_model is not None:
+                                model_state.clear()
+                                model_state['model'] = None
+                                del old_model
+                                gc.collect()
+                                emit({'type': 'status', 'stage': 'model_unloaded'})
+                    else:
+                        cond.wait()
+                if shutdown_flag['done'] and pending_job['entry'] is None:
+                    break
+                entry = pending_job['entry']
+                pending_job['entry'] = None
+                active_job['job_id'] = entry['jobId']
+                active_job['cancel_event'] = entry['cancelEvent']
+
+            job_id = entry['jobId']
+            run_id = entry.get('runId')
+            cfg = entry['config']
+            cancel_ev = entry['cancelEvent']
+            job_emit = _make_job_emitter(job_id=job_id, run_id=run_id)
+            try:
+                _execute_asr_job(cfg, model_state, cancel_event=cancel_ev, emit_fn=job_emit)
+            except Exception as exc:
+                if not cancel_ev.is_set():
+                    job_emit({'type': 'error', 'message': str(exc)})
+            finally:
+                with cond:
+                    if active_job['cancel_event'] is cancel_ev:
+                        active_job['job_id'] = None
+                        active_job['cancel_event'] = None
+
+        old_model = model_state.get('model')
+        if old_model is not None:
+            model_state.clear()
+            model_state['model'] = None
+            del old_model
+            gc.collect()
+
+    exec_thread = threading.Thread(target=worker_loop, daemon=True)
+    exec_thread.start()
+
+    try:
+        for raw_line in sys.stdin:
+            trimmed = raw_line.strip()
+            if not trimmed:
+                continue
+            try:
+                cmd = json.loads(trimmed)
+            except Exception:
+                continue
+            if not isinstance(cmd, dict):
+                continue
+            cmd_type = str(cmd.get('type') or '').strip().lower()
+
+            if cmd_type == 'ping':
+                emit({'type': 'pong'})
+                continue
+
+            if cmd_type == 'start':
+                job_id = str(cmd.get('jobId') or '').strip()
+                cfg = cmd.get('config')
+                if not job_id or not isinstance(cfg, dict):
+                    emit({'type': 'error', 'jobId': job_id or None, 'message': 'Invalid start command'})
+                    continue
+                run_id = str(cmd.get('runId') or '').strip() or None
+                cfg_copy = dict(cfg)
+                with cond:
+                    job_configs[job_id] = cfg_copy
+                    if len(job_configs) > 64:
+                        oldest_key = next(iter(job_configs))
+                        if oldest_key != job_id:
+                            job_configs.pop(oldest_key, None)
+                    if active_job['cancel_event'] is not None:
+                        active_job['cancel_event'].set()
+                    if pending_job['entry'] is not None:
+                        pending_job['entry']['cancelEvent'].set()
+                    pending_job['entry'] = {
+                        'jobId': job_id,
+                        'runId': run_id,
+                        'config': cfg_copy,
+                        'cancelEvent': threading.Event(),
+                    }
+                    cond.notify()
+                continue
+
+            if cmd_type == 'retarget':
+                job_id = str(cmd.get('jobId') or '').strip()
+                if not job_id:
+                    continue
+                run_id = str(cmd.get('runId') or '').strip() or None
+                override_cfg = cmd.get('config') if isinstance(cmd.get('config'), dict) else None
+                with cond:
+                    base_cfg = dict(override_cfg) if override_cfg is not None else dict(job_configs.get(job_id) or {})
+                    if not base_cfg:
+                        emit({'type': 'error', 'jobId': job_id, 'message': 'Unknown jobId for retarget'})
+                        continue
+                    if 'startAtSeconds' in cmd and cmd['startAtSeconds'] is not None:
+                        try:
+                            base_cfg['startSeconds'] = max(0.0, float(cmd['startAtSeconds']))
+                        except (TypeError, ValueError):
+                            pass
+                    if isinstance(cmd.get('skipRanges'), list):
+                        base_cfg['skipRanges'] = cmd['skipRanges']
+                    if cmd.get('lockedLanguage'):
+                        base_cfg['lockedLanguage'] = cmd['lockedLanguage']
+                    if isinstance(cmd.get('glossaryTerms'), list):
+                        base_cfg['glossaryTerms'] = cmd['glossaryTerms']
+                    job_configs[job_id] = base_cfg
+                    if active_job['cancel_event'] is not None:
+                        active_job['cancel_event'].set()
+                    if pending_job['entry'] is not None:
+                        pending_job['entry']['cancelEvent'].set()
+                    pending_job['entry'] = {
+                        'jobId': job_id,
+                        'runId': run_id,
+                        'config': base_cfg,
+                        'cancelEvent': threading.Event(),
+                    }
+                    cond.notify()
+                continue
+
+            if cmd_type == 'cancel':
+                job_id = str(cmd.get('jobId') or '').strip()
+                with cond:
+                    if not job_id or active_job['job_id'] == job_id:
+                        if active_job['cancel_event'] is not None:
+                            active_job['cancel_event'].set()
+                    if pending_job['entry'] is not None and (not job_id or pending_job['entry']['jobId'] == job_id):
+                        pending_job['entry']['cancelEvent'].set()
+                        pending_job['entry'] = None
+                continue
+    finally:
+        with cond:
+            shutdown_flag['done'] = True
+            if active_job['cancel_event'] is not None:
+                active_job['cancel_event'].set()
+            if pending_job['entry'] is not None:
+                pending_job['entry']['cancelEvent'].set()
+                pending_job['entry'] = None
+            cond.notify_all()
+        exec_thread.join(timeout=5.0)
 
 
 def main():
@@ -1660,73 +2234,18 @@ def main():
         })
         sys.exit(1)
 
+    if '--worker' in sys.argv[1:]:
+        run_persistent_worker()
+        return
+
     raw_input = sys.stdin.read().strip()
     if not raw_input:
         emit({'type': 'error', 'message': 'Missing ASR configuration on stdin'})
         sys.exit(1)
 
     cfg = json.loads(raw_input)
-    device, compute_type = resolve_device_and_compute(cfg.get('device'), cfg.get('computeType'))
-    model_name, beam_size = resolve_model_and_beam(cfg.get('model'), cfg.get('beamSize'), device)
-    glossary_terms = cfg.get('glossaryTerms')
-    threads = min(6, max(2, (os.cpu_count() or 4) // 2))
-
-    stream_url = str(cfg.get('streamUrl') or '').strip()
-    stream_type = str(cfg.get('streamType') or '').strip().lower()
-    is_hls = stream_type == 'hls' or stream_url.split('?', 1)[0].lower().endswith('.m3u8')
-
-    emit({
-        'type': 'status',
-        'stage': 'loading_model',
-        'model': model_name,
-        'device': device,
-    })
-
-    hls_executor = None
-    prefetched_hls = None
-    if is_hls:
-        hls_headers = sanitize_headers(cfg.get('headers'))
-        hls_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        prefetched_hls = hls_executor.submit(parse_hls_segments, stream_url, hls_headers)
-
-    try:
-        model, active_device, active_compute = load_whisper_model(
-            model_name, device, compute_type, threads
-        )
-        emit({
-            'type': 'status',
-            'stage': 'model_ready',
-            'model': model_name,
-            'device': active_device,
-        })
-        state = {
-            'model': model,
-            'device': active_device,
-            'compute_type': active_compute,
-            'threads': threads,
-            'model_name': model_name,
-        }
-
-        if is_hls:
-            run_hls_pipeline(
-                cfg,
-                state,
-                prefetched_hls=prefetched_hls,
-                beam_size=beam_size,
-                glossary_terms=glossary_terms,
-            )
-        else:
-            run_direct_media_pipeline(
-                cfg,
-                state,
-                beam_size=beam_size,
-                glossary_terms=glossary_terms,
-            )
-    finally:
-        if hls_executor is not None:
-            if prefetched_hls is not None:
-                prefetched_hls.cancel()
-            hls_executor.shutdown(wait=True)
+    model_state = {'model': None}
+    _execute_asr_job(cfg, model_state)
 
 
 if __name__ == '__main__':

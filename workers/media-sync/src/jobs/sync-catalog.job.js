@@ -206,64 +206,77 @@ async function ingestFromMediaSourceRegistry() {
 
   let upserted = 0;
   await withTransaction(async (client) => {
-    for (const item of titles) {
+    for (let idx = 0; idx < titles.length; idx += 1) {
+      const item = titles[idx];
       if (!item?.slug || !item?.title || !item?.externalSource || !item?.externalId) {
         continue;
       }
 
-      const type = item.type === 'series' ? 'series' : 'movie';
-      const titleRes = await client.query(
-        `INSERT INTO movie.titles (
-           slug, type, title, original_title, synopsis, release_year,
-           country_code, age_rating, poster_url, backdrop_url, seo_meta,
-           status, external_source, external_id
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, 'published', $12, $13)
-         ON CONFLICT (external_source, external_id)
-         WHERE external_source IS NOT NULL AND external_id IS NOT NULL
-         DO UPDATE SET
-           type = EXCLUDED.type,
-           title = EXCLUDED.title,
-           original_title = EXCLUDED.original_title,
-           synopsis = EXCLUDED.synopsis,
-           release_year = EXCLUDED.release_year,
-           country_code = EXCLUDED.country_code,
-           poster_url = EXCLUDED.poster_url,
-           backdrop_url = EXCLUDED.backdrop_url,
-           seo_meta = EXCLUDED.seo_meta,
-           status = 'published'
-         RETURNING id`,
-        [
-          String(item.slug),
-          type,
-          String(item.title),
-          item.originalTitle ?? null,
-          item.synopsis ?? null,
-          Number.isInteger(item.releaseYear) ? item.releaseYear : null,
-          item.countryCode ?? null,
-          item.ageRating ?? null,
-          item.posterUrl ?? null,
-          item.backdropUrl ?? null,
-          JSON.stringify(item.seoMeta || {}),
-          String(item.externalSource),
-          String(item.externalId),
-        ]
-      );
+      const savepointName = `sp_title_${idx}`;
+      await client.query(`SAVEPOINT ${savepointName}`);
+      try {
+        const type = item.type === 'series' ? 'series' : 'movie';
+        const titleRes = await client.query(
+          `INSERT INTO movie.titles (
+             slug, type, title, original_title, synopsis, release_year,
+             country_code, age_rating, poster_url, backdrop_url, seo_meta,
+             status, external_source, external_id
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, 'published', $12, $13)
+           ON CONFLICT (external_source, external_id)
+           WHERE external_source IS NOT NULL AND external_id IS NOT NULL
+           DO UPDATE SET
+             type = EXCLUDED.type,
+             title = EXCLUDED.title,
+             original_title = EXCLUDED.original_title,
+             synopsis = EXCLUDED.synopsis,
+             release_year = EXCLUDED.release_year,
+             country_code = EXCLUDED.country_code,
+             poster_url = EXCLUDED.poster_url,
+             backdrop_url = EXCLUDED.backdrop_url,
+             seo_meta = EXCLUDED.seo_meta,
+             status = 'published'
+           RETURNING id`,
+          [
+            String(item.slug),
+            type,
+            String(item.title),
+            item.originalTitle ?? null,
+            item.synopsis ?? null,
+            Number.isInteger(item.releaseYear) ? item.releaseYear : null,
+            item.countryCode ?? null,
+            item.ageRating ?? null,
+            item.posterUrl ?? null,
+            item.backdropUrl ?? null,
+            JSON.stringify(item.seoMeta || {}),
+            String(item.externalSource),
+            String(item.externalId),
+          ]
+        );
 
-      const titleId = titleRes.rows[0]?.id;
-      if (!titleId) {
-        continue;
+        const titleId = titleRes.rows[0]?.id;
+        if (!titleId) {
+          await client.query(`RELEASE SAVEPOINT ${savepointName}`);
+          continue;
+        }
+
+        await upsertGenres(client, titleId, item.genres);
+
+        const seasonCache = new Map();
+        const episodes = Array.isArray(item.episodes) ? item.episodes : [];
+        for (const ep of episodes) {
+          await upsertEpisodeAndAssets(client, titleId, type, seasonCache, ep);
+        }
+
+        await client.query(`RELEASE SAVEPOINT ${savepointName}`);
+        upserted += 1;
+      } catch (err) {
+        await client.query(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+        await client.query(`RELEASE SAVEPOINT ${savepointName}`);
+        console.warn(
+          `Skipping title "${item.slug}" (${item.externalSource}:${item.externalId}) during catalog sync: ${err?.message || err}`
+        );
       }
-
-      await upsertGenres(client, titleId, item.genres);
-
-      const seasonCache = new Map();
-      const episodes = Array.isArray(item.episodes) ? item.episodes : [];
-      for (const ep of episodes) {
-        await upsertEpisodeAndAssets(client, titleId, type, seasonCache, ep);
-      }
-
-      upserted += 1;
     }
   });
 
@@ -291,6 +304,7 @@ export async function runSyncCatalogJob() {
        t.age_rating,
        t.poster_url,
        t.backdrop_url,
+       t.seo_meta,
        t.status,
        EXISTS (
          SELECT 1
@@ -320,6 +334,16 @@ export async function runSyncCatalogJob() {
 
   const documents = titlesResult.rows.map((row) => {
     const genres = Array.isArray(row.genres) ? row.genres : [];
+    const meta = row.seo_meta && typeof row.seo_meta === 'object' ? row.seo_meta : null;
+    const rawRating = meta?.rating ?? meta?.imdbRating ?? meta?.tmdbRating ?? null;
+    const numericRating =
+      rawRating !== null && rawRating !== undefined && rawRating !== ''
+        ? Number(rawRating)
+        : NaN;
+    const rating =
+      Number.isFinite(numericRating) && numericRating > 0
+        ? Number(numericRating.toFixed(1))
+        : null;
     return {
       id: row.id,
       slug: row.slug,
@@ -329,9 +353,14 @@ export async function runSyncCatalogJob() {
       synopsis: row.synopsis ?? null,
       releaseYear: row.release_year ?? null,
       countryCode: row.country_code ?? null,
+      countryName: typeof meta?.countryName === 'string' ? meta.countryName : null,
       ageRating: row.age_rating ?? null,
       posterUrl: row.poster_url ?? null,
       backdropUrl: row.backdrop_url ?? null,
+      quality: typeof meta?.quality === 'string' ? meta.quality : null,
+      lang: typeof meta?.lang === 'string' ? meta.lang : null,
+      episodeCurrent: typeof meta?.episodeCurrent === 'string' ? meta.episodeCurrent : null,
+      rating,
       drmProtected: Boolean(row.drm_protected),
       status: row.status,
       genres,
@@ -348,8 +377,8 @@ export async function runSyncCatalogJob() {
     const index = client.index('titles');
     await index.updateSettings({
       searchableAttributes: ['title', 'originalTitle', 'synopsis'],
-      filterableAttributes: ['type', 'genreSlugs', 'releaseYear', 'status'],
-      sortableAttributes: ['releaseYear'],
+      filterableAttributes: ['type', 'genreSlugs', 'releaseYear', 'countryCode', 'status'],
+      sortableAttributes: ['releaseYear', 'rating'],
     });
     await index.addDocuments(documents, { primaryKey: 'id' });
     meilisearchIndexed = documents.length;

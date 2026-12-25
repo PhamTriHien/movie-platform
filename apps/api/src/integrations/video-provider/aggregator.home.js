@@ -36,7 +36,12 @@ import {
   getLiveTitleBySlug,
   searchLiveTitles,
 } from './phimapi.live.js';
-import { runWithProviderCacheBypass } from './provider-utils.js';
+import {
+  getProviderPriorityScore,
+  runWithProviderCacheBypass,
+  runWithProviderCircuit,
+  shouldSkipProvider,
+} from './provider-utils.js';
 import { mergeCanonicalGenres } from './taxonomy.js';
 import { normalizeTitleSummary } from './source-normalizer.js';
 import { getVimeoFilms, isVimeoSource } from './vimeo.live.js';
@@ -70,6 +75,21 @@ let homeCatalogForceInFlight = null;
 let homeCatalogGeneration = 0;
 
 const UPCOMING_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function runTrackedProvider(providerKey, taskFn, fallback = { items: [], total: 0 }) {
+  if (shouldSkipProvider(providerKey)) {
+    return Promise.resolve(fallback);
+  }
+  return runWithProviderCircuit(providerKey, taskFn, { fallbackValue: fallback, rethrow: false });
+}
+
+function orderByProviderPriority(entries, getKey) {
+  return [...entries].sort((a, b) => getProviderPriorityScore(getKey(b)) - getProviderPriorityScore(getKey(a)));
+}
+
+function orderBucketsByProviderPriority(keyedBuckets) {
+  return orderByProviderPriority(keyedBuckets, ([key]) => key).map(([, items]) => items);
+}
 
 async function hydrateHeroCandidates(items) {
   if (!Array.isArray(items) || items.length === 0) {
@@ -180,17 +200,32 @@ async function finalizeLatestResult(res, localizeOptions = undefined) {
 async function fetchVietnameseCatalog({ page = 1, limit = 24 } = {}) {
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
-  const settled = await Promise.allSettled([
+  const providerSpecs = [
     env.phimApiBaseUrl
-      ? searchLiveTitles({ country: 'viet-nam', page: safePage, limit: safeLimit })
-      : Promise.resolve({ items: [], total: 0 }),
+      ? {
+          key: 'phimapi',
+          run: () => searchLiveTitles({ country: 'viet-nam', page: safePage, limit: safeLimit }),
+        }
+      : null,
     env.nguoncBaseUrl
-      ? searchNguonCTitles({ country: 'viet-nam', page: safePage, limit: safeLimit, prefixSlug: true })
-      : Promise.resolve({ items: [], total: 0 }),
+      ? {
+          key: 'nguonc',
+          run: () =>
+            searchNguonCTitles({ country: 'viet-nam', page: safePage, limit: safeLimit, prefixSlug: true }),
+        }
+      : null,
     env.vsmovBaseUrl
-      ? getVsmovByCountry({ country: 'viet-nam', page: safePage, limit: safeLimit, prefixSlug: true })
-      : Promise.resolve({ items: [], total: 0 }),
-  ]);
+      ? {
+          key: 'vsmov',
+          run: () =>
+            getVsmovByCountry({ country: 'viet-nam', page: safePage, limit: safeLimit, prefixSlug: true }),
+        }
+      : null,
+  ].filter(Boolean);
+
+  const settled = await Promise.allSettled(
+    providerSpecs.map((spec) => runTrackedProvider(spec.key, spec.run))
+  );
 
   let merged = [];
   let total = 0;
@@ -213,44 +248,88 @@ async function fetchVietnameseCatalog({ page = 1, limit = 24 } = {}) {
 async function fetchInternationalCatalog({ page = 1, limit = 24 } = {}) {
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
-  const settled = await Promise.allSettled([
+  const primarySpecs = [
     env.phimApiBaseUrl
-      ? searchLiveTitles({ country: 'au-my', page: safePage, limit: 12 })
-      : Promise.resolve({ items: [], total: 0 }),
+      ? { key: 'phimapi', run: () => searchLiveTitles({ country: 'au-my', page: safePage, limit: 12 }) }
+      : null,
     env.phimApiBaseUrl
-      ? searchLiveTitles({ country: 'han-quoc', page: safePage, limit: 8 })
-      : Promise.resolve({ items: [], total: 0 }),
+      ? { key: 'phimapi', run: () => searchLiveTitles({ country: 'han-quoc', page: safePage, limit: 8 }) }
+      : null,
     env.nguoncBaseUrl
-      ? searchNguonCTitles({ country: 'au-my', page: safePage, limit: 10, prefixSlug: true })
-      : Promise.resolve({ items: [], total: 0 }),
+      ? {
+          key: 'nguonc',
+          run: () => searchNguonCTitles({ country: 'au-my', page: safePage, limit: 10, prefixSlug: true }),
+        }
+      : null,
     env.vsmovBaseUrl
-      ? getVsmovByCountry({ country: 'au-my', page: safePage, limit: 10, prefixSlug: true })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.suoniBaseUrl
-      ? getMacCmsLatest({ providerKey: 'suoni', category: 'international', page: safePage, limit: 8 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.zuidBaseUrl
-      ? getMacCmsLatest({ providerKey: 'zuid', category: 'international', page: safePage, limit: 8 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.rycjBaseUrl
-      ? getMacCmsLatest({ providerKey: 'rycj', category: 'international', page: safePage, limit: 8 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.wujinBaseUrl
-      ? getMacCmsLatest({ providerKey: 'wujin', category: 'international', page: safePage, limit: 6 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.niuniuBaseUrl
-      ? getMacCmsLatest({ providerKey: 'niuniu', category: 'international', page: safePage, limit: 6 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.bfzyBaseUrl
-      ? getMacCmsLatest({ providerKey: 'bfzy', category: 'international', page: safePage, limit: 6 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.lziBaseUrl
-      ? getMacCmsLatest({ providerKey: 'lzi', category: 'international', page: safePage, limit: 6 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.archiveBaseUrl
-      ? getArchiveFeatureFilms({ page: safePage, limit: 6 })
-      : Promise.resolve({ items: [], total: 0 }),
-  ]);
+      ? {
+          key: 'vsmov',
+          run: () => getVsmovByCountry({ country: 'au-my', page: safePage, limit: 10, prefixSlug: true }),
+        }
+      : null,
+  ].filter(Boolean);
+
+  const secondarySpecs = orderByProviderPriority(
+    [
+      env.suoniBaseUrl
+        ? {
+            key: 'suoni',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'suoni', category: 'international', page: safePage, limit: 8 }),
+          }
+        : null,
+      env.zuidBaseUrl
+        ? {
+            key: 'zuid',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'zuid', category: 'international', page: safePage, limit: 8 }),
+          }
+        : null,
+      env.rycjBaseUrl
+        ? {
+            key: 'rycj',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'rycj', category: 'international', page: safePage, limit: 8 }),
+          }
+        : null,
+      env.wujinBaseUrl
+        ? {
+            key: 'wujin',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'wujin', category: 'international', page: safePage, limit: 6 }),
+          }
+        : null,
+      env.niuniuBaseUrl
+        ? {
+            key: 'niuniu',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'niuniu', category: 'international', page: safePage, limit: 6 }),
+          }
+        : null,
+      env.bfzyBaseUrl
+        ? {
+            key: 'bfzy',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'bfzy', category: 'international', page: safePage, limit: 6 }),
+          }
+        : null,
+      env.lziBaseUrl
+        ? {
+            key: 'lzi',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'lzi', category: 'international', page: safePage, limit: 6 }),
+          }
+        : null,
+      env.archiveBaseUrl
+        ? { key: 'archive', run: () => getArchiveFeatureFilms({ page: safePage, limit: 6 }) }
+        : null,
+    ].filter(Boolean),
+    (spec) => spec.key
+  );
+
+  const settled = await Promise.allSettled(
+    [...primarySpecs, ...secondarySpecs].map((spec) => runTrackedProvider(spec.key, spec.run))
+  );
 
   const buckets = [];
   let total = 0;
@@ -276,34 +355,74 @@ async function fetchInternationalCatalog({ page = 1, limit = 24 } = {}) {
 async function fetchTheatersCatalog({ page = 1, limit = 24 } = {}) {
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
+  const secondarySpecs = orderByProviderPriority(
+    [
+      env.suoniBaseUrl
+        ? {
+            key: 'suoni',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'suoni', category: 'theaters', page: safePage, limit: 8 }),
+          }
+        : null,
+      env.zuidBaseUrl
+        ? {
+            key: 'zuid',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'zuid', category: 'theaters', page: safePage, limit: 8 }),
+          }
+        : null,
+      env.rycjBaseUrl
+        ? {
+            key: 'rycj',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'rycj', category: 'theaters', page: safePage, limit: 8 }),
+          }
+        : null,
+      env.niuniuBaseUrl
+        ? {
+            key: 'niuniu',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'niuniu', category: 'theaters', page: safePage, limit: 6 }),
+          }
+        : null,
+      env.bfzyBaseUrl
+        ? {
+            key: 'bfzy',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'bfzy', category: 'theaters', page: safePage, limit: 6 }),
+          }
+        : null,
+      env.lziBaseUrl
+        ? {
+            key: 'lzi',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'lzi', category: 'theaters', page: safePage, limit: 6 }),
+          }
+        : null,
+      env.dyttBaseUrl
+        ? {
+            key: 'dytt',
+            run: () =>
+              getMacCmsLatest({ providerKey: 'dytt', category: 'theaters', page: safePage, limit: 6 }),
+          }
+        : null,
+      env.vsmovBaseUrl
+        ? {
+            key: 'vsmov',
+            run: () => getVsmovLatest({ category: 'movies', page: safePage, limit: 8, prefixSlug: true }),
+          }
+        : null,
+    ].filter(Boolean),
+    (spec) => spec.key
+  );
+
   const settled = await Promise.allSettled([
     env.phimApiBaseUrl
-      ? getLivePhimApiCategory({ category: 'theaters', page: safePage, limit: 16 })
+      ? runTrackedProvider('phimapi', () =>
+          getLivePhimApiCategory({ category: 'theaters', page: safePage, limit: 16 })
+        )
       : Promise.resolve({ items: [], total: 0 }),
-    env.suoniBaseUrl
-      ? getMacCmsLatest({ providerKey: 'suoni', category: 'theaters', page: safePage, limit: 8 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.zuidBaseUrl
-      ? getMacCmsLatest({ providerKey: 'zuid', category: 'theaters', page: safePage, limit: 8 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.rycjBaseUrl
-      ? getMacCmsLatest({ providerKey: 'rycj', category: 'theaters', page: safePage, limit: 8 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.niuniuBaseUrl
-      ? getMacCmsLatest({ providerKey: 'niuniu', category: 'theaters', page: safePage, limit: 6 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.bfzyBaseUrl
-      ? getMacCmsLatest({ providerKey: 'bfzy', category: 'theaters', page: safePage, limit: 6 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.lziBaseUrl
-      ? getMacCmsLatest({ providerKey: 'lzi', category: 'theaters', page: safePage, limit: 6 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.dyttBaseUrl
-      ? getMacCmsLatest({ providerKey: 'dytt', category: 'theaters', page: safePage, limit: 6 })
-      : Promise.resolve({ items: [], total: 0 }),
-    env.vsmovBaseUrl
-      ? getVsmovLatest({ category: 'movies', page: safePage, limit: 8, prefixSlug: true })
-      : Promise.resolve({ items: [], total: 0 }),
+    ...secondarySpecs.map((spec) => runTrackedProvider(spec.key, spec.run)),
   ]);
 
   const [kkOutcome, ...secondaryOutcomes] = settled;
@@ -383,78 +502,84 @@ async function fetchFreshHomeCatalog(expectedGeneration = homeCatalogGeneration)
     ytMuseRes,
     taxonomiesRes,
   ] = await Promise.allSettled([
-    getLivePhimApiCategory({ category: 'latest', page: 1, limit: 24 }),
-    getNguonCLatest({ category: 'phim-moi-cap-nhat', page: 1, limit: 20, prefixSlug: true }),
+    runTrackedProvider('phimapi', () => getLivePhimApiCategory({ category: 'latest', page: 1, limit: 24 })),
+    runTrackedProvider('nguonc', () =>
+      getNguonCLatest({ category: 'phim-moi-cap-nhat', page: 1, limit: 20, prefixSlug: true })
+    ),
     env.vsmovBaseUrl
-      ? getVsmovLatest({ category: 'latest', page: 1, limit: 16, prefixSlug: true })
+      ? runTrackedProvider('vsmov', () =>
+          getVsmovLatest({ category: 'latest', page: 1, limit: 16, prefixSlug: true })
+        )
       : Promise.resolve({ items: [] }),
-    getLivePhimApiCategory({ category: 'upcoming', page: 1, limit: 24 }),
+    runTrackedProvider('phimapi', () => getLivePhimApiCategory({ category: 'upcoming', page: 1, limit: 24 })),
     fetchTheatersCatalog({ page: 1, limit: 20 }),
     fetchVietnameseCatalog({ page: 1, limit: 16 }),
     fetchInternationalCatalog({ page: 1, limit: 16 }),
-    getLivePhimApiCategory({ category: 'movies', page: 1, limit: 12 }),
-    getLivePhimApiCategory({ category: 'series', page: 1, limit: 12 }),
-    getLivePhimApiCategory({ category: 'animation', page: 1, limit: 12 }),
-    getLivePhimApiCategory({ category: 'tv-shows', page: 1, limit: 12 }),
+    runTrackedProvider('phimapi', () => getLivePhimApiCategory({ category: 'movies', page: 1, limit: 12 })),
+    runTrackedProvider('phimapi', () => getLivePhimApiCategory({ category: 'series', page: 1, limit: 12 })),
+    runTrackedProvider('phimapi', () => getLivePhimApiCategory({ category: 'animation', page: 1, limit: 12 })),
+    runTrackedProvider('phimapi', () => getLivePhimApiCategory({ category: 'tv-shows', page: 1, limit: 12 })),
     env.suoniBaseUrl
-      ? getMacCmsLatest({ providerKey: 'suoni', page: 1, limit: 12 })
+      ? runTrackedProvider('suoni', () => getMacCmsLatest({ providerKey: 'suoni', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.zuidBaseUrl
-      ? getMacCmsLatest({ providerKey: 'zuid', page: 1, limit: 12 })
+      ? runTrackedProvider('zuid', () => getMacCmsLatest({ providerKey: 'zuid', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.niuniuBaseUrl
-      ? getMacCmsLatest({ providerKey: 'niuniu', page: 1, limit: 12 })
+      ? runTrackedProvider('niuniu', () => getMacCmsLatest({ providerKey: 'niuniu', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.wujinBaseUrl
-      ? getMacCmsLatest({ providerKey: 'wujin', page: 1, limit: 12 })
+      ? runTrackedProvider('wujin', () => getMacCmsLatest({ providerKey: 'wujin', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.rycjBaseUrl
-      ? getMacCmsLatest({ providerKey: 'rycj', page: 1, limit: 12 })
+      ? runTrackedProvider('rycj', () => getMacCmsLatest({ providerKey: 'rycj', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.sdzyBaseUrl
-      ? getMacCmsLatest({ providerKey: 'sdzy', page: 1, limit: 12 })
+      ? runTrackedProvider('sdzy', () => getMacCmsLatest({ providerKey: 'sdzy', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.bfzyBaseUrl
-      ? getMacCmsLatest({ providerKey: 'bfzy', page: 1, limit: 12 })
+      ? runTrackedProvider('bfzy', () => getMacCmsLatest({ providerKey: 'bfzy', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.lziBaseUrl
-      ? getMacCmsLatest({ providerKey: 'lzi', page: 1, limit: 12 })
+      ? runTrackedProvider('lzi', () => getMacCmsLatest({ providerKey: 'lzi', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.dyttBaseUrl
-      ? getMacCmsLatest({ providerKey: 'dytt', page: 1, limit: 12 })
+      ? runTrackedProvider('dytt', () => getMacCmsLatest({ providerKey: 'dytt', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.moduBaseUrl
-      ? getMacCmsLatest({ providerKey: 'modu', page: 1, limit: 12 })
+      ? runTrackedProvider('modu', () => getMacCmsLatest({ providerKey: 'modu', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.yzzyBaseUrl
-      ? getMacCmsLatest({ providerKey: 'yzzy', page: 1, limit: 12 })
+      ? runTrackedProvider('yzzy', () => getMacCmsLatest({ providerKey: 'yzzy', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.hongniuBaseUrl
-      ? getMacCmsLatest({ providerKey: 'hongniu', page: 1, limit: 12 })
+      ? runTrackedProvider('hongniu', () => getMacCmsLatest({ providerKey: 'hongniu', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
-    getArchiveFeatureFilms({ page: 1, limit: 12 }),
-    getPeerTubeFilms({ page: 1, limit: 12 }),
-    getDailymotionFilms({ page: 1, limit: 12 }),
-    getAiFilms({ page: 1, limit: 16 }),
+    runTrackedProvider('archive', () => getArchiveFeatureFilms({ page: 1, limit: 12 })),
+    runTrackedProvider('peertube', () => getPeerTubeFilms({ page: 1, limit: 12 })),
+    runTrackedProvider('dailymotion', () => getDailymotionFilms({ page: 1, limit: 12 })),
+    runTrackedProvider('ai', () => getAiFilms({ page: 1, limit: 16 })),
     env.ffzyBaseUrl
-      ? getMacCmsLatest({ providerKey: 'ffzy', page: 1, limit: 12 })
+      ? runTrackedProvider('ffzy', () => getMacCmsLatest({ providerKey: 'ffzy', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.ikunBaseUrl
-      ? getMacCmsLatest({ providerKey: 'ikun', page: 1, limit: 12 })
+      ? runTrackedProvider('ikun', () => getMacCmsLatest({ providerKey: 'ikun', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.bilibiliApiBaseUrl
-      ? getBilibiliFilms({ sourceKey: 'bilibili', page: 1, limit: 12 })
+      ? runTrackedProvider('bilibili', () => getBilibiliFilms({ sourceKey: 'bilibili', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.changzhangBaseUrl
-      ? getMacCmsLatest({ providerKey: 'changzhang', category: 'china', page: 1, limit: 12 })
+      ? runTrackedProvider('changzhang', () =>
+          getMacCmsLatest({ providerKey: 'changzhang', category: 'china', page: 1, limit: 12 })
+        )
       : Promise.resolve({ items: [] }),
     env.k20AnimeBaseUrl
-      ? getK20Films({ sourceKey: 'k20_anime', page: 1, limit: 12 })
+      ? runTrackedProvider('k20_anime', () => getK20Films({ sourceKey: 'k20_anime', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
     env.youtubeFeedBaseUrl
-      ? getYouTubeFilms({ sourceKey: 'yt_muse_vn', page: 1, limit: 12 })
+      ? runTrackedProvider('yt_muse_vn', () => getYouTubeFilms({ sourceKey: 'yt_muse_vn', page: 1, limit: 12 }))
       : Promise.resolve({ items: [] }),
-    getLiveTaxonomies(),
+    runTrackedProvider('phimapi', () => getLiveTaxonomies(), { genres: [], countries: [] }),
   ]);
 
   const phimLatest = phimLatestRes.status === 'fulfilled' ? phimLatestRes.value.items : [];
@@ -677,48 +802,56 @@ async function fetchFreshHomeCatalog(expectedGeneration = homeCatalogGeneration)
   pushRail(
     'ultra-hd',
     'Phim 4K chọn lọc',
-    interleaveAndDeduplicateByRawSlug([
-      localizedVsmov,
-      localizedSuoni,
-      localizedZuid,
-      localizedNiuniu,
-      localizedSdzy,
-      localizedYzzy,
-    ]).slice(0, 24),
+    interleaveAndDeduplicateByRawSlug(
+      orderBucketsByProviderPriority([
+        ['vsmov', localizedVsmov],
+        ['suoni', localizedSuoni],
+        ['zuid', localizedZuid],
+        ['niuniu', localizedNiuniu],
+        ['sdzy', localizedSdzy],
+        ['yzzy', localizedYzzy],
+      ])
+    ).slice(0, 24),
     'portrait'
   );
   pushRail(
     'china',
     'Phim Trung Quốc tuyển chọn',
-    interleaveAndDeduplicateByRawSlug([
-      localizedBilibili,
-      localizedChangzhang,
-      localizedHongniu,
-      localizedLzi,
-      localizedIkun,
-    ]).slice(0, 24),
+    interleaveAndDeduplicateByRawSlug(
+      orderBucketsByProviderPriority([
+        ['bilibili', localizedBilibili],
+        ['changzhang', localizedChangzhang],
+        ['hongniu', localizedHongniu],
+        ['lzi', localizedLzi],
+        ['ikun', localizedIkun],
+      ])
+    ).slice(0, 24),
     'portrait'
   );
   pushRail(
     'asia',
     'Điện ảnh Châu Á',
-    interleaveAndDeduplicateByRawSlug([
-      localizedFfzy,
-      localizedWujin,
-      localizedRycj,
-      localizedBfzy,
-      localizedDytt,
-    ]).slice(0, 24),
+    interleaveAndDeduplicateByRawSlug(
+      orderBucketsByProviderPriority([
+        ['ffzy', localizedFfzy],
+        ['wujin', localizedWujin],
+        ['rycj', localizedRycj],
+        ['bfzy', localizedBfzy],
+        ['dytt', localizedDytt],
+      ])
+    ).slice(0, 24),
     'portrait'
   );
   pushRail(
     'animation',
     'Hoạt hình & Anime',
-    interleaveAndDeduplicateByRawSlug([
-      localizedAnimation,
-      localizedK20Anime,
-      localizedModu,
-    ]).slice(0, 24),
+    interleaveAndDeduplicateByRawSlug(
+      orderBucketsByProviderPriority([
+        ['phimapi', localizedAnimation],
+        ['k20_anime', localizedK20Anime],
+        ['modu', localizedModu],
+      ])
+    ).slice(0, 24),
     'portrait'
   );
   pushRail('tv-shows', 'TV Shows', localizedTvShows, 'portrait');
@@ -726,11 +859,13 @@ async function fetchFreshHomeCatalog(expectedGeneration = homeCatalogGeneration)
   pushRail(
     'indie',
     'Phim độc lập & Phim ngắn',
-    interleaveAndDeduplicateByRawSlug([
-      localizedPeerTube,
-      localizedDailymotion,
-      localizedYtMuse,
-    ]).slice(0, 24),
+    interleaveAndDeduplicateByRawSlug(
+      orderBucketsByProviderPriority([
+        ['peertube', localizedPeerTube],
+        ['dailymotion', localizedDailymotion],
+        ['yt_muse_vn', localizedYtMuse],
+      ])
+    ).slice(0, 24),
     'landscape'
   );
   pushRail('archive', 'Kinh điển quốc tế', localizedArchive, 'landscape');
@@ -1295,11 +1430,13 @@ export async function getAggregatedLatestTitles({
   }
 
   if (cleanCategory === 'ultra-hd') {
-    const poolTasks = [];
+    const specs = [];
     if (env.vsmovBaseUrl) {
-      poolTasks.push(
-        getVsmovLatest({ category: 'latest', page: safePage, limit: Math.min(safeLimit, 12), prefixSlug: true })
-      );
+      specs.push({
+        key: 'vsmov',
+        run: () =>
+          getVsmovLatest({ category: 'latest', page: safePage, limit: Math.min(safeLimit, 12), prefixSlug: true }),
+      });
     }
     for (const [envKey, providerKey] of [
       ['suoniBaseUrl', 'suoni'],
@@ -1309,23 +1446,37 @@ export async function getAggregatedLatestTitles({
       ['yzzyBaseUrl', 'yzzy'],
     ]) {
       if (env[envKey]) {
-        poolTasks.push(getMacCmsLatest({ providerKey, page: safePage, limit: Math.min(safeLimit, 10) }));
+        specs.push({
+          key: providerKey,
+          run: () => getMacCmsLatest({ providerKey, page: safePage, limit: Math.min(safeLimit, 10) }),
+        });
       }
     }
-    return collectInterleaved(poolTasks);
+    return collectInterleaved(
+      orderByProviderPriority(specs, (s) => s.key).map((s) => runTrackedProvider(s.key, s.run))
+    );
   }
 
   if (cleanCategory === 'china') {
-    const poolTasks = [];
+    const specs = [];
     if (env.bilibiliApiBaseUrl) {
-      poolTasks.push(
-        getBilibiliFilms({ sourceKey: 'bilibili', page: safePage, limit: Math.min(safeLimit, 10) })
-      );
+      specs.push({
+        key: 'bilibili',
+        run: () =>
+          getBilibiliFilms({ sourceKey: 'bilibili', page: safePage, limit: Math.min(safeLimit, 10) }),
+      });
     }
     if (env.changzhangBaseUrl) {
-      poolTasks.push(
-        getMacCmsLatest({ providerKey: 'changzhang', category: 'china', page: safePage, limit: Math.min(safeLimit, 10) })
-      );
+      specs.push({
+        key: 'changzhang',
+        run: () =>
+          getMacCmsLatest({
+            providerKey: 'changzhang',
+            category: 'china',
+            page: safePage,
+            limit: Math.min(safeLimit, 10),
+          }),
+      });
     }
     for (const [envKey, providerKey] of [
       ['hongniuBaseUrl', 'hongniu'],
@@ -1333,17 +1484,25 @@ export async function getAggregatedLatestTitles({
       ['ikunBaseUrl', 'ikun'],
     ]) {
       if (env[envKey]) {
-        poolTasks.push(getMacCmsLatest({ providerKey, page: safePage, limit: Math.min(safeLimit, 10) }));
+        specs.push({
+          key: providerKey,
+          run: () => getMacCmsLatest({ providerKey, page: safePage, limit: Math.min(safeLimit, 10) }),
+        });
       }
     }
     if (env.phimApiBaseUrl) {
-      poolTasks.push(searchLiveTitles({ country: 'trung-quoc', page: safePage, limit: safeLimit }));
+      specs.push({
+        key: 'phimapi',
+        run: () => searchLiveTitles({ country: 'trung-quoc', page: safePage, limit: safeLimit }),
+      });
     }
-    return collectInterleaved(poolTasks);
+    return collectInterleaved(
+      orderByProviderPriority(specs, (s) => s.key).map((s) => runTrackedProvider(s.key, s.run))
+    );
   }
 
   if (cleanCategory === 'asia') {
-    const poolTasks = [];
+    const specs = [];
     for (const [envKey, providerKey] of [
       ['ffzyBaseUrl', 'ffzy'],
       ['wujinBaseUrl', 'wujin'],
@@ -1352,29 +1511,47 @@ export async function getAggregatedLatestTitles({
       ['dyttBaseUrl', 'dytt'],
     ]) {
       if (env[envKey]) {
-        poolTasks.push(getMacCmsLatest({ providerKey, page: safePage, limit: Math.min(safeLimit, 10) }));
+        specs.push({
+          key: providerKey,
+          run: () => getMacCmsLatest({ providerKey, page: safePage, limit: Math.min(safeLimit, 10) }),
+        });
       }
     }
     if (env.phimApiBaseUrl) {
-      poolTasks.push(searchLiveTitles({ country: 'han-quoc', page: safePage, limit: Math.min(safeLimit, 12) }));
+      specs.push({
+        key: 'phimapi',
+        run: () => searchLiveTitles({ country: 'han-quoc', page: safePage, limit: Math.min(safeLimit, 12) }),
+      });
     }
-    return collectInterleaved(poolTasks);
+    return collectInterleaved(
+      orderByProviderPriority(specs, (s) => s.key).map((s) => runTrackedProvider(s.key, s.run))
+    );
   }
 
   if (cleanCategory === 'indie') {
-    const poolTasks = [];
+    const specs = [];
     if (env.peerTubeSearchBaseUrl) {
-      poolTasks.push(getPeerTubeFilms({ page: safePage, limit: Math.min(safeLimit, 12) }));
+      specs.push({
+        key: 'peertube',
+        run: () => getPeerTubeFilms({ page: safePage, limit: Math.min(safeLimit, 12) }),
+      });
     }
     if (env.dailymotionApiBaseUrl) {
-      poolTasks.push(getDailymotionFilms({ page: safePage, limit: Math.min(safeLimit, 12) }));
+      specs.push({
+        key: 'dailymotion',
+        run: () => getDailymotionFilms({ page: safePage, limit: Math.min(safeLimit, 12) }),
+      });
     }
     if (env.youtubeFeedBaseUrl) {
-      poolTasks.push(
-        getYouTubeFilms({ sourceKey: 'yt_muse_vn', page: safePage, limit: Math.min(safeLimit, 12) })
-      );
+      specs.push({
+        key: 'yt_muse_vn',
+        run: () =>
+          getYouTubeFilms({ sourceKey: 'yt_muse_vn', page: safePage, limit: Math.min(safeLimit, 12) }),
+      });
     }
-    return collectInterleaved(poolTasks);
+    return collectInterleaved(
+      orderByProviderPriority(specs, (s) => s.key).map((s) => runTrackedProvider(s.key, s.run))
+    );
   }
 
   if (cleanCategory === 'vietnam') {
@@ -1399,35 +1576,47 @@ export async function getAggregatedLatestTitles({
   }
 
   const tasks = [
-    getLivePhimApiCategory({ category: cleanCategory, page: safePage, limit: safeLimit }),
-    getNguonCLatest({ category: cleanCategory, page: safePage, limit: safeLimit, prefixSlug: true }),
+    runTrackedProvider('phimapi', () =>
+      getLivePhimApiCategory({ category: cleanCategory, page: safePage, limit: safeLimit })
+    ),
+    runTrackedProvider('nguonc', () =>
+      getNguonCLatest({ category: cleanCategory, page: safePage, limit: safeLimit, prefixSlug: true })
+    ),
   ];
   if (['latest', 'movies', 'series', 'animation'].includes(cleanCategory)) {
     tasks.push(
-      getVsmovLatest({ category: cleanCategory, page: safePage, limit: safeLimit, prefixSlug: true })
+      runTrackedProvider('vsmov', () =>
+        getVsmovLatest({ category: cleanCategory, page: safePage, limit: safeLimit, prefixSlug: true })
+      )
     );
   }
   if (cleanCategory === 'animation' && env.moduBaseUrl) {
     tasks.push(
-      getMacCmsLatest({
-        providerKey: 'modu',
-        category: 'animation',
-        page: safePage,
-        limit: Math.min(safeLimit, 10),
-      })
+      runTrackedProvider('modu', () =>
+        getMacCmsLatest({
+          providerKey: 'modu',
+          category: 'animation',
+          page: safePage,
+          limit: Math.min(safeLimit, 10),
+        })
+      )
     );
   }
   if (cleanCategory === 'animation' && env.k20AnimeBaseUrl) {
     tasks.push(
-      getK20Films({
-        sourceKey: 'k20_anime',
-        page: safePage,
-        limit: Math.min(safeLimit, 10),
-      })
+      runTrackedProvider('k20_anime', () =>
+        getK20Films({
+          sourceKey: 'k20_anime',
+          page: safePage,
+          limit: Math.min(safeLimit, 10),
+        })
+      )
     );
   }
   if (cleanCategory === 'latest' && env.ophimBaseUrl) {
-    tasks.push(getOPhimLatest({ page: safePage, limit: safeLimit }));
+    tasks.push(
+      runTrackedProvider('ophim', () => getOPhimLatest({ page: safePage, limit: safeLimit }))
+    );
   }
 
   const settled = await Promise.allSettled(tasks);

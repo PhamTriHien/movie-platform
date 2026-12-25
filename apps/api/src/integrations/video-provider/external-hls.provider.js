@@ -163,22 +163,72 @@ function normalizeMediaDiscontinuities(lines) {
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 const PNG_IEND = Buffer.from('IEND', 'ascii');
+const GIF87A_MAGIC = Buffer.from('GIF87a', 'ascii');
+const GIF89A_MAGIC = Buffer.from('GIF89a', 'ascii');
 const TS_SYNC_BYTE = 0x47;
 const TS_PACKET_SIZE = 188;
 const IMAGE_TS_SCAN_WINDOW = 65536;
+const NON_PROXIED_URI_SCHEME_RE = /^(?:data|skd|blob):/i;
+const RETRYABLE_UPSTREAM_STATUSES = new Set([502, 503, 504]);
+const RETRYABLE_NETWORK_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'EPIPE',
+]);
+const RETRYABLE_NETWORK_MSG_RE =
+  /ECONNRESET|ETIMEDOUT|UND_ERR_SOCKET|other side closed|socket hang up/i;
 
-export function findDisguisedMpegTsOffset(rawBuf) {
-  if (!rawBuf || rawBuf.length < 3) {
-    return -1;
-  }
-  const buf = Buffer.isBuffer(rawBuf)
+export const DISGUISED_TS_MAX_PREFIX_BYTES = IMAGE_TS_SCAN_WINDOW + TS_PACKET_SIZE * 3;
+
+function toNodeBuffer(rawBuf) {
+  if (!rawBuf) return null;
+  return Buffer.isBuffer(rawBuf)
     ? rawBuf
     : Buffer.from(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+}
+
+export function hasDisguisedImageMagic(rawBuf) {
+  const buf = toNodeBuffer(rawBuf);
+  if (!buf || buf.length < 2) {
+    return false;
+  }
+  if (buf.length >= 4 && buf.subarray(0, 4).equals(PNG_MAGIC)) {
+    return true;
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return true;
+  }
+  if (
+    buf.length >= 6 &&
+    (buf.subarray(0, 6).equals(GIF87A_MAGIC) || buf.subarray(0, 6).equals(GIF89A_MAGIC))
+  ) {
+    return true;
+  }
+  if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    return true;
+  }
+  return false;
+}
+
+export function findDisguisedMpegTsOffset(rawBuf) {
+  const buf = toNodeBuffer(rawBuf);
+  if (!buf || buf.length < 3) {
+    return -1;
+  }
   let startOffset = -1;
   if (buf.length >= 8 && buf.subarray(0, 4).equals(PNG_MAGIC)) {
     const iendIdx = buf.indexOf(PNG_IEND, 8);
     startOffset = iendIdx !== -1 ? iendIdx + 8 : 8;
   } else if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    startOffset = 2;
+  } else if (
+    buf.length >= 6 &&
+    (buf.subarray(0, 6).equals(GIF87A_MAGIC) || buf.subarray(0, 6).equals(GIF89A_MAGIC))
+  ) {
+    startOffset = 6;
+  } else if (buf[0] === 0x42 && buf[1] === 0x4d) {
     startOffset = 2;
   }
   if (startOffset < 0) {
@@ -307,6 +357,9 @@ export function rewriteHlsManifest({
 
     if (trimmed.startsWith('#')) {
       return line.replace(/URI="([^"]+)"/g, (_match, rawUri) => {
+        if (NON_PROXIED_URI_SCHEME_RE.test(rawUri.trim())) {
+          return `URI="${rawUri}"`;
+        }
         try {
           const resolved = new URL(rawUri, baseUrl).toString();
           return `URI="${signUrl(resolved)}"`;
@@ -314,6 +367,10 @@ export function rewriteHlsManifest({
           return `URI="${rawUri}"`;
         }
       });
+    }
+
+    if (NON_PROXIED_URI_SCHEME_RE.test(trimmed)) {
+      return line;
     }
 
     try {
@@ -327,13 +384,55 @@ export function rewriteHlsManifest({
   return rewritten.join('\n');
 }
 
+function isRetryableNetworkError(err, callerSignal) {
+  if (callerSignal?.aborted || err instanceof HttpError) {
+    return false;
+  }
+  if (err?.name === 'TimeoutError') {
+    return true;
+  }
+  const code = err?.code || err?.cause?.code || '';
+  if (typeof code === 'string' && RETRYABLE_NETWORK_CODES.has(code)) {
+    return true;
+  }
+  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`;
+  return RETRYABLE_NETWORK_MSG_RE.test(msg);
+}
+
+function waitRetryDelay(baseMs, signal) {
+  const jitter = Math.floor(Math.random() * 35);
+  const delayMs = Math.max(0, baseMs + jitter);
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new HttpError(504, 'Upstream media request timed out', 'Gateway Timeout'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new HttpError(504, 'Upstream media request timed out', 'Gateway Timeout'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function fetchWithSafeRedirects(
   rawUrl,
   headers = {},
   maxRedirects = 3,
-  { timeoutMs = 15000, signal = null } = {}
+  { timeoutMs = 15000, signal = null, method = 'GET', retries, retryDelayMs = 180 } = {}
 ) {
-  let currentUrl = rawUrl;
+  const normalizedMethod = String(method || 'GET').trim().toUpperCase();
+  const isIdempotent = normalizedMethod === 'GET' || normalizedMethod === 'HEAD';
+  const maxRetries = Number.isInteger(retries)
+    ? Math.max(0, retries)
+    : isIdempotent
+      ? 1
+      : 0;
   const safeHeaders = sanitizeUpstreamHeaders(headers);
   const hasAcceptEncoding = Object.keys(safeHeaders).some(
     (k) => k.toLowerCase() === 'accept-encoding'
@@ -342,62 +441,89 @@ export async function fetchWithSafeRedirects(
     safeHeaders['accept-encoding'] = 'identity';
   }
 
-  for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const validatedUrl = await assertSafeExternalUrl(currentUrl);
-    const controller = new AbortController();
-    const onCallerAbort = () => controller.abort(signal.reason);
-    if (signal) {
-      if (signal.aborted) {
-        controller.abort(signal.reason);
-      } else {
-        signal.addEventListener('abort', onCallerAbort, { once: true });
-      }
-    }
-    const timer = setTimeout(() => {
-      controller.abort(new DOMException('Upstream media request timed out', 'TimeoutError'));
-    }, timeoutMs);
-    timer.unref?.();
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    let currentUrl = rawUrl;
+    let shouldRetry = false;
 
-    let response;
-    try {
-      response = await fetch(validatedUrl, {
-        method: 'GET',
-        headers: safeHeaders,
-        redirect: 'manual',
-        signal: controller.signal,
-      });
-    } catch (err) {
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const validatedUrl = await assertSafeExternalUrl(currentUrl);
+      const controller = new AbortController();
+      const onCallerAbort = () => controller.abort(signal.reason);
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort(signal.reason);
+        } else {
+          signal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+      }
+      const timer = setTimeout(() => {
+        controller.abort(new DOMException('Upstream media request timed out', 'TimeoutError'));
+      }, timeoutMs);
+      timer.unref?.();
+
+      let response;
+      try {
+        response = await fetch(validatedUrl, {
+          method: normalizedMethod,
+          headers: safeHeaders,
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onCallerAbort);
+        if (attempt < maxRetries && isRetryableNetworkError(err, signal)) {
+          shouldRetry = true;
+          break;
+        }
+        if (err instanceof HttpError) {
+          throw err;
+        }
+        if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+          throw new HttpError(504, 'Upstream media request timed out', 'Gateway Timeout');
+        }
+        throw new HttpError(
+          502,
+          `Failed to fetch upstream media stream: ${err?.message || 'network error'}`,
+          'Bad Gateway'
+        );
+      }
+
       clearTimeout(timer);
-      signal?.removeEventListener('abort', onCallerAbort);
-      if (err instanceof HttpError) {
-        throw err;
+
+      if (response.status >= 300 && response.status < 400) {
+        signal?.removeEventListener('abort', onCallerAbort);
+        const location = response.headers.get('location');
+        if (!location) {
+          throw new HttpError(502, 'Upstream redirect missing location header', 'Bad Gateway');
+        }
+        if (hop === maxRedirects) {
+          throw new HttpError(502, 'Too many upstream redirects', 'Bad Gateway');
+        }
+        currentUrl = new URL(location, validatedUrl).toString();
+        continue;
       }
-      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
-        throw new HttpError(504, 'Upstream media request timed out', 'Gateway Timeout');
+
+      if (
+        attempt < maxRetries &&
+        !signal?.aborted &&
+        RETRYABLE_UPSTREAM_STATUSES.has(response.status)
+      ) {
+        signal?.removeEventListener('abort', onCallerAbort);
+        response.body?.cancel?.().catch(() => {});
+        shouldRetry = true;
+        break;
       }
-      throw new HttpError(
-        502,
-        `Failed to fetch upstream media stream: ${err?.message || 'network error'}`,
-        'Bad Gateway'
-      );
+
+      return { response, finalUrl: validatedUrl.toString() };
     }
 
-    clearTimeout(timer);
-
-    if (response.status >= 300 && response.status < 400) {
-      signal?.removeEventListener('abort', onCallerAbort);
-      const location = response.headers.get('location');
-      if (!location) {
-        throw new HttpError(502, 'Upstream redirect missing location header', 'Bad Gateway');
-      }
-      if (hop === maxRedirects) {
-        throw new HttpError(502, 'Too many upstream redirects', 'Bad Gateway');
-      }
-      currentUrl = new URL(location, validatedUrl).toString();
+    if (shouldRetry) {
+      await waitRetryDelay(retryDelayMs, signal);
       continue;
     }
 
-    return { response, finalUrl: validatedUrl.toString() };
+    throw new HttpError(502, 'Failed to fetch upstream media stream', 'Bad Gateway');
   }
 
   throw new HttpError(502, 'Failed to fetch upstream media stream', 'Bad Gateway');

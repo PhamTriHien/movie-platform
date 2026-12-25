@@ -10,6 +10,7 @@ import { clearWikimediaCache } from './wikimedia.live.js';
 import { clearYouTubeCache } from './youtube.live.js';
 import { clearAggregatorStateCaches } from './aggregator.state.js';
 import { resetHomeCatalogState } from './aggregator.home.js';
+import { resetProviderHealthForTests } from './provider-utils.js';
 
 export {
   flushEpisodeSlugIndex,
@@ -18,7 +19,17 @@ export {
   enrichItemsWithDatasetRatings,
   hasEpisodeProgressed,
   getCachedTitleMeta,
+  mergeAndDeduplicateItems,
+  scoreTitleRelevance,
+  getCachedSearchSuggestionsPool,
 } from './aggregator.state.js';
+export {
+  shouldSkipProvider,
+  getProviderEffectiveTimeoutMs,
+  getProviderPriorityScore,
+  getProviderHealthSummary,
+  resetProviderHealthForTests,
+} from './provider-utils.js';
 export {
   matchesSourceFilter,
   matchesCategoryFilter,
@@ -43,6 +54,7 @@ export { searchAggregatedTitles, getPersonalizedRecommendations } from './aggreg
 export function clearAggregatorCache() {
   clearAggregatorStateCaches();
   resetHomeCatalogState();
+  resetProviderHealthForTests();
   clearTitleTranslationCache();
   clearMetadataEnrichmentCache();
   clearOdyseeCache();

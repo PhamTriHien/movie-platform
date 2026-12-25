@@ -1,35 +1,78 @@
 {
-    "name": "Rạp Phim Trực Tuyến",
-    "short_name": "Rạp Phim",
-    "start_url": ".",
-    "display": "standalone",
-    "background_color": "#0B0D14",
-    "theme_color": "#EAB308",
-    "description": "Rạp Phim Trực Tuyến - Xem phim HD và 4K đa nền tảng.",
-    "orientation": "portrait-primary",
-    "prefer_related_applications": false,
-    "icons": [
+  "id": "/",
+  "name": "Rạp Phim Trực Tuyến",
+  "short_name": "Rạp Phim",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0B0D14",
+  "theme_color": "#0B0D14",
+  "description": "Rạp Phim Trực Tuyến - Xem phim HD và 4K đa nền tảng.",
+  "orientation": "any",
+  "prefer_related_applications": false,
+  "shortcuts": [
+    {
+      "name": "Trang chủ",
+      "short_name": "Trang chủ",
+      "description": "Khám phá phim mới và đề xuất hôm nay",
+      "url": "/",
+      "icons": [
         {
-            "src": "icons/Icon-192.png",
-            "sizes": "192x192",
-            "type": "image/png"
-        },
-        {
-            "src": "icons/Icon-512.png",
-            "sizes": "512x512",
-            "type": "image/png"
-        },
-        {
-            "src": "icons/Icon-maskable-192.png",
-            "sizes": "192x192",
-            "type": "image/png",
-            "purpose": "maskable"
-        },
-        {
-            "src": "icons/Icon-maskable-512.png",
-            "sizes": "512x512",
-            "type": "image/png",
-            "purpose": "maskable"
+          "src": "icons/Icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
         }
-    ]
+      ]
+    },
+    {
+      "name": "Tìm kiếm",
+      "short_name": "Tìm kiếm",
+      "description": "Tìm phim theo tên, thể loại và quốc gia",
+      "url": "/search",
+      "icons": [
+        {
+          "src": "icons/Icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Phim ngắn",
+      "short_name": "Phim ngắn",
+      "description": "Xem nhanh các tập phim ngắn",
+      "url": "/shorts",
+      "icons": [
+        {
+          "src": "icons/Icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ],
+  "icons": [
+    {
+      "src": "icons/Icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/Icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/Icon-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icons/Icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
 }

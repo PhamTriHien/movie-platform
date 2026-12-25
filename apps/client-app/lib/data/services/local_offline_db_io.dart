@@ -7,6 +7,7 @@ import 'package:sqflite/sqflite.dart';
 import '../../domain/models/offline_models.dart';
 import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
+import '../../domain/models/user_collection.dart';
 import '../../domain/models/viewer_profile.dart';
 
 class LocalOfflineDb {
@@ -21,6 +22,7 @@ class LocalOfflineDb {
   static const _searchHistoryTable = 'local_search_history';
   static const _settingsTable = 'app_settings';
   static const _profilesTable = 'viewer_profiles';
+  static const _collectionsTable = 'user_collections';
   static const _dbFileName = 'movie_offline_vault.db';
 
   final DatabaseFactory? _databaseFactory;
@@ -38,7 +40,7 @@ class LocalOfflineDb {
     _database = await factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 6,
+        version: 7,
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE $_tableName (
@@ -67,6 +69,7 @@ class LocalOfflineDb {
           await _createV3Tables(db);
           await _createV5ProfilesTable(db);
           await _createV6TombstonesTable(db);
+          await _createV7CollectionsTable(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) {
@@ -85,6 +88,9 @@ class LocalOfflineDb {
           }
           if (oldVersion < 6) {
             await _migrateToV6(db);
+          }
+          if (oldVersion < 7) {
+            await _createV7CollectionsTable(db);
           }
         },
       ),
@@ -337,6 +343,24 @@ class LocalOfflineDb {
         PRIMARY KEY (entity_type, profile_id, entity_id)
       )
     ''');
+  }
+
+  Future<void> _createV7CollectionsTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $_collectionsTable (
+        profile_id TEXT NOT NULL DEFAULT 'default',
+        id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        title_slugs_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (profile_id, id)
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_user_collections_profile_updated '
+      'ON $_collectionsTable(profile_id, updated_at DESC)',
+    );
   }
 
   Future<Set<String>> _getTableColumns(Database db, String tableName) async {
@@ -622,12 +646,134 @@ class LocalOfflineDb {
     );
   }
 
+  String _watchHistoryPausedKey(String profileId) =>
+      'watch_history_paused_$profileId';
+
+  Future<bool> _isWatchHistoryPausedExecutor(
+    DatabaseExecutor executor,
+    String profileId,
+  ) async {
+    final rows = await executor.query(
+      _settingsTable,
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [_watchHistoryPausedKey(profileId)],
+      limit: 1,
+    );
+    if (rows.isEmpty) return false;
+    final raw = rows.first['value']?.toString();
+    return raw == '1' || raw == 'true';
+  }
+
+  Future<bool> isWatchHistoryPaused({
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    final db = await _getDb();
+    return _isWatchHistoryPausedExecutor(db, profileId);
+  }
+
+  Future<void> setWatchHistoryPaused(
+    bool paused, {
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    final db = await _getDb();
+    await db.insert(
+      _settingsTable,
+      {
+        'key': _watchHistoryPausedKey(profileId),
+        'value': paused ? '1' : '0',
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> clearAllWatchHistory({
+    String profileId = ViewerProfile.defaultProfileId,
+  }) =>
+      clearAllWatchProgress(profileId: profileId);
+
+  Future<List<UserCollection>> listCollections({
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    final db = await _getDb();
+    final rows = await db.query(
+      _collectionsTable,
+      where: 'profile_id = ?',
+      whereArgs: [profileId],
+      orderBy: 'updated_at DESC',
+    );
+    return rows.map((row) {
+      List<String> slugs = const [];
+      final rawSlugs = row['title_slugs_json']?.toString();
+      if (rawSlugs != null && rawSlugs.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(rawSlugs);
+          if (decoded is List) {
+            slugs = decoded
+                .map((e) => e.toString().trim())
+                .where((e) => e.isNotEmpty)
+                .toList(growable: false);
+          }
+        } catch (_) {}
+      }
+      final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+      final created =
+          DateTime.tryParse(row['created_at']?.toString() ?? '')?.toUtc() ??
+              epochZero;
+      final updated =
+          DateTime.tryParse(row['updated_at']?.toString() ?? '')?.toUtc() ??
+              created;
+      return UserCollection(
+        id: row['id']?.toString() ?? '',
+        name: row['name']?.toString() ?? '',
+        titleSlugs: slugs,
+        createdAt: created,
+        updatedAt: updated,
+      );
+    }).toList(growable: false);
+  }
+
+  Future<UserCollection> upsertCollection(
+    UserCollection collection, {
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    final db = await _getDb();
+    await db.insert(
+      _collectionsTable,
+      {
+        'profile_id': profileId,
+        'id': collection.id,
+        'name': collection.name,
+        'title_slugs_json': jsonEncode(collection.titleSlugs),
+        'created_at': collection.createdAt.toUtc().toIso8601String(),
+        'updated_at': collection.updatedAt.toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    return collection;
+  }
+
+  Future<void> deleteCollection(
+    String id, {
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    final db = await _getDb();
+    await db.delete(
+      _collectionsTable,
+      where: 'profile_id = ? AND id = ?',
+      whereArgs: [profileId, id],
+    );
+  }
+
   Future<void> upsertWatchProgress(
     ContinueWatchingItem item, {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
     final db = await _getDb();
     await db.transaction((txn) async {
+      if (await _isWatchHistoryPausedExecutor(txn, profileId)) {
+        return;
+      }
       await txn.insert(
         _watchProgressTable,
         {
@@ -1093,17 +1239,19 @@ class LocalOfflineDb {
       await txn.delete(_watchProgressTable);
       await txn.delete(_watchlistTable);
       await txn.delete(_searchHistoryTable);
+      await txn.delete(_collectionsTable);
       await txn.delete(_profilesTable);
       await txn.delete(_syncTombstonesTable);
       await txn.delete(
         _settingsTable,
-        where: 'key IN (?, ?, ?, ?, ?)',
+        where: 'key IN (?, ?, ?, ?, ?) OR key LIKE ?',
         whereArgs: const [
           'app_settings_v1',
           'active_viewer_profile_id_v1',
           'settings_updated_at_v1',
           'cloud_sync_last_synced_at_v1',
           _syncDirtyEntitiesKey,
+          'watch_history_paused_%',
         ],
       );
     });
@@ -1837,6 +1985,16 @@ class LocalOfflineDb {
         _searchHistoryTable,
         where: 'profile_id = ?',
         whereArgs: [profileId],
+      );
+      await txn.delete(
+        _collectionsTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      await txn.delete(
+        _settingsTable,
+        where: 'key = ?',
+        whereArgs: [_watchHistoryPausedKey(profileId)],
       );
       await _removeDirtyEntitiesExecutor(
         txn,

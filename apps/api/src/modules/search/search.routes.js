@@ -1,7 +1,18 @@
 import { Router } from 'express';
-import { searchTitles } from './search.service.js';
+import { getSearchSuggestions, searchTitles } from './search.service.js';
 
 export const searchRouter = Router();
+
+const SUGGESTIONS_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=120';
+
+searchRouter.get('/suggestions', async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const limit = req.query.limit !== undefined ? Number.parseInt(String(req.query.limit), 10) : 8;
+
+  const data = await getSearchSuggestions({ q, limit });
+  res.setHeader('Cache-Control', SUGGESTIONS_CACHE_CONTROL);
+  res.json(data);
+});
 
 searchRouter.get('/', async (req, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';

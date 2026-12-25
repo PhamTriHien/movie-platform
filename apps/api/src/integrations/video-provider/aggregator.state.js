@@ -12,7 +12,15 @@ import { K20_SOURCE_KEYS } from './k20-anime.live.js';
 import { NASA_SOURCE_KEYS } from './nasa.live.js';
 import { ODYSEE_SOURCE_KEYS } from './odysee.live.js';
 import { PEERTUBE_INSTANCE_SOURCE_KEYS } from './peertube.live.js';
-import { createBoundedMap, createTtlCache, normalizeSearchText } from './provider-utils.js';
+import {
+  createBoundedMap,
+  createTtlCache,
+  matchTokenFuzzy,
+  normalizeImdbId,
+  normalizeSearchText,
+  normalizeTmdbId,
+  slugifyVi,
+} from './provider-utils.js';
 import { derivePlaybackMode, derivePosterAspect } from './source-normalizer.js';
 import { VIMEO_SOURCE_KEYS } from './vimeo.live.js';
 import { WIKIMEDIA_SOURCE_KEYS } from './wikimedia.live.js';
@@ -77,6 +85,8 @@ export const VALID_CATEGORIES = new Set([
 export const VALID_SORTS = new Set(['latest', 'rating', 'year']);
 
 export const homeCache = createTtlCache(20);
+
+export const recommendationsCache = createTtlCache(200);
 
 const titleMetaIndex = createBoundedMap(2000);
 
@@ -317,6 +327,20 @@ export function indexTitleSummary(item) {
         .map((g) => (typeof g === 'string' ? g : g?.name))
         .filter((name) => typeof name === 'string' && name.trim())
     : existing.genres ?? [];
+  const nextGenreSlugs = Array.isArray(item.genres)
+    ? Array.from(
+        new Set(
+          item.genres
+            .map((g) => {
+              if (typeof g === 'string') return slugifyVi(g);
+              if (typeof g?.slug === 'string' && g.slug.trim()) return g.slug.trim().toLowerCase();
+              if (typeof g?.name === 'string' && g.name.trim()) return slugifyVi(g.name);
+              return '';
+            })
+            .filter(Boolean)
+        )
+      )
+    : existing.genreSlugs ?? [];
   titleMetaIndex.set(item.slug, {
     id: item.id ?? existing.id ?? null,
     title: item.title ?? existing.title ?? null,
@@ -324,8 +348,10 @@ export function indexTitleSummary(item) {
     synopsis: item.synopsis ?? existing.synopsis ?? null,
     posterUrl: item.posterUrl ?? existing.posterUrl ?? null,
     backdropUrl: item.backdropUrl ?? existing.backdropUrl ?? null,
+    countryCode: item.countryCode ?? existing.countryCode ?? null,
     countryName: item.countryName ?? existing.countryName ?? null,
     genres: nextGenres,
+    genreSlugs: nextGenreSlugs,
     releaseYear: item.releaseYear ?? existing.releaseYear ?? null,
     type: item.type ?? existing.type ?? null,
     imdbId: item.imdbId ?? existing.imdbId ?? null,
@@ -356,33 +382,282 @@ export function rawSlugKey(slug) {
   return canonicalTitleSlug(slug);
 }
 
-export function mergeAndDeduplicateItems(primaryItems, secondaryItems) {
-  const seen = new Set();
-  const merged = [];
+const NUMERIC_PREFIX_SLUG_RE = /^[a-z0-9_-]+:\d+$/i;
+const CLEAN_VI_PREFIX_SLUG_RE = /^(?:nc|vs|op):[a-z0-9-]+$/i;
+const LOW_QUALITY_IMAGE_RE = /(?:img\.nguonc\.com|\/(?:w185|w300|small|thumb)\/|_thumb\.)/i;
+const HIGH_QUALITY_IMAGE_RE = /(?:metahub\.space|image\.tmdb\.org\/t\/p\/(?:w780|w1280|original)|1080|1280|1920)/i;
 
-  for (const item of primaryItems) {
-    if (!item?.slug) continue;
-    const key = rawSlugKey(item.slug);
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(item);
+function getSlugCleanlinessRank(slug) {
+  const clean = String(slug || '').trim();
+  if (!clean) return 0;
+  if (!clean.includes(':')) {
+    return /^\d+$/.test(clean) ? 1 : 5;
+  }
+  if (NUMERIC_PREFIX_SLUG_RE.test(clean)) {
+    return 1;
+  }
+  if (CLEAN_VI_PREFIX_SLUG_RE.test(clean)) {
+    return 4;
+  }
+  if (/^ai:/i.test(clean)) {
+    return 3;
+  }
+  return 2;
+}
+
+function normalizeCardType(item) {
+  if (item?.type === 'series') return 'series';
+  if (item?.type === 'movie') return 'movie';
+  return '';
+}
+
+function areCardTypesCompatible(a, b) {
+  const typeA = normalizeCardType(a);
+  const typeB = normalizeCardType(b);
+  return !typeA || !typeB || typeA === typeB;
+}
+
+function buildCanonicalDedupKeys(item) {
+  const keys = [];
+  if (!item?.slug) return keys;
+
+  const slugKey = rawSlugKey(item.slug);
+  if (slugKey) {
+    keys.push(`slug:${slugKey}`);
+  }
+
+  const typeKey = normalizeCardType(item) || 'any';
+  const imdbId = normalizeImdbId(item.imdbId);
+  if (imdbId) {
+    keys.push(`imdb:${typeKey}:${imdbId}`);
+  }
+
+  const tmdbId = normalizeTmdbId(item.tmdbId);
+  if (tmdbId) {
+    keys.push(`tmdb:${typeKey}:${tmdbId}`);
+  }
+
+  const year =
+    Number.isInteger(item.releaseYear) && item.releaseYear >= 1888 && item.releaseYear <= 2100
+      ? item.releaseYear
+      : null;
+  if (year !== null) {
+    const titleCandidates = [item.title, item.originalTitle];
+    const addedTitles = new Set();
+    for (const rawTitle of titleCandidates) {
+      const norm = normalizeSearchText(rawTitle);
+      const compactLen = norm.replace(/\s+/g, '').length;
+      if (compactLen < 4 || addedTitles.has(norm)) continue;
+      addedTitles.add(norm);
+      keys.push(`title:${typeKey}:${norm}:${year}`);
     }
   }
 
-  for (const item of secondaryItems) {
-    if (!item?.slug) continue;
-    const key = rawSlugKey(item.slug);
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(item);
+  return keys;
+}
+
+function scoreImageQuality(url, { isBackdrop = false, posterUrl = null } = {}) {
+  if (typeof url !== 'string' || !url.trim()) return 0;
+  const clean = url.trim();
+  let score = 2;
+  if (/^https:\/\//i.test(clean)) score += 1;
+  if (LOW_QUALITY_IMAGE_RE.test(clean)) score -= 1;
+  if (HIGH_QUALITY_IMAGE_RE.test(clean)) score += 2;
+  if (isBackdrop && posterUrl && clean !== posterUrl) score += 2;
+  return score;
+}
+
+function pickBetterImage(primaryUrl, secondaryUrl, opts = {}) {
+  const primaryScore = scoreImageQuality(primaryUrl, opts);
+  const secondaryScore = scoreImageQuality(secondaryUrl, opts);
+  if (secondaryScore > primaryScore) return secondaryUrl;
+  return primaryUrl || secondaryUrl || null;
+}
+
+function qualityRank(rawQuality) {
+  const upper = String(rawQuality || '').toUpperCase();
+  if (upper.includes('4K') || upper.includes('2160') || upper.includes('UHD')) return 4;
+  if (upper.includes('FHD') || upper.includes('1080') || upper.includes('2K')) return 3;
+  if (upper.includes('HD') || upper.includes('720')) return 2;
+  if (upper.includes('SD') || upper.includes('480') || upper.includes('CAM')) return 1;
+  return 0;
+}
+
+function mergeGenresLists(primaryGenres, secondaryGenres) {
+  const listA = Array.isArray(primaryGenres) ? primaryGenres : [];
+  const listB = Array.isArray(secondaryGenres) ? secondaryGenres : [];
+  if (listA.length === 0) return listB;
+  if (listB.length === 0) return listA;
+  const seen = new Set();
+  const out = [];
+  for (const g of [...listA, ...listB]) {
+    const slug = typeof g?.slug === 'string' ? g.slug.trim().toLowerCase() : '';
+    const name = typeof g?.name === 'string' ? g.name.trim() : '';
+    const key = slug || name.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(g);
+  }
+  return out;
+}
+
+function pickBestRatingAndVotes(primary, secondary) {
+  const r1 =
+    typeof primary.rating === 'number' && Number.isFinite(primary.rating) && primary.rating > 0
+      ? primary.rating
+      : null;
+  const r2 =
+    typeof secondary.rating === 'number' && Number.isFinite(secondary.rating) && secondary.rating > 0
+      ? secondary.rating
+      : null;
+  const v1 =
+    typeof primary.voteCount === 'number' && Number.isFinite(primary.voteCount) && primary.voteCount > 0
+      ? primary.voteCount
+      : null;
+  const v2 =
+    typeof secondary.voteCount === 'number' &&
+    Number.isFinite(secondary.voteCount) &&
+    secondary.voteCount > 0
+      ? secondary.voteCount
+      : null;
+
+  let rating = r1 ?? r2;
+  if (r1 !== null && r2 !== null) {
+    if ((v2 ?? 0) > (v1 ?? 0)) {
+      rating = r2;
+    } else if ((v1 ?? 0) === (v2 ?? 0)) {
+      rating = Math.max(r1, r2);
     }
+  }
+  const voteCount = v1 !== null && v2 !== null ? Math.max(v1, v2) : (v1 ?? v2 ?? null);
+  return { rating, voteCount };
+}
+
+function mergeDuplicateCards(existing, incoming) {
+  const existingRank = getSlugCleanlinessRank(existing.slug);
+  const incomingRank = getSlugCleanlinessRank(incoming.slug);
+  const primary = incomingRank > existingRank ? incoming : existing;
+  const secondary = primary === incoming ? existing : incoming;
+
+  const primaryTitle = typeof primary.title === 'string' ? primary.title.trim() : '';
+  const secondaryTitle = typeof secondary.title === 'string' ? secondary.title.trim() : '';
+  const bestTitle =
+    primaryTitle && VI_DIACRITIC_RE.test(primaryTitle)
+      ? primaryTitle
+      : secondaryTitle && VI_DIACRITIC_RE.test(secondaryTitle)
+        ? secondaryTitle
+        : primaryTitle || secondaryTitle;
+
+  const primarySynopsis = typeof primary.synopsis === 'string' ? primary.synopsis.trim() : '';
+  const secondarySynopsis = typeof secondary.synopsis === 'string' ? secondary.synopsis.trim() : '';
+  const bestSynopsis =
+    secondarySynopsis.length > primarySynopsis.length
+      ? secondarySynopsis
+      : primarySynopsis || null;
+
+  const bestPosterUrl = pickBetterImage(primary.posterUrl, secondary.posterUrl);
+  const bestBackdropUrl = pickBetterImage(primary.backdropUrl, secondary.backdropUrl, {
+    isBackdrop: true,
+    posterUrl: bestPosterUrl,
+  });
+  const { rating, voteCount } = pickBestRatingAndVotes(primary, secondary);
+  const bestQuality =
+    qualityRank(secondary.quality) > qualityRank(primary.quality)
+      ? secondary.quality
+      : primary.quality ?? secondary.quality ?? null;
+  const bestModifiedAt =
+    parseModifiedTime(secondary.modifiedAt) > parseModifiedTime(primary.modifiedAt)
+      ? secondary.modifiedAt
+      : primary.modifiedAt ?? secondary.modifiedAt ?? null;
+  const bestEpisodeCurrent =
+    hasEpisodeProgressed(primary.episodeCurrent, secondary.episodeCurrent)
+      ? secondary.episodeCurrent
+      : primary.episodeCurrent || secondary.episodeCurrent || null;
+
+  return {
+    ...secondary,
+    ...primary,
+    title: bestTitle,
+    originalTitle: primary.originalTitle || secondary.originalTitle || null,
+    synopsis: bestSynopsis,
+    posterUrl: bestPosterUrl,
+    backdropUrl: bestBackdropUrl,
+    rating,
+    voteCount,
+    genres: mergeGenresLists(primary.genres, secondary.genres),
+    releaseYear: primary.releaseYear ?? secondary.releaseYear ?? null,
+    releaseDate: primary.releaseDate || secondary.releaseDate || null,
+    releaseMonth: primary.releaseMonth ?? secondary.releaseMonth ?? null,
+    releaseLabel: primary.releaseLabel || secondary.releaseLabel || null,
+    durationText: primary.durationText || secondary.durationText || null,
+    durationMinutes: primary.durationMinutes ?? secondary.durationMinutes ?? null,
+    countryCode: primary.countryCode || secondary.countryCode || null,
+    countryName: primary.countryName || secondary.countryName || null,
+    imdbId: primary.imdbId || secondary.imdbId || null,
+    tmdbId: primary.tmdbId || secondary.tmdbId || null,
+    quality: bestQuality,
+    lang: primary.lang || secondary.lang || null,
+    episodeCurrent: bestEpisodeCurrent,
+    modifiedAt: bestModifiedAt,
+  };
+}
+
+function upsertDedupedItem(merged, keyToIndex, item) {
+  if (!item?.slug) return;
+  const keys = buildCanonicalDedupKeys(item);
+  let matchIndex = -1;
+
+  for (const key of keys) {
+    const candidateIdx = keyToIndex.get(key);
+    if (candidateIdx === undefined) continue;
+    if (key.startsWith('slug:') || areCardTypesCompatible(merged[candidateIdx], item)) {
+      matchIndex = candidateIdx;
+      break;
+    }
+  }
+
+  if (matchIndex >= 0) {
+    const combined = mergeDuplicateCards(merged[matchIndex], item);
+    merged[matchIndex] = combined;
+    for (const key of keys) {
+      if (!keyToIndex.has(key)) {
+        keyToIndex.set(key, matchIndex);
+      }
+    }
+    for (const key of buildCanonicalDedupKeys(combined)) {
+      if (!keyToIndex.has(key)) {
+        keyToIndex.set(key, matchIndex);
+      }
+    }
+    return;
+  }
+
+  const nextIdx = merged.length;
+  merged.push(item);
+  for (const key of keys) {
+    if (!keyToIndex.has(key)) {
+      keyToIndex.set(key, nextIdx);
+    }
+  }
+}
+
+export function mergeAndDeduplicateItems(primaryItems, secondaryItems) {
+  const keyToIndex = new Map();
+  const merged = [];
+
+  for (const item of Array.isArray(primaryItems) ? primaryItems : []) {
+    upsertDedupedItem(merged, keyToIndex, item);
+  }
+
+  for (const item of Array.isArray(secondaryItems) ? secondaryItems : []) {
+    upsertDedupedItem(merged, keyToIndex, item);
   }
 
   return merged;
 }
 
 export function interleaveAndDeduplicateByRawSlug(buckets) {
-  const seen = new Set();
+  const keyToIndex = new Map();
   const merged = [];
   let index = 0;
 
@@ -391,12 +666,7 @@ export function interleaveAndDeduplicateByRawSlug(buckets) {
     for (const bucket of buckets) {
       if (!Array.isArray(bucket) || index >= bucket.length) continue;
       addedInRound = true;
-      const item = bucket[index];
-      if (!item?.slug) continue;
-      const key = rawSlugKey(item.slug);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      merged.push(item);
+      upsertDedupedItem(merged, keyToIndex, bucket[index]);
     }
     if (!addedInRound) {
       break;
@@ -582,16 +852,18 @@ export function computeBayesianScore(item) {
   );
 }
 
-function scoreTitleRelevance(item, normalizedVariants, rawLowerVariants) {
+export function scoreTitleRelevance(item, normalizedVariants, rawLowerVariants = []) {
   const titleRaw = String(item?.title || '').toLowerCase();
   const origRaw = String(item?.originalTitle || '').toLowerCase();
   const normTitle = normalizeSearchText(item?.title);
   const normOrig = normalizeSearchText(item?.originalTitle);
+  const titleTokens = normTitle ? normTitle.split(' ').filter(Boolean) : [];
+  const origTokens = normOrig ? normOrig.split(' ').filter(Boolean) : [];
   let best = 0;
 
   for (let i = 0; i < normalizedVariants.length; i += 1) {
     const normQ = normalizedVariants[i];
-    const rawQ = rawLowerVariants[i];
+    const rawQ = rawLowerVariants[i] || '';
 
     if (normQ && normTitle) {
       if (normTitle === normQ) {
@@ -603,16 +875,32 @@ function scoreTitleRelevance(item, normalizedVariants, rawLowerVariants) {
       } else {
         const tokens = normQ.split(' ').filter((t) => t.length >= 2);
         if (tokens.length > 0) {
-          let hits = 0;
+          let exactHits = 0;
+          let fuzzyHits = 0;
+          let totalEditDist = 0;
           for (const tok of tokens) {
-            if (normTitle.includes(tok)) {
-              hits += 1;
+            const res = matchTokenFuzzy(tok, titleTokens, normTitle);
+            if (res.exact) {
+              exactHits += 1;
+            } else if (res.matched) {
+              fuzzyHits += 1;
+              totalEditDist += res.distance;
             }
           }
-          if (hits === tokens.length && tokens.length >= 2) {
+          const totalHits = exactHits + fuzzyHits;
+          if (exactHits === tokens.length && tokens.length >= 2) {
             best = Math.max(best, 25);
-          } else if (hits > 0) {
-            best = Math.max(best, Math.round((15 * hits) / tokens.length));
+          } else if (totalHits === tokens.length && fuzzyHits > 0) {
+            const fuzzyScore = Math.max(10, 20 - Math.min(8, totalEditDist * 3));
+            best = Math.max(best, fuzzyScore);
+          } else if (exactHits > 0) {
+            best = Math.max(best, Math.round((15 * exactHits) / tokens.length));
+          } else if (fuzzyHits > 0) {
+            const partialFuzzy = Math.max(
+              4,
+              Math.round((10 * fuzzyHits) / tokens.length) - totalEditDist
+            );
+            best = Math.max(best, partialFuzzy);
           }
         }
       }
@@ -625,6 +913,27 @@ function scoreTitleRelevance(item, normalizedVariants, rawLowerVariants) {
         best = Math.max(best, 45);
       } else if (normOrig.includes(normQ)) {
         best = Math.max(best, 30);
+      } else {
+        const tokens = normQ.split(' ').filter((t) => t.length >= 2);
+        if (tokens.length > 0) {
+          let totalEditDist = 0;
+          let allMatched = true;
+          let hadFuzzy = false;
+          for (const tok of tokens) {
+            const res = matchTokenFuzzy(tok, origTokens, normOrig);
+            if (!res.matched) {
+              allMatched = false;
+              break;
+            }
+            if (!res.exact) {
+              hadFuzzy = true;
+              totalEditDist += res.distance;
+            }
+          }
+          if (allMatched && hadFuzzy) {
+            best = Math.max(best, Math.max(8, 15 - Math.min(6, totalEditDist * 2)));
+          }
+        }
       }
     }
 
@@ -762,8 +1071,59 @@ export function getCachedTitleMeta(slug) {
   return titleMetaIndex.get(slug.trim()) || null;
 }
 
+export function getCachedSearchSuggestionsPool() {
+  const trending = [];
+  const candidates = [];
+  const seenAll = new Set();
+  const seenTrending = new Set();
+
+  const pushItem = (item, isTrending = false) => {
+    if (!item || typeof item !== 'object') return;
+    const title = typeof item.title === 'string' ? item.title.trim() : '';
+    if (!title) return;
+    const key = normalizeSearchText(title) || title.toLowerCase();
+    if (isTrending && !seenTrending.has(key)) {
+      seenTrending.add(key);
+      trending.push(title);
+    }
+    if (!seenAll.has(key)) {
+      seenAll.add(key);
+      candidates.push({
+        title,
+        originalTitle: typeof item.originalTitle === 'string' ? item.originalTitle.trim() : '',
+        rating: typeof item.rating === 'number' && Number.isFinite(item.rating) ? item.rating : 0,
+      });
+    }
+  };
+
+  const cachedHome = homeCache.get('aggregated:home:v1');
+  if (cachedHome && Array.isArray(cachedHome.rails)) {
+    const hotRailKeys = new Set(['latest', 'theaters', 'movies', 'series']);
+    for (const rail of cachedHome.rails) {
+      const isHot = hotRailKeys.has(rail?.key);
+      for (const item of Array.isArray(rail?.items) ? rail.items : []) {
+        pushItem(item, isHot && trending.length < 30);
+      }
+    }
+  }
+
+  const cachedTopRated = homeCache.get('aggregated:top-rated:v1');
+  if (Array.isArray(cachedTopRated)) {
+    for (const item of cachedTopRated) {
+      pushItem(item, trending.length < 30);
+    }
+  }
+
+  for (const item of searchableTitleCatalog.values()) {
+    pushItem(item, trending.length < 20);
+  }
+
+  return { candidates, trending };
+}
+
 export function clearAggregatorStateCaches() {
   homeCache.clear();
+  recommendationsCache.clear();
   titleMetaIndex.clear();
   searchableTitleCatalog.clear();
   aggregatedEpisodeIndex.clear();

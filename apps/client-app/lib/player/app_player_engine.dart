@@ -57,11 +57,35 @@ class SubtitleStyleConfig {
     this.fontSize = 22.0,
     this.colorHex = 0xFFFFFFFF,
     this.backgroundOpacity = 0.65,
+    this.outlineEnabled = true,
+    this.bottomOffset = 0.0,
+    this.fontWeight = FontWeight.w600,
   });
 
   final double fontSize;
   final int colorHex;
   final double backgroundOpacity;
+  final bool outlineEnabled;
+  final double bottomOffset;
+  final FontWeight fontWeight;
+
+  SubtitleStyleConfig copyWith({
+    double? fontSize,
+    int? colorHex,
+    double? backgroundOpacity,
+    bool? outlineEnabled,
+    double? bottomOffset,
+    FontWeight? fontWeight,
+  }) {
+    return SubtitleStyleConfig(
+      fontSize: fontSize ?? this.fontSize,
+      colorHex: colorHex ?? this.colorHex,
+      backgroundOpacity: backgroundOpacity ?? this.backgroundOpacity,
+      outlineEnabled: outlineEnabled ?? this.outlineEnabled,
+      bottomOffset: bottomOffset ?? this.bottomOffset,
+      fontWeight: fontWeight ?? this.fontWeight,
+    );
+  }
 }
 
 class PlayerSnapshot {
@@ -146,6 +170,9 @@ class PlayerMediaSource {
     this.initialPosition = Duration.zero,
     this.bufferProfile = PlayerBufferProfile.standard,
     this.autoPlay = true,
+    this.title,
+    this.subtitle,
+    this.artworkUrl,
   });
 
   final String uri;
@@ -159,6 +186,9 @@ class PlayerMediaSource {
   final Duration initialPosition;
   final PlayerBufferProfile bufferProfile;
   final bool autoPlay;
+  final String? title;
+  final String? subtitle;
+  final String? artworkUrl;
 }
 
 abstract class AppPlayerEngine {
@@ -169,6 +199,7 @@ abstract class AppPlayerEngine {
   Future<void> seekTo(Duration position);
   Future<void> setPlaybackSpeed(double speed);
   Future<void> setVolume(double volume);
+  Future<void> setAudioEnhancement(String mode) async {}
   Future<void> selectSubtitle(SubtitleTrack? track);
   Future<void> addExternalSubtitle(SubtitleTrack track);
   Future<void> setSubtitleStyle(SubtitleStyleConfig style);

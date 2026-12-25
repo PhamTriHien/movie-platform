@@ -400,7 +400,8 @@ test('shorts.service hides source metadata, signs HLS proxy tokens, registers AS
     );
     assert.equal(clipsFeed.items[0].isVertical, false);
     assert.equal(clipsFeed.items[0].aspectRatio, 1.7778);
-    assert.equal(clipsFeed.items[0].streamUrl, null);
+    assert.ok(clipsFeed.items[0].streamUrl, 'Item 0 clip should be fast-prewarmed with streamUrl');
+    assert.equal(clipsFeed.items[1].streamUrl, null);
 
     const clipStream = await resolveShortStream({
       shortId: `pt:videos.example.org~${clipUuid}`,
@@ -767,6 +768,234 @@ test('POST /v1/shorts/prewarm returns HTTP 202 and caps accepted deduped shortId
       });
     } finally {
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+test('clips feed populates cached streamUrl on subsequent loads and deprioritizes seen excludeIds', async () => {
+  await withTestEnv(async () => {
+    const clipUuid = '22222222-3333-4444-8555-666666666666';
+
+    globalThis.fetch = async (url) => {
+      const target = String(url);
+      if (target.startsWith('https://pt.test/api/v1/search/videos')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                uuid: clipUuid,
+                name: 'Fast Start Indie Clip',
+                description: 'Quick indie clip',
+                duration: 75,
+                tags: ['short'],
+                previewPath: '/static/previews/fast.jpg',
+                account: { host: 'videos.example.org' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (target.startsWith('https://ia.test/advancedsearch.php')) {
+        return new Response(
+          JSON.stringify({
+            response: {
+              docs: [
+                {
+                  identifier: 'archive_clip_2',
+                  title: 'Second Classic Clip',
+                  description: 'Classic archive clip',
+                  runtime: '01:20',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (target === `https://videos.example.org/api/v1/videos/${clipUuid}`) {
+        return new Response(
+          JSON.stringify({
+            uuid: clipUuid,
+            name: 'Fast Start Indie Clip',
+            duration: 75,
+            previewPath: '/static/previews/fast.jpg',
+            account: { host: 'videos.example.org' },
+            files: [],
+            streamingPlaylists: [
+              {
+                playlistUrl: 'https://videos.example.org/static/streaming/fast.m3u8',
+                files: [],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (target === 'https://ia.test/metadata/archive_clip_2') {
+        return new Response(
+          JSON.stringify({
+            metadata: { identifier: 'archive_clip_2', title: 'Second Classic Clip' },
+            files: [{ name: 'second.mp4', format: 'MPEG4', width: 1280, height: 720, length: '80' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ list: [], videoList: [], result: { items: [] } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const firstLoad = await getShortsFeed({
+      tab: 'clips',
+      page: 1,
+      limit: 12,
+      platform: 'web',
+      apiPublicUrl: 'https://api.test',
+    });
+    assert.equal(firstLoad.items.length, 2);
+    assert.equal(firstLoad.items[0].shortId, `pt:videos.example.org~${clipUuid}`);
+    assert.match(firstLoad.items[0].streamUrl, /\/v1\/playback\/hls-proxy\?token=/);
+    assert.equal(firstLoad.items[1].streamUrl, null);
+
+    await resolveShortStream({
+      shortId: 'ia:archive_clip_2',
+      platform: 'android',
+      apiPublicUrl: 'https://api.test',
+    });
+
+    const reordered = await getShortsFeed({
+      tab: 'clips',
+      page: 1,
+      limit: 12,
+      platform: 'android',
+      apiPublicUrl: 'https://api.test',
+      excludeIds: [`pt:videos.example.org~${clipUuid}`],
+    });
+    assert.equal(reordered.items[0].shortId, 'ia:archive_clip_2');
+    assert.equal(
+      reordered.items[0].streamUrl,
+      'https://ia.test/download/archive_clip_2/second.mp4'
+    );
+    assert.equal(reordered.items[1].shortId, `pt:videos.example.org~${clipUuid}`);
+    assert.match(reordered.items[1].streamUrl, /\/v1\/playback\/hls-proxy\?token=/);
+  });
+});
+
+test('supabase_rest short likes use HEAD Content-Range exact count (>1000) and targeted user_id query for likedByMe', async () => {
+  await withTestEnv(async () => {
+    const originalUrl = env.supabaseUrl;
+    const originalKey = env.supabasePublishableKey;
+    env.supabaseRestEnabled = true;
+    env.supabaseUrl = 'https://supa.test';
+    env.supabasePublishableKey = 'anon-key-test';
+
+    let cloudCount1002 = 1542;
+    let userLiked1002 = true;
+    const headCalls = [];
+    const getCalls = [];
+
+    globalThis.fetch = async (url, init = {}) => {
+      const target = String(url);
+      const method = String(init.method || 'GET').toUpperCase();
+
+      if (target.startsWith('https://ff.test/')) {
+        return new Response(JSON.stringify(makeDramaListPayload()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+
+      if (target.startsWith('https://supa.test/rest/v1/short_likes')) {
+        const parsed = new URL(target);
+        if (method === 'HEAD') {
+          headCalls.push({ url: target, prefer: init.headers?.Prefer });
+          const shortEq = parsed.searchParams.get('short_id') || '';
+          const total = shortEq === 'eq.ff:1002::ep:1' ? cloudCount1002 : 2305;
+          return new Response(null, {
+            status: 200,
+            headers: { 'content-range': `*/${total}` },
+          });
+        }
+        if (method === 'GET') {
+          getCalls.push(target);
+          if (parsed.searchParams.get('actor_key') === 'eq.u:user-99') {
+            return new Response(
+              JSON.stringify(userLiked1002 ? [{ short_id: 'ff:1002::ep:1' }] : []),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+          assert.equal(parsed.searchParams.get('user_id'), 'eq.user-99');
+          assert.match(parsed.searchParams.get('short_id') || '', /^in\.\(/);
+          return new Response(
+            JSON.stringify(userLiked1002 ? [{ short_id: 'ff:1002::ep:1' }] : []),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (method === 'DELETE') {
+          userLiked1002 = false;
+          cloudCount1002 -= 1;
+          return new Response(null, { status: 204 });
+        }
+        if (method === 'POST') {
+          userLiked1002 = true;
+          cloudCount1002 += 1;
+          return new Response('', { status: 201 });
+        }
+      }
+
+      return new Response(JSON.stringify({ list: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    try {
+      const feed = await getShortsFeed({
+        tab: 'drama',
+        page: 1,
+        limit: 12,
+        user: { id: 'user-99' },
+        accessToken: 'jwt-user-99',
+        apiPublicUrl: 'https://api.test',
+      });
+
+      assert.equal(feed.items.length, 2);
+      const item1002 = feed.items.find((i) => i.shortId === 'ff:1002::ep:1');
+      const item1004 = feed.items.find((i) => i.shortId === 'ff:1004::ep:1');
+      assert.equal(item1002.likeCount, 1542);
+      assert.equal(item1002.likedByMe, true);
+      assert.equal(item1004.likeCount, 2305);
+      assert.equal(item1004.likedByMe, false);
+      assert.equal(headCalls.length, 2);
+      assert.ok(headCalls.every((c) => c.prefer === 'count=exact'));
+      assert.equal(getCalls.length, 1);
+
+      const unlikeRes = await toggleShortLike({
+        shortId: 'ff:1002::ep:1',
+        user: { id: 'user-99' },
+        accessToken: 'jwt-user-99',
+      });
+      assert.deepEqual(unlikeRes, {
+        shortId: 'ff:1002::ep:1',
+        liked: false,
+        likeCount: 1541,
+      });
+
+      const relikeRes = await toggleShortLike({
+        shortId: 'ff:1002::ep:1',
+        user: { id: 'user-99' },
+        accessToken: 'jwt-user-99',
+      });
+      assert.deepEqual(relikeRes, {
+        shortId: 'ff:1002::ep:1',
+        liked: true,
+        likeCount: 1542,
+      });
+    } finally {
+      env.supabaseUrl = originalUrl;
+      env.supabasePublishableKey = originalKey;
     }
   });
 });

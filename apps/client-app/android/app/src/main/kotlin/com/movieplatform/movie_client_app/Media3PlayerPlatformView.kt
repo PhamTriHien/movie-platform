@@ -2,6 +2,7 @@ package com.movieplatform.movie_client_app
 
 import android.content.Context
 import android.graphics.Color
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +15,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -69,8 +71,30 @@ class Media3PlayerPlatformView(
         isFocusableInTouchMode = false
     }
 
+    companion object {
+        private var activeInstance: Media3PlayerPlatformView? = null
+        private var pendingAudioEnhancement: Pair<String, Int>? = null
+
+        fun applyOrQueueAudioEnhancement(mode: String, boostPercent: Int) {
+            val instance = activeInstance
+            if (instance != null && !instance.isDisposed) {
+                instance.setAudioEnhancement(mode, boostPercent)
+            } else {
+                pendingAudioEnhancement = mode to boostPercent
+            }
+        }
+
+        fun clearPendingAudioEnhancement() {
+            pendingAudioEnhancement = null
+        }
+    }
+
     private var exoPlayer: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var loudnessEnhancerSessionId: Int = C.AUDIO_SESSION_ID_UNSET
+    private var audioEnhancementMode: String = "normal"
+    private var audioEnhancementBoostPercent: Int = 0
     private val mainHandler = Handler(Looper.getMainLooper())
     private val subtitleExecutor: ExecutorService = Executors.newCachedThreadPool()
     private var isDisposed = false
@@ -146,6 +170,12 @@ class Media3PlayerPlatformView(
         applySubtitleViewStyle(customSubtitleView, 22f, Color.WHITE, 0.65f)
         rootContainer.addView(customSubtitleView, fillParams)
         createPlayer()
+        activeInstance = this
+        val pendingEnhancement = pendingAudioEnhancement
+        if (pendingEnhancement != null) {
+            pendingAudioEnhancement = null
+            setAudioEnhancement(pendingEnhancement.first, pendingEnhancement.second)
+        }
     }
 
     private fun createPlayer() {
@@ -197,6 +227,10 @@ class Media3PlayerPlatformView(
                 emitCurrentState()
             }
 
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                applyAudioEnhancementToSession(audioSessionId)
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 eventSinkProvider()?.success(
                     mapOf(
@@ -224,6 +258,9 @@ class Media3PlayerPlatformView(
         val offlineKeySetId = args["offlineKeySetId"] as? String
         val initialPositionMs = (args["initialPositionMs"] as? Number)?.toLong() ?: 0L
         val rawSubtitles = args["subtitles"] as? List<*> ?: emptyList<Any>()
+        val title = (args["title"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val subtitle = (args["subtitle"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val artworkUrl = (args["artworkUrl"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
 
         val headers = mutableMapOf<String, String>()
         rawHeaders?.forEach { (k, v) ->
@@ -249,6 +286,20 @@ class Media3PlayerPlatformView(
 
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(Uri.parse(uriString))
+
+        if (title != null || subtitle != null || artworkUrl != null) {
+            val metadataBuilder = MediaMetadata.Builder()
+            if (title != null) {
+                metadataBuilder.setTitle(title)
+            }
+            if (subtitle != null) {
+                metadataBuilder.setSubtitle(subtitle)
+            }
+            if (artworkUrl != null) {
+                metadataBuilder.setArtworkUri(Uri.parse(artworkUrl))
+            }
+            mediaItemBuilder.setMediaMetadata(metadataBuilder.build())
+        }
 
         val normalizedStreamType = streamType.lowercase()
         if (normalizedStreamType == "dash") {
@@ -876,6 +927,56 @@ class Media3PlayerPlatformView(
         }
     }
 
+    fun setAudioEnhancement(mode: String, boostPercent: Int) {
+        audioEnhancementMode = mode.trim().lowercase(Locale.ROOT).ifEmpty { "normal" }
+        audioEnhancementBoostPercent = boostPercent.coerceIn(0, 200)
+        val sessionId = exoPlayer?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
+        applyAudioEnhancementToSession(sessionId)
+    }
+
+    private fun computeTargetGainMb(mode: String, boostPercent: Int): Int = when (mode) {
+        "loudness" -> 600
+        "night" -> 450
+        "boost" -> ((boostPercent.coerceIn(0, 200) * 1500) / 100).coerceIn(0, 1500)
+        else -> 0
+    }
+
+    private fun releaseLoudnessEnhancer() {
+        try {
+            loudnessEnhancer?.enabled = false
+        } catch (_: Throwable) {
+        }
+        try {
+            loudnessEnhancer?.release()
+        } catch (_: Throwable) {
+        }
+        loudnessEnhancer = null
+        loudnessEnhancerSessionId = C.AUDIO_SESSION_ID_UNSET
+    }
+
+    private fun applyAudioEnhancementToSession(sessionId: Int) {
+        if (isDisposed) return
+        val targetGainMb = computeTargetGainMb(audioEnhancementMode, audioEnhancementBoostPercent)
+        if (targetGainMb <= 0) {
+            releaseLoudnessEnhancer()
+            return
+        }
+        if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) {
+            return
+        }
+        try {
+            if (loudnessEnhancer == null || loudnessEnhancerSessionId != sessionId) {
+                releaseLoudnessEnhancer()
+                loudnessEnhancer = LoudnessEnhancer(sessionId)
+                loudnessEnhancerSessionId = sessionId
+            }
+            loudnessEnhancer?.setTargetGain(targetGainMb)
+            loudnessEnhancer?.enabled = true
+        } catch (_: Throwable) {
+            releaseLoudnessEnhancer()
+        }
+    }
+
     private fun updateAvailableQualities(tracks: Tracks) {
         val bestByHeight = mutableMapOf<Int, Int>()
         for (group in tracks.groups) {
@@ -995,9 +1096,13 @@ class Media3PlayerPlatformView(
     override fun dispose() {
         if (isDisposed) return
         isDisposed = true
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         subtitleLoadGeneration.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         subtitleExecutor.shutdownNow()
+        releaseLoudnessEnhancer()
         customSubtitleView.setCues(emptyList())
         playerView.player = null
         mediaSession?.release()

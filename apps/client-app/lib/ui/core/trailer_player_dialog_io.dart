@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +6,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_win_floating/webview_win_floating.dart';
 
+import '../../core/platform/platform_info.dart';
 import '../../player/app_player_engine.dart';
 import 'app_motion.dart';
 import 'trailer_url_helper.dart';
@@ -528,7 +528,7 @@ class _EmbeddedTrailerPlayerViewState extends State<_EmbeddedTrailerPlayerView> 
             if (uri == null) {
               return NavigationDecision.prevent;
             }
-            if (request.isMainFrame || Platform.isWindows) {
+            if (request.isMainFrame || PlatformInfo.isWindows) {
               return isAllowedTrailerNavigationUri(
                 uri,
                 initialEmbedPageUri: widget.embedPageUri,

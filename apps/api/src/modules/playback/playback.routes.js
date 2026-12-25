@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 import { Router } from 'express';
 import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
-import { optionalAuth } from '../auth/supabase-auth.middleware.js';
+import { optionalAuth, requireAuth } from '../auth/supabase-auth.middleware.js';
 import { loadAiDubCues, synthesizeVietnameseSpeech } from './ai-dub.service.js';
 import {
   cancelAutoSubtitleJob,
@@ -13,6 +13,7 @@ import {
 import {
   createPlaybackSession,
   getLiveEpisodeSubtitles,
+  listActivePlaybackSessions,
   prewarmEpisodePlayback,
   proxyHlsRequest,
   proxyWidevineLicenseRequest,
@@ -114,6 +115,7 @@ playbackRouter.post('/session', optionalAuth, async (req, res) => {
     titleSlug: body.titleSlug ?? null,
     context: body.context ?? null,
     preferredLanguage: body.preferredLanguage ?? null,
+    forceTakeover: Boolean(body.forceTakeover),
     apiPublicUrl: resolveRequestPublicUrl(req),
   });
   res.json(payload);
@@ -138,6 +140,20 @@ playbackRouter.post('/heartbeat', optionalAuth, async (req, res) => {
     positionSeconds: body.positionSeconds,
     durationSeconds: body.durationSeconds,
     accessToken: req.accessToken ?? null,
+    apiPublicUrl: resolveRequestPublicUrl(req),
+  });
+  res.json(result);
+});
+
+playbackRouter.get('/sessions', requireAuth, async (req, res) => {
+  const sessions = await listActivePlaybackSessions({ user: req.user });
+  res.json({ sessions, activeCount: sessions.length });
+});
+
+playbackRouter.delete('/sessions/:sessionId', requireAuth, async (req, res) => {
+  const result = await releasePlaybackSession({
+    user: req.user,
+    sessionId: req.params.sessionId,
   });
   res.json(result);
 });
@@ -148,6 +164,51 @@ playbackRouter.delete('/session/:sessionId', optionalAuth, async (req, res) => {
     sessionId: req.params.sessionId,
   });
   res.json(result);
+});
+
+playbackRouter.head('/hls-proxy', async (req, res) => {
+  const token = typeof req.query.token === 'string' ? req.query.token : '';
+  if (!token) {
+    throw new HttpError(400, 'Missing token query parameter');
+  }
+
+  const abortController = new AbortController();
+  const abortOnClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  };
+  res.on('close', abortOnClose);
+
+  try {
+    const proxied = await proxyHlsRequest({
+      token,
+      rangeHeader: req.get('range') || null,
+      method: 'HEAD',
+      stream: false,
+      signal: abortController.signal,
+      apiPublicUrl: resolveRequestPublicUrl(req),
+    });
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    res.setHeader('Content-Type', proxied.contentType);
+    if (proxied.contentLength) {
+      res.setHeader('Content-Length', proxied.contentLength);
+    }
+    if (proxied.cacheControl) {
+      res.setHeader('Cache-Control', proxied.cacheControl);
+    }
+    if (proxied.contentRange) {
+      res.setHeader('Content-Range', proxied.contentRange);
+    }
+    if (proxied.acceptRanges) {
+      res.setHeader('Accept-Ranges', proxied.acceptRanges);
+    }
+    return res.status(proxied.status || 200).end();
+  } finally {
+    res.off?.('close', abortOnClose);
+  }
 });
 
 playbackRouter.get('/hls-proxy', async (req, res) => {

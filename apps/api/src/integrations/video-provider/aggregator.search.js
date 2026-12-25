@@ -32,7 +32,12 @@ import {
   isPeerTubeInstanceSource,
 } from './peertube.live.js';
 import { searchLiveTitles } from './phimapi.live.js';
-import { matchesSearchKeyword } from './provider-utils.js';
+import {
+  getProviderPriorityScore,
+  matchesSearchKeyword,
+  runWithProviderCircuit,
+  shouldSkipProvider,
+} from './provider-utils.js';
 import {
   countryMatchesFilter,
   matchesCanonicalGenre,
@@ -55,6 +60,9 @@ import {
   VALID_SORTS,
   rawSlugKey,
   enrichItemsWithDatasetRatings,
+  homeCache,
+  recommendationsCache,
+  searchableTitleCatalog,
 } from './aggregator.state.js';
 import {
   resolveSourceTargetLanguage,
@@ -69,7 +77,24 @@ import {
   getAggregatedLatestTitles,
   getAggregatedUpcomingCatalog,
   getAggregatedTopRatedTitles,
+  getCachedHomeRails,
 } from './aggregator.home.js';
+
+const RECOMMENDATIONS_CACHE_TTL_MS = 3 * 60 * 1000;
+const MAX_RECOMMENDATION_UPSTREAM_SEARCHES = 2;
+
+function runTrackedSearchProvider(providerKey, taskFn, fallback = { items: [], total: 0 }) {
+  if (shouldSkipProvider(providerKey)) {
+    return Promise.resolve(fallback);
+  }
+  return runWithProviderCircuit(providerKey, taskFn, { fallbackValue: fallback, rethrow: false });
+}
+
+function orderSearchSpecsByPriority(specs) {
+  return [...specs].sort(
+    (a, b) => getProviderPriorityScore(b.key) - getProviderPriorityScore(a.key)
+  );
+}
 
 async function finalizeMovieSourceSearch(
   res,
@@ -825,95 +850,118 @@ export async function searchAggregatedTitles({
     const tasks = [];
     if (!cleanGenre || phimGenre) {
       tasks.push(
-        searchLiveTitles({
-          q: viQ,
-          type,
-          genre: phimGenre,
-          country,
-          year: parsedYear,
-          page: safePage,
-          limit: safeLimit,
-        })
+        runTrackedSearchProvider('phimapi', () =>
+          searchLiveTitles({
+            q: viQ,
+            type,
+            genre: phimGenre,
+            country,
+            year: parsedYear,
+            page: safePage,
+            limit: safeLimit,
+          })
+        )
       );
     }
     if (!cleanGenre || ncGenre) {
       tasks.push(
-        searchNguonCTitles({
-          q: viQ,
-          genre: cleanGenre,
-          country,
-          page: safePage,
-          limit: safeLimit,
-          prefixSlug: true,
-        })
+        runTrackedSearchProvider('nguonc', () =>
+          searchNguonCTitles({
+            q: viQ,
+            genre: cleanGenre,
+            country,
+            page: safePage,
+            limit: safeLimit,
+            prefixSlug: true,
+          })
+        )
       );
     }
     if (!cleanGenre || vsGenre) {
       tasks.push(
-        searchVsmovTitles({
-          q: viQ,
-          genre: cleanGenre,
-          country,
-          page: safePage,
-          limit: safeLimit,
-          prefixSlug: true,
-        })
+        runTrackedSearchProvider('vsmov', () =>
+          searchVsmovTitles({
+            q: viQ,
+            genre: cleanGenre,
+            country,
+            page: safePage,
+            limit: safeLimit,
+            prefixSlug: true,
+          })
+        )
       );
     }
     if (cleanGenre === 'hoat-hinh') {
       if (env.k20AnimeBaseUrl) {
         tasks.push(
-          getK20Films({
-            sourceKey: type === 'movie' ? 'k20_movie' : 'k20_anime',
-            q: viQ,
-            page: safePage,
-            limit: Math.min(safeLimit, 12),
-          })
+          runTrackedSearchProvider('k20_anime', () =>
+            getK20Films({
+              sourceKey: type === 'movie' ? 'k20_movie' : 'k20_anime',
+              q: viQ,
+              page: safePage,
+              limit: Math.min(safeLimit, 12),
+            })
+          )
         );
       }
       if (type !== 'series' && env.youtubeFeedBaseUrl) {
         tasks.push(
-          getYouTubeFilms({
-            sourceKey: 'yt_muse_vn',
-            q: viQ,
-            page: safePage,
-            limit: Math.min(safeLimit, 10),
-          })
+          runTrackedSearchProvider('yt_muse_vn', () =>
+            getYouTubeFilms({
+              sourceKey: 'yt_muse_vn',
+              q: viQ,
+              page: safePage,
+              limit: Math.min(safeLimit, 10),
+            })
+          )
         );
       }
     }
     if (viQ && !cleanGenre) {
       if (env.k20AnimeBaseUrl) {
         tasks.push(
-          getK20Films({
-            sourceKey: type === 'movie' ? 'k20_movie' : 'k20_anime',
-            q: viQ,
-            page: safePage,
-            limit: Math.min(safeLimit, 6),
-          })
+          runTrackedSearchProvider('k20_anime', () =>
+            getK20Films({
+              sourceKey: type === 'movie' ? 'k20_movie' : 'k20_anime',
+              q: viQ,
+              page: safePage,
+              limit: Math.min(safeLimit, 6),
+            })
+          )
         );
       }
       if (type !== 'series' && env.youtubeFeedBaseUrl) {
         tasks.push(
-          getYouTubeFilms({
-            sourceKey: 'yt_muse_vn',
-            q: viQ,
-            page: safePage,
-            limit: Math.min(safeLimit, 6),
-          })
+          runTrackedSearchProvider('yt_muse_vn', () =>
+            getYouTubeFilms({
+              sourceKey: 'yt_muse_vn',
+              q: viQ,
+              page: safePage,
+              limit: Math.min(safeLimit, 6),
+            })
+          )
         );
       }
     }
     if (env.ophimBaseUrl && !cleanGenre) {
-      tasks.push(searchOPhimTitles({ q: viQ, page: safePage, limit: safeLimit }));
+      tasks.push(
+        runTrackedSearchProvider('ophim', () =>
+          searchOPhimTitles({ q: viQ, page: safePage, limit: safeLimit })
+        )
+      );
     }
     return tasks;
   };
 
   const buildOtherTasks = (cnQ, viQ) => {
-    const tasks = [];
+    const specs = [];
+    const pushSpec = (key, run) => {
+      if (shouldSkipProvider(key)) return;
+      specs.push({ key, run });
+    };
+
     if (cleanGenre === 'phim-ai' && hasAnyAiSourceConfigured()) {
-      tasks.push(
+      pushSpec('ai', () =>
         getAiFilms({
           q: viQ || keyword,
           cnQuery: cnQ,
@@ -926,33 +974,47 @@ export async function searchAggregatedTitles({
     }
     if (cleanGenre === 'phim-doc-lap' && type !== 'series') {
       if (env.peerTubeSearchBaseUrl) {
-        tasks.push(getPeerTubeFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
+        pushSpec('peertube', () =>
+          getPeerTubeFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 12) })
+        );
       }
       if (env.vimeoApiBaseUrl) {
-        tasks.push(getVimeoFilms({ sourceKey: 'vimeo', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
+        pushSpec('vimeo', () =>
+          getVimeoFilms({ sourceKey: 'vimeo', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) })
+        );
       }
       if (env.odyseeApiBaseUrl) {
-        tasks.push(getOdyseeFilms({ sourceKey: 'odysee', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
+        pushSpec('odysee', () =>
+          getOdyseeFilms({ sourceKey: 'odysee', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) })
+        );
       }
     }
     if (cleanGenre === 'vu-tru-khoa-hoc' && type !== 'series') {
       if (env.nasaApiBaseUrl) {
-        tasks.push(getNasaFilms({ sourceKey: 'nasa', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
+        pushSpec('nasa', () =>
+          getNasaFilms({ sourceKey: 'nasa', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) })
+        );
       }
       if (env.archiveBaseUrl) {
-        tasks.push(getArchiveCollectionFilms({ sourceKey: 'ia_nasa', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
+        pushSpec('archive', () =>
+          getArchiveCollectionFilms({ sourceKey: 'ia_nasa', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) })
+        );
       }
     }
     if (cleanGenre === 'kinh-dien' && type !== 'series') {
       if (env.archiveBaseUrl) {
-        tasks.push(getArchiveFeatureFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
+        pushSpec('archive', () =>
+          getArchiveFeatureFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 12) })
+        );
       }
       if (env.wikimediaApiBaseUrl) {
-        tasks.push(getWikimediaFilms({ sourceKey: 'wikimedia', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
+        pushSpec('wikimedia', () =>
+          getWikimediaFilms({ sourceKey: 'wikimedia', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) })
+        );
       }
     }
     if (cleanGenre === 'hoat-hinh' && env.bilibiliApiBaseUrl) {
-      tasks.push(
+      pushSpec('bilibili', () =>
         getBilibiliFilms({
           sourceKey: 'bili_anime_jp',
           q: cnQ || keyword,
@@ -962,7 +1024,7 @@ export async function searchAggregatedTitles({
       );
     }
     if (cleanGenre === 'phim-ngan' && type !== 'series' && env.youtubeFeedBaseUrl) {
-      tasks.push(
+      pushSpec('yt_omeleto', () =>
         getYouTubeFilms({
           sourceKey: 'yt_omeleto',
           q: keyword,
@@ -973,17 +1035,23 @@ export async function searchAggregatedTitles({
     }
     if (cleanGenre === 'tai-lieu' && type !== 'series') {
       if (env.nasaApiBaseUrl) {
-        tasks.push(getNasaFilms({ sourceKey: 'nasa', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
+        pushSpec('nasa', () =>
+          getNasaFilms({ sourceKey: 'nasa', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) })
+        );
       }
       if (env.odyseeApiBaseUrl) {
-        tasks.push(getOdyseeFilms({ sourceKey: 'od_doc', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) }));
+        pushSpec('odysee', () =>
+          getOdyseeFilms({ sourceKey: 'od_doc', q: keyword, page: safePage, limit: Math.min(safeLimit, 12) })
+        );
       }
       if (env.youtubeFeedBaseUrl) {
-        tasks.push(getYouTubeFilms({ sourceKey: 'yt_dw_doc', q: keyword, page: safePage, limit: Math.min(safeLimit, 8) }));
+        pushSpec('yt_dw_doc', () =>
+          getYouTubeFilms({ sourceKey: 'yt_dw_doc', q: keyword, page: safePage, limit: Math.min(safeLimit, 8) })
+        );
       }
     }
     if (cleanGenre === 'co-trang' && env.bilibiliApiBaseUrl) {
-      tasks.push(
+      pushSpec('bilibili', () =>
         getBilibiliFilms({
           sourceKey: 'bili_drama_costume',
           q: cnQ || keyword,
@@ -993,7 +1061,7 @@ export async function searchAggregatedTitles({
       );
     }
     if (cleanGenre === 'tien-hiep' && env.bilibiliApiBaseUrl) {
-      tasks.push(
+      pushSpec('bilibili', () =>
         getBilibiliFilms({
           sourceKey: 'bili_donghua_fantasy',
           q: cnQ || keyword,
@@ -1003,7 +1071,7 @@ export async function searchAggregatedTitles({
       );
     }
     if (cleanGenre === 'vo-thuat' && type !== 'series' && env.archiveBaseUrl) {
-      tasks.push(
+      pushSpec('archive', () =>
         getArchiveCollectionFilms({
           sourceKey: 'ia_kungfu',
           q: keyword,
@@ -1014,7 +1082,7 @@ export async function searchAggregatedTitles({
     }
     if (country && countryMatchesFilter('trung-quoc', country) && !cleanGenre && !keyword) {
       if (env.bilibiliApiBaseUrl) {
-        tasks.push(
+        pushSpec('bilibili', () =>
           getBilibiliFilms({
             sourceKey: type === 'movie' ? 'bili_movie' : 'bilibili',
             page: safePage,
@@ -1023,7 +1091,7 @@ export async function searchAggregatedTitles({
         );
       }
       if (env.changzhangBaseUrl) {
-        tasks.push(
+        pushSpec('changzhang', () =>
           getMacCmsLatest({
             providerKey: 'changzhang',
             category: 'china',
@@ -1035,7 +1103,7 @@ export async function searchAggregatedTitles({
     }
     if (country && countryMatchesFilter('nhat-ban', country) && !cleanGenre && !keyword) {
       if (env.k20AnimeBaseUrl) {
-        tasks.push(
+        pushSpec('k20_anime', () =>
           getK20Films({
             sourceKey: type === 'movie' ? 'k20_movie' : 'k20_anime',
             page: safePage,
@@ -1044,7 +1112,7 @@ export async function searchAggregatedTitles({
         );
       }
       if (env.bilibiliApiBaseUrl) {
-        tasks.push(
+        pushSpec('bilibili', () =>
           getBilibiliFilms({
             sourceKey: 'bili_anime_jp',
             page: safePage,
@@ -1053,7 +1121,7 @@ export async function searchAggregatedTitles({
         );
       }
       if (type !== 'series' && env.youtubeFeedBaseUrl) {
-        tasks.push(
+        pushSpec('yt_muse_vn', () =>
           getYouTubeFilms({
             sourceKey: 'yt_muse_vn',
             page: safePage,
@@ -1063,7 +1131,7 @@ export async function searchAggregatedTitles({
       }
     }
     if (country && countryMatchesFilter('viet-nam', country) && !cleanGenre && !keyword && type !== 'series' && env.youtubeFeedBaseUrl) {
-      tasks.push(
+      pushSpec('yt_vtv_giaitri', () =>
         getYouTubeFilms({
           sourceKey: 'yt_vtv_giaitri',
           page: safePage,
@@ -1073,30 +1141,46 @@ export async function searchAggregatedTitles({
     }
 
     if (keyword && type !== 'series' && !cleanGenre && (!country || countryMatchesFilter('us', country))) {
-      tasks.push(getArchiveFeatureFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 8) }));
+      pushSpec('archive', () =>
+        getArchiveFeatureFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 8) })
+      );
     }
     if (keyword && type !== 'series' && !cleanGenre) {
-      tasks.push(getPeerTubeFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) }));
-      tasks.push(getDailymotionFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) }));
+      pushSpec('peertube', () =>
+        getPeerTubeFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) })
+      );
+      pushSpec('dailymotion', () =>
+        getDailymotionFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) })
+      );
       if (env.odyseeApiBaseUrl) {
-        tasks.push(getOdyseeFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) }));
+        pushSpec('odysee', () =>
+          getOdyseeFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) })
+        );
       }
       if (env.vimeoApiBaseUrl) {
-        tasks.push(getVimeoFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) }));
+        pushSpec('vimeo', () =>
+          getVimeoFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) })
+        );
       }
       if (env.nasaApiBaseUrl) {
-        tasks.push(getNasaFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) }));
+        pushSpec('nasa', () =>
+          getNasaFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) })
+        );
       }
       if (env.wikimediaApiBaseUrl) {
-        tasks.push(getWikimediaFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) }));
+        pushSpec('wikimedia', () =>
+          getWikimediaFilms({ q: keyword, page: safePage, limit: Math.min(safeLimit, 6) })
+        );
       }
       if (env.acfunBaseUrl) {
-        tasks.push(getAcFunFilms({ q: cnQ || keyword, page: safePage, limit: Math.min(safeLimit, 6) }));
+        pushSpec('acfun', () =>
+          getAcFunFilms({ q: cnQ || keyword, page: safePage, limit: Math.min(safeLimit, 6) })
+        );
       }
     }
     if (keyword && !cleanGenre) {
       if (hasAnyAiSourceConfigured()) {
-        tasks.push(
+        pushSpec('ai', () =>
           getAiFilms({
             q: keyword,
             cnQuery: cnQ,
@@ -1108,7 +1192,7 @@ export async function searchAggregatedTitles({
         );
       }
       if (env.bilibiliApiBaseUrl) {
-        tasks.push(
+        pushSpec('bilibili', () =>
           getBilibiliFilms({
             sourceKey: 'bili_shortdrama',
             q: cnQ || keyword,
@@ -1142,7 +1226,7 @@ export async function searchAggregatedTitles({
         ['qlys', 'qlysBaseUrl', 4],
       ]) {
         if (env[envKey]) {
-          tasks.push(
+          pushSpec(providerKey, () =>
             searchMacCmsTitles({
               providerKey,
               q: cnQ || keyword,
@@ -1154,7 +1238,10 @@ export async function searchAggregatedTitles({
         }
       }
     }
-    return tasks;
+
+    return orderSearchSpecsByPriority(specs).map((spec) =>
+      runTrackedSearchProvider(spec.key, spec.run)
+    );
   };
 
   let settled;
@@ -1285,6 +1372,26 @@ function normalizeSlugList(values, maxItems) {
   return out;
 }
 
+function collectCachedRecommendationPool() {
+  let pool = [];
+  const cachedHomeRails = getCachedHomeRails();
+  if (Array.isArray(cachedHomeRails)) {
+    for (const rail of cachedHomeRails) {
+      if (Array.isArray(rail?.items) && rail.items.length > 0) {
+        pool = mergeAndDeduplicateItems(pool, rail.items);
+      }
+    }
+  }
+  const cachedTopRated = homeCache.get('aggregated:top-rated:v1');
+  if (Array.isArray(cachedTopRated) && cachedTopRated.length > 0) {
+    pool = mergeAndDeduplicateItems(pool, cachedTopRated);
+  }
+  if (searchableTitleCatalog.size > 0) {
+    pool = mergeAndDeduplicateItems(pool, Array.from(searchableTitleCatalog.values()));
+  }
+  return pool;
+}
+
 export async function getPersonalizedRecommendations({
   preferredGenres = [],
   preferredCountries = [],
@@ -1300,28 +1407,62 @@ export async function getPersonalizedRecommendations({
       .map((s) => rawSlugKey(s))
   );
 
-  const tasks = [
-    ...reasonGenres.map((genre) =>
-      searchAggregatedTitles({ genre, sort: 'rating', page: 1, limit: 20 })
-    ),
-    ...topCountries.map((country) =>
-      searchAggregatedTitles({ country, sort: 'rating', page: 1, limit: 20 })
-    ),
-    getAggregatedTopRatedTitles({ page: 1, limit: 24 }),
-  ];
+  const cacheKey = `rec:g=${reasonGenres.join(',')}|c=${topCountries.join(',')}|x=${Array.from(excludedSet).sort().join(',')}|l=${safeLimit}`;
+  const cached = recommendationsCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
 
-  const settled = await Promise.allSettled(tasks);
-  let combined = [];
-  for (const outcome of settled) {
-    if (outcome.status === 'fulfilled' && outcome.value?.items) {
-      combined = mergeAndDeduplicateItems(combined, outcome.value.items);
+  const genreSet = new Set(reasonGenres);
+  const countrySet = new Set(topCountries);
+  let combined = collectCachedRecommendationPool();
+
+  const countMatchingCandidates = (list) =>
+    list.reduce((acc, item) => {
+      if (!item?.slug || excludedSet.has(rawSlugKey(item.slug))) return acc;
+      if (genreSet.size === 0 && countrySet.size === 0) return acc + 1;
+      const hasGenre =
+        Array.isArray(item.genres) &&
+        item.genres.some((g) => g?.slug && genreSet.has(String(g.slug).trim().toLowerCase()));
+      const hasCountry =
+        Boolean(item.countryCode) &&
+        countrySet.has(String(item.countryCode).trim().toLowerCase());
+      return hasGenre || hasCountry ? acc + 1 : acc;
+    }, 0);
+
+  const cachedMatchCount = countMatchingCandidates(combined);
+  const upstreamTasks = [];
+
+  if (cachedMatchCount < safeLimit) {
+    const searchSpecs = [
+      ...reasonGenres.map((genre) => () =>
+        searchAggregatedTitles({ genre, sort: 'rating', page: 1, limit: 20 })
+      ),
+      ...topCountries.map((country) => () =>
+        searchAggregatedTitles({ country, sort: 'rating', page: 1, limit: 20 })
+      ),
+    ].slice(0, MAX_RECOMMENDATION_UPSTREAM_SEARCHES);
+
+    for (const runSpec of searchSpecs) {
+      upstreamTasks.push(runSpec());
+    }
+
+    if (upstreamTasks.length === 0) {
+      upstreamTasks.push(getAggregatedTopRatedTitles({ page: 1, limit: 24 }));
+    }
+  }
+
+  if (upstreamTasks.length > 0) {
+    const settled = await Promise.allSettled(upstreamTasks);
+    for (const outcome of settled) {
+      if (outcome.status === 'fulfilled' && outcome.value?.items) {
+        combined = mergeAndDeduplicateItems(combined, outcome.value.items);
+      }
     }
   }
 
   const filtered = combined.filter((item) => item?.slug && !excludedSet.has(rawSlugKey(item.slug)));
   const enriched = enrichItemsWithDatasetRatings(filtered);
-  const genreSet = new Set(reasonGenres);
-  const countrySet = new Set(topCountries);
 
   const scored = enriched
     .map((item) => {
@@ -1353,8 +1494,12 @@ export async function getPersonalizedRecommendations({
     normalizeTitleSummary(item)
   );
   indexItems(localizedScored);
-  return {
+  const result = {
     items: localizedScored,
     reasonGenres,
   };
+  if (localizedScored.length > 0) {
+    recommendationsCache.set(cacheKey, result, RECOMMENDATIONS_CACHE_TTL_MS);
+  }
+  return result;
 }

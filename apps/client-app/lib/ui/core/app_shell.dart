@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/connectivity_monitor.dart';
 import '../../core/platform/platform_info.dart';
 import 'app_brand_logo.dart';
 import 'app_theme.dart';
@@ -14,12 +15,14 @@ class AppShell extends StatefulWidget {
     this.location,
     this.child,
     this.onReselectHome,
+    this.connectivityMonitor,
   });
 
   final StatefulNavigationShell? navigationShell;
   final String? location;
   final Widget? child;
   final VoidCallback? onReselectHome;
+  final ConnectivityMonitor? connectivityMonitor;
 
   @override
   State<AppShell> createState() => _AppShellState();
@@ -163,17 +166,96 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
+  void _openDownloads() {
+    context.go('/library?tab=3');
+  }
+
+  Widget _buildOfflineBanner(ConnectivityMonitor monitor) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: monitor.isOffline,
+      builder: (context, offline, _) {
+        if (!offline) {
+          return const SizedBox.shrink();
+        }
+        return Material(
+          color: AppTheme.surfaceElevated,
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            decoration: const BoxDecoration(
+              border: Border(
+                bottom: BorderSide(color: AppTheme.borderSubtle),
+              ),
+            ),
+            child: SafeArea(
+              bottom: false,
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.wifi_off_rounded,
+                    size: 18,
+                    color: AppTheme.primary,
+                  ),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Text(
+                      'Không có kết nối mạng',
+                      style: TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _openDownloads,
+                    style: TextButton.styleFrom(
+                      foregroundColor: AppTheme.primary,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: const Text(
+                      'Mở mục Tải xuống',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final selectedIndex = _selectedIndex();
     final isDesktop = MediaQuery.sizeOf(context).width >= 720;
     final isTv = PlatformInfo.isAndroidTv;
-    final bodyContent = _wrapDirectionalScope(
-      node: _contentFocusScopeNode,
-      escapeDirection:
-          isDesktop ? TraversalDirection.left : TraversalDirection.down,
-      targetNode: _navFocusScopeNode,
-      child: widget.navigationShell ?? widget.child ?? const SizedBox.shrink(),
+    final connectivityMonitor =
+        widget.connectivityMonitor ?? ConnectivityMonitor.global;
+    final bodyContent = Column(
+      children: [
+        _buildOfflineBanner(connectivityMonitor),
+        Expanded(
+          child: _wrapDirectionalScope(
+            node: _contentFocusScopeNode,
+            escapeDirection:
+                isDesktop ? TraversalDirection.left : TraversalDirection.down,
+            targetNode: _navFocusScopeNode,
+            child:
+                widget.navigationShell ?? widget.child ?? const SizedBox.shrink(),
+          ),
+        ),
+      ],
     );
 
     final scaffold = isDesktop

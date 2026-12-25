@@ -100,6 +100,17 @@ class _TestAuthSession extends ChangeNotifier implements AuthSessionPort {
       throw UnimplementedError();
 
   @override
+  Future<OAuthSignInResult> signInWithOAuthProvider(
+    String provider, {
+    Future<bool> Function(Uri uri)? openExternalUrl,
+    void Function(Uri authorizeUri)? onAuthorizeUriReady,
+  }) async =>
+      const OAuthSignInResult(status: OAuthSignInStatus.cancelled);
+
+  @override
+  Future<void> cancelPendingOAuth() async {}
+
+  @override
   Future<AuthSession?> signUp({
     required String email,
     required String password,
@@ -187,6 +198,9 @@ class _FakePlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> setSubtitleStyle(SubtitleStyleConfig style) async {}
+
+  @override
+  Future<void> setAudioEnhancement(String mode) async {}
 
   @override
   Future<void> setSubtitleDelay(double delaySeconds) async {}

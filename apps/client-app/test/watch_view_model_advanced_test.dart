@@ -116,6 +116,9 @@ class _FakePlayerEngine implements AppPlayerEngine {
   }
 
   @override
+  Future<void> setAudioEnhancement(String mode) async {}
+
+  @override
   Future<void> setSubtitleDelay(double delaySeconds) async {
     subtitleDelays.add(delaySeconds);
   }
@@ -273,6 +276,13 @@ class _FakeWindowControl implements WindowControlPort {
   final List<bool> fullscreenCalls = [];
   final List<double> brightnessCalls = [];
   int pipCalls = 0;
+  final ValueNotifier<bool> _isInPictureInPicture = ValueNotifier<bool>(false);
+
+  @override
+  ValueNotifier<bool> get isInPictureInPicture => _isInPictureInPicture;
+
+  @override
+  Stream<String> get mediaCommands => const Stream<String>.empty();
 
   @override
   Future<bool> enterPictureInPicture() async {
@@ -292,6 +302,30 @@ class _FakeWindowControl implements WindowControlPort {
 
   @override
   Future<void> setKeepScreenOn(bool enabled) async {}
+
+  @override
+  Future<bool> exitPictureInPicture() async => false;
+
+  @override
+  Future<bool> startWindowDrag() async => false;
+
+  @override
+  Future<bool> setPipPlaybackState({
+    required bool isPlaying,
+    bool autoEnterEnabled = false,
+  }) async =>
+      false;
+
+  @override
+  Future<bool> updateMediaMetadata({
+    required String title,
+    String? subtitle,
+    String? artworkUrl,
+    required bool isPlaying,
+    bool canGoNext = false,
+    bool canGoPrevious = false,
+  }) async =>
+      false;
 
   @override
   Future<void> setScreenBrightness(double brightness) async {
@@ -378,6 +412,17 @@ class _FakeAuthSession extends ChangeNotifier implements AuthSessionPort {
   @override
   Future<AuthSession> completeOAuthCallback(Uri callbackUri) =>
       throw UnimplementedError();
+
+  @override
+  Future<OAuthSignInResult> signInWithOAuthProvider(
+    String provider, {
+    Future<bool> Function(Uri uri)? openExternalUrl,
+    void Function(Uri authorizeUri)? onAuthorizeUriReady,
+  }) async =>
+      const OAuthSignInResult(status: OAuthSignInStatus.cancelled);
+
+  @override
+  Future<void> cancelPendingOAuth() async {}
 
   @override
   Future<AuthSession?> signUp({

@@ -11,6 +11,7 @@ import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
+import '../../../data/services/app_update_service.dart';
 import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
@@ -33,6 +34,7 @@ class AccountScreen extends StatefulWidget {
     this.userSyncRepository,
     this.activityBus,
     this.consumePendingAuthError,
+    this.appUpdateService,
   });
 
   final AuthSessionPort authSession;
@@ -43,6 +45,7 @@ class AccountScreen extends StatefulWidget {
   final UserSyncRepository? userSyncRepository;
   final UserActivityBus? activityBus;
   final String? Function()? consumePendingAuthError;
+  final AppUpdateService? appUpdateService;
 
   @override
   State<AccountScreen> createState() => _AccountScreenState();
@@ -63,6 +66,7 @@ class _AccountScreenState extends State<AccountScreen> {
   @override
   void initState() {
     super.initState();
+    final updateService = widget.appUpdateService ?? AppUpdateService.shared;
     _viewModel = AccountViewModel(
       authSession: widget.authSession,
       billingRepository: widget.billingRepository,
@@ -71,6 +75,17 @@ class _AccountScreenState extends State<AccountScreen> {
       coinRepository: widget.coinRepository,
       userSyncRepository: widget.userSyncRepository,
       activityBus: widget.activityBus,
+      loadAppVersion: updateService.getCurrentVersion,
+      checkAppUpdate: () async {
+        final info = await updateService.checkForUpdate();
+        return (
+          currentVersion: info.currentVersion,
+          latestVersion: info.latestVersion,
+          hasUpdate: info.hasUpdate,
+          releaseUrl: info.releaseUrl,
+          releaseNotes: info.releaseNotes,
+        );
+      },
     );
     final pendingError = widget.consumePendingAuthError?.call();
     if (pendingError != null && pendingError.trim().isNotEmpty) {
@@ -1483,6 +1498,120 @@ class _AccountScreenState extends State<AccountScreen> {
     );
   }
 
+  Future<void> _openUpdateDownloadUrl(String rawUrl) async {
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null) return;
+    final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!launched && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Không thể mở trang tải bản cập nhật.')),
+      );
+    }
+  }
+
+  Widget _buildAppVersionCard() {
+    final versionLabel =
+        _viewModel.appVersion ?? AppUpdateService.defaultFallbackVersion;
+    final updateInfo = _viewModel.latestUpdateInfo;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.system_update_alt_rounded,
+                  color: AppTheme.primary,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Thông tin ứng dụng',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 15,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Phiên bản $versionLabel',
+                        style: const TextStyle(
+                          color: AppTheme.textSecondary,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _viewModel.isCheckingUpdate
+                      ? null
+                      : _viewModel.checkForUpdates,
+                  icon: _viewModel.isCheckingUpdate
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded, size: 18),
+                  label: const Text('Kiểm tra cập nhật'),
+                ),
+              ],
+            ),
+            if (updateInfo != null && updateInfo.hasUpdate) ...[
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Đã có phiên bản mới ${updateInfo.latestVersion}',
+                      style: const TextStyle(
+                        color: AppTheme.primary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  FilledButton.icon(
+                    onPressed: () =>
+                        _openUpdateDownloadUrl(updateInfo.releaseUrl),
+                    icon: const Icon(Icons.download_rounded, size: 18),
+                    label: const Text('Tải bản mới'),
+                  ),
+                ],
+              ),
+            ] else if (_viewModel.hasCheckedForUpdate &&
+                _viewModel.updateErrorMessage == null) ...[
+              const SizedBox(height: 10),
+              const Text(
+                'Bạn đang sử dụng phiên bản mới nhất.',
+                style: TextStyle(
+                  color: AppTheme.textSecondary,
+                  fontSize: 13,
+                ),
+              ),
+            ],
+            if (_viewModel.updateErrorMessage != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _viewModel.updateErrorMessage!,
+                style: const TextStyle(
+                  color: Colors.redAccent,
+                  fontSize: 13,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -1947,6 +2076,8 @@ class _AccountScreenState extends State<AccountScreen> {
                     _buildSupportCard(),
                     const SizedBox(height: 16),
                     _buildPlaybackAndSubtitleSettingsCard(),
+                    const SizedBox(height: 16),
+                    _buildAppVersionCard(),
                   ],
                 ),
               ),
@@ -2095,6 +2226,8 @@ class _AccountScreenState extends State<AccountScreen> {
                   _buildSupportCard(),
                   const SizedBox(height: 14),
                   _buildPlaybackAndSubtitleSettingsCard(),
+                  const SizedBox(height: 14),
+                  _buildAppVersionCard(),
                   const SizedBox(height: 22),
                   _AccountSectionTitle(
                     title: 'Thiết bị đã đăng nhập (${_viewModel.devices.length})',

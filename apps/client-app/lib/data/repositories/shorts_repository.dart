@@ -92,19 +92,31 @@ class ShortsRepository {
     int page = 1,
     int limit = 12,
     bool refresh = false,
+    List<String>? excludeIds,
   }) async {
     final normalizedTab = tab == 'clips' ? 'clips' : 'drama';
     final fingerprint = await _authSession.getOrCreateDeviceFingerprint();
+    final queryParameters = <String, String>{
+      'tab': normalizedTab,
+      'page': '$page',
+      'limit': '$limit',
+      'platform': _authSession.getPlatformName(),
+      'deviceFingerprint': fingerprint,
+      'refresh': refresh ? 'true' : 'false',
+    };
+    if (excludeIds != null && excludeIds.isNotEmpty) {
+      final sanitized = excludeIds
+          .map((id) => id.trim())
+          .where((id) => id.isNotEmpty)
+          .take(40)
+          .toList(growable: false);
+      if (sanitized.isNotEmpty) {
+        queryParameters['excludeIds'] = sanitized.join(',');
+      }
+    }
     final json = await _apiClient.getJson(
       '/v1/shorts/feed',
-      queryParameters: {
-        'tab': normalizedTab,
-        'page': '$page',
-        'limit': '$limit',
-        'platform': _authSession.getPlatformName(),
-        'deviceFingerprint': fingerprint,
-        'refresh': refresh ? 'true' : 'false',
-      },
+      queryParameters: queryParameters,
       headers: {
         'x-device-fingerprint': fingerprint,
       },

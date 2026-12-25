@@ -14,6 +14,7 @@ import '../data/repositories/shorts_repository.dart';
 import '../data/repositories/user_sync_repository.dart';
 import '../data/repositories/watch_party_repository.dart';
 import '../data/services/api_client.dart';
+import '../data/services/app_update_service.dart';
 import '../data/services/auth_service.dart';
 import '../data/services/deep_link_service.dart';
 import '../data/services/google_play_billing_service.dart';
@@ -26,6 +27,7 @@ import '../offline/desktop_offline_vault.dart';
 import '../player/android_media3_offline_bridge.dart';
 import '../player/app_player_engine.dart';
 import 'bootstrap/platform_bootstrap.dart';
+import 'connectivity_monitor.dart';
 import 'user_activity_bus.dart';
 
 class AppDependencies {
@@ -47,6 +49,8 @@ class AppDependencies {
     required this.windowControl,
     required this.playerEngineFactory,
     required this.activityBus,
+    required this.connectivityMonitor,
+    required this.appUpdateService,
   });
 
   factory AppDependencies.create() {
@@ -75,6 +79,12 @@ class AppDependencies {
     final windowControl = PlatformWindowService();
     final deepLinkService = DeepLinkService();
     final googlePlayService = GooglePlayBillingService();
+    final connectivityMonitor = ConnectivityMonitor(
+      apiBaseUrlProvider: () => authRepository.apiBaseUrl,
+    );
+    ConnectivityMonitor.registerGlobal(connectivityMonitor);
+    final appUpdateService = AppUpdateService();
+    AppUpdateService.registerShared(appUpdateService);
     final settingsRepository = SettingsRepository(
       localDb: localOfflineDb,
       activeProfileIdProvider: () => profileRepository.activeProfileId,
@@ -150,6 +160,8 @@ class AppDependencies {
       windowControl: windowControl,
       playerEngineFactory: createAppPlayerEngine,
       activityBus: activityBus,
+      connectivityMonitor: connectivityMonitor,
+      appUpdateService: appUpdateService,
     );
   }
 
@@ -170,6 +182,8 @@ class AppDependencies {
   final WindowControlPort windowControl;
   final AppPlayerEngine Function() playerEngineFactory;
   final UserActivityBus activityBus;
+  final ConnectivityMonitor connectivityMonitor;
+  final AppUpdateService appUpdateService;
 
   bool _autoSyncBound = false;
   bool _wasSignedIn = false;
@@ -294,6 +308,12 @@ class AppDependencies {
     await watchPartyRepository.disconnect();
     await billingRepository.dispose();
     await deepLinkService.dispose();
+    offlineRepository.dispose();
+    connectivityMonitor.dispose();
+    appUpdateService.dispose();
+    if (windowControl is PlatformWindowService) {
+      (windowControl as PlatformWindowService).dispose();
+    }
     activityBus.dispose();
   }
 }

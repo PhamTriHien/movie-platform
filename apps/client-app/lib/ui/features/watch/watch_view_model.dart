@@ -25,7 +25,7 @@ import '../../../domain/models/review_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../../domain/ports/window_control_port.dart';
-import '../../../offline/desktop_offline_vault.dart';
+import '../../../domain/models/offline_vault_models.dart';
 import '../../../player/ai_dubbing_engine.dart';
 import '../../../player/ai_dubbing_models.dart';
 import '../../../player/app_player_engine.dart';
@@ -132,6 +132,11 @@ class WatchViewModel extends ChangeNotifier {
   bool showControls = true;
   bool isTouchLocked = false;
   bool autoNextEnabled = true;
+  bool autoSkipIntro = false;
+  String audioEnhancementMode = 'normal';
+  bool concurrentLimitReached = false;
+  List<ActivePlaybackSession> activeConcurrentSessions = const [];
+  bool isTakingOverSession = false;
   final ValueNotifier<int?> autoNextCountdownNotifier =
       ValueNotifier<int?>(null);
   int? get autoNextCountdownSeconds => autoNextCountdownNotifier.value;
@@ -320,6 +325,11 @@ class WatchViewModel extends ChangeNotifier {
   Timer? _settingsSaveTimer;
   AppSettings? _pendingSettingsSave;
   Timer? _playerNoticeTimer;
+  String? _autoSkippedIntroEpisodeId;
+  double? _speedBeforeTemporaryBoost;
+  bool? _lastPipIsPlaying;
+  bool? _lastPipAutoEnter;
+  String? _lastMediaMetadataSignature;
 
   SubtitleStyleConfig get subtitleStyle => _subtitleStyle;
 
@@ -477,6 +487,23 @@ class WatchViewModel extends ChangeNotifier {
       activeAdSlot != null &&
       adElapsedSeconds >= activeAdSlot!.skipAfterSeconds;
 
+  bool get hasExplicitIntroMarkers =>
+      activeSession?.skipMarkers?.introEndSeconds != null;
+
+  bool get shouldShowSkipIntro {
+    if (!capabilities.supportsNativeControls ||
+        offlineRecord != null ||
+        activeAdSlot != null) {
+      return false;
+    }
+    final markers = activeSession?.skipMarkers;
+    final introEnd = markers?.introEndSeconds;
+    if (introEnd == null) return false;
+    final posSec = playerSnapshot.position.inSeconds;
+    final start = markers!.introStartSeconds ?? 0;
+    return posSec >= start && posSec < introEnd;
+  }
+
   bool get isInIntroWindow {
     if (!capabilities.supportsNativeControls ||
         offlineRecord != null ||
@@ -498,7 +525,9 @@ class WatchViewModel extends ChangeNotifier {
 
   Future<void> skipIntro() async {
     final markers = activeSession?.skipMarkers;
-    var targetSec = markers?.introEndSeconds ?? 180;
+    final introEnd = markers?.introEndSeconds;
+    if (introEnd == null) return;
+    var targetSec = introEnd;
     final maxSec = playerSnapshot.duration.inSeconds;
     if (maxSec > 0 && targetSec > maxSec) {
       targetSec = maxSec;
@@ -544,6 +573,17 @@ class WatchViewModel extends ChangeNotifier {
 
   bool get hasNextEpisode => nextEpisode != null;
 
+  EpisodeItem? get previousEpisode {
+    final episodes = detail?.allEpisodes;
+    final current = currentEpisode;
+    if (episodes == null || current == null) return null;
+    final index = episodes.indexWhere((e) => e.id == current.id);
+    if (index <= 0) return null;
+    return episodes[index - 1];
+  }
+
+  bool get hasPreviousEpisode => previousEpisode != null;
+
   String get defaultAuthorName {
     final email = _authSession.currentEmail?.trim();
     if (email != null && email.isNotEmpty) {
@@ -558,6 +598,8 @@ class WatchViewModel extends ChangeNotifier {
       fontSize: s.subtitleFontSize,
       colorHex: s.subtitleColorHex,
       backgroundOpacity: s.subtitleBgOpacity,
+      outlineEnabled: s.subtitleOutlineEnabled,
+      bottomOffset: s.subtitleBottomOffset,
     );
   }
 
@@ -633,6 +675,86 @@ class WatchViewModel extends ChangeNotifier {
     });
   }
 
+  void showNotice(String message) {
+    if (_disposed || message.trim().isEmpty) return;
+    _showPlayerNotice(message.trim());
+  }
+
+  String? _currentMediaSubtitle() {
+    final offline = offlineRecord;
+    if (offline != null) {
+      final label = offline.episodeTitle.trim();
+      return label.isNotEmpty ? label : null;
+    }
+    final ep = currentEpisode;
+    if (ep == null) return null;
+    final genericLabel = 'Tập ${ep.episodeNumber}';
+    final epTitle = ep.title.trim();
+    final hasMeaningfulTitle = epTitle.isNotEmpty &&
+        epTitle.toLowerCase() != genericLabel.toLowerCase() &&
+        epTitle.toLowerCase() != 'full';
+    if (hasMeaningfulTitle) {
+      return '$genericLabel · $epTitle';
+    }
+    final episodesCount = detail?.allEpisodes.length ?? 0;
+    return episodesCount <= 1 ? null : genericLabel;
+  }
+
+  String? _currentMediaArtworkUrl() {
+    final raw = offlineRecord?.posterUrl ??
+        detail?.backdropUrl ??
+        detail?.posterUrl;
+    if (raw == null || raw.trim().isEmpty) return null;
+    return _resolvePlayableUrl(raw);
+  }
+
+  void _syncWindowMediaAndPipState({bool forceMetadata = false}) {
+    if (_disposed) return;
+    final isPlaying = capabilities.supportsNativeControls &&
+        playerSnapshot.isPlaying &&
+        activeAdSlot == null &&
+        lockedEpisodeDetails == null;
+    final autoEnter = isPlaying &&
+        capabilities.supportsNativeControls &&
+        !PlatformInfo.isAndroidTv;
+    if (_lastPipIsPlaying != isPlaying || _lastPipAutoEnter != autoEnter) {
+      _lastPipIsPlaying = isPlaying;
+      _lastPipAutoEnter = autoEnter;
+      unawaited(
+        _windowControl
+            .setPipPlaybackState(
+              isPlaying: isPlaying,
+              autoEnterEnabled: autoEnter,
+            )
+            .catchError((_) => false),
+      );
+    }
+
+    final title = (offlineRecord?.titleName ?? detail?.title ?? '').trim();
+    if (title.isEmpty) return;
+    final subtitle = _currentMediaSubtitle();
+    final artworkUrl = _currentMediaArtworkUrl();
+    final canGoNext = hasNextEpisode;
+    final canGoPrevious = hasPreviousEpisode;
+    final sig =
+        '$title|${subtitle ?? ''}|${artworkUrl ?? ''}|$isPlaying|$canGoNext|$canGoPrevious';
+    if (forceMetadata || _lastMediaMetadataSignature != sig) {
+      _lastMediaMetadataSignature = sig;
+      unawaited(
+        _windowControl
+            .updateMediaMetadata(
+              title: title,
+              subtitle: subtitle,
+              artworkUrl: artworkUrl,
+              isPlaying: isPlaying,
+              canGoNext: canGoNext,
+              canGoPrevious: canGoPrevious,
+            )
+            .catchError((_) => false),
+      );
+    }
+  }
+
   bool _shouldAttachAuthHeader(String rawStreamUri) {
     final stream = Uri.tryParse(rawStreamUri.trim());
     final apiBase = Uri.tryParse(_authSession.apiBaseUrl.trim());
@@ -652,13 +774,28 @@ class WatchViewModel extends ChangeNotifier {
   void _onSettingsChanged() {
     final settings = settingsRepository?.current;
     if (settings == null || _disposed) return;
+    var changed = false;
     final nextStyle = _styleFromSettings(settings);
     final styleChanged = nextStyle.fontSize != _subtitleStyle.fontSize ||
         nextStyle.colorHex != _subtitleStyle.colorHex ||
-        nextStyle.backgroundOpacity != _subtitleStyle.backgroundOpacity;
+        nextStyle.backgroundOpacity != _subtitleStyle.backgroundOpacity ||
+        nextStyle.outlineEnabled != _subtitleStyle.outlineEnabled ||
+        (nextStyle.bottomOffset - _subtitleStyle.bottomOffset).abs() > 0.01;
     if (styleChanged) {
       _subtitleStyle = nextStyle;
       _playerEngine.setSubtitleStyle(_subtitleStyle);
+      changed = true;
+    }
+    if (settings.autoSkipIntro != autoSkipIntro) {
+      autoSkipIntro = settings.autoSkipIntro;
+      changed = true;
+    }
+    if (settings.audioEnhancementMode != audioEnhancementMode) {
+      audioEnhancementMode = settings.audioEnhancementMode;
+      unawaited(_playerEngine.setAudioEnhancement(audioEnhancementMode));
+      changed = true;
+    }
+    if (changed) {
       notifyListeners();
     }
   }
@@ -667,6 +804,9 @@ class WatchViewModel extends ChangeNotifier {
     final epoch = ++_playbackEpoch;
     isLoading = true;
     errorMessage = null;
+    concurrentLimitReached = false;
+    activeConcurrentSessions = const [];
+    isTakingOverSession = false;
     showControls = true;
 
     if (!_engineInitialized) {
@@ -674,6 +814,8 @@ class WatchViewModel extends ChangeNotifier {
       final settings = settingsRepository?.current;
       if (settings != null) {
         autoNextEnabled = settings.autoPlayNext;
+        autoSkipIntro = settings.autoSkipIntro;
+        audioEnhancementMode = settings.audioEnhancementMode;
         _subtitleStyle = _styleFromSettings(settings);
         fitMode = _fitModeFromSettings(settings.fitMode);
         subtitlesEnabled = settings.subtitlesEnabled;
@@ -692,6 +834,8 @@ class WatchViewModel extends ChangeNotifier {
       await _playerEngine.initialize();
       if (_disposed || epoch != _playbackEpoch) return;
       await _playerEngine.setSubtitleStyle(_subtitleStyle);
+      if (_disposed || epoch != _playbackEpoch) return;
+      await _playerEngine.setAudioEnhancement(audioEnhancementMode);
       if (_disposed || epoch != _playbackEpoch) return;
       if (settings != null) {
         if (fitMode != VideoFitMode.contain) {
@@ -739,6 +883,7 @@ class WatchViewModel extends ChangeNotifier {
     final prevStatus = _lastStatus;
     final prevVolume = prev.volume;
     final prevShowIntro = isInIntroWindow;
+    final prevShowRealIntro = shouldShowSkipIntro;
     final prevShowOutro = isInOutroWindow;
     final prevShowControls = showControls;
     final prevAiDubAutoplayBlocked = aiDubAutoplayBlocked;
@@ -841,6 +986,18 @@ class WatchViewModel extends ChangeNotifier {
       showControls = true;
     }
     _wasPlaying = snapshot.isPlaying;
+    _syncWindowMediaAndPipState();
+
+    final epForIntro = currentEpisode;
+    if (autoSkipIntro &&
+        epForIntro != null &&
+        _autoSkippedIntroEpisodeId != epForIntro.id &&
+        snapshot.isPlaying &&
+        shouldShowSkipIntro) {
+      _autoSkippedIntroEpisodeId = epForIntro.id;
+      unawaited(skipIntro());
+      _showPlayerNotice('Đã tự động bỏ qua giới thiệu');
+    }
 
     final currentEp = currentEpisode;
     final nextEp = nextEpisode;
@@ -880,6 +1037,7 @@ class WatchViewModel extends ChangeNotifier {
         prev.selectedAudioTrackId != snapshot.selectedAudioTrackId ||
         prev.audioTracks.length != snapshot.audioTracks.length ||
         prevShowIntro != isInIntroWindow ||
+        prevShowRealIntro != shouldShowSkipIntro ||
         prevShowOutro != isInOutroWindow ||
         prevShowControls != showControls ||
         prevAiDubAutoplayBlocked != aiDubAutoplayBlocked ||
@@ -943,6 +1101,9 @@ class WatchViewModel extends ChangeNotifier {
 
   Future<void> _loadOffline(String id, {int? expectedEpoch}) async {
     _loadedMediaEpisodeId = null;
+    _autoSkippedIntroEpisodeId = null;
+    concurrentLimitReached = false;
+    activeConcurrentSessions = const [];
     final record = await _offlineRepository.getLocalDownloadById(id);
     if (_disposed ||
         (expectedEpoch != null && expectedEpoch != _playbackEpoch)) {
@@ -979,6 +1140,13 @@ class WatchViewModel extends ChangeNotifier {
         isOffline: true,
         offlineKeySetId: prepared.offlineKeySetId,
         initialPosition: Duration(seconds: localResume),
+        title: record.titleName,
+        subtitle: record.episodeTitle.trim().isNotEmpty
+            ? record.episodeTitle.trim()
+            : null,
+        artworkUrl: record.posterUrl != null && record.posterUrl!.trim().isNotEmpty
+            ? _resolvePlayableUrl(record.posterUrl!)
+            : null,
       ),
     );
     if (_disposed ||
@@ -986,6 +1154,7 @@ class WatchViewModel extends ChangeNotifier {
       return;
     }
     _loadedMediaEpisodeId = record.episodeId;
+    _syncWindowMediaAndPipState(forceMetadata: true);
   }
 
   Future<void> _loadOnline({int? expectedEpoch}) async {
@@ -1043,12 +1212,19 @@ class WatchViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> switchEpisode(EpisodeItem episode) async {
+  Future<void> switchEpisode(
+    EpisodeItem episode, {
+    bool forceTakeover = false,
+  }) async {
     final epoch = ++_playbackEpoch;
     cancelAutoNext();
     _failedSourceIdsForEpisode.clear();
     _isAutoFailingOver = false;
     _prewarmedNextForEpisodeId = null;
+    _autoSkippedIntroEpisodeId = null;
+    _speedBeforeTemporaryBoost = null;
+    concurrentLimitReached = false;
+    activeConcurrentSessions = const [];
     final previousEpisode = (_loadedMediaEpisodeId != null &&
             currentEpisode != null &&
             _loadedMediaEpisodeId == currentEpisode!.id)
@@ -1094,6 +1270,7 @@ class WatchViewModel extends ChangeNotifier {
         episode.id,
         titleSlug: slug,
         preferredLanguage: settingsRepository?.current.preferredServerLanguage,
+        forceTakeover: forceTakeover,
       );
       if (_disposed || epoch != _playbackEpoch) {
         unawaited(
@@ -1164,9 +1341,12 @@ class WatchViewModel extends ChangeNotifier {
       } else {
         _stopHeartbeat();
       }
+      _syncWindowMediaAndPipState(forceMetadata: true);
     } on DomainApiException catch (e) {
       if (_disposed || epoch != _playbackEpoch) return;
-      if (e.statusCode == 402 && e.code == 'EPISODE_LOCKED') {
+      final effectiveCode =
+          (e.code ?? e.details?['code']?.toString() ?? '').toUpperCase();
+      if (e.statusCode == 402 && effectiveCode == 'EPISODE_LOCKED') {
         lockedEpisodeDetails = LockedEpisodeDetails.fromDetails(
           e.details ?? const <String, dynamic>{},
           fallbackEpisodeId: episode.id,
@@ -1174,6 +1354,11 @@ class WatchViewModel extends ChangeNotifier {
         );
         coinBalance = lockedEpisodeDetails!.currentBalance;
         errorMessage = null;
+      } else if (e.statusCode == 429 &&
+          effectiveCode == 'CONCURRENT_STREAM_LIMIT') {
+        concurrentLimitReached = true;
+        activeConcurrentSessions = _parseActiveSessions(e.details);
+        errorMessage = formatUserError(e);
       } else {
         errorMessage = formatUserError(e);
       }
@@ -1288,6 +1473,8 @@ class WatchViewModel extends ChangeNotifier {
       if (_disposed || epoch != _playbackEpoch) return;
     }
     errorMessage = null;
+    concurrentLimitReached = false;
+    activeConcurrentSessions = const [];
     isLoading = true;
     showControls = true;
     _appliedDefaultQualityForEpisode = false;
@@ -1381,12 +1568,56 @@ class WatchViewModel extends ChangeNotifier {
       } else {
         _stopHeartbeat();
       }
+      _syncWindowMediaAndPipState(forceMetadata: true);
+    } on DomainApiException catch (e) {
+      if (_disposed || epoch != _playbackEpoch) return;
+      final effectiveCode =
+          (e.code ?? e.details?['code']?.toString() ?? '').toUpperCase();
+      if (e.statusCode == 429 && effectiveCode == 'CONCURRENT_STREAM_LIMIT') {
+        concurrentLimitReached = true;
+        activeConcurrentSessions = _parseActiveSessions(e.details);
+      }
+      errorMessage = formatUserError(e);
     } catch (e) {
       if (_disposed || epoch != _playbackEpoch) return;
       errorMessage = formatUserError(e);
     } finally {
       if (!_disposed && epoch == _playbackEpoch) {
         isLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  List<ActivePlaybackSession> _parseActiveSessions(
+    Map<String, dynamic>? details,
+  ) {
+    final raw = details?['activeSessions'];
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map(
+          (item) => ActivePlaybackSession.fromJson(
+            Map<String, dynamic>.from(item),
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  Future<void> takeoverAndRetryPlayback() async {
+    if (isTakingOverSession) return;
+    final episode = currentEpisode;
+    if (episode == null) {
+      await retryCurrentPlayback();
+      return;
+    }
+    isTakingOverSession = true;
+    notifyListeners();
+    try {
+      await switchEpisode(episode, forceTakeover: true);
+    } finally {
+      if (!_disposed) {
+        isTakingOverSession = false;
         notifyListeners();
       }
     }
@@ -1465,6 +1696,9 @@ class WatchViewModel extends ChangeNotifier {
         drmToken: session.drm?.drmToken,
         subtitles: subtitlesEnabled ? session.subtitles : const [],
         initialPosition: initialPosition,
+        title: detail?.title,
+        subtitle: _currentMediaSubtitle(),
+        artworkUrl: _currentMediaArtworkUrl(),
       ),
     );
     if (subtitlesEnabled &&
@@ -1521,6 +1755,56 @@ class WatchViewModel extends ChangeNotifier {
     await _playerEngine.setFitMode(fitMode);
     _saveSettingsImmediate((s) => s.copyWith(fitMode: _fitModeToSettings(fitMode)));
     notifyListeners();
+  }
+
+  void setAutoSkipIntro(bool enabled) {
+    if (autoSkipIntro == enabled) return;
+    autoSkipIntro = enabled;
+    onUserInteraction();
+    _saveSettingsImmediate((s) => s.copyWith(autoSkipIntro: enabled));
+    notifyListeners();
+  }
+
+  Future<void> setAudioEnhancementMode(String mode) async {
+    final normalized = AppSettings.allowedAudioEnhancementModes.contains(mode)
+        ? mode
+        : 'normal';
+    if (audioEnhancementMode == normalized) return;
+    audioEnhancementMode = normalized;
+    onUserInteraction();
+    await _playerEngine.setAudioEnhancement(normalized);
+    _saveSettingsImmediate(
+      (s) => s.copyWith(audioEnhancementMode: normalized),
+    );
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> setTemporarySpeed(double speed) async {
+    if (_disposed) return;
+    _speedBeforeTemporaryBoost ??= playerSnapshot.playbackSpeed;
+    final clamped = speed.clamp(0.5, 2.5).toDouble();
+    await _playerEngine.setPlaybackSpeed(clamped);
+    if (isAiDubbingEnabled) {
+      await _aiDubbingEngine.setRate(
+        _computeStableAiDubRate(clamped),
+        preservePitch: aiDubVoice.preservePitch,
+      );
+    }
+  }
+
+  Future<void> clearTemporarySpeed() async {
+    final prior = _speedBeforeTemporaryBoost;
+    _speedBeforeTemporaryBoost = null;
+    if (prior == null || _disposed) return;
+    await _playerEngine.setPlaybackSpeed(prior);
+    if (isAiDubbingEnabled) {
+      await _aiDubbingEngine.setRate(
+        _computeStableAiDubRate(prior),
+        preservePitch: aiDubVoice.preservePitch,
+      );
+    }
   }
 
   void onUserInteraction() {
@@ -1661,6 +1945,13 @@ class WatchViewModel extends ChangeNotifier {
     await switchEpisode(next);
   }
 
+  Future<void> playPreviousEpisode() async {
+    final prev = previousEpisode;
+    if (prev == null) return;
+    onUserInteraction();
+    await switchEpisode(prev);
+  }
+
   Future<void> togglePlayPause() async {
     onUserInteraction();
     if (playerSnapshot.isPlaying) {
@@ -1697,6 +1988,7 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   Future<void> setSpeed(double speed) async {
+    _speedBeforeTemporaryBoost = null;
     onUserInteraction();
     await _playerEngine.setPlaybackSpeed(speed);
     _saveSettingsImmediate(
@@ -1769,6 +2061,14 @@ class WatchViewModel extends ChangeNotifier {
 
   Future<bool> enterPictureInPicture() async {
     onUserInteraction();
+    return _windowControl.enterPictureInPicture();
+  }
+
+  Future<bool> togglePictureInPicture() async {
+    onUserInteraction();
+    if (_windowControl.isInPictureInPicture.value) {
+      return _windowControl.exitPictureInPicture();
+    }
     return _windowControl.enterPictureInPicture();
   }
 
@@ -1851,12 +2151,89 @@ class WatchViewModel extends ChangeNotifier {
     final durSec = playerSnapshot.duration.inSeconds;
 
     try {
-      await _playbackRepository.sendHeartbeat(
+      final hb = await _playbackRepository.sendHeartbeat(
         sessionId: session.sessionId,
         positionSeconds: posSec >= 0 ? posSec : 0,
         durationSeconds: durSec > 0 ? durSec : episode.durationSeconds,
       );
+      if (!_disposed && activeSession?.sessionId == session.sessionId) {
+        _applyHeartbeatResponse(hb);
+      }
     } catch (_) {}
+  }
+
+  void _applyHeartbeatResponse(PlaybackHeartbeatResponse hb) {
+    final session = activeSession;
+    if (session == null) return;
+    final tokens = hb.refreshedTokens;
+    var nextManifest = session.manifestUrl;
+    var nextDrm = session.drm;
+    var nextSources = session.sources;
+
+    if (tokens != null) {
+      if (tokens.streamUrl != null && tokens.streamUrl!.isNotEmpty) {
+        if (session.streamType.toLowerCase() != 'embed') {
+          nextManifest = tokens.streamUrl!;
+        }
+        nextSources = session.sources
+            .map((src) {
+              if (!src.isEmbed &&
+                  (src.id == selectedSourceId ||
+                      src.id == session.activeSourceId)) {
+                return PlaybackSource(
+                  id: src.id,
+                  label: src.label,
+                  serverName: src.serverName,
+                  streamType: src.streamType,
+                  manifestUrl: tokens.streamUrl!,
+                  directManifestUrl: src.directManifestUrl,
+                  isDefault: src.isDefault,
+                );
+              }
+              return src;
+            })
+            .toList(growable: false);
+      }
+      if (tokens.embedUrl != null && tokens.embedUrl!.isNotEmpty) {
+        if (session.streamType.toLowerCase() == 'embed') {
+          nextManifest = tokens.embedUrl!;
+        }
+        nextSources = nextSources
+            .map((src) {
+              if (src.isEmbed &&
+                  (src.id == selectedSourceId ||
+                      src.id == session.activeSourceId)) {
+                return PlaybackSource(
+                  id: src.id,
+                  label: src.label,
+                  serverName: src.serverName,
+                  streamType: src.streamType,
+                  manifestUrl: tokens.embedUrl!,
+                  directManifestUrl: src.directManifestUrl,
+                  isDefault: src.isDefault,
+                );
+              }
+              return src;
+            })
+            .toList(growable: false);
+      }
+      if (tokens.drmLicenseToken != null &&
+          tokens.drmLicenseToken!.isNotEmpty &&
+          session.drm != null) {
+        nextDrm = DrmConfig(
+          scheme: session.drm!.scheme,
+          licenseUrl: session.drm!.licenseUrl,
+          drmToken: tokens.drmLicenseToken!,
+        );
+      }
+    }
+
+    activeSession = session.copyWith(
+      manifestUrl: nextManifest,
+      drm: nextDrm,
+      expiresAt: hb.expiresAt,
+      sources: nextSources,
+    );
   }
 
   void prepareForSwitchOut() {
@@ -2059,6 +2436,15 @@ class WatchViewModel extends ChangeNotifier {
     if (_lastKeepScreenOn) {
       _lastKeepScreenOn = false;
       _windowControl.setKeepScreenOn(false);
+    }
+    if (_lastPipIsPlaying == true || _lastPipAutoEnter == true) {
+      _lastPipIsPlaying = false;
+      _lastPipAutoEnter = false;
+      unawaited(
+        _windowControl
+            .setPipPlaybackState(isPlaying: false, autoEnterEnabled: false)
+            .catchError((_) => false),
+      );
     }
 
     _snapshotSub?.cancel();

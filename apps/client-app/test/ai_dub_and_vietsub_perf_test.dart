@@ -113,6 +113,9 @@ class _PerfPlayerEngine implements AppPlayerEngine {
   Future<void> setSubtitleStyle(SubtitleStyleConfig style) async {}
 
   @override
+  Future<void> setAudioEnhancement(String mode) async {}
+
+  @override
   Future<void> setVolume(double volume) async {
     volumeCalls.add(volume);
     emitSnapshot(_snapshot.copyWith(volume: volume));
@@ -215,8 +218,40 @@ class _PerfAiDubbingEngine implements AiDubbingEngine {
 }
 
 class _PerfWindowControl implements WindowControlPort {
+  final ValueNotifier<bool> _isInPictureInPicture = ValueNotifier<bool>(false);
+
+  @override
+  ValueNotifier<bool> get isInPictureInPicture => _isInPictureInPicture;
+
+  @override
+  Stream<String> get mediaCommands => const Stream<String>.empty();
+
   @override
   Future<bool> enterPictureInPicture() async => false;
+
+  @override
+  Future<bool> exitPictureInPicture() async => false;
+
+  @override
+  Future<bool> startWindowDrag() async => false;
+
+  @override
+  Future<bool> setPipPlaybackState({
+    required bool isPlaying,
+    bool autoEnterEnabled = false,
+  }) async =>
+      false;
+
+  @override
+  Future<bool> updateMediaMetadata({
+    required String title,
+    String? subtitle,
+    String? artworkUrl,
+    required bool isPlaying,
+    bool canGoNext = false,
+    bool canGoPrevious = false,
+  }) async =>
+      false;
 
   @override
   Future<void> setAlwaysOnTop(bool enabled) async {}
@@ -306,6 +341,17 @@ class _PerfAuthSession extends ChangeNotifier implements AuthSessionPort {
   @override
   Future<AuthSession> completeOAuthCallback(Uri callbackUri) =>
       throw UnimplementedError();
+
+  @override
+  Future<OAuthSignInResult> signInWithOAuthProvider(
+    String provider, {
+    Future<bool> Function(Uri uri)? openExternalUrl,
+    void Function(Uri authorizeUri)? onAuthorizeUriReady,
+  }) async =>
+      const OAuthSignInResult(status: OAuthSignInStatus.cancelled);
+
+  @override
+  Future<void> cancelPendingOAuth() async {}
 
   @override
   Future<AuthSession?> signUp({

@@ -5,9 +5,22 @@ const { Pool } = pg;
 
 let pool = null;
 
-function buildSslConfig(connectionString) {
-  const rejectEnv = String(process.env.DATABASE_SSL_REJECT_UNAUTHORIZED || '').trim().toLowerCase();
-  const rejectUnauthorized = rejectEnv === 'true';
+function resolveSslRejectUnauthorized() {
+  const raw = String(process.env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? '').trim().toLowerCase();
+  if (raw === 'true' || raw === '1') {
+    return true;
+  }
+  if (raw === 'false' || raw === '0') {
+    return false;
+  }
+  const currentNodeEnv = String(process.env.NODE_ENV || env.nodeEnv || 'development')
+    .trim()
+    .toLowerCase();
+  return currentNodeEnv === 'production';
+}
+
+export function buildSslConfig(connectionString) {
+  const rejectUnauthorized = resolveSslRejectUnauthorized();
   try {
     const url = new URL(connectionString);
     const sslMode = url.searchParams.get('sslmode');
@@ -20,7 +33,10 @@ function buildSslConfig(connectionString) {
     }
     return { rejectUnauthorized };
   } catch {
-    return env.nodeEnv === 'production' ? { rejectUnauthorized } : false;
+    const currentNodeEnv = String(process.env.NODE_ENV || env.nodeEnv || 'development')
+      .trim()
+      .toLowerCase();
+    return currentNodeEnv === 'production' ? { rejectUnauthorized } : false;
   }
 }
 

@@ -64,6 +64,9 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       'offlineKeySetId': source.offlineKeySetId,
       'initialPositionMs': source.initialPosition.inMilliseconds,
       'subtitles': source.subtitles.map((s) => s.toJson()).toList(growable: false),
+      'title': source.title,
+      'subtitle': source.subtitle,
+      'artworkUrl': source.artworkUrl,
     });
   }
 
@@ -102,6 +105,19 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   }
 
   @override
+  Future<void> setAudioEnhancement(String mode) async {
+    final normalized = mode.trim().toLowerCase();
+    final safeMode = switch (normalized) {
+      'loudness' || 'night' || 'boost' => normalized,
+      _ => 'normal',
+    };
+    await _methodChannel.invokeMethod<void>('setAudioEnhancement', {
+      'mode': safeMode,
+      'boostPercent': safeMode == 'boost' ? 150 : 100,
+    });
+  }
+
+  @override
   Future<void> selectSubtitle(SubtitleTrack? track) async {
     await _methodChannel.invokeMethod<void>('selectSubtitle', {
       'id': track?.id,
@@ -129,6 +145,8 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       'fontSize': style.fontSize,
       'colorHex': style.colorHex,
       'backgroundOpacity': style.backgroundOpacity,
+      'outlineEnabled': style.outlineEnabled,
+      'bottomOffset': style.bottomOffset,
     });
   }
 

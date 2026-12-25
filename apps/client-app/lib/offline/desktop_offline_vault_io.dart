@@ -10,44 +10,9 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../data/services/secure_key_value_store.dart';
+import '../domain/models/offline_vault_models.dart';
 
-class VaultCryptoException implements Exception {
-  const VaultCryptoException(this.message);
-  final String message;
-
-  @override
-  String toString() => 'VaultCryptoException: $message';
-}
-
-class VaultLicenseExpiredException implements Exception {
-  const VaultLicenseExpiredException(this.message);
-  final String message;
-
-  @override
-  String toString() => 'VaultLicenseExpiredException: $message';
-}
-
-class DownloadCancelledException implements Exception {
-  const DownloadCancelledException([this.message = 'Đã hủy tải xuống.']);
-  final String message;
-
-  @override
-  String toString() => 'DownloadCancelledException: $message';
-}
-
-class VaultProxySession {
-  const VaultProxySession({
-    required this.playlistUrl,
-    required this.token,
-    required this.server,
-  });
-
-  final String playlistUrl;
-  final String token;
-  final HttpServer server;
-
-  Future<void> close() => server.close(force: true);
-}
+export '../domain/models/offline_vault_models.dart';
 
 class DesktopOfflineVault {
   DesktopOfflineVault({
@@ -66,6 +31,11 @@ class DesktopOfflineVault {
   static const int _maxConcurrentSegmentDownloads = 4;
   static const int _progressThrottleMs = 150;
   static const String _keyStorageName = 'movie_platform_desktop_vault_key_v1';
+  static const List<Duration> _retryDelays = [
+    Duration(milliseconds: 250),
+    Duration(milliseconds: 600),
+    Duration(milliseconds: 1200),
+  ];
 
   final SecureKeyValueStore _secureStorage;
   final SecretKey? _injectedSecretKey;
@@ -103,7 +73,6 @@ class DesktopOfflineVault {
     return _cachedKey!;
   }
 
-  /// Encrypts bytes with AES-256-GCM and packs `[nonce(12) | mac(16) | ciphertext]`.
   Future<Uint8List> encryptBytes(Uint8List plainBytes) async {
     final key = await getOrCreateKey();
     final nonce = _aesGcm.newNonce();
@@ -120,7 +89,6 @@ class DesktopOfflineVault {
     return packed.toBytes();
   }
 
-  /// Decrypts `[nonce(12) | mac(16) | ciphertext]` packed bytes using AES-256-GCM.
   Future<Uint8List> decryptBytes(Uint8List packedBytes) async {
     if (packedBytes.length < nonceLength + macLength) {
       throw const VaultCryptoException(
@@ -173,33 +141,52 @@ class DesktopOfflineVault {
     return dir;
   }
 
-  /// Downloads HLS playlist and segments, encrypts each segment on disk, and rewrites playlist.m3u8.
-  Future<String> downloadAndEncryptHls({
-    required String episodeId,
-    required String manifestUrl,
-    Map<String, String> headers = const {},
-    void Function(int completed, int total)? onProgress,
-    bool Function()? isCancelled,
-    Future<void> Function()? waitIfPaused,
-  }) async {
-    final episodeDir = await getEpisodeDirectory(episodeId);
-    if (isCancelled?.call() == true) {
-      await _deletePartialDir(episodeDir);
-      throw const DownloadCancelledException();
+  Future<void> _writeBytesAtomically(File targetFile, Uint8List bytes) async {
+    final tmpFile = File('${targetFile.path}.tmp');
+    try {
+      await tmpFile.writeAsBytes(bytes, flush: true);
+      if (await targetFile.exists()) {
+        await targetFile.delete();
+      }
+      await tmpFile.rename(targetFile.path);
+    } catch (_) {
+      try {
+        if (await tmpFile.exists()) {
+          await tmpFile.delete();
+        }
+      } catch (_) {}
+      rethrow;
     }
+  }
 
-    final initialUri = Uri.parse(manifestUrl);
-    final initialPlaylist = await _fetchText(initialUri, headers);
-
-    final mediaResolution = await _resolveMediaPlaylist(
-      baseUri: initialUri,
-      content: initialPlaylist,
-      headers: headers,
+  Future<void> _writeStringAtomically(File targetFile, String content) {
+    return _writeBytesAtomically(
+      targetFile,
+      Uint8List.fromList(utf8.encode(content)),
     );
+  }
 
-    final mediaUri = mediaResolution.uri;
-    final lines = const LineSplitter().convert(mediaResolution.content);
+  Future<void> _cleanupOrphanedTempFiles(Directory dir) async {
+    try {
+      if (!await dir.exists()) return;
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is File && entity.path.endsWith('.tmp')) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
 
+  _ParsedMediaPlaylist _parseMediaPlaylist({
+    required Uri mediaUri,
+    required String content,
+    required String segmentPrefix,
+    required String mapPrefix,
+    required String keyPrefix,
+  }) {
+    final lines = const LineSplitter().convert(content);
     final segmentEntries = <_PlaylistSegmentTarget>[];
     final keyNameByRemoteUri = <String, String>{};
     final rewrittenLines = <String>[];
@@ -215,14 +202,15 @@ class DesktopOfflineVault {
         continue;
       }
 
-      if (trimmed.startsWith('#EXT-X-KEY:') && !trimmed.contains('METHOD=NONE')) {
+      if (trimmed.startsWith('#EXT-X-KEY:') &&
+          !trimmed.contains('METHOD=NONE')) {
         final match = uriAttrRegex.firstMatch(trimmed);
         if (match != null) {
           final remoteKeyUri = mediaUri.resolve(match.group(1)!);
           final remoteKeyStr = remoteKeyUri.toString();
           var localName = keyNameByRemoteUri[remoteKeyStr];
           if (localName == null) {
-            localName = 'key_${keyIndex.toString().padLeft(4, '0')}.enc';
+            localName = '$keyPrefix${keyIndex.toString().padLeft(4, '0')}.enc';
             keyIndex++;
             keyNameByRemoteUri[remoteKeyStr] = localName;
             segmentEntries.add(_PlaylistSegmentTarget(
@@ -241,7 +229,8 @@ class DesktopOfflineVault {
         final match = uriAttrRegex.firstMatch(trimmed);
         if (match != null) {
           final remoteMapUri = mediaUri.resolve(match.group(1)!);
-          final localName = 'init_${initIndex.toString().padLeft(4, '0')}.enc';
+          final localName =
+              '$mapPrefix${initIndex.toString().padLeft(4, '0')}.enc';
           initIndex++;
           segmentEntries.add(_PlaylistSegmentTarget(
             remoteUri: remoteMapUri,
@@ -260,7 +249,8 @@ class DesktopOfflineVault {
       }
 
       final remoteSegmentUri = mediaUri.resolve(trimmed);
-      final localName = 'seg_${segmentIndex.toString().padLeft(5, '0')}.enc';
+      final localName =
+          '$segmentPrefix${segmentIndex.toString().padLeft(5, '0')}.enc';
       segmentIndex++;
       segmentEntries.add(_PlaylistSegmentTarget(
         remoteUri: remoteSegmentUri,
@@ -269,92 +259,173 @@ class DesktopOfflineVault {
       rewrittenLines.add(localName);
     }
 
-    if (segmentEntries.isEmpty) {
-      throw const FormatException('Nội dung tải xuống không hợp lệ hoặc đã hết hạn.');
+    return _ParsedMediaPlaylist(
+      rewrittenContent: rewrittenLines.join('\n'),
+      segments: segmentEntries,
+    );
+  }
+
+  Future<String> downloadAndEncryptHls({
+    required String episodeId,
+    required String manifestUrl,
+    Map<String, String> headers = const {},
+    void Function(int completed, int total)? onProgress,
+    bool Function()? isCancelled,
+    Future<void> Function()? waitIfPaused,
+  }) async {
+    final episodeDir = await getEpisodeDirectory(episodeId);
+    await _cleanupOrphanedTempFiles(episodeDir);
+    if (isCancelled?.call() == true) {
+      await _deletePartialDir(episodeDir);
+      throw const DownloadCancelledException();
     }
 
-    final total = segmentEntries.length;
-    var completed = 0;
-    var nextIndex = 0;
-    var stopped = false;
-    var cancelledByUser = false;
-    Object? firstError;
-    StackTrace? firstStack;
-    var commitChain = Future<void>.value();
-    final progressWatch = onProgress == null ? null : (Stopwatch()..start());
-    var hasEmittedProgress = false;
+    try {
+      final initialUri = Uri.parse(manifestUrl);
+      final initialPlaylist = await _fetchText(
+        initialUri,
+        headers,
+        isCancelled: isCancelled,
+      );
 
-    void emitProgress(int done, int totalCount) {
-      if (onProgress == null) return;
-      final isFinal = totalCount > 0 && done >= totalCount;
-      if (hasEmittedProgress &&
-          !isFinal &&
-          progressWatch!.elapsedMilliseconds < _progressThrottleMs) {
-        return;
+      final mediaResolution = await _resolveMediaPlaylist(
+        baseUri: initialUri,
+        content: initialPlaylist,
+        headers: headers,
+        isCancelled: isCancelled,
+      );
+
+      final parsedVideo = _parseMediaPlaylist(
+        mediaUri: mediaResolution.uri,
+        content: mediaResolution.content,
+        segmentPrefix: 'seg_',
+        mapPrefix: 'init_',
+        keyPrefix: 'key_',
+      );
+
+      if (parsedVideo.segments.isEmpty) {
+        throw const FormatException(
+          'Nội dung tải xuống không hợp lệ hoặc đã hết hạn.',
+        );
       }
-      hasEmittedProgress = true;
-      progressWatch!.reset();
-      onProgress(done, totalCount);
-    }
 
-    Future<void> runSerializedCommit(Future<void> Function() action) {
-      final completer = Completer<void>();
-      commitChain = commitChain.then((_) async {
-        try {
-          await action();
-          completer.complete();
-        } catch (err, st) {
-          completer.completeError(err, st);
+      final allTargets = <_PlaylistSegmentTarget>[...parsedVideo.segments];
+      final renditionFiles = <String, String>{};
+      final masterRenditionTags = <String>[];
+
+      if (mediaResolution.audioRendition != null) {
+        final audio = mediaResolution.audioRendition!;
+        final audioContent = await _fetchText(
+          audio.uri,
+          headers,
+          isCancelled: isCancelled,
+        );
+        final parsedAudio = _parseMediaPlaylist(
+          mediaUri: audio.uri,
+          content: audioContent,
+          segmentPrefix: 'aud_',
+          mapPrefix: 'aud_init_',
+          keyPrefix: 'aud_key_',
+        );
+        if (parsedAudio.segments.isNotEmpty) {
+          allTargets.addAll(parsedAudio.segments);
+          renditionFiles['audio.m3u8'] = parsedAudio.rewrittenContent;
+          masterRenditionTags.add(
+            _replaceUriAttribute(audio.originalTagLine, 'audio.m3u8'),
+          );
         }
-      });
-      return completer.future;
-    }
+      }
 
-    Future<void> worker() async {
-      while (!stopped) {
-        final idx = nextIndex;
-        if (idx >= segmentEntries.length) {
+      if (mediaResolution.subtitleRendition != null) {
+        final subtitle = mediaResolution.subtitleRendition!;
+        final subtitleContent = await _fetchText(
+          subtitle.uri,
+          headers,
+          isCancelled: isCancelled,
+        );
+        final parsedSub = _parseMediaPlaylist(
+          mediaUri: subtitle.uri,
+          content: subtitleContent,
+          segmentPrefix: 'sub_',
+          mapPrefix: 'sub_init_',
+          keyPrefix: 'sub_key_',
+        );
+        if (parsedSub.segments.isNotEmpty) {
+          allTargets.addAll(parsedSub.segments);
+          renditionFiles['subtitles.m3u8'] = parsedSub.rewrittenContent;
+          masterRenditionTags.add(
+            _replaceUriAttribute(subtitle.originalTagLine, 'subtitles.m3u8'),
+          );
+        }
+      }
+
+      final total = allTargets.length;
+      var completed = 0;
+      var nextIndex = 0;
+      var stopped = false;
+      var cancelledByUser = false;
+      Object? firstError;
+      StackTrace? firstStack;
+      var commitChain = Future<void>.value();
+      final progressWatch = onProgress == null ? null : (Stopwatch()..start());
+      var hasEmittedProgress = false;
+
+      void emitProgress(int done, int totalCount) {
+        if (onProgress == null) return;
+        final isFinal = totalCount > 0 && done >= totalCount;
+        if (hasEmittedProgress &&
+            !isFinal &&
+            progressWatch!.elapsedMilliseconds < _progressThrottleMs) {
           return;
         }
-        nextIndex = idx + 1;
-        final target = segmentEntries[idx];
-        final outFile = File(p.join(episodeDir.path, target.localFileName));
+        hasEmittedProgress = true;
+        progressWatch!.reset();
+        onProgress(done, totalCount);
+      }
 
-        if (await outFile.exists()) {
-          final existingLen = await outFile.length();
-          if (existingLen >= nonceLength + macLength) {
-            await runSerializedCommit(() async {
-              if (waitIfPaused != null) {
-                await waitIfPaused();
-              }
-              if (isCancelled?.call() == true) {
-                cancelledByUser = true;
-                stopped = true;
-                throw const DownloadCancelledException();
-              }
-              if (stopped) return;
-              completed++;
-              emitProgress(completed, total);
-            });
-            continue;
+      Future<void> runSerializedCommit(Future<void> Function() action) {
+        final completer = Completer<void>();
+        commitChain = commitChain.then((_) async {
+          try {
+            await action();
+            completer.complete();
+          } catch (err, st) {
+            completer.completeError(err, st);
           }
-        }
+        });
+        return completer.future;
+      }
 
-        if (waitIfPaused != null) {
-          await waitIfPaused();
-        }
-        if (stopped) return;
-        if (isCancelled?.call() == true) {
-          cancelledByUser = true;
-          stopped = true;
-          throw const DownloadCancelledException();
-        }
+      Future<void> worker() async {
+        while (!stopped) {
+          final idx = nextIndex;
+          if (idx >= allTargets.length) {
+            return;
+          }
+          nextIndex = idx + 1;
+          final target = allTargets[idx];
+          final outFile = File(p.join(episodeDir.path, target.localFileName));
 
-        final rawBytes = await _fetchBytes(target.remoteUri, headers);
-        if (stopped) return;
-        final encrypted = await encryptBytes(rawBytes);
+          if (await outFile.exists()) {
+            final existingLen = await outFile.length();
+            if (existingLen >= nonceLength + macLength) {
+              await runSerializedCommit(() async {
+                if (waitIfPaused != null) {
+                  await waitIfPaused();
+                }
+                if (isCancelled?.call() == true) {
+                  cancelledByUser = true;
+                  stopped = true;
+                  throw const DownloadCancelledException();
+                }
+                if (stopped) return;
+                completed++;
+                emitProgress(completed, total);
+              });
+              continue;
+            }
+          }
 
-        await runSerializedCommit(() async {
           if (waitIfPaused != null) {
             await waitIfPaused();
           }
@@ -364,44 +435,169 @@ class DesktopOfflineVault {
             stopped = true;
             throw const DownloadCancelledException();
           }
-          await outFile.writeAsBytes(encrypted, flush: true);
-          completed++;
-          emitProgress(completed, total);
-        });
+
+          final rawBytes = await _fetchBytes(
+            target.remoteUri,
+            headers,
+            isCancelled: isCancelled,
+          );
+          if (stopped) return;
+          final encrypted = await encryptBytes(rawBytes);
+
+          await runSerializedCommit(() async {
+            if (waitIfPaused != null) {
+              await waitIfPaused();
+            }
+            if (stopped) return;
+            if (isCancelled?.call() == true) {
+              cancelledByUser = true;
+              stopped = true;
+              throw const DownloadCancelledException();
+            }
+            await _writeBytesAtomically(outFile, encrypted);
+            completed++;
+            emitProgress(completed, total);
+          });
+        }
       }
-    }
 
-    final workerCount = segmentEntries.length < _maxConcurrentSegmentDownloads
-        ? segmentEntries.length
-        : _maxConcurrentSegmentDownloads;
-    await Future.wait(
-      List<Future<void>>.generate(
-        workerCount,
-        (_) => worker().catchError((Object err, StackTrace st) {
-          stopped = true;
-          if (err is DownloadCancelledException) {
-            cancelledByUser = true;
-          }
-          if (firstError == null) {
-            firstError = err;
-            firstStack = st;
-          }
-        }),
-      ),
-    );
-    await commitChain;
+      final workerCount = allTargets.length < _maxConcurrentSegmentDownloads
+          ? allTargets.length
+          : _maxConcurrentSegmentDownloads;
+      await Future.wait(
+        List<Future<void>>.generate(
+          workerCount,
+          (_) => worker().catchError((Object err, StackTrace st) {
+            stopped = true;
+            if (err is DownloadCancelledException) {
+              cancelledByUser = true;
+            }
+            if (firstError == null) {
+              firstError = err;
+              firstStack = st;
+            }
+          }),
+        ),
+      );
+      await commitChain;
 
-    if (cancelledByUser || isCancelled?.call() == true) {
+      if (cancelledByUser || isCancelled?.call() == true) {
+        await _deletePartialDir(episodeDir);
+        throw const DownloadCancelledException();
+      }
+      if (firstError != null) {
+        await _cleanupOrphanedTempFiles(episodeDir);
+        Error.throwWithStackTrace(firstError!, firstStack ?? StackTrace.current);
+      }
+
+      final playlistFile = File(p.join(episodeDir.path, 'playlist.m3u8'));
+      if (renditionFiles.isEmpty) {
+        await _writeStringAtomically(playlistFile, parsedVideo.rewrittenContent);
+      } else {
+        final videoPlaylistFile = File(p.join(episodeDir.path, 'video.m3u8'));
+        await _writeStringAtomically(
+          videoPlaylistFile,
+          parsedVideo.rewrittenContent,
+        );
+        for (final entry in renditionFiles.entries) {
+          await _writeStringAtomically(
+            File(p.join(episodeDir.path, entry.key)),
+            entry.value,
+          );
+        }
+        final masterLines = <String>[
+          '#EXTM3U',
+          '#EXT-X-VERSION:3',
+          ...masterRenditionTags,
+          mediaResolution.streamInfTagLine ?? '#EXT-X-STREAM-INF:BANDWIDTH=1000000',
+          'video.m3u8',
+        ];
+        await _writeStringAtomically(playlistFile, masterLines.join('\n'));
+      }
+      return playlistFile.path;
+    } on DownloadCancelledException {
       await _deletePartialDir(episodeDir);
-      throw const DownloadCancelledException();
+      rethrow;
+    } catch (_) {
+      await _cleanupOrphanedTempFiles(episodeDir);
+      if (isCancelled?.call() == true) {
+        await _deletePartialDir(episodeDir);
+      }
+      rethrow;
     }
-    if (firstError != null) {
-      Error.throwWithStackTrace(firstError!, firstStack ?? StackTrace.current);
-    }
+  }
 
-    final playlistFile = File(p.join(episodeDir.path, 'playlist.m3u8'));
-    await playlistFile.writeAsString(rewrittenLines.join('\n'), flush: true);
-    return playlistFile.path;
+  Future<_Mp4ResumeCheckpoint?> _loadMp4Checkpoint(
+    Directory episodeDir,
+    String mediaUrl,
+  ) async {
+    final checkpointFile = File(p.join(episodeDir.path, 'mp4_checkpoint.json'));
+    if (!await checkpointFile.exists()) return null;
+    try {
+      final decoded =
+          jsonDecode(await checkpointFile.readAsString()) as Map<String, dynamic>;
+      if (decoded['mediaUrl']?.toString() != mediaUrl) {
+        return null;
+      }
+      final rawChunks = decoded['chunks'] as List<dynamic>? ?? const [];
+      final chunks = <Map<String, Object>>[];
+      var expectedOffset = 0;
+      for (final item in rawChunks) {
+        if (item is! Map) return null;
+        final fileName = item['file']?.toString() ?? '';
+        final offset = (item['offset'] as num?)?.toInt() ?? -1;
+        final length = (item['length'] as num?)?.toInt() ?? -1;
+        if (fileName.isEmpty || offset != expectedOffset || length <= 0) {
+          return null;
+        }
+        final chunkFile = File(p.join(episodeDir.path, fileName));
+        if (!await chunkFile.exists() ||
+            await chunkFile.length() < nonceLength + macLength) {
+          return null;
+        }
+        chunks.add({
+          'file': fileName,
+          'offset': offset,
+          'length': length,
+        });
+        expectedOffset += length;
+      }
+      if (expectedOffset <= 0) return null;
+      return _Mp4ResumeCheckpoint(
+        writtenOffset: expectedOffset,
+        chunkIndex: chunks.length,
+        totalBytes: (decoded['totalBytes'] as num?)?.toInt() ?? 0,
+        chunks: chunks,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _saveMp4Checkpoint(
+    Directory episodeDir, {
+    required String mediaUrl,
+    required int totalBytes,
+    required List<Map<String, Object>> chunks,
+  }) async {
+    final checkpointFile = File(p.join(episodeDir.path, 'mp4_checkpoint.json'));
+    await _writeStringAtomically(
+      checkpointFile,
+      jsonEncode({
+        'mediaUrl': mediaUrl,
+        'totalBytes': totalBytes,
+        'chunks': chunks,
+      }),
+    );
+  }
+
+  int _parseContentRangeTotal(String? header) {
+    if (header == null || header.isEmpty) return 0;
+    final slashIndex = header.lastIndexOf('/');
+    if (slashIndex < 0 || slashIndex + 1 >= header.length) return 0;
+    final raw = header.substring(slashIndex + 1).trim();
+    if (raw == '*') return 0;
+    return int.tryParse(raw) ?? 0;
   }
 
   Future<String> downloadAndEncryptMp4({
@@ -413,29 +609,87 @@ class DesktopOfflineVault {
     Future<void> Function()? waitIfPaused,
   }) async {
     final episodeDir = await getEpisodeDirectory(episodeId);
+    await _cleanupOrphanedTempFiles(episodeDir);
     if (isCancelled?.call() == true) {
       await _deletePartialDir(episodeDir);
       throw const DownloadCancelledException();
     }
 
     final uri = Uri.parse(mediaUrl);
-    final request = http.Request('GET', uri)..headers.addAll(headers);
-    final streamed = await _httpClient.send(request).timeout(
-          const Duration(seconds: 60),
+    final checkpoint = await _loadMp4Checkpoint(episodeDir, mediaUrl);
+
+    var chunkEntries = <Map<String, Object>>[...?checkpoint?.chunks];
+    var chunkIndex = checkpoint?.chunkIndex ?? 0;
+    var writtenOffset = checkpoint?.writtenOffset ?? 0;
+    var receivedBytes = writtenOffset;
+
+    final requestHeaders = Map<String, String>.from(headers);
+    if (writtenOffset > 0) {
+      requestHeaders[HttpHeaders.rangeHeader] = 'bytes=$writtenOffset-';
+    }
+
+    Future<http.StreamedResponse> sendMp4Request(
+      Map<String, String> reqHeaders,
+    ) async {
+      final request = http.Request('GET', uri)..headers.addAll(reqHeaders);
+      return _httpClient.send(request).timeout(const Duration(seconds: 60));
+    }
+
+    var streamed = await sendMp4Request(requestHeaders);
+    if (streamed.statusCode == HttpStatus.requestedRangeNotSatisfiable &&
+        writtenOffset > 0) {
+      await streamed.stream.drain<void>().catchError((_) {});
+      if (checkpoint != null &&
+          checkpoint.totalBytes > 0 &&
+          writtenOffset >= checkpoint.totalBytes) {
+        final manifestFile = File(p.join(episodeDir.path, 'mp4_vault.json'));
+        await _writeStringAtomically(
+          manifestFile,
+          jsonEncode({
+            'totalBytes': writtenOffset,
+            'chunkSize': mp4ChunkSizeBytes,
+            'contentType': 'video/mp4',
+            'chunks': chunkEntries,
+          }),
         );
-    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+        final checkpointFile =
+            File(p.join(episodeDir.path, 'mp4_checkpoint.json'));
+        if (await checkpointFile.exists()) {
+          await checkpointFile.delete();
+        }
+        onProgress?.call(writtenOffset, writtenOffset);
+        return manifestFile.path;
+      }
+      chunkEntries = <Map<String, Object>>[];
+      chunkIndex = 0;
+      writtenOffset = 0;
+      receivedBytes = 0;
+      streamed = await sendMp4Request(headers);
+    }
+
+    if (streamed.statusCode == HttpStatus.ok && writtenOffset > 0) {
+      chunkEntries = <Map<String, Object>>[];
+      chunkIndex = 0;
+      writtenOffset = 0;
+      receivedBytes = 0;
+    } else if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+      await streamed.stream.drain<void>().catchError((_) {});
       throw HttpException(
         'Tải video thất bại (${streamed.statusCode})',
         uri: uri,
       );
     }
 
-    final totalHeaderBytes = streamed.contentLength ?? 0;
+    final rangeTotal = _parseContentRangeTotal(
+      streamed.headers[HttpHeaders.contentRangeHeader],
+    );
+    final totalHeaderBytes = streamed.statusCode == HttpStatus.partialContent
+        ? (rangeTotal > 0
+            ? rangeTotal
+            : writtenOffset + (streamed.contentLength ?? 0))
+        : (streamed.contentLength ?? 0);
+
     final buffer = BytesBuilder(copy: false);
-    final chunkEntries = <Map<String, Object>>[];
-    var chunkIndex = 0;
-    var writtenOffset = 0;
-    var receivedBytes = 0;
     final progressWatch = onProgress == null ? null : (Stopwatch()..start());
     var hasEmittedProgress = false;
 
@@ -456,13 +710,19 @@ class DesktopOfflineVault {
       final fileName = 'chunk_${chunkIndex.toString().padLeft(5, '0')}.enc';
       chunkIndex++;
       final outFile = File(p.join(episodeDir.path, fileName));
-      await outFile.writeAsBytes(encrypted, flush: true);
+      await _writeBytesAtomically(outFile, encrypted);
       chunkEntries.add({
         'file': fileName,
         'offset': writtenOffset,
         'length': plainChunk.length,
       });
       writtenOffset += plainChunk.length;
+      await _saveMp4Checkpoint(
+        episodeDir,
+        mediaUrl: mediaUrl,
+        totalBytes: totalHeaderBytes,
+        chunks: chunkEntries,
+      );
     }
 
     try {
@@ -529,21 +789,29 @@ class DesktopOfflineVault {
       }
 
       final manifestFile = File(p.join(episodeDir.path, 'mp4_vault.json'));
-      await manifestFile.writeAsString(
+      await _writeStringAtomically(
+        manifestFile,
         jsonEncode({
           'totalBytes': writtenOffset,
           'chunkSize': mp4ChunkSizeBytes,
           'contentType': 'video/mp4',
           'chunks': chunkEntries,
         }),
-        flush: true,
       );
+
+      final checkpointFile =
+          File(p.join(episodeDir.path, 'mp4_checkpoint.json'));
+      if (await checkpointFile.exists()) {
+        await checkpointFile.delete();
+      }
 
       emitProgress(writtenOffset, writtenOffset, force: true);
       return manifestFile.path;
     } on DownloadCancelledException {
+      await _deletePartialDir(episodeDir);
       rethrow;
     } catch (_) {
+      await _cleanupOrphanedTempFiles(episodeDir);
       if (isCancelled?.call() == true) {
         await _deletePartialDir(episodeDir);
       }
@@ -557,7 +825,34 @@ class DesktopOfflineVault {
     }
   }
 
-  /// Starts a loopback HTTP server that checks token + expiry and decrypts segments on the fly.
+  Future<void> deleteVaultDirectory(String localManifestPath) async {
+    final trimmed = localManifestPath.trim();
+    if (trimmed.isEmpty) return;
+    try {
+      final asDir = Directory(trimmed);
+      if (await asDir.exists()) {
+        await asDir.delete(recursive: true);
+        return;
+      }
+      final parentDir = File(trimmed).parent;
+      final root = await _resolveVaultRootIfExists();
+      if (root != null) {
+        final normalizedRoot = p.normalize(root.path);
+        final normalizedParent = p.normalize(parentDir.path);
+        if (normalizedParent != normalizedRoot &&
+            p.isWithin(normalizedRoot, normalizedParent) &&
+            await parentDir.exists()) {
+          await parentDir.delete(recursive: true);
+          return;
+        }
+      }
+      final manifestFile = File(trimmed);
+      if (await manifestFile.exists()) {
+        await manifestFile.delete();
+      }
+    } catch (_) {}
+  }
+
   Future<VaultProxySession> startProxy({
     required String episodeId,
     required DateTime licenseExpiresAt,
@@ -612,6 +907,7 @@ class DesktopOfflineVault {
       playlistUrl: playlistUrl,
       token: token,
       server: server,
+      onClose: () => server.close(force: true),
     );
   }
 
@@ -676,6 +972,25 @@ class DesktopOfflineVault {
     } on FileSystemException {
       return 0;
     }
+  }
+
+  String _contentTypeForDecryptedSegment(String fileName, Uint8List bytes) {
+    if (fileName.startsWith('key_') || fileName.contains('_key_')) {
+      return 'application/octet-stream';
+    }
+    if (fileName.startsWith('init_') || fileName.contains('_init_')) {
+      return 'video/mp4';
+    }
+    if (fileName.startsWith('sub_')) {
+      return 'text/vtt; charset=utf-8';
+    }
+    if (fileName.startsWith('aud_')) {
+      if (bytes.isNotEmpty && bytes[0] == 0x47) {
+        return 'video/mp2t';
+      }
+      return 'audio/mp4';
+    }
+    return 'video/mp2t';
   }
 
   Future<void> _handleProxyRequest({
@@ -748,11 +1063,7 @@ class DesktopOfflineVault {
     request.response.statusCode = HttpStatus.ok;
     request.response.headers.set(
       HttpHeaders.contentTypeHeader,
-      fileName.startsWith('key_')
-          ? 'application/octet-stream'
-          : fileName.startsWith('init_')
-              ? 'video/mp4'
-              : 'video/mp2t',
+      _contentTypeForDecryptedSegment(fileName, decrypted),
     );
     request.response.contentLength = decrypted.length;
     request.response.add(decrypted);
@@ -871,17 +1182,100 @@ class DesktopOfflineVault {
     return (start, end);
   }
 
+  Map<String, String> _parseHlsAttributes(String tagLine) {
+    final colonIdx = tagLine.indexOf(':');
+    if (colonIdx < 0 || colonIdx + 1 >= tagLine.length) return const {};
+    final attrPart = tagLine.substring(colonIdx + 1);
+    final attrs = <String, String>{};
+    final regex = RegExp(r'([A-Z0-9-]+)=("([^"]*)"|([^,]*))');
+    for (final match in regex.allMatches(attrPart)) {
+      final key = match.group(1)?.trim().toUpperCase();
+      final value = (match.group(3) ?? match.group(4) ?? '').trim();
+      if (key != null && key.isNotEmpty) {
+        attrs[key] = value;
+      }
+    }
+    return attrs;
+  }
+
+  String _replaceUriAttribute(String tagLine, String localPlaylistName) {
+    final uriRegex = RegExp(r'URI="([^"]+)"');
+    if (uriRegex.hasMatch(tagLine)) {
+      return tagLine.replaceFirst(uriRegex, 'URI="$localPlaylistName"');
+    }
+    return '$tagLine,URI="$localPlaylistName"';
+  }
+
+  _HlsMediaRendition? _selectPreferredRendition(
+    List<_HlsMediaRendition> candidates, {
+    String? preferredGroupId,
+  }) {
+    if (candidates.isEmpty) return null;
+    var pool = candidates;
+    if (preferredGroupId != null && preferredGroupId.isNotEmpty) {
+      final groupMatches = candidates
+          .where((c) => c.groupId == preferredGroupId)
+          .toList(growable: false);
+      if (groupMatches.isNotEmpty) {
+        pool = groupMatches;
+      }
+    }
+
+    for (final item in pool) {
+      final lang = item.language.toLowerCase();
+      if (item.isDefault && (lang == 'vi' || lang.startsWith('vi-') || lang == 'vie')) {
+        return item;
+      }
+    }
+    for (final item in pool) {
+      final lang = item.language.toLowerCase();
+      if (lang == 'vi' || lang.startsWith('vi-') || lang == 'vie') {
+        return item;
+      }
+    }
+    for (final item in pool) {
+      if (item.isDefault) return item;
+    }
+    return pool.first;
+  }
+
   Future<_ResolvedPlaylist> _resolveMediaPlaylist({
     required Uri baseUri,
     required String content,
     required Map<String, String> headers,
+    bool Function()? isCancelled,
   }) async {
     final lines = const LineSplitter().convert(content);
     String? bestVariantUri;
+    String? bestStreamInfLine;
     var bestBandwidth = -1;
+    final audioRenditions = <_HlsMediaRendition>[];
+    final subtitleRenditions = <_HlsMediaRendition>[];
 
     for (var i = 0; i < lines.length; i++) {
       final line = lines[i].trim();
+      if (line.startsWith('#EXT-X-MEDIA:')) {
+        final attrs = _parseHlsAttributes(line);
+        final type = attrs['TYPE']?.toUpperCase() ?? '';
+        final rawUri = attrs['URI']?.trim() ?? '';
+        if (rawUri.isNotEmpty && (type == 'AUDIO' || type == 'SUBTITLES')) {
+          final rendition = _HlsMediaRendition(
+            type: type,
+            groupId: attrs['GROUP-ID'] ?? '',
+            language: attrs['LANGUAGE'] ?? '',
+            isDefault: attrs['DEFAULT']?.toUpperCase() == 'YES',
+            uri: baseUri.resolve(rawUri),
+            originalTagLine: line,
+          );
+          if (type == 'AUDIO') {
+            audioRenditions.add(rendition);
+          } else {
+            subtitleRenditions.add(rendition);
+          }
+        }
+        continue;
+      }
+
       if (line.startsWith('#EXT-X-STREAM-INF:')) {
         final bwMatch = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
         final bw = bwMatch != null ? int.tryParse(bwMatch.group(1)!) ?? 0 : 0;
@@ -892,6 +1286,7 @@ class DesktopOfflineVault {
           if (bw >= bestBandwidth) {
             bestBandwidth = bw;
             bestVariantUri = nextLine;
+            bestStreamInfLine = line;
           }
           break;
         }
@@ -899,37 +1294,110 @@ class DesktopOfflineVault {
     }
 
     if (bestVariantUri != null) {
+      final streamAttrs = bestStreamInfLine != null
+          ? _parseHlsAttributes(bestStreamInfLine)
+          : const <String, String>{};
+      final audioRendition = _selectPreferredRendition(
+        audioRenditions,
+        preferredGroupId: streamAttrs['AUDIO'],
+      );
+      final subtitleRendition = _selectPreferredRendition(
+        subtitleRenditions,
+        preferredGroupId: streamAttrs['SUBTITLES'],
+      );
       final variantUri = baseUri.resolve(bestVariantUri);
-      final variantContent = await _fetchText(variantUri, headers);
-      return _ResolvedPlaylist(uri: variantUri, content: variantContent);
+      final variantContent = await _fetchText(
+        variantUri,
+        headers,
+        isCancelled: isCancelled,
+      );
+      return _ResolvedPlaylist(
+        uri: variantUri,
+        content: variantContent,
+        streamInfTagLine: bestStreamInfLine,
+        audioRendition: audioRendition,
+        subtitleRendition: subtitleRendition,
+      );
     }
 
     return _ResolvedPlaylist(uri: baseUri, content: content);
   }
 
-  Future<String> _fetchText(Uri uri, Map<String, String> headers) async {
-    final response = await _httpClient
-        .get(uri, headers: headers)
-        .timeout(const Duration(seconds: 30));
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw HttpException(
-        'Tải playlist thất bại (${response.statusCode})',
-        uri: uri,
-      );
+  bool _isRetryableStatus(int statusCode) =>
+      statusCode == 429 || (statusCode >= 500 && statusCode < 600);
+
+  bool _isRetryableException(Object error) =>
+      error is SocketException ||
+      error is TimeoutException ||
+      error is http.ClientException ||
+      error is HandshakeException;
+
+  Future<http.Response> _getWithRetry(
+    Uri uri,
+    Map<String, String> headers, {
+    required Duration timeout,
+    required String errorPrefix,
+    bool Function()? isCancelled,
+  }) async {
+    for (var attempt = 0; attempt <= _retryDelays.length; attempt++) {
+      if (isCancelled?.call() == true) {
+        throw const DownloadCancelledException();
+      }
+      try {
+        final response =
+            await _httpClient.get(uri, headers: headers).timeout(timeout);
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          return response;
+        }
+        if (_isRetryableStatus(response.statusCode) &&
+            attempt < _retryDelays.length) {
+          await Future<void>.delayed(_retryDelays[attempt]);
+          continue;
+        }
+        throw HttpException(
+          '$errorPrefix (${response.statusCode})',
+          uri: uri,
+        );
+      } on DownloadCancelledException {
+        rethrow;
+      } catch (err) {
+        if (_isRetryableException(err) && attempt < _retryDelays.length) {
+          await Future<void>.delayed(_retryDelays[attempt]);
+          continue;
+        }
+        rethrow;
+      }
     }
+    throw HttpException(errorPrefix, uri: uri);
+  }
+
+  Future<String> _fetchText(
+    Uri uri,
+    Map<String, String> headers, {
+    bool Function()? isCancelled,
+  }) async {
+    final response = await _getWithRetry(
+      uri,
+      headers,
+      timeout: const Duration(seconds: 30),
+      errorPrefix: 'Tải playlist thất bại',
+      isCancelled: isCancelled,
+    );
     return utf8.decode(response.bodyBytes);
   }
 
-  Future<Uint8List> _fetchBytes(Uri uri, Map<String, String> headers) async {
-    final response = await _httpClient
-        .get(uri, headers: headers)
-        .timeout(const Duration(seconds: 60));
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw HttpException(
-        'Tải phân đoạn thất bại (${response.statusCode})',
-        uri: uri,
-      );
-    }
+  Future<Uint8List> _fetchBytes(
+    Uri uri,
+    Map<String, String> headers, {
+    bool Function()? isCancelled,
+  }) async {
+    final response = await _getWithRetry(
+      uri,
+      headers,
+      timeout: const Duration(seconds: 60),
+      errorPrefix: 'Tải phân đoạn thất bại',
+      isCancelled: isCancelled,
+    );
     return response.bodyBytes;
   }
 }
@@ -944,14 +1412,62 @@ class _PlaylistSegmentTarget {
   final String localFileName;
 }
 
+class _ParsedMediaPlaylist {
+  const _ParsedMediaPlaylist({
+    required this.rewrittenContent,
+    required this.segments,
+  });
+
+  final String rewrittenContent;
+  final List<_PlaylistSegmentTarget> segments;
+}
+
+class _HlsMediaRendition {
+  const _HlsMediaRendition({
+    required this.type,
+    required this.groupId,
+    required this.language,
+    required this.isDefault,
+    required this.uri,
+    required this.originalTagLine,
+  });
+
+  final String type;
+  final String groupId;
+  final String language;
+  final bool isDefault;
+  final Uri uri;
+  final String originalTagLine;
+}
+
 class _ResolvedPlaylist {
   const _ResolvedPlaylist({
     required this.uri,
     required this.content,
+    this.streamInfTagLine,
+    this.audioRendition,
+    this.subtitleRendition,
   });
 
   final Uri uri;
   final String content;
+  final String? streamInfTagLine;
+  final _HlsMediaRendition? audioRendition;
+  final _HlsMediaRendition? subtitleRendition;
+}
+
+class _Mp4ResumeCheckpoint {
+  const _Mp4ResumeCheckpoint({
+    required this.writtenOffset,
+    required this.chunkIndex,
+    required this.totalBytes,
+    required this.chunks,
+  });
+
+  final int writtenOffset;
+  final int chunkIndex;
+  final int totalBytes;
+  final List<Map<String, Object>> chunks;
 }
 
 class _Mp4VaultChunk {

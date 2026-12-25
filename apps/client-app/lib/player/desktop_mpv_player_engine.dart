@@ -21,6 +21,7 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   VideoFitMode _fitMode = VideoFitMode.contain;
   SubtitleStyleConfig _subtitleStyle = const SubtitleStyleConfig();
   double _subtitleDelaySeconds = 0.0;
+  String _audioEnhancementMode = 'normal';
   bool _disposed = false;
   Duration? _pendingInitialSeek;
   SubtitleTrack? _pendingSubtitleTrack;
@@ -55,6 +56,9 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     final controller = mkv.VideoController(player);
     _player = player;
     _videoController = controller;
+    if (_audioEnhancementMode != 'normal') {
+      await _applyAudioEnhancement();
+    }
 
     _subscriptions.addAll([
       player.stream.playing.listen((playing) {
@@ -326,6 +330,36 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     _emit(_snapshot.copyWith(volume: normalized));
   }
 
+  @override
+  Future<void> setAudioEnhancement(String mode) async {
+    final normalized = mode.trim().toLowerCase();
+    _audioEnhancementMode = switch (normalized) {
+      'loudness' || 'night' || 'boost' => normalized,
+      _ => 'normal',
+    };
+    await _applyAudioEnhancement();
+  }
+
+  Future<void> _applyAudioEnhancement() async {
+    final player = _player;
+    if (player == null || _disposed) return;
+    final platform = player.platform;
+    if (platform is! mk.NativePlayer) return;
+    try {
+      switch (_audioEnhancementMode) {
+        case 'loudness':
+          await platform.setProperty('af', 'loudnorm=I=-16:TP=-1.5:LRA=11');
+        case 'night':
+          await platform.setProperty('af', 'dynaudnorm=f=150:g=15');
+        case 'boost':
+          await platform.setProperty('af', 'volume=6dB');
+        case 'normal':
+        default:
+          await platform.setProperty('af', '');
+      }
+    } catch (_) {}
+  }
+
   String _normalizeSubtitleUri(String rawUrl) {
     final trimmed = rawUrl.trim();
     if (trimmed.isEmpty) return trimmed;
@@ -448,25 +482,33 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     SubtitleStyleConfig? subtitleStyle,
   }) {
     final controller = _videoController;
-    if (controller == null) {
+    final player = _player;
+    if (controller == null || player == null) {
       return const ColoredBox(color: Colors.black);
     }
     final activeStyle = subtitleStyle ?? _subtitleStyle;
-    return mkv.Video(
-      key: key,
-      controller: controller,
-      fit: fit != BoxFit.contain ? fit : _fitMode.boxFit,
-      controls: mkv.NoVideoControls,
-      fill: Colors.black,
-      subtitleViewConfiguration: mkv.SubtitleViewConfiguration(
-        style: TextStyle(
-          height: 1.4,
-          fontSize: activeStyle.fontSize,
-          color: Color(activeStyle.colorHex),
-          backgroundColor:
-              Colors.black.withValues(alpha: activeStyle.backgroundOpacity),
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        mkv.Video(
+          key: key,
+          controller: controller,
+          fit: fit != BoxFit.contain ? fit : _fitMode.boxFit,
+          controls: mkv.NoVideoControls,
+          fill: Colors.black,
+          subtitleViewConfiguration: const mkv.SubtitleViewConfiguration(
+            visible: false,
+          ),
         ),
-      ),
+        Positioned.fill(
+          child: IgnorePointer(
+            child: _MpvSubtitleOverlay(
+              player: player,
+              style: activeStyle,
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -490,5 +532,100 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     if (_disposed) return;
     _snapshot = next;
     _snapshotController.add(next);
+  }
+}
+
+class _MpvSubtitleOverlay extends StatelessWidget {
+  const _MpvSubtitleOverlay({
+    required this.player,
+    required this.style,
+  });
+
+  final mk.Player player;
+  final SubtitleStyleConfig style;
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<List<String>>(
+      stream: player.stream.subtitle,
+      initialData: player.state.subtitle,
+      builder: (context, snapshot) {
+        final rawLines = snapshot.data ?? const <String>[];
+        final text = rawLines
+            .map((line) => line.trim())
+            .where((line) => line.isNotEmpty)
+            .join('\n');
+        if (text.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        final bottomPadding = 24.0 + style.bottomOffset.clamp(0.0, 120.0);
+        final bgOpacity = style.backgroundOpacity.clamp(0.0, 1.0);
+        final baseStyle = TextStyle(
+          height: 1.38,
+          fontSize: style.fontSize.clamp(12.0, 48.0),
+          fontWeight: style.fontWeight,
+        );
+
+        final Widget textWidget = style.outlineEnabled
+            ? Stack(
+                alignment: Alignment.center,
+                children: [
+                  Text(
+                    text,
+                    textAlign: TextAlign.center,
+                    style: baseStyle.copyWith(
+                      foreground: Paint()
+                        ..style = PaintingStyle.stroke
+                        ..strokeWidth = 3.2
+                        ..strokeJoin = StrokeJoin.round
+                        ..color = const Color(0xEB000000),
+                    ),
+                  ),
+                  Text(
+                    text,
+                    textAlign: TextAlign.center,
+                    style: baseStyle.copyWith(
+                      color: Color(style.colorHex),
+                      shadows: const [
+                        Shadow(
+                          color: Color(0xCC000000),
+                          offset: Offset(0, 1.5),
+                          blurRadius: 3.5,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              )
+            : Text(
+                text,
+                textAlign: TextAlign.center,
+                style: baseStyle.copyWith(
+                  color: Color(style.colorHex),
+                ),
+              );
+
+        return Align(
+          alignment: Alignment.bottomCenter,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(24, 12, 24, bottomPadding),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: bgOpacity > 0.005
+                    ? Colors.black.withValues(alpha: bgOpacity)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Padding(
+                padding: bgOpacity > 0.005
+                    ? const EdgeInsets.symmetric(horizontal: 10, vertical: 4)
+                    : EdgeInsets.zero,
+                child: textWidget,
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 }

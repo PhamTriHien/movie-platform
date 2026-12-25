@@ -1,8 +1,9 @@
 import asyncio
 import base64
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from fractions import Fraction
+import gc
 import inspect
 import io
 import json
@@ -139,11 +140,16 @@ _EDGE_LOCK = threading.Lock()
 _EDGE_LOOP = None
 _EDGE_THREAD = None
 _EDGE_CONNECTOR = None
-_MODEL_CACHE = {}
+_ACTIVE_EDGE_FUTURES = {}
+_MODEL_CACHE = OrderedDict()
 _MODEL_LOAD_LOCKS = {}
 _DOWNLOADING_MODELS = set()
 _DOWNLOAD_FAILED_AT = {}
 _DOWNLOAD_COOLDOWN_SEC = 300.0
+try:
+    MAX_LOADED_MODELS = max(1, int(os.environ.get('TTS_MAX_LOADED_MODELS') or 2))
+except (TypeError, ValueError):
+    MAX_LOADED_MODELS = 2
 
 
 class _RequestCancelled(Exception):
@@ -154,11 +160,18 @@ def _mark_cancelled(req_id):
     clean_id = str(req_id or '').strip()
     if not clean_id:
         return
+    active_fut = None
     with _CANCEL_LOCK:
         _CANCELLED_IDS[clean_id] = None
         _CANCELLED_IDS.move_to_end(clean_id)
         while len(_CANCELLED_IDS) > _MAX_CANCELLED_IDS:
             _CANCELLED_IDS.popitem(last=False)
+        active_fut = _ACTIVE_EDGE_FUTURES.pop(clean_id, None)
+    if active_fut is not None:
+        try:
+            active_fut.cancel()
+        except Exception:
+            pass
 
 
 def _is_cancelled(req_id):
@@ -259,14 +272,29 @@ def _load_piper_voice_with_thread_cap(onnx_path, json_path):
     )
 
 
+def _cache_put_piper_voice(key, voice):
+    evicted = []
+    with _CACHE_LOCK:
+        _MODEL_CACHE[key] = voice
+        _MODEL_CACHE.move_to_end(key)
+        while len(_MODEL_CACHE) > MAX_LOADED_MODELS:
+            _, old_voice = _MODEL_CACHE.popitem(last=False)
+            evicted.append(old_voice)
+    if evicted:
+        evicted.clear()
+        gc.collect()
+
+
 def _get_piper_voice(model_key):
     if not HAS_PIPER:
         raise RuntimeError('Piper TTS dependencies are not installed')
 
     key = model_key if model_key in MODEL_SOURCES else 'cake_v3'
-    cached = _MODEL_CACHE.get(key)
-    if cached is not None:
-        return cached
+    with _CACHE_LOCK:
+        cached = _MODEL_CACHE.get(key)
+        if cached is not None:
+            _MODEL_CACHE.move_to_end(key)
+            return cached
 
     model_dir = os.environ.get('TTS_MODEL_DIR') or DEFAULT_MODEL_DIR
     os.makedirs(model_dir, exist_ok=True)
@@ -283,16 +311,19 @@ def _get_piper_voice(model_key):
     with _CACHE_LOCK:
         cached = _MODEL_CACHE.get(key)
         if cached is not None:
+            _MODEL_CACHE.move_to_end(key)
             return cached
         lock = _MODEL_LOAD_LOCKS.setdefault(key, threading.Lock())
 
     with lock:
-        cached = _MODEL_CACHE.get(key)
-        if cached is not None:
-            return cached
+        with _CACHE_LOCK:
+            cached = _MODEL_CACHE.get(key)
+            if cached is not None:
+                _MODEL_CACHE.move_to_end(key)
+                return cached
 
         voice = _load_piper_voice_with_thread_cap(onnx_path, json_path)
-        _MODEL_CACHE[key] = voice
+        _cache_put_piper_voice(key, voice)
         return voice
 
 
@@ -509,10 +540,20 @@ def _shutdown_edge_loop():
 
     if loop is None or loop.is_closed():
         return
-    try:
+
+    async def _cleanup_loop():
+        current = asyncio.current_task()
+        pending = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         if connector is not None and not connector.closed:
-            fut = asyncio.run_coroutine_threadsafe(connector.close(), loop)
-            fut.result(timeout=2.0)
+            await connector.close()
+
+    try:
+        fut = asyncio.run_coroutine_threadsafe(_cleanup_loop(), loop)
+        fut.result(timeout=2.0)
     except Exception:
         pass
     try:
@@ -523,7 +564,9 @@ def _shutdown_edge_loop():
         thread.join(timeout=2.0)
 
 
-async def _edge_fallback_async(text, voice_name, ssml_rate):
+async def _edge_fallback_async(text, voice_name, ssml_rate, req_id=None):
+    if _is_cancelled(req_id):
+        raise _RequestCancelled()
     connector = _get_edge_connector()
     comm = edge_tts.Communicate(
         text=text,
@@ -538,14 +581,18 @@ async def _edge_fallback_async(text, voice_name, ssml_rate):
     )
     parts = []
     async for chunk in comm.stream():
+        if _is_cancelled(req_id):
+            raise _RequestCancelled()
         if chunk.get('type') == 'audio' and chunk.get('data'):
             parts.append(chunk['data'])
     return b''.join(parts)
 
 
-def _synthesize_edge_fallback(req, safe_rate, max_duration=None):
+def _synthesize_edge_fallback(req, safe_rate, max_duration=None, req_id=None):
     if not HAS_EDGE_TTS:
         raise RuntimeError('Edge TTS dependencies are not installed')
+    if _is_cancelled(req_id):
+        raise _RequestCancelled()
     text = str(req.get('text') or '').strip()
     edge_voice = str(req.get('edgeVoice') or 'vi-VN-HoaiMyNeural').strip()
     words = _count_spoken_words(text)
@@ -555,10 +602,32 @@ def _synthesize_edge_fallback(req, safe_rate, max_duration=None):
     ssml_rate = f'+{pct}%' if pct >= 0 else f'{pct}%'
     loop = _ensure_edge_loop()
     fut = asyncio.run_coroutine_threadsafe(
-        _edge_fallback_async(text, edge_voice, ssml_rate),
+        _edge_fallback_async(text, edge_voice, ssml_rate, req_id=req_id),
         loop,
     )
-    return fut.result(timeout=20.0), balanced_rate
+    clean_id = str(req_id or '').strip()
+    if clean_id:
+        cancelled_now = False
+        with _CANCEL_LOCK:
+            if clean_id in _CANCELLED_IDS:
+                cancelled_now = True
+            else:
+                _ACTIVE_EDGE_FUTURES[clean_id] = fut
+        if cancelled_now:
+            fut.cancel()
+            raise _RequestCancelled()
+    try:
+        audio_bytes = fut.result(timeout=20.0)
+    except CancelledError:
+        raise _RequestCancelled()
+    finally:
+        if clean_id:
+            with _CANCEL_LOCK:
+                if _ACTIVE_EDGE_FUTURES.get(clean_id) is fut:
+                    _ACTIVE_EDGE_FUTURES.pop(clean_id, None)
+    if _is_cancelled(req_id):
+        raise _RequestCancelled()
+    return audio_bytes, balanced_rate
 
 
 def process_request(req):
@@ -617,6 +686,7 @@ def process_request(req):
             req,
             safe_rate,
             max_duration=max_duration,
+            req_id=req_id,
         )
         if _is_cancelled(req_id):
             return
@@ -630,6 +700,8 @@ def process_request(req):
                 'audioBase64': base64.b64encode(edge_bytes).decode('ascii'),
             })
             return
+    except _RequestCancelled:
+        return
     except Exception as edge_err:
         last_err = f'{last_err}; edge: {str(edge_err)[:100]}'
 

@@ -30,6 +30,9 @@ shortsRouter.get('/feed', optionalAuth, async (req, res) => {
   const page = req.query.page !== undefined ? Number.parseInt(String(req.query.page), 10) : 1;
   const limit = req.query.limit !== undefined ? Number.parseInt(String(req.query.limit), 10) : 12;
   const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const excludeIds = typeof req.query.excludeIds === 'string'
+    ? req.query.excludeIds.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
 
   const payload = await getShortsFeed({
     tab,
@@ -37,9 +40,11 @@ shortsRouter.get('/feed', optionalAuth, async (req, res) => {
     limit,
     platform: typeof req.query.platform === 'string' ? req.query.platform : 'web',
     user: req.user ?? null,
+    accessToken: req.accessToken ?? null,
     deviceFingerprint: extractDeviceFingerprint(req),
     apiPublicUrl: resolveRequestPublicUrl(req),
     refresh,
+    excludeIds,
   });
   res.json(payload);
 });

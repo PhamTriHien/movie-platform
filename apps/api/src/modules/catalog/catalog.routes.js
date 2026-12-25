@@ -151,10 +151,14 @@ catalogRouter.post('/recommendations', optionalAuth, async (req, res) => {
   const preferredGenres = Array.isArray(body.preferredGenres) ? body.preferredGenres : [];
   const preferredCountries = Array.isArray(body.preferredCountries) ? body.preferredCountries : [];
   const excludeSlugs = Array.isArray(body.excludeSlugs) ? body.excludeSlugs : [];
+  const profileId =
+    typeof body.profileId === 'string' && body.profileId.trim() ? body.profileId.trim() : 'default';
   const limit = body.limit !== undefined ? Number.parseInt(String(body.limit), 10) : 16;
 
   const data = await getCatalogRecommendations({
     userId: req.user?.id ?? null,
+    accessToken: req.accessToken ?? null,
+    profileId,
     preferredGenres,
     preferredCountries,
     excludeSlugs,

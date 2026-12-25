@@ -22,7 +22,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EDGE_TTS_WORKER_PATH = path.resolve(__dirname, '../../../scripts/neural_tts_worker.py');
 
 const TTS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const FALLBACK_TTS_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_TTS_DISK_FILES = 3000;
+const TTS_PRUNE_WRITE_INTERVAL = 50;
+const TTS_PRUNE_MIN_INTERVAL_MS = 60 * 1000;
 const MAX_NEURAL_IN_FLIGHT = 4;
 const MAX_NEURAL_QUEUE = 16;
 const GOOGLE_TTS_COOLDOWN_MS = 30 * 1000;
@@ -134,6 +137,8 @@ let exitHookRegistered = false;
 let googleTtsCooldownUntilMs = 0;
 let googleTts429Streak = 0;
 let diskCachePruneRunning = false;
+let ttsDiskWritesSincePrune = 0;
+let lastTtsDiskPruneAtMs = 0;
 
 function createAbortError(message = 'TTS request aborted') {
   const err = new Error(message);
@@ -168,6 +173,9 @@ async function readTtsDiskCache(cacheKey) {
       return null;
     }
     const meta = JSON.parse(rawMeta);
+    if (meta?.engine === 'google-fallback') {
+      return null;
+    }
     const now = new Date();
     void fsp.utimes(mp3Path, now, now).catch(() => {});
     return {
@@ -180,6 +188,23 @@ async function readTtsDiskCache(cacheKey) {
   } catch {
     return null;
   }
+}
+
+function shouldRunThrottledTtsPrune() {
+  const now = Date.now();
+  if (lastTtsDiskPruneAtMs === 0) {
+    lastTtsDiskPruneAtMs = now;
+  }
+  ttsDiskWritesSincePrune += 1;
+  if (
+    ttsDiskWritesSincePrune >= TTS_PRUNE_WRITE_INTERVAL ||
+    now - lastTtsDiskPruneAtMs >= TTS_PRUNE_MIN_INTERVAL_MS
+  ) {
+    ttsDiskWritesSincePrune = 0;
+    lastTtsDiskPruneAtMs = now;
+    return true;
+  }
+  return false;
 }
 
 async function pruneTtsDiskCacheIfNeeded(dir) {
@@ -221,7 +246,12 @@ async function pruneTtsDiskCacheIfNeeded(dir) {
 }
 
 async function writeTtsDiskCache(cacheKey, entry) {
-  if (!shouldUseTtsDiskCache() || !Buffer.isBuffer(entry?.buffer) || entry.buffer.byteLength === 0) {
+  if (
+    !shouldUseTtsDiskCache() ||
+    !Buffer.isBuffer(entry?.buffer) ||
+    entry.buffer.byteLength === 0 ||
+    entry.engine === 'google-fallback'
+  ) {
     return;
   }
   const { dir, mp3Path, metaPath } = getTtsDiskPaths(cacheKey);
@@ -245,9 +275,11 @@ async function writeTtsDiskCache(cacheKey, entry) {
       ),
     ]);
     await Promise.all([fsp.rename(tmpMp3, mp3Path), fsp.rename(tmpMeta, metaPath)]);
-    setImmediate(() => {
-      void pruneTtsDiskCacheIfNeeded(dir);
-    });
+    if (shouldRunThrottledTtsPrune()) {
+      setImmediate(() => {
+        void pruneTtsDiskCacheIfNeeded(dir);
+      });
+    }
   } catch {
     // Non-fatal cache write failure
   }
@@ -905,14 +937,18 @@ export async function synthesizeVietnameseSpeech(
   }
 
   const voiceProfile = resolveAiDubVoice(voice);
-  const numericRate = normalizeRate(rate);
+  const requestedRate = normalizeRate(rate);
+  const speedBias = Number.isFinite(Number(voiceProfile.speedBias))
+    ? Number(voiceProfile.speedBias)
+    : 1.0;
+  const effectiveRate = Math.round(normalizeRate(requestedRate * speedBias) * 1000) / 1000;
   const normalizedMaxDur = normalizeMaxDuration(maxDuration);
-  const ssmlRate = formatSsmlRate(numericRate);
+  const rateKey = effectiveRate.toFixed(3);
   const maxDurKey = normalizedMaxDur !== null ? normalizedMaxDur.toFixed(2) : 'auto';
   const normalizedPriority = priority === 'low' ? 'low' : 'high';
   const cacheKey = crypto
     .createHash('sha1')
-    .update(`p2:${safeLang}:${voiceProfile.id}:${ssmlRate}:${maxDurKey}:${speechText}`)
+    .update(`p2:${safeLang}:${voiceProfile.id}:${rateKey}:${maxDurKey}:${speechText}`)
     .digest('hex');
 
   const cached = ttsAudioCache.get(cacheKey);
@@ -966,7 +1002,7 @@ export async function synthesizeVietnameseSpeech(
           text: speechText,
           modelKey: voiceProfile.modelKey,
           speakerId: voiceProfile.speakerId,
-          rate: numericRate,
+          rate: effectiveRate,
           maxDuration: normalizedMaxDur,
           noiseScale: voiceProfile.noiseScale,
           noiseW: voiceProfile.noiseW,
@@ -977,7 +1013,7 @@ export async function synthesizeVietnameseSpeech(
         });
         const neuralBuffer = neuralResult?.buffer;
         if (Buffer.isBuffer(neuralBuffer) && neuralBuffer.byteLength > 0) {
-          const appliedRate = neuralResult.appliedRate ?? numericRate;
+          const appliedRate = neuralResult.appliedRate ?? effectiveRate;
           const entry = {
             buffer: neuralBuffer,
             engine: neuralResult.engine || 'piper-neural',
@@ -1010,8 +1046,7 @@ export async function synthesizeVietnameseSpeech(
       fitRate: 1.0,
       voiceId: voiceProfile.id,
     };
-    ttsAudioCache.set(cacheKey, entry, TTS_CACHE_TTL_MS);
-    void writeTtsDiskCache(cacheKey, entry);
+    ttsAudioCache.set(cacheKey, entry, FALLBACK_TTS_CACHE_TTL_MS);
     return entry;
   })().finally(() => {
     flight.settled = true;
@@ -1131,6 +1166,8 @@ export function clearAiDubCaches() {
   inFlightTts.clear();
   googleTtsCooldownUntilMs = 0;
   googleTts429Streak = 0;
+  ttsDiskWritesSincePrune = 0;
+  lastTtsDiskPruneAtMs = 0;
 }
 
 export function _setNeuralTtsSynthesizerForTests(fn) {

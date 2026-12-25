@@ -3,10 +3,11 @@ import { env } from '../config/env.js';
 
 let redisClient = null;
 let connectPromise = null;
+let testRedisClient = null;
 
 const SESSION_LEASE_PREFIX = 'playback:session:';
 
-const ACQUIRE_LEASE_LUA = `
+export const ACQUIRE_LEASE_LUA = `
 local zkey = KEYS[1]
 local skey = KEYS[2]
 local dkey = KEYS[3]
@@ -18,6 +19,7 @@ local ttlMs = tonumber(ARGV[5])
 local payload = ARGV[6]
 local deviceId = ARGV[7]
 local sessionPrefix = ARGV[8]
+local forceTakeover = tonumber(ARGV[9] or '0')
 
 redis.call('ZREMRANGEBYSCORE', zkey, '-inf', nowMs)
 if deviceId and deviceId ~= '' then
@@ -30,7 +32,22 @@ end
 local existing = redis.call('ZSCORE', zkey, sessionId)
 local activeCount = redis.call('ZCARD', zkey)
 if not existing and activeCount >= maxStreams then
-  return {0, activeCount}
+  if forceTakeover == 1 then
+    local toEvictCount = (activeCount - maxStreams) + 1
+    local oldest = redis.call('ZRANGE', zkey, 0, toEvictCount - 1)
+    for _, evictId in ipairs(oldest) do
+      redis.call('ZREM', zkey, evictId)
+      redis.call('DEL', sessionPrefix .. evictId)
+      local deviceEntries = redis.call('HGETALL', dkey)
+      for i = 1, #deviceEntries, 2 do
+        if deviceEntries[i + 1] == evictId then
+          redis.call('HDEL', dkey, deviceEntries[i])
+        end
+      end
+    end
+  else
+    return {0, activeCount}
+  end
 end
 redis.call('ZADD', zkey, expMs, sessionId)
 redis.call('PEXPIRE', zkey, ttlMs)
@@ -72,13 +89,15 @@ end
 return {count, ttl}
 `;
 
-const RENEW_LEASE_LUA = `
+export const RENEW_LEASE_LUA = `
 local zkey = KEYS[1]
 local skey = KEYS[2]
+local dkey = KEYS[3]
 local nowMs = tonumber(ARGV[1])
 local expMs = tonumber(ARGV[2])
 local sessionId = ARGV[3]
 local ttlMs = tonumber(ARGV[4])
+local deviceId = ARGV[5]
 
 redis.call('ZREMRANGEBYSCORE', zkey, '-inf', nowMs)
 local existing = redis.call('ZSCORE', zkey, sessionId)
@@ -88,10 +107,14 @@ end
 redis.call('ZADD', zkey, expMs, sessionId)
 redis.call('PEXPIRE', zkey, ttlMs)
 redis.call('PEXPIRE', skey, ttlMs)
+if deviceId and deviceId ~= '' then
+  redis.call('HSET', dkey, deviceId, sessionId)
+end
+redis.call('PEXPIRE', dkey, ttlMs)
 return 1
 `;
 
-const RELEASE_LEASE_LUA = `
+export const RELEASE_LEASE_LUA = `
 local zkey = KEYS[1]
 local skey = KEYS[2]
 local dkey = KEYS[3]
@@ -113,12 +136,19 @@ redis.call('ZREMRANGEBYSCORE', zkey, '-inf', nowMs)
 return redis.call('ZCARD', zkey)
 `;
 
+export function setRedisClientForTests(client) {
+  testRedisClient = client || null;
+}
+
 export function isConfigured() {
-  return Boolean(env.redisUrl);
+  return Boolean(testRedisClient || env.redisUrl);
 }
 
 async function getClient() {
-  if (!isConfigured()) {
+  if (testRedisClient) {
+    return testRedisClient;
+  }
+  if (!env.redisUrl) {
     return null;
   }
 
@@ -224,7 +254,15 @@ export async function incrementRateLimit({ key, windowMs }) {
   };
 }
 
-export async function acquireLease({ userId, deviceId = '', sessionId, maxConcurrentStreams, ttlSeconds, sessionPayload }) {
+export async function acquireLease({
+  userId,
+  deviceId = '',
+  sessionId,
+  maxConcurrentStreams,
+  ttlSeconds,
+  sessionPayload,
+  forceTakeover = false,
+}) {
   const client = await getClient();
   if (!client) return null;
   const nowMs = Date.now();
@@ -244,7 +282,8 @@ export async function acquireLease({ userId, deviceId = '', sessionId, maxConcur
     String(ttlMs),
     JSON.stringify(sessionPayload),
     normalizedDeviceId,
-    SESSION_LEASE_PREFIX
+    SESSION_LEASE_PREFIX,
+    forceTakeover ? '1' : '0'
   );
   return {
     acquired: Number(acquired) === 1,
@@ -252,23 +291,57 @@ export async function acquireLease({ userId, deviceId = '', sessionId, maxConcur
   };
 }
 
-export async function renewLease({ userId, sessionId, ttlSeconds }) {
+export async function renewLease({ userId, sessionId, ttlSeconds, deviceId = '' }) {
   const client = await getClient();
   if (!client) return null;
   const nowMs = Date.now();
   const ttlMs = Math.max(1000, ttlSeconds * 1000);
   const expMs = nowMs + ttlMs;
+  const normalizedDeviceId = typeof deviceId === 'string' ? deviceId.trim() : '';
   const result = await client.eval(
     RENEW_LEASE_LUA,
-    2,
+    3,
     userLeaseKey(userId),
     sessionLeaseKey(sessionId),
+    userDeviceLeaseKey(userId),
     String(nowMs),
     String(expMs),
     sessionId,
-    String(ttlMs)
+    String(ttlMs),
+    normalizedDeviceId
   );
   return Number(result) === 1;
+}
+
+export async function listActiveLeases(userId) {
+  const client = await getClient();
+  if (!client || !userId) return [];
+  const zkey = userLeaseKey(userId);
+  if (typeof client.zremrangebyscore === 'function') {
+    await client.zremrangebyscore(zkey, '-inf', Date.now());
+  }
+  const sessionIds = await client.zrange(zkey, 0, -1);
+  if (!Array.isArray(sessionIds) || sessionIds.length === 0) {
+    return [];
+  }
+  const keys = sessionIds.map((id) => sessionLeaseKey(id));
+  const raws = typeof client.mget === 'function'
+    ? await client.mget(...keys)
+    : await Promise.all(keys.map((key) => client.get(key)));
+  const sessions = [];
+  for (let i = 0; i < sessionIds.length; i += 1) {
+    const raw = raws?.[i];
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        sessions.push(parsed);
+      }
+    } catch {
+      // Ignore malformed session payload
+    }
+  }
+  return sessions;
 }
 
 export async function releaseLease({ userId, sessionId, deviceId = '' }) {

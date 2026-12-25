@@ -731,11 +731,7 @@ extension _WatchOverlayPanels on _WatchScreenState {
                   divisions: 11,
                   onChanged: (value) {
                     _viewModel.updateSubtitleStyle(
-                      SubtitleStyleConfig(
-                        fontSize: value,
-                        colorHex: style.colorHex,
-                        backgroundOpacity: style.backgroundOpacity,
-                      ),
+                      style.copyWith(fontSize: value),
                     );
                   },
                 ),
@@ -756,11 +752,38 @@ extension _WatchOverlayPanels on _WatchScreenState {
                   divisions: 10,
                   onChanged: (value) {
                     _viewModel.updateSubtitleStyle(
-                      SubtitleStyleConfig(
-                        fontSize: style.fontSize,
-                        colorHex: style.colorHex,
-                        backgroundOpacity: value,
-                      ),
+                      style.copyWith(backgroundOpacity: value),
+                    );
+                  },
+                ),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Viền chữ phụ đề'),
+                value: style.outlineEnabled,
+                onChanged: (value) {
+                  _viewModel.updateSubtitleStyle(
+                    style.copyWith(outlineEnabled: value),
+                  );
+                },
+              ),
+              Text(
+                'Vị trí phụ đề: ${style.bottomOffset.round()} px',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+              TvFriendlySlider(
+                builder: (context, focusNode) => Slider(
+                  focusNode: focusNode,
+                  value: style.bottomOffset.clamp(0.0, 120.0),
+                  min: 0,
+                  max: 120,
+                  divisions: 12,
+                  onChanged: (value) {
+                    _viewModel.updateSubtitleStyle(
+                      style.copyWith(bottomOffset: value),
                     );
                   },
                 ),
@@ -779,11 +802,7 @@ extension _WatchOverlayPanels on _WatchScreenState {
                       selected: style.colorHex == swatch.hex,
                       onSelected: (_) {
                         _viewModel.updateSubtitleStyle(
-                          SubtitleStyleConfig(
-                            fontSize: style.fontSize,
-                            colorHex: swatch.hex,
-                            backgroundOpacity: style.backgroundOpacity,
-                          ),
+                          style.copyWith(colorHex: swatch.hex),
                         );
                       },
                     ),
@@ -1154,6 +1173,27 @@ extension _WatchOverlayPanels on _WatchScreenState {
                 ],
               ),
               const SizedBox(height: 18),
+              const _PanelSectionLabel('Cải thiện âm thanh'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final mode in const [
+                    (id: 'normal', label: 'Tiêu chuẩn'),
+                    (id: 'loudness', label: 'Cân bằng giọng'),
+                    (id: 'night', label: 'Ban đêm'),
+                    (id: 'boost', label: 'Tăng âm lượng'),
+                  ])
+                    ChoiceChip(
+                      label: Text(mode.label),
+                      selected: _viewModel.audioEnhancementMode == mode.id,
+                      onSelected: (_) =>
+                          _viewModel.setAudioEnhancementMode(mode.id),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
               const _PanelSectionLabel('Hẹn giờ tắt'),
               const SizedBox(height: 8),
               Wrap(
@@ -1168,8 +1208,14 @@ extension _WatchOverlayPanels on _WatchScreenState {
                     ),
                 ],
               ),
+              const SizedBox(height: 14),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Tự động bỏ qua giới thiệu'),
+                value: _viewModel.autoSkipIntro,
+                onChanged: _viewModel.setAutoSkipIntro,
+              ),
               if (_viewModel.hasNextEpisode) ...[
-                const SizedBox(height: 14),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Tự động chuyển tập tiếp theo'),

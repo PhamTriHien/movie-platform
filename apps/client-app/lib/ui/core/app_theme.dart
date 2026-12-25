@@ -21,6 +21,8 @@ class AppTheme {
   static const Color scrim = Color(0x99000000);
   static const Color glassSurface = Color(0xEB101521);
 
+  static const String fontFamily = 'BeVietnamPro';
+
   static const TextStyle tabularFigures = TextStyle(
     fontFeatures: [FontFeature.tabularFigures()],
   );
@@ -49,6 +51,7 @@ class AppTheme {
     return ThemeData(
       useMaterial3: true,
       brightness: Brightness.dark,
+      fontFamily: fontFamily,
       colorScheme: scheme,
       scaffoldBackgroundColor: background,
       focusColor: primary.withValues(alpha: 0.24),
@@ -132,7 +135,7 @@ class AppTheme {
           letterSpacing: 0.1,
           color: textSecondary,
         ),
-      ),
+      ).apply(fontFamily: fontFamily),
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
           TargetPlatform.android: AppFadeSlidePageTransitionsBuilder(),

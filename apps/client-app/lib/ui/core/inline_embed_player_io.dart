@@ -1,11 +1,11 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_win_floating/webview_win_floating.dart';
 
+import '../../core/platform/platform_info.dart';
 import 'inline_embed_player_navigation.dart';
 
 class InlineEmbedPlayer extends StatefulWidget {
@@ -109,7 +109,7 @@ class _InlineEmbedPlayerState extends State<InlineEmbedPlayer> {
             return isAllowedInlineEmbedNavigationUri(
               uri,
               isMainFrame: request.isMainFrame,
-              isWindows: Platform.isWindows,
+              isWindows: PlatformInfo.isWindows,
               initialEmbedUri: _initialEmbedUri,
               directFallbackUri: _directFallbackUri,
             )

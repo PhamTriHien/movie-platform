@@ -22,6 +22,7 @@ class HomeViewModel extends ChangeNotifier {
     this.coinRepository,
     this.userSyncRepository,
     this.activityBus,
+    this.periodicSyncInterval = const Duration(minutes: 5),
   }) {
     _lastProfileId = profileRepository?.activeProfileId;
     _lastIsKids = profileRepository?.isKidsMode ?? false;
@@ -39,6 +40,7 @@ class HomeViewModel extends ChangeNotifier {
     coinRepository?.addListener(_onCoinChanged);
     userSyncRepository?.addListener(_onSyncChanged);
     activityBus?.addListener(_onActivityBusChanged);
+    _startPeriodicSync();
   }
 
   final CatalogRepository _catalogRepository;
@@ -48,6 +50,9 @@ class HomeViewModel extends ChangeNotifier {
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
   final UserActivityBus? activityBus;
+  final Duration periodicSyncInterval;
+  Timer? _periodicSyncTimer;
+  bool _isPeriodicSyncRunning = false;
   String? _lastProfileId;
   bool _lastIsKids = false;
   bool _wasSignedIn = false;
@@ -234,6 +239,7 @@ class HomeViewModel extends ChangeNotifier {
   List<TitleSummary> _cachedHeroItems = const [];
   List<HomeRail> _cachedExtraRails = const [];
   List<ContinueWatchingItem> continueWatching = const [];
+  List<ContinueWatchingItem> watchHistory = const [];
   List<TitleSummary> watchlist = const [];
   Set<String> watchlistIds = const {};
   List<TitleSummary> recommendedTitles = const [];
@@ -521,6 +527,42 @@ class HomeViewModel extends ChangeNotifier {
     }
   }
 
+  void _startPeriodicSync() {
+    _periodicSyncTimer?.cancel();
+    if (periodicSyncInterval <= Duration.zero) return;
+    _periodicSyncTimer = Timer.periodic(periodicSyncInterval, (_) {
+      unawaited(_runPeriodicForegroundSync());
+    });
+  }
+
+  Future<void> _runPeriodicForegroundSync() async {
+    if (_disposed || _isPeriodicSyncRunning) return;
+    _isPeriodicSyncRunning = true;
+    try {
+      if (_authSession.isSignedIn) {
+        final prevContinueIds = continueWatching
+            .map((item) => item.episodeId)
+            .toList(growable: false);
+        final prevWatchlistIds = watchlistIds;
+        await _loadUserActivity();
+        if (_disposed) return;
+        final nextContinueIds = continueWatching
+            .map((item) => item.episodeId)
+            .toList(growable: false);
+        if (!listEquals(prevContinueIds, nextContinueIds)) {
+          _notifyContinueWatching();
+        }
+        if (!setEquals(prevWatchlistIds, watchlistIds)) {
+          _notifyWatchlist();
+        }
+      }
+      await refreshUnreadNotifications(notify: true);
+    } catch (_) {
+    } finally {
+      _isPeriodicSyncRunning = false;
+    }
+  }
+
   Future<void> _loadUserActivity() async {
     final epoch = ++_activityEpoch;
     final includeRemote = _authSession.isSignedIn;
@@ -533,6 +575,12 @@ class HomeViewModel extends ChangeNotifier {
       continueWatching = results[0] as List<ContinueWatchingItem>;
       watchlist = results[1] as List<TitleSummary>;
       watchlistIds = watchlist.map((t) => t.id).toSet();
+      final history = await _catalogRepository.fetchWatchHistory(
+        includeRemote: false,
+        limit: 60,
+      );
+      if (_disposed || epoch != _activityEpoch) return;
+      watchHistory = history.isNotEmpty ? history : continueWatching;
     } catch (_) {}
   }
 
@@ -541,6 +589,7 @@ class HomeViewModel extends ChangeNotifier {
     final genreCounts = <String, int>{};
     final countryCounts = <String, int>{};
     final excludeSlugs = <String>{};
+    final collectedSignalSlugs = <String>{};
 
     final catalogBySlug = <String, TitleSummary>{};
     final home = catalog;
@@ -554,9 +603,16 @@ class HomeViewModel extends ChangeNotifier {
         }
       }
     }
+    for (final item in latestTitles) {
+      catalogBySlug.putIfAbsent(item.slug, () => item);
+    }
+    for (final item in watchlist) {
+      catalogBySlug.putIfAbsent(item.slug, () => item);
+    }
 
     void collectSignals(TitleSummary title) {
       excludeSlugs.add(title.slug);
+      if (!collectedSignalSlugs.add(title.slug)) return;
       for (final g in title.genres) {
         if (g.slug.isNotEmpty) {
           genreCounts[g.slug] = (genreCounts[g.slug] ?? 0) + 1;
@@ -572,14 +628,28 @@ class HomeViewModel extends ChangeNotifier {
       collectSignals(item);
     }
     for (final cw in continueWatching) {
-      excludeSlugs.add(cw.titleSlug);
+      if (cw.titleSlug.isNotEmpty) {
+        excludeSlugs.add(cw.titleSlug);
+      }
       final matched = catalogBySlug[cw.titleSlug];
       if (matched != null) {
         collectSignals(matched);
       }
     }
+    for (final historyItem in watchHistory) {
+      if (historyItem.titleSlug.isNotEmpty) {
+        excludeSlugs.add(historyItem.titleSlug);
+      }
+      final matched = catalogBySlug[historyItem.titleSlug];
+      if (matched != null) {
+        collectSignals(matched);
+      }
+    }
 
-    if (genreCounts.isEmpty && countryCounts.isEmpty) {
+    if (genreCounts.isEmpty &&
+        countryCounts.isEmpty &&
+        excludeSlugs.isEmpty &&
+        !_authSession.isSignedIn) {
       recommendedTitles = const [];
       recommendationReasonGenres = const [];
       return;
@@ -608,6 +678,8 @@ class HomeViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _periodicSyncTimer?.cancel();
+    _periodicSyncTimer = null;
     _authSession.removeListener(_onAuthChanged);
     profileRepository?.removeListener(_onProfileChanged);
     coinRepository?.removeListener(_onCoinChanged);

@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:io' as io;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart' as mk;
 
+import '../core/platform/platform_info.dart';
 import 'ai_dubbing_engine.dart';
 
 class _IoCachedAudio {
@@ -16,12 +18,24 @@ class _IoCachedAudio {
 class IoAiDubbingEngine implements AiDubbingEngine {
   static const int _maxCachedFiles = 32;
   static const int _maxConcurrentPrefetches = 3;
+  static const List<Duration> _retryDelays = <Duration>[
+    Duration(milliseconds: 250),
+    Duration(milliseconds: 600),
+  ];
+  static const MethodChannel _androidDubChannel = MethodChannel(
+    'com.movieplatform/android_dub_audio',
+  );
+
+  bool get _useAndroidNativeChannel => PlatformInfo.isAndroid;
 
   mk.Player? _player;
   StreamSubscription<bool>? _completedSub;
   StreamSubscription<String>? _errorSub;
+  bool _androidChannelInitialized = false;
+  bool _androidPausedMidCue = false;
   VoidCallback? _onCompleted;
   VoidCallback? _onError;
+  VoidCallback? _onPlaybackStarted;
   io.HttpClient? _httpClient;
   io.Directory? _cacheDir;
   Future<io.Directory>? _cacheDirFuture;
@@ -53,10 +67,39 @@ class IoAiDubbingEngine implements AiDubbingEngine {
       return;
     }
     _activeToken = 0;
+    _androidPausedMidCue = false;
     final cb = _onCompleted;
     _onCompleted = null;
     _onError = null;
+    _onPlaybackStarted = null;
     cb?.call();
+  }
+
+  void _ensureAndroidChannel() {
+    if (_disposed || _androidChannelInitialized) return;
+    _androidChannelInitialized = true;
+    _androidDubChannel.setMethodCallHandler((MethodCall call) async {
+      if (_disposed || call.method != 'onPlaybackState') return;
+      final args = call.arguments;
+      if (args is! Map) return;
+      final state = args['state']?.toString();
+      if (_activeToken == 0 || _activeToken != _playToken) return;
+      switch (state) {
+        case 'playing':
+          final startedCb = _onPlaybackStarted;
+          _onPlaybackStarted = null;
+          if (!_isPaused) {
+            startedCb?.call();
+          }
+        case 'completed':
+          _handlePlaybackCompleted();
+        case 'error':
+          final errorCb = _onError;
+          _onError = null;
+          errorCb?.call();
+          _handlePlaybackCompleted();
+      }
+    });
   }
 
   void _applyPitchCorrection(mk.Player player, bool preservePitch) {
@@ -69,7 +112,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   }
 
   mk.Player? _ensurePlayer() {
-    if (_disposed || _unavailable) return null;
+    if (_disposed || _unavailable || _useAndroidNativeChannel) return null;
     if (_player != null) return _player;
     try {
       try {
@@ -198,6 +241,13 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     }
   }
 
+  bool _isTransientFetchError(Object error) {
+    return error is io.SocketException ||
+        error is io.HttpException ||
+        error is io.HandshakeException ||
+        error is TimeoutException;
+  }
+
   Future<_IoCachedAudio?> _fetchAudioEntry(
     String url, {
     required bool isPrefetch,
@@ -232,62 +282,102 @@ class IoAiDubbingEngine implements AiDubbingEngine {
         if (uri == null || !uri.hasScheme) return null;
         final client = _httpClient ??= (io.HttpClient()
           ..connectionTimeout = const Duration(seconds: 6));
-        final req = await client.getUrl(uri).timeout(const Duration(seconds: 18));
-        activeReq = req;
-        final stillTrackedPrefetch = isPrefetch && _activePrefetchUrls.contains(url);
-        if (_disposed ||
-            (stillTrackedPrefetch && myCancelEpoch != _prefetchCancelEpoch)) {
+
+        for (var attempt = 0; attempt <= _retryDelays.length; attempt += 1) {
+          final stillTrackedPrefetch =
+              isPrefetch && _activePrefetchUrls.contains(url);
+          if (_disposed ||
+              (stillTrackedPrefetch && myCancelEpoch != _prefetchCancelEpoch)) {
+            return null;
+          }
+
+          var shouldRetry = false;
           try {
-            req.abort();
-          } catch (_) {}
-          return null;
-        }
-        if (stillTrackedPrefetch) {
-          _activePrefetchRequests[url] = req;
-        }
-        final res = await req.close().timeout(const Duration(seconds: 18));
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          await res.drain<void>();
-          return null;
-        }
-        final rawRate = res.headers.value('x-tts-applied-rate');
-        final parsedRate = rawRate != null ? double.tryParse(rawRate.trim()) : null;
-        final appliedRate = (parsedRate != null && parsedRate.isFinite)
-            ? parsedRate.clamp(0.5, 2.5).toDouble()
-            : 1.0;
-
-        final bytes = await consolidateHttpClientResponseBytes(res)
-            .timeout(const Duration(seconds: 18));
-        if (_disposed ||
-            bytes.isEmpty ||
-            (isPrefetch &&
-                _activePrefetchUrls.contains(url) &&
-                myCancelEpoch != _prefetchCancelEpoch)) {
-          return null;
-        }
-
-        final dir = await _ensureCacheDir();
-        if (_disposed) return null;
-        _fileSeq += 1;
-        final sep = io.Platform.pathSeparator;
-        final outFile = io.File('${dir.path}${sep}cue_$_fileSeq.mp3');
-        await outFile.writeAsBytes(bytes, flush: false);
-
-        _fileCache.remove(url);
-        if (_fileCache.length >= _maxCachedFiles) {
-          final oldestKey = _fileCache.keys.first;
-          final oldest = _fileCache.remove(oldestKey);
-          if (oldest != null) {
-            if (oldest.filePath == _activePlayingFilePath) {
-              _pendingDeleteFilePaths.add(oldest.filePath);
-            } else {
-              unawaited(_deleteFileQuietly(oldest.filePath));
+            final req =
+                await client.getUrl(uri).timeout(const Duration(seconds: 18));
+            activeReq = req;
+            final trackedAfterConnect =
+                isPrefetch && _activePrefetchUrls.contains(url);
+            if (_disposed ||
+                (trackedAfterConnect && myCancelEpoch != _prefetchCancelEpoch)) {
+              try {
+                req.abort();
+              } catch (_) {}
+              return null;
             }
+            if (trackedAfterConnect) {
+              _activePrefetchRequests[url] = req;
+            }
+            final res = await req.close().timeout(const Duration(seconds: 18));
+            final status = res.statusCode;
+            if (status < 200 || status >= 300) {
+              await res.drain<void>();
+              if ((status == 429 || status == 408 || status >= 500) &&
+                  attempt < _retryDelays.length) {
+                shouldRetry = true;
+              } else {
+                return null;
+              }
+            } else {
+              final rawRate = res.headers.value('x-tts-applied-rate');
+              final parsedRate =
+                  rawRate != null ? double.tryParse(rawRate.trim()) : null;
+              final appliedRate = (parsedRate != null && parsedRate.isFinite)
+                  ? parsedRate.clamp(0.5, 2.5).toDouble()
+                  : 1.0;
+
+              final bytes = await consolidateHttpClientResponseBytes(res)
+                  .timeout(const Duration(seconds: 18));
+              if (_disposed ||
+                  bytes.isEmpty ||
+                  (isPrefetch &&
+                      _activePrefetchUrls.contains(url) &&
+                      myCancelEpoch != _prefetchCancelEpoch)) {
+                return null;
+              }
+
+              final dir = await _ensureCacheDir();
+              if (_disposed) return null;
+              _fileSeq += 1;
+              final sep = io.Platform.pathSeparator;
+              final outFile = io.File('${dir.path}${sep}cue_$_fileSeq.mp3');
+              await outFile.writeAsBytes(bytes, flush: false);
+
+              _fileCache.remove(url);
+              if (_fileCache.length >= _maxCachedFiles) {
+                final oldestKey = _fileCache.keys.first;
+                final oldest = _fileCache.remove(oldestKey);
+                if (oldest != null) {
+                  if (oldest.filePath == _activePlayingFilePath) {
+                    _pendingDeleteFilePaths.add(oldest.filePath);
+                  } else {
+                    unawaited(_deleteFileQuietly(oldest.filePath));
+                  }
+                }
+              }
+              final entry = _IoCachedAudio(outFile.path, appliedRate);
+              _fileCache[url] = entry;
+              return entry;
+            }
+          } catch (e) {
+            if (attempt < _retryDelays.length && _isTransientFetchError(e)) {
+              shouldRetry = true;
+            } else {
+              return null;
+            }
+          } finally {
+            if (activeReq != null &&
+                identical(_activePrefetchRequests[url], activeReq)) {
+              _activePrefetchRequests.remove(url);
+            }
+            activeReq = null;
+          }
+
+          if (shouldRetry) {
+            await Future<void>.delayed(_retryDelays[attempt]);
           }
         }
-        final entry = _IoCachedAudio(outFile.path, appliedRate);
-        _fileCache[url] = entry;
-        return entry;
+        return null;
       } catch (_) {
         return null;
       } finally {
@@ -331,16 +421,26 @@ class IoAiDubbingEngine implements AiDubbingEngine {
       }
       return;
     }
-    final player = _ensurePlayer();
-    if (player == null) {
-      onError?.call();
-      onCompleted?.call();
-      return;
+
+    final useAndroidNative = _useAndroidNativeChannel;
+    mk.Player? player;
+    if (useAndroidNative) {
+      _ensureAndroidChannel();
+    } else {
+      player = _ensurePlayer();
+      if (player == null) {
+        onError?.call();
+        onCompleted?.call();
+        return;
+      }
     }
+
     final token = ++_playToken;
     _activeToken = 0;
+    _androidPausedMidCue = false;
     _onCompleted = null;
     _onError = null;
+    _onPlaybackStarted = null;
     _isPaused = false;
     _baseRate = rate.clamp(0.5, 2.5);
 
@@ -359,13 +459,39 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     _activeToken = token;
     _onCompleted = onCompleted;
     _onError = onError;
+    _onPlaybackStarted = onPlaybackStarted;
     _activeAppliedRate = cached.appliedRate;
-    final mediaTarget = Uri.file(cached.filePath).toString();
 
+    if (useAndroidNative) {
+      try {
+        if (_disposed || token != _playToken) return;
+        if (_isPaused) {
+          _handlePlaybackCompleted();
+          return;
+        }
+        _activePlayingFilePath = cached.filePath;
+        _flushPendingDeletes(keepPath: cached.filePath);
+        await _androidDubChannel.invokeMethod<void>('playFile', {
+          'path': cached.filePath,
+          'volume': volume.clamp(0.0, 1.0),
+          'speed': _effectiveClientRate(),
+        });
+      } catch (_) {
+        if (_disposed || token != _playToken) return;
+        final errorCb = _onError;
+        _onError = null;
+        errorCb?.call();
+        _handlePlaybackCompleted();
+      }
+      return;
+    }
+
+    final desktopPlayer = player!;
+    final mediaTarget = Uri.file(cached.filePath).toString();
     try {
-      await player.setVolume(volume.clamp(0.0, 1.0) * 100.0);
-      await player.setRate(_effectiveClientRate());
-      _applyPitchCorrection(player, preservePitch);
+      await desktopPlayer.setVolume(volume.clamp(0.0, 1.0) * 100.0);
+      await desktopPlayer.setRate(_effectiveClientRate());
+      _applyPitchCorrection(desktopPlayer, preservePitch);
       if (_disposed || token != _playToken) return;
       if (_isPaused) {
         _handlePlaybackCompleted();
@@ -373,9 +499,11 @@ class IoAiDubbingEngine implements AiDubbingEngine {
       }
       _activePlayingFilePath = cached.filePath;
       _flushPendingDeletes(keepPath: cached.filePath);
-      await player.open(mk.Media(mediaTarget), play: !_isPaused);
+      await desktopPlayer.open(mk.Media(mediaTarget), play: !_isPaused);
       if (!_disposed && token == _playToken && !_isPaused) {
-        onPlaybackStarted?.call();
+        final startedCb = _onPlaybackStarted;
+        _onPlaybackStarted = null;
+        startedCb?.call();
       }
     } catch (_) {
       if (_disposed || token != _playToken) return;
@@ -423,12 +551,29 @@ class IoAiDubbingEngine implements AiDubbingEngine {
 
   @override
   Future<void> setVolume(double volume) async {
-    await _player?.setVolume(volume.clamp(0.0, 1.0) * 100.0);
+    final safe = volume.clamp(0.0, 1.0);
+    if (_useAndroidNativeChannel) {
+      try {
+        await _androidDubChannel.invokeMethod<void>('setVolume', {
+          'volume': safe,
+        });
+      } catch (_) {}
+      return;
+    }
+    await _player?.setVolume(safe * 100.0);
   }
 
   @override
   Future<void> setRate(double rate, {required bool preservePitch}) async {
     _baseRate = rate.clamp(0.5, 2.5);
+    if (_useAndroidNativeChannel) {
+      try {
+        await _androidDubChannel.invokeMethod<void>('setSpeed', {
+          'speed': _effectiveClientRate(),
+        });
+      } catch (_) {}
+      return;
+    }
     final player = _player;
     if (player != null) {
       await player.setRate(_effectiveClientRate());
@@ -439,12 +584,28 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   @override
   Future<void> pause() async {
     _isPaused = true;
+    if (_useAndroidNativeChannel) {
+      if (_activeToken != 0 && _activeToken == _playToken) {
+        _androidPausedMidCue = true;
+      }
+      try {
+        await _androidDubChannel.invokeMethod<void>('stop');
+      } catch (_) {}
+      return;
+    }
     await _player?.pause();
   }
 
   @override
   Future<void> resume() async {
     _isPaused = false;
+    if (_useAndroidNativeChannel) {
+      if (_androidPausedMidCue) {
+        _androidPausedMidCue = false;
+        _handlePlaybackCompleted();
+      }
+      return;
+    }
     await _player?.play();
   }
 
@@ -452,12 +613,20 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   Future<void> stop() async {
     cancelPrefetches();
     _isPaused = false;
+    _androidPausedMidCue = false;
     _playToken += 1;
     _activeToken = 0;
     _onCompleted = null;
     _onError = null;
+    _onPlaybackStarted = null;
     _activePlayingFilePath = null;
-    await _player?.stop();
+    if (_useAndroidNativeChannel) {
+      try {
+        await _androidDubChannel.invokeMethod<void>('stop');
+      } catch (_) {}
+    } else {
+      await _player?.stop();
+    }
     _flushPendingDeletes();
   }
 
@@ -468,8 +637,14 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     _completedSub = null;
     await _errorSub?.cancel();
     _errorSub = null;
-    await _player?.dispose();
-    _player = null;
+    if (_useAndroidNativeChannel) {
+      try {
+        await _androidDubChannel.invokeMethod<void>('dispose');
+      } catch (_) {}
+    } else {
+      await _player?.dispose();
+      _player = null;
+    }
     _httpClient?.close(force: true);
     _httpClient = null;
     final cachedFiles = _fileCache.values.toList(growable: false);
@@ -485,16 +660,28 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     _disposed = true;
     cancelPrefetches();
     _isPaused = false;
+    _androidPausedMidCue = false;
     _activeToken = 0;
     _onCompleted = null;
     _onError = null;
+    _onPlaybackStarted = null;
     _activePlayingFilePath = null;
     await _completedSub?.cancel();
     _completedSub = null;
     await _errorSub?.cancel();
     _errorSub = null;
-    await _player?.dispose();
-    _player = null;
+    if (_useAndroidNativeChannel) {
+      if (_androidChannelInitialized) {
+        _androidChannelInitialized = false;
+        _androidDubChannel.setMethodCallHandler(null);
+      }
+      try {
+        await _androidDubChannel.invokeMethod<void>('dispose');
+      } catch (_) {}
+    } else {
+      await _player?.dispose();
+      _player = null;
+    }
     _httpClient?.close(force: true);
     _httpClient = null;
     _fileCache.clear();

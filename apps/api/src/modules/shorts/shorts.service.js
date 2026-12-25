@@ -22,7 +22,9 @@ import {
   getAggregatedTitleBySlug,
   resolveAnyLiveEpisodeByIdAsync,
 } from '../../integrations/video-provider/multi-source.aggregator.js';
+import { getNasaFilms } from '../../integrations/video-provider/nasa.live.js';
 import { getOdyseeFilms } from '../../integrations/video-provider/odysee.live.js';
+import { getWikimediaFilms } from '../../integrations/video-provider/wikimedia.live.js';
 import {
   createBoundedMap,
   createTtlCache,
@@ -38,6 +40,8 @@ import { prewarmHlsStream, prewarmMp4Stream } from '../playback/hls-prewarm.cach
 import { signHlsProxyToken } from '../playback/playback-token.service.js';
 
 const SHORT_FEED_CACHE_TTL_MS = 5 * 60 * 1000;
+const SHORT_CLIP_STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
+const CLIP_FEED_PREWARM_BUDGET_MS = 400;
 const SHORT_STREAM_TOKEN_TTL_SECONDS = 3600;
 const SHORT_MAX_RESOLUTION = '1080p';
 const DEFAULT_PAGE_LIMIT = 12;
@@ -45,7 +49,7 @@ const MAX_PAGE = 50;
 const MAX_LIMIT = 24;
 const VALID_TABS = new Set(['drama', 'clips']);
 const DRAMA_SHORT_ID_RE = /^(.+)::ep:(\d+)$/;
-const CLIP_SLUG_RE = /^(?:pt|ia|od|ac):/i;
+const CLIP_SLUG_RE = /^(?:pt|ia|od|ac|ns|wm):/i;
 const HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EXCLUDE_ADULT_RE =
@@ -55,6 +59,8 @@ const ARCHIVE_CLIPS_QUERY =
 
 const shortFeedCache = createTtlCache(120, { bypassOnRefresh: true });
 const shortClipSourceCache = createTtlCache(120, { bypassOnRefresh: true });
+const shortClipStreamCache = createTtlCache(500);
+const clipStreamResolveInFlight = new Map();
 const shortEpisodeRegistry = createBoundedMap(4000);
 const shortDramaDetailCache = createBoundedMap(1000);
 const shortLikesStore = createJsonStore(
@@ -255,7 +261,113 @@ function formatInFilter(values) {
   return `in.(${quoted.join(',')})`;
 }
 
-async function getShortLikeStatsBatch(shortIds, actorKey = null) {
+function parseContentRangeExactCount(headerValue) {
+  if (typeof headerValue !== 'string' || !headerValue.trim()) {
+    return null;
+  }
+  const match = headerValue.trim().match(/\/(\d+)$/);
+  if (!match) {
+    return null;
+  }
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+async function fetchSupabaseShortLikeCount(shortId, { accessToken = null } = {}) {
+  if (!env.supabaseUrl || !env.supabasePublishableKey) {
+    return { ok: false, count: 0 };
+  }
+  const params = new URLSearchParams({
+    short_id: `eq.${shortId}`,
+    select: 'short_id',
+  });
+  const endpoint = `${env.supabaseUrl}/rest/v1/short_likes?${params.toString()}`;
+  try {
+    const response = await fetch(endpoint, {
+      method: 'HEAD',
+      headers: {
+        apikey: env.supabasePublishableKey,
+        Authorization: `Bearer ${accessToken || env.supabasePublishableKey}`,
+        'Accept-Profile': 'movie',
+        'Content-Profile': 'movie',
+        Prefer: 'count=exact',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) {
+      return { ok: false, count: 0, status: response.status };
+    }
+    const exact = parseContentRangeExactCount(response.headers?.get('content-range'));
+    return { ok: exact !== null, count: exact ?? 0, status: response.status };
+  } catch {
+    return { ok: false, count: 0 };
+  }
+}
+
+async function fetchSupabaseLikedShortIds(shortIds, actor, { accessToken = null } = {}) {
+  const likedSet = new Set();
+  if (!actor || !Array.isArray(shortIds) || shortIds.length === 0) {
+    return likedSet;
+  }
+  const queryParams = actor.userId
+    ? {
+        user_id: `eq.${actor.userId}`,
+        short_id: formatInFilter(shortIds),
+        select: 'short_id',
+      }
+    : {
+        actor_key: `eq.${actor.actorKey}`,
+        short_id: formatInFilter(shortIds),
+        select: 'short_id',
+      };
+  const rows = await supabaseRestRequest('short_likes', {
+    method: 'GET',
+    query: queryParams,
+    accessToken,
+  }).catch(() => []);
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (typeof row?.short_id === 'string' && row.short_id) {
+        likedSet.add(row.short_id);
+      }
+    }
+  }
+  return likedSet;
+}
+
+async function runBoundedParallel(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let idx = 0;
+  const count = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (idx < items.length) {
+        const current = idx;
+        idx += 1;
+        results[current] = await worker(items[current], current);
+      }
+    })
+  );
+  return results;
+}
+
+function normalizeActorForStats(actorOrKey) {
+  if (!actorOrKey) return null;
+  if (typeof actorOrKey === 'object') {
+    return actorOrKey;
+  }
+  if (typeof actorOrKey === 'string' && actorOrKey.trim()) {
+    const key = actorOrKey.trim();
+    return {
+      actorKey: key,
+      userId: key.startsWith('u:') ? key.slice(2) : null,
+      deviceFingerprint: key.startsWith('d:') ? key.slice(2) : null,
+    };
+  }
+  return null;
+}
+
+async function getShortLikeStatsBatch(shortIds, actorOrKey = null, { accessToken = null } = {}) {
   const stats = new Map();
   const uniqueIds = [...new Set(shortIds.filter((id) => typeof id === 'string' && id.trim()))];
   if (uniqueIds.length === 0) {
@@ -264,6 +376,9 @@ async function getShortLikeStatsBatch(shortIds, actorKey = null) {
   for (const id of uniqueIds) {
     stats.set(id, { likeCount: 0, likedByMe: false });
   }
+
+  const resolvedActor = normalizeActorForStats(actorOrKey);
+  const actorKey = resolvedActor?.actorKey ?? null;
 
   if (env.hasDatabaseUrl) {
     const res = await query(
@@ -285,39 +400,41 @@ async function getShortLikeStatsBatch(shortIds, actorKey = null) {
   }
 
   if (isSupabaseRestEnabled()) {
-    const [cloudRows, localState] = await Promise.all([
-      supabaseRestRequest('short_likes', {
-        method: 'GET',
-        query: {
-          short_id: formatInFilter(uniqueIds),
-          select: 'short_id,actor_key',
-        },
-      }).catch(() => []),
+    const [cloudCounts, cloudLikedSet, localState] = await Promise.all([
+      runBoundedParallel(uniqueIds, 6, (id) => fetchSupabaseShortLikeCount(id, { accessToken })),
+      fetchSupabaseLikedShortIds(uniqueIds, resolvedActor, { accessToken }),
       shortLikesStore.read(),
     ]);
+
+    const localLikes = Array.isArray(localState?.likes) ? localState.likes : [];
+    const localGuestCounts = new Map();
+    const localAllCounts = new Map();
+    const localLikedByMe = new Set();
     const idSet = new Set(uniqueIds);
-    const seenPairs = new Set();
-    const record = (shortId, entryActorKey) => {
-      if (!idSet.has(shortId) || !entryActorKey) return;
-      const pairKey = `${shortId}\0${entryActorKey}`;
-      if (seenPairs.has(pairKey)) return;
-      seenPairs.add(pairKey);
-      const current = stats.get(shortId);
-      current.likeCount += 1;
-      if (actorKey && entryActorKey === actorKey) {
-        current.likedByMe = true;
+
+    for (const entry of localLikes) {
+      if (!idSet.has(entry?.shortId) || typeof entry?.actorKey !== 'string' || !entry.actorKey) {
+        continue;
       }
-    };
-    if (Array.isArray(cloudRows)) {
-      for (const row of cloudRows) {
-        record(row.short_id, row.actor_key);
+      localAllCounts.set(entry.shortId, (localAllCounts.get(entry.shortId) || 0) + 1);
+      if (!entry.userId && !entry.actorKey.startsWith('u:')) {
+        localGuestCounts.set(entry.shortId, (localGuestCounts.get(entry.shortId) || 0) + 1);
+      }
+      if (actorKey && entry.actorKey === actorKey) {
+        localLikedByMe.add(entry.shortId);
       }
     }
-    const localLikes = Array.isArray(localState?.likes) ? localState.likes : [];
-    for (const entry of localLikes) {
-      if (typeof entry?.actorKey === 'string' && entry.actorKey) {
-        record(entry.shortId, entry.actorKey);
-      }
+
+    for (let i = 0; i < uniqueIds.length; i += 1) {
+      const id = uniqueIds[i];
+      const cloudCountRes = cloudCounts[i];
+      const likeCount = cloudCountRes?.ok
+        ? cloudCountRes.count + (localGuestCounts.get(id) || 0)
+        : localAllCounts.get(id) || 0;
+      stats.set(id, {
+        likeCount,
+        likedByMe: cloudLikedSet.has(id) || localLikedByMe.has(id),
+      });
     }
     return stats;
   }
@@ -554,18 +671,90 @@ async function fetchAcFunClipCandidates(sourceKey, page, perSourceLimit) {
   return items;
 }
 
+async function fetchNasaClipCandidates(page, perSourceLimit) {
+  if (!env.nasaApiBaseUrl) {
+    return [];
+  }
+  const res = await getNasaFilms({ sourceKey: 'nasa', page, limit: perSourceLimit });
+  const rawItems = Array.isArray(res?.items) ? res.items : [];
+  const items = [];
+  for (const item of rawItems) {
+    if (!item?.slug || !item?.title || !item?.posterUrl) continue;
+    if (item.durationMinutes && item.durationMinutes > 3) continue;
+    if (EXCLUDE_ADULT_RE.test(`${item.title} ${item.synopsis || ''}`)) continue;
+    const nasaId = item.slug.replace(/^ns:/i, '').trim();
+    items.push({
+      shortId: item.slug,
+      titleId: item.id,
+      titleSlug: item.slug,
+      episodeId: deterministicUuid(`nasa:episode:${nasaId}`),
+      title: item.title,
+      originalTitle: item.originalTitle || item.title,
+      synopsis: normalizeSynopsis(item.synopsis),
+      posterUrl: item.posterUrl,
+      backdropUrl: item.backdropUrl || item.posterUrl,
+      durationSeconds: item.durationMinutes ? item.durationMinutes * 60 : 0,
+      streamType: 'mp4',
+    });
+  }
+  return items;
+}
+
+async function fetchWikimediaClipCandidates(page, perSourceLimit) {
+  if (!env.wikimediaApiBaseUrl) {
+    return [];
+  }
+  const res = await getWikimediaFilms({ sourceKey: 'wikimedia', page, limit: perSourceLimit });
+  const rawItems = Array.isArray(res?.items) ? res.items : [];
+  const items = [];
+  for (const item of rawItems) {
+    if (!item?.slug || !item?.title || !item?.posterUrl) continue;
+    if (item.durationMinutes && item.durationMinutes > 3) continue;
+    if (EXCLUDE_ADULT_RE.test(`${item.title} ${item.synopsis || ''}`)) continue;
+    const fileId = item.slug.replace(/^wm:/i, '').trim();
+    items.push({
+      shortId: item.slug,
+      titleId: item.id,
+      titleSlug: item.slug,
+      episodeId: deterministicUuid(`wikimedia:episode:${fileId}`),
+      title: item.title,
+      originalTitle: item.originalTitle || item.title,
+      synopsis: normalizeSynopsis(item.synopsis),
+      posterUrl: item.posterUrl,
+      backdropUrl: item.backdropUrl || item.posterUrl,
+      durationSeconds: item.durationMinutes ? item.durationMinutes * 60 : 0,
+      streamType: 'mp4',
+    });
+  }
+  return items;
+}
+
 async function fetchClipFeedEntries({ page, limit }) {
   const perSourceLimit = Math.max(limit, 8);
-  const settled = await Promise.allSettled([
+  const [ptRes, iaRes, odRes, nasaRes, wmRes, acAniRes, acGenRes] = await Promise.allSettled([
     fetchPeerTubeClipCandidates(page, perSourceLimit),
     fetchArchiveClipCandidates(page, perSourceLimit),
     fetchOdyseeClipCandidates(page, perSourceLimit),
+    fetchNasaClipCandidates(page, perSourceLimit),
+    fetchWikimediaClipCandidates(page, perSourceLimit),
     fetchAcFunClipCandidates('ac_aidonghua', page, perSourceLimit),
     fetchAcFunClipCandidates('acfun', page, perSourceLimit),
   ]);
-  const groups = settled
-    .filter((outcome) => outcome.status === 'fulfilled' && Array.isArray(outcome.value))
-    .map((outcome) => outcome.value);
+
+  const groups = [];
+  for (const outcome of [ptRes, iaRes, odRes, nasaRes, wmRes]) {
+    if (outcome.status === 'fulfilled' && Array.isArray(outcome.value) && outcome.value.length > 0) {
+      groups.push(outcome.value);
+    }
+  }
+  const acCombined = roundRobinInterleave(
+    [acAniRes, acGenRes]
+      .filter((outcome) => outcome.status === 'fulfilled' && Array.isArray(outcome.value))
+      .map((outcome) => outcome.value)
+  );
+  if (acCombined.length > 0) {
+    groups.push(acCombined);
+  }
   if (groups.length === 0) {
     return { entries: [], hasMore: false };
   }
@@ -644,12 +833,74 @@ function buildDramaFeedItem(drama, stats, apiPublicUrl) {
   };
 }
 
-function buildClipFeedItem(clip, stats) {
+function normalizeExcludeIds(excludeIds) {
+  const out = new Set();
+  const list = Array.isArray(excludeIds)
+    ? excludeIds
+    : typeof excludeIds === 'string'
+      ? excludeIds.split(',')
+      : [];
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue;
+    const clean = raw.trim();
+    if (!clean) continue;
+    out.add(clean);
+    const dramaMatch = clean.match(DRAMA_SHORT_ID_RE);
+    if (dramaMatch) {
+      out.add(dramaMatch[1].trim());
+    }
+  }
+  return out;
+}
+
+function deprioritizeSeenEntries(entries, excludedSet, tab) {
+  if (!Array.isArray(entries) || entries.length <= 1 || excludedSet.size === 0) {
+    return entries;
+  }
+  const unseen = [];
+  const seen = [];
+  for (const entry of entries) {
+    const shortId =
+      tab === 'drama'
+        ? `${entry.titleSlug}::ep:${entry.episodes[0].episodeNumber}`
+        : entry.shortId;
+    const isSeen = excludedSet.has(shortId) || excludedSet.has(entry.titleSlug);
+    if (isSeen) {
+      seen.push(entry);
+    } else {
+      unseen.push(entry);
+    }
+  }
+  return [...unseen, ...seen];
+}
+
+function buildClipFeedItem(clip, stats, { platform = 'web', apiPublicUrl = env.apiPublicUrl } = {}) {
+  const cachedStream = shortClipStreamCache.get(clip.shortId);
+  let streamUrl = null;
+  let streamType = clip.streamType === 'hls' ? 'hls' : 'mp4';
+  let durationSeconds = Number(clip.durationSeconds || 0);
+  let episodeId = clip.episodeId;
+
+  if (cachedStream?.manifestUrl) {
+    streamType = cachedStream.streamType === 'hls' ? 'hls' : 'mp4';
+    durationSeconds = Number(cachedStream.durationSeconds || durationSeconds || 0);
+    episodeId = cachedStream.episodeId || episodeId;
+    streamUrl = resolveClientStreamUrl({
+      manifestUrl: cachedStream.manifestUrl,
+      headers: cachedStream.headers,
+      streamType,
+      shortId: clip.shortId,
+      episodeId,
+      platform,
+      apiPublicUrl,
+    });
+  }
+
   return {
     shortId: clip.shortId,
     titleId: clip.titleId,
     titleSlug: clip.titleSlug,
-    episodeId: clip.episodeId,
+    episodeId,
     episodeNumber: 1,
     episodeTotal: 1,
     episodeLabel: 'Clip',
@@ -661,9 +912,9 @@ function buildClipFeedItem(clip, stats) {
     backdropUrl: clip.backdropUrl || clip.posterUrl,
     aspectRatio: 1.7778,
     isVertical: false,
-    durationSeconds: Number(clip.durationSeconds || 0),
-    streamUrl: null,
-    streamType: clip.streamType === 'hls' ? 'hls' : 'mp4',
+    durationSeconds,
+    streamUrl,
+    streamType,
     headers: {},
     supportsAiSubtitles: true,
     likeCount: stats.likeCount,
@@ -672,17 +923,44 @@ function buildClipFeedItem(clip, stats) {
   };
 }
 
+async function resolveClipWithBudget(shortId, budgetMs = CLIP_FEED_PREWARM_BUDGET_MS) {
+  if (!shortId || shortClipStreamCache.get(shortId)) {
+    return shortClipStreamCache.get(shortId) || null;
+  }
+  let timer = null;
+  try {
+    return await Promise.race([
+      resolveAndCacheClipStream(shortId).catch(() => null),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), budgetMs);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export async function getShortsFeed({
   tab = 'drama',
   page = 1,
   limit = DEFAULT_PAGE_LIMIT,
+  platform = 'web',
   user = null,
   deviceFingerprint = null,
+  accessToken = null,
   apiPublicUrl = env.apiPublicUrl,
   refresh = false,
+  excludeIds = null,
 } = {}) {
   const cleanTab = normalizeTab(tab);
+  const cleanPlatform = normalizePlatform(platform);
   const { page: safePage, limit: safeLimit } = normalizePagination(page, limit);
+  const excludedSet = normalizeExcludeIds(excludeIds);
   const cacheKey = `${cleanTab}:p${safePage}:l${safeLimit}`;
 
   const loadFeedData = async () => {
@@ -700,14 +978,18 @@ export async function getShortsFeed({
     return fetched;
   };
 
-  const { entries, hasMore } = refresh
+  const { entries: rawEntries, hasMore } = refresh
     ? await runWithProviderCacheBypass(loadFeedData)
     : await loadFeedData();
+
+  const entries = deprioritizeSeenEntries(rawEntries, excludedSet, cleanTab);
 
   if (cleanTab === 'drama') {
     for (const drama of entries) {
       registerDramaEpisodes(drama);
     }
+  } else if (entries.length > 0 && !shortClipStreamCache.get(entries[0].shortId)) {
+    await resolveClipWithBudget(entries[0].shortId, CLIP_FEED_PREWARM_BUDGET_MS);
   }
 
   const shortIds = entries.map((entry) =>
@@ -716,13 +998,13 @@ export async function getShortsFeed({
       : entry.shortId
   );
   const actor = resolveActor(user, deviceFingerprint);
-  const statsMap = await getShortLikeStatsBatch(shortIds, actor?.actorKey ?? null);
+  const statsMap = await getShortLikeStatsBatch(shortIds, actor, { accessToken });
 
   const items = entries.map((entry, idx) => {
     const stats = statsMap.get(shortIds[idx]) || { likeCount: 0, likedByMe: false };
     return cleanTab === 'drama'
       ? buildDramaFeedItem(entry, stats, apiPublicUrl)
-      : buildClipFeedItem(entry, stats);
+      : buildClipFeedItem(entry, stats, { platform: cleanPlatform, apiPublicUrl });
   });
 
   if (process.env.NODE_ENV !== 'test' && items.length > 0) {
@@ -906,6 +1188,52 @@ async function resolveClipUpstream(cleanShortId) {
   };
 }
 
+async function resolveAndCacheClipStream(cleanShortId) {
+  const cached = shortClipStreamCache.get(cleanShortId);
+  if (cached) {
+    return cached;
+  }
+  let inflight = clipStreamResolveInFlight.get(cleanShortId);
+  if (!inflight) {
+    inflight = (async () => {
+      const {
+        detail,
+        firstEpisode,
+        picked,
+        mergedHeaders,
+        durationSeconds,
+        canonicalSlug,
+      } = await resolveClipUpstream(cleanShortId);
+
+      const record = {
+        episodeId: firstEpisode.id,
+        titleId: detail.id,
+        titleSlug: canonicalSlug,
+        titleName: detail.title,
+        originalTitle: detail.originalTitle ?? null,
+        synopsis: detail.synopsis ?? null,
+        countryName: detail.countryName ?? 'Quốc tế',
+        manifestUrl: picked.manifestUrl,
+        streamType: picked.streamType === 'mp4' ? 'mp4' : 'hls',
+        headers: mergedHeaders,
+        durationSeconds,
+      };
+      shortEpisodeRegistry.set(firstEpisode.id, record);
+      shortClipStreamCache.set(cleanShortId, record, SHORT_CLIP_STREAM_CACHE_TTL_MS);
+      if (canonicalSlug !== cleanShortId) {
+        shortClipStreamCache.set(canonicalSlug, record, SHORT_CLIP_STREAM_CACHE_TTL_MS);
+      }
+      return record;
+    })().finally(() => {
+      if (clipStreamResolveInFlight.get(cleanShortId) === inflight) {
+        clipStreamResolveInFlight.delete(cleanShortId);
+      }
+    });
+    clipStreamResolveInFlight.set(cleanShortId, inflight);
+  }
+  return inflight;
+}
+
 async function lookupShortUpstream(cleanShortId) {
   const dramaMatch = cleanShortId.match(DRAMA_SHORT_ID_RE);
   if (dramaMatch) {
@@ -933,11 +1261,11 @@ async function lookupShortUpstream(cleanShortId) {
   if (!CLIP_SLUG_RE.test(cleanShortId)) {
     return null;
   }
-  const { picked, mergedHeaders } = await resolveClipUpstream(cleanShortId);
+  const resolved = await resolveAndCacheClipStream(cleanShortId);
   return {
-    manifestUrl: picked.manifestUrl,
-    streamType: picked.streamType === 'mp4' ? 'mp4' : 'hls',
-    headers: mergedHeaders,
+    manifestUrl: resolved.manifestUrl,
+    streamType: resolved.streamType,
+    headers: resolved.headers,
   };
 }
 
@@ -1072,50 +1400,29 @@ export async function resolveShortStream({
     throw new HttpError(400, 'Invalid shortId');
   }
 
-  const {
-    detail,
-    firstEpisode,
-    picked,
-    mergedHeaders,
-    durationSeconds,
-    canonicalSlug,
-  } = await resolveClipUpstream(cleanShortId);
-
-  shortEpisodeRegistry.set(firstEpisode.id, {
-    episodeId: firstEpisode.id,
-    titleId: detail.id,
-    titleSlug: canonicalSlug,
-    titleName: detail.title,
-    originalTitle: detail.originalTitle ?? null,
-    synopsis: detail.synopsis ?? null,
-    countryName: detail.countryName ?? 'Quốc tế',
-    manifestUrl: picked.manifestUrl,
-    streamType: picked.streamType,
-    headers: mergedHeaders,
-    durationSeconds,
-  });
+  const resolved = await resolveAndCacheClipStream(cleanShortId);
 
   const streamUrl = resolveClientStreamUrl({
-    manifestUrl: picked.manifestUrl,
-    headers: mergedHeaders,
-    streamType: picked.streamType,
-    shortId: canonicalSlug,
-    episodeId: firstEpisode.id,
+    manifestUrl: resolved.manifestUrl,
+    headers: resolved.headers,
+    streamType: resolved.streamType,
+    shortId: resolved.titleSlug,
+    episodeId: resolved.episodeId,
     platform: cleanPlatform,
     apiPublicUrl,
   });
 
   return {
-    shortId: canonicalSlug,
-    episodeId: firstEpisode.id,
-    titleSlug: canonicalSlug,
+    shortId: resolved.titleSlug,
+    episodeId: resolved.episodeId,
+    titleSlug: resolved.titleSlug,
     episodeNumber: 1,
     episodeTotal: 1,
     episodeLabel: 'Clip',
     streamUrl,
-    streamType: picked.streamType,
+    streamType: resolved.streamType,
     headers: {},
-    durationSeconds,
+    durationSeconds: resolved.durationSeconds,
     aspectRatio: 1.7778,
     isVertical: false,
     nextEpisodeShortId: null,
@@ -1243,33 +1550,29 @@ export async function toggleShortLike({
         liked = true;
       }
 
-      const [cloudRows, localState] = await Promise.all([
-        supabaseRestRequest('short_likes', {
-          method: 'GET',
-          query: {
-            short_id: `eq.${cleanShortId}`,
-            select: 'actor_key',
-          },
-          accessToken,
-        }).catch(() => []),
+      const [cloudCountRes, localState] = await Promise.all([
+        fetchSupabaseShortLikeCount(cleanShortId, { accessToken }),
         shortLikesStore.read(),
       ]);
-      const uniqueActors = new Set();
-      if (Array.isArray(cloudRows)) {
-        for (const row of cloudRows) {
-          if (row?.actor_key) uniqueActors.add(row.actor_key);
-        }
-      }
       const localLikes = Array.isArray(localState?.likes) ? localState.likes : [];
+      let localGuestCount = 0;
+      let localAllCount = 0;
       for (const entry of localLikes) {
-        if (entry?.shortId === cleanShortId && typeof entry.actorKey === 'string' && entry.actorKey) {
-          uniqueActors.add(entry.actorKey);
+        if (entry?.shortId !== cleanShortId || typeof entry?.actorKey !== 'string' || !entry.actorKey) {
+          continue;
+        }
+        localAllCount += 1;
+        if (!entry.userId && !entry.actorKey.startsWith('u:')) {
+          localGuestCount += 1;
         }
       }
+      const likeCount = cloudCountRes.ok
+        ? cloudCountRes.count + localGuestCount
+        : localAllCount;
       return {
         shortId: cleanShortId,
         liked,
-        likeCount: uniqueActors.size,
+        likeCount,
       };
     } catch (err) {
       const missingTable =
@@ -1327,6 +1630,8 @@ export function resolveShortEpisodeById(episodeId) {
 export function clearShortsCache() {
   shortFeedCache.clear();
   shortClipSourceCache.clear();
+  shortClipStreamCache.clear();
+  clipStreamResolveInFlight.clear();
   shortEpisodeRegistry.clear();
   shortDramaDetailCache.clear();
 }

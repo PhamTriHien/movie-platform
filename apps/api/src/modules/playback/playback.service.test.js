@@ -9,6 +9,8 @@ import sharp from 'sharp';
 import { createApp } from '../../app.js';
 import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
+import { buildSslConfig } from '../../database/db.js';
+import { clearHealthPingCacheForTests } from '../../routes/health.routes.js';
 import {
   clearImageProxyCache,
   normalizeResizeOptions,
@@ -24,8 +26,13 @@ import { clearPhimApiCache, getLiveTitleBySlug } from '../../integrations/video-
 import { getWatchProgressByEpisode, upsertWatchProgress } from '../activity/activity.service.js';
 import { registerUserDevice, revokeUserDevice } from '../auth/devices.service.js';
 import {
+  DEFAULT_DRM_TOKEN_TTL_SECONDS,
+  DEFAULT_EMBED_TOKEN_TTL_SECONDS,
+  DEFAULT_HLS_TOKEN_TTL_SECONDS,
+  signDrmToken,
   signEmbedFrameToken,
   signHlsProxyToken,
+  verifyDrmToken,
   verifyEmbedFrameToken,
   verifyHlsProxyToken,
 } from './playback-token.service.js';
@@ -33,6 +40,7 @@ import {
   buildPlaybackCapabilities,
   clearLiveLeasesForUser,
   createPlaybackSession,
+  listActivePlaybackSessions,
   proxyHlsRequest,
   releasePlaybackSession,
   renewPlaybackSession,
@@ -1302,5 +1310,467 @@ test('proxyHlsRequest enforces identity encoding, drops compressed content-lengt
     dns.lookup = originalLookup;
     globalThis.fetch = originalFetch;
     env.playbackSigningSecret = originalSecret;
+  }
+});
+
+test('playback token defaults use 4h HLS, 1h embed, and 30m DRM TTLs', () => {
+  const secret = 'test-playback-signing-secret-32-bytes';
+  const prevHls = process.env.PLAYBACK_HLS_TOKEN_TTL_SECONDS;
+  const prevEmbed = process.env.PLAYBACK_EMBED_TOKEN_TTL_SECONDS;
+  const prevDrm = process.env.PLAYBACK_DRM_TOKEN_TTL_SECONDS;
+  delete process.env.PLAYBACK_HLS_TOKEN_TTL_SECONDS;
+  delete process.env.PLAYBACK_EMBED_TOKEN_TTL_SECONDS;
+  delete process.env.PLAYBACK_DRM_TOKEN_TTL_SECONDS;
+
+  try {
+    const hlsClaims = verifyHlsProxyToken(
+      signHlsProxyToken({ url: 'https://cdn.example.com/vod/master.m3u8' }, { secret }),
+      { secret }
+    );
+    assert.equal(hlsClaims.exp - hlsClaims.iat, DEFAULT_HLS_TOKEN_TTL_SECONDS);
+    assert.equal(DEFAULT_HLS_TOKEN_TTL_SECONDS, 14400);
+
+    const embedClaims = verifyEmbedFrameToken(
+      signEmbedFrameToken({ url: 'https://player.example.com/embed/1' }, { secret }),
+      { secret }
+    );
+    assert.equal(embedClaims.exp - embedClaims.iat, DEFAULT_EMBED_TOKEN_TTL_SECONDS);
+    assert.equal(DEFAULT_EMBED_TOKEN_TTL_SECONDS, 3600);
+
+    const drmClaims = verifyDrmToken(
+      signDrmToken({ licenseUrl: 'https://license.example.com/wv' }, { secret }),
+      { secret }
+    );
+    assert.equal(drmClaims.exp - drmClaims.iat, DEFAULT_DRM_TOKEN_TTL_SECONDS);
+    assert.equal(DEFAULT_DRM_TOKEN_TTL_SECONDS, 1800);
+  } finally {
+    if (prevHls !== undefined) process.env.PLAYBACK_HLS_TOKEN_TTL_SECONDS = prevHls;
+    if (prevEmbed !== undefined) process.env.PLAYBACK_EMBED_TOKEN_TTL_SECONDS = prevEmbed;
+    if (prevDrm !== undefined) process.env.PLAYBACK_DRM_TOKEN_TTL_SECONDS = prevDrm;
+  }
+});
+
+test('heartbeat returns refreshedTokens, 429 includes activeSessions, and forceTakeover evicts oldest session', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'playback-takeover-'));
+  const originalFetch = globalThis.fetch;
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSupabaseRest = env.supabaseRestEnabled;
+  const originalSecret = env.playbackSigningSecret;
+  const originalBase = env.phimApiBaseUrl;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  clearPhimApiCache();
+
+  globalThis.fetch = async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === '/phim/takeover-film') {
+      return jsonResponse({
+        status: true,
+        movie: {
+          slug: 'takeover-film',
+          name: 'Takeover Film',
+          type: 'single',
+          quality: 'FHD',
+          category: [],
+          country: [],
+        },
+        episodes: [
+          {
+            server_name: 'Vietsub #1',
+            server_data: [
+              {
+                slug: 'full',
+                name: 'Full',
+                link_m3u8: 'https://cdn.example.com/takeover/master.m3u8',
+              },
+            ],
+          },
+        ],
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  const user = { id: 'takeover-user-1', role: 'viewer' };
+  try {
+    const detail = await getLiveTitleBySlug('takeover-film');
+    const episodeId = detail.episodes[0].id;
+
+    const first = await createPlaybackSession({
+      user,
+      episodeId,
+      deviceFingerprint: 'tv-living-room',
+      deviceName: 'Living Room TV',
+      platform: 'windows',
+      apiPublicUrl: 'https://api.example.com',
+    });
+
+    const hb = await renewPlaybackSession({
+      user,
+      sessionId: first.sessionId,
+      positionSeconds: 1850,
+      durationSeconds: 7200,
+      apiPublicUrl: 'https://api.example.com',
+    });
+    assert.equal(hb.ok, true);
+    assert.equal(hb.sessionId, first.sessionId);
+    assert.equal(hb.leaseExpiresAt, hb.expiresAt);
+    assert.equal(hb.positionSeconds, 1850);
+    assert.ok(hb.refreshedTokens);
+    assert.ok(hb.refreshedTokens.streamUrl.startsWith('https://api.example.com/v1/playback/hls-proxy?token='));
+    assert.ok(Date.parse(hb.refreshedTokens.expiresAt) > Date.now() + 10000 * 1000);
+
+    const activeBefore = await listActivePlaybackSessions({ user });
+    assert.equal(activeBefore.length, 1);
+    assert.equal(activeBefore[0].sessionId, first.sessionId);
+    assert.equal(activeBefore[0].deviceName, 'Living Room TV');
+
+    let caught429 = null;
+    try {
+      await createPlaybackSession({
+        user,
+        episodeId,
+        deviceFingerprint: 'phone-bedroom',
+        deviceName: 'Bedroom Phone',
+        platform: 'android',
+      });
+    } catch (err) {
+      caught429 = err;
+    }
+    assert.ok(caught429 instanceof HttpError);
+    assert.equal(caught429.statusCode, 429);
+    assert.equal(caught429.details?.code, 'CONCURRENT_STREAM_LIMIT');
+    assert.equal(Array.isArray(caught429.details?.activeSessions), true);
+    assert.equal(caught429.details.activeSessions.length, 1);
+    assert.equal(caught429.details.activeSessions[0].sessionId, first.sessionId);
+    assert.equal(caught429.details.activeSessions[0].deviceId, 'tv-living-room');
+    assert.equal(caught429.details.activeSessions[0].deviceName, 'Living Room TV');
+    assert.equal(caught429.details.activeSessions[0].episodeId, episodeId);
+    assert.ok(caught429.details.activeSessions[0].startedAt);
+
+    const takenOver = await createPlaybackSession({
+      user,
+      episodeId,
+      deviceFingerprint: 'phone-bedroom',
+      deviceName: 'Bedroom Phone',
+      platform: 'android',
+      forceTakeover: true,
+    });
+    assert.notEqual(takenOver.sessionId, first.sessionId);
+
+    const activeAfter = await listActivePlaybackSessions({ user });
+    assert.equal(activeAfter.length, 1);
+    assert.equal(activeAfter[0].sessionId, takenOver.sessionId);
+    assert.equal(activeAfter[0].deviceName, 'Bedroom Phone');
+
+    await assert.rejects(
+      () => renewPlaybackSession({ user, sessionId: first.sessionId, positionSeconds: 10 }),
+      (err) => err instanceof HttpError && err.statusCode === 404
+    );
+  } finally {
+    clearLiveLeasesForUser(user.id);
+    clearPhimApiCache();
+    globalThis.fetch = originalFetch;
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalSupabaseRest;
+    env.playbackSigningSecret = originalSecret;
+    env.phimApiBaseUrl = originalBase;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('rewriteHlsManifest preserves data:, skd:, and blob: URIs while signing external URIs', () => {
+  const manifest = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:5',
+    '#EXT-X-KEY:METHOD=AES-128,URI="data:text/plain;base64,AAAAAAAAAAAAAAAAAAAAAA=="',
+    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay.example.com/asset-1",KEYFORMAT="com.apple.streamingkeydelivery"',
+    '#EXT-X-MAP:URI="blob:https://player.local/init-segment"',
+    '#EXT-X-KEY:METHOD=AES-128,URI="keys/enc.key"',
+    '#EXTINF:6.0,',
+    'seg0.ts',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+
+  const rewritten = rewriteHlsManifest({
+    manifestText: manifest,
+    baseUrl: 'https://cdn.example.com/hls/playlist.m3u8',
+    signUrl: (u) => `https://proxy.test/v1/playback/hls-proxy?u=${encodeURIComponent(u)}`,
+  });
+
+  assert.ok(rewritten.includes('URI="data:text/plain;base64,AAAAAAAAAAAAAAAAAAAAAA=="'));
+  assert.ok(rewritten.includes('URI="skd://fairplay.example.com/asset-1"'));
+  assert.ok(rewritten.includes('URI="blob:https://player.local/init-segment"'));
+  assert.ok(
+    rewritten.includes(
+      `URI="https://proxy.test/v1/playback/hls-proxy?u=${encodeURIComponent('https://cdn.example.com/hls/keys/enc.key')}"`
+    )
+  );
+  assert.ok(
+    rewritten.includes(
+      `https://proxy.test/v1/playback/hls-proxy?u=${encodeURIComponent('https://cdn.example.com/hls/seg0.ts')}`
+    )
+  );
+});
+
+test('proxyHlsRequest strips disguised TS on application/octet-stream (PNG/GIF/BMP), supports HEAD, retries transient 503/ECONNRESET, and enforces stall timeout', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalSecret = env.playbackSigningSecret;
+
+  env.playbackSigningSecret = 'test-playback-signing-secret-32-bytes';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const tsPayload = Buffer.alloc(188 * 3, 0xbb);
+  tsPayload[0] = 0x47;
+  tsPayload[188] = 0x47;
+  tsPayload[376] = 0x47;
+
+  const gifDisguised = Buffer.concat([Buffer.from('GIF89a\x01\x00\x01\x00', 'binary'), tsPayload]);
+  const bmpDisguised = Buffer.concat([Buffer.from('BM\x10\x00\x00\x00\x00\x00', 'binary'), tsPayload]);
+
+  let flakyAttempts = 0;
+  let headMethods = [];
+
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/hls/octet-gif.bin') {
+      return new Response(gifDisguised, {
+        status: 200,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': String(gifDisguised.byteLength),
+        },
+      });
+    }
+    if (parsed.pathname === '/hls/octet-bmp.bin') {
+      const splitStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(bmpDisguised.subarray(0, 4));
+          controller.enqueue(bmpDisguised.subarray(4));
+          controller.close();
+        },
+      });
+      return new Response(splitStream, {
+        status: 200,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': String(bmpDisguised.byteLength),
+        },
+      });
+    }
+    if (parsed.pathname === '/hls/head-405.mp4') {
+      headMethods.push(init?.method);
+      if (init?.method === 'HEAD') {
+        return new Response(null, { status: 405 });
+      }
+      return new Response(Buffer.from('x'), {
+        status: 206,
+        headers: {
+          'content-type': 'video/mp4',
+          'content-length': '1',
+          'content-range': 'bytes 0-0/1024',
+          'accept-ranges': 'bytes',
+        },
+      });
+    }
+    if (parsed.pathname === '/hls/flaky-503.ts') {
+      flakyAttempts += 1;
+      if (flakyAttempts === 1) {
+        return new Response('temporary overload', { status: 503 });
+      }
+      return new Response(tsPayload, {
+        status: 200,
+        headers: { 'content-type': 'video/mp2t', 'content-length': String(tsPayload.byteLength) },
+      });
+    }
+    if (parsed.pathname === '/hls/stalled.ts') {
+      const stalledStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(tsPayload.subarray(0, 188));
+        },
+      });
+      return new Response(stalledStream, {
+        status: 200,
+        headers: { 'content-type': 'video/mp2t' },
+      });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  try {
+    const gifRes = await proxyHlsRequest({
+      token: signHlsProxyToken({ url: 'https://cdn.example.com/hls/octet-gif.bin', sessionId: 's1', episodeId: 'e1' }),
+      stream: false,
+    });
+    assert.equal(gifRes.contentType, 'video/mp2t');
+    assert.equal(Buffer.compare(gifRes.body, tsPayload), 0);
+
+    const bmpStreamRes = await proxyHlsRequest({
+      token: signHlsProxyToken({ url: 'https://cdn.example.com/hls/octet-bmp.bin', sessionId: 's2', episodeId: 'e2' }),
+      stream: true,
+    });
+    assert.equal(bmpStreamRes.contentType, 'video/mp2t');
+    const bmpCollected = bmpStreamRes.stream
+      ? Buffer.from(await new Response(bmpStreamRes.stream).arrayBuffer())
+      : bmpStreamRes.body;
+    assert.equal(Buffer.compare(bmpCollected, tsPayload), 0);
+
+    const headRes = await proxyHlsRequest({
+      token: signHlsProxyToken({ url: 'https://cdn.example.com/hls/head-405.mp4', sessionId: 's3', episodeId: 'e3' }),
+      method: 'HEAD',
+    });
+    assert.deepEqual(headMethods, ['HEAD', 'GET']);
+    assert.equal(headRes.status, 206);
+    assert.equal(headRes.contentType, 'video/mp4');
+    assert.equal(headRes.acceptRanges, 'bytes');
+    assert.equal(headRes.body.byteLength, 0);
+
+    const flakyRes = await proxyHlsRequest({
+      token: signHlsProxyToken({ url: 'https://cdn.example.com/hls/flaky-503.ts', sessionId: 's4', episodeId: 'e4' }),
+      stream: false,
+    });
+    assert.equal(flakyAttempts, 2);
+    assert.equal(Buffer.compare(flakyRes.body, tsPayload), 0);
+
+    let resetAttempts = 0;
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/hls/flaky-reset.ts') {
+        resetAttempts += 1;
+        if (resetAttempts === 1) {
+          const err = new Error('socket hang up');
+          err.code = 'ECONNRESET';
+          throw err;
+        }
+        return new Response(tsPayload, {
+          status: 200,
+          headers: { 'content-type': 'video/mp2t', 'content-length': String(tsPayload.byteLength) },
+        });
+      }
+      return prevFetch(url, init);
+    };
+
+    const resetRes = await proxyHlsRequest({
+      token: signHlsProxyToken({ url: 'https://cdn.example.com/hls/flaky-reset.ts', sessionId: 's4b', episodeId: 'e4b' }),
+      stream: false,
+    });
+    assert.equal(resetAttempts, 2);
+    assert.equal(Buffer.compare(resetRes.body, tsPayload), 0);
+
+    const stalledRes = await proxyHlsRequest({
+      token: signHlsProxyToken({ url: 'https://cdn.example.com/hls/stalled.ts', sessionId: 's5', episodeId: 'e5' }),
+      stream: true,
+      stallTimeoutMs: 40,
+    });
+    assert.ok(stalledRes.stream);
+    const reader = stalledRes.stream.getReader();
+    const firstChunk = await reader.read();
+    assert.equal(firstChunk.done, false);
+    await assert.rejects(() => reader.read(), /stalled/i);
+
+    const app = createApp();
+    const httpServer = http.createServer(app);
+    await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const { port } = httpServer.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const headToken = signHlsProxyToken({
+        url: 'https://cdn.example.com/hls/head-405.mp4',
+        sessionId: 's-head-http',
+        episodeId: 'e-head-http',
+      });
+      const httpHeadRes = await originalFetch(
+        `${baseUrl}/v1/playback/hls-proxy?token=${encodeURIComponent(headToken)}`,
+        { method: 'HEAD' }
+      );
+      assert.equal(httpHeadRes.status, 206);
+      assert.equal(httpHeadRes.headers.get('content-type'), 'video/mp4');
+      assert.equal(httpHeadRes.headers.get('accept-ranges'), 'bytes');
+
+      const unauthSessionsRes = await originalFetch(`${baseUrl}/v1/playback/sessions`);
+      assert.equal(unauthSessionsRes.status, 401);
+
+      const unauthDeleteRes = await originalFetch(
+        `${baseUrl}/v1/playback/sessions/00000000-0000-0000-0000-000000000001`,
+        { method: 'DELETE' }
+      );
+      assert.equal(unauthDeleteRes.status, 401);
+    } finally {
+      await new Promise((resolve) => httpServer.close(resolve));
+    }
+  } finally {
+    dns.lookup = originalLookup;
+    globalThis.fetch = originalFetch;
+    env.playbackSigningSecret = originalSecret;
+  }
+});
+
+test('health diagnostics, X-Request-Id middleware, Swagger production guard, and API db SSL defaults', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevEnableDocs = process.env.ENABLE_DOCS;
+  const prevReject = process.env.DATABASE_SSL_REJECT_UNAUTHORIZED;
+  const prevLogLevel = process.env.LOG_LEVEL;
+  process.env.LOG_LEVEL = 'silent';
+
+  try {
+    delete process.env.DATABASE_SSL_REJECT_UNAUTHORIZED;
+    process.env.NODE_ENV = 'production';
+    assert.deepEqual(buildSslConfig('postgres://u:p@db.example.com:5432/app'), {
+      rejectUnauthorized: true,
+    });
+    process.env.NODE_ENV = 'development';
+    assert.deepEqual(buildSslConfig('postgres://u:p@db.example.com:5432/app'), {
+      rejectUnauthorized: false,
+    });
+    process.env.DATABASE_SSL_REJECT_UNAUTHORIZED = 'true';
+    assert.deepEqual(buildSslConfig('postgres://u:p@db.example.com:5432/app'), {
+      rejectUnauthorized: true,
+    });
+
+    process.env.NODE_ENV = 'production';
+    delete process.env.ENABLE_DOCS;
+    clearHealthPingCacheForTests();
+    const prodApp = createApp();
+    const server = http.createServer(prodApp);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const docsRes = await fetch(`${baseUrl}/docs`, { redirect: 'manual' });
+      assert.equal(docsRes.status, 404);
+      assert.ok(docsRes.headers.get('x-request-id'));
+
+      const healthRes = await fetch(`${baseUrl}/v1/health`, {
+        headers: { 'x-request-id': 'req-trace-123' },
+      });
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.headers.get('x-request-id'), 'req-trace-123');
+      const healthBody = await healthRes.json();
+      assert.ok(healthBody.status === 'ok' || healthBody.status === 'degraded');
+      assert.equal(typeof healthBody.uptimeSeconds, 'number');
+      assert.equal(typeof healthBody.memory?.rssMb, 'number');
+      assert.equal(typeof healthBody.memory?.heapUsedMb, 'number');
+      assert.equal(typeof healthBody.checks?.database?.ok, 'boolean');
+      assert.equal(typeof healthBody.diagnostics?.playback?.activeLiveLeases, 'number');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevEnableDocs === undefined) delete process.env.ENABLE_DOCS;
+    else process.env.ENABLE_DOCS = prevEnableDocs;
+    if (prevReject === undefined) delete process.env.DATABASE_SSL_REJECT_UNAUTHORIZED;
+    else process.env.DATABASE_SSL_REJECT_UNAUTHORIZED = prevReject;
+    if (prevLogLevel === undefined) delete process.env.LOG_LEVEL;
+    else process.env.LOG_LEVEL = prevLogLevel;
   }
 });

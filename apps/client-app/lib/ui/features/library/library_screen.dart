@@ -10,6 +10,7 @@ import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/title_models.dart';
+import '../../../domain/models/user_collection.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
 import '../../core/app_motion.dart';
@@ -49,11 +50,14 @@ class _LibraryScreenState extends State<LibraryScreen>
     with SingleTickerProviderStateMixin {
   late final LibraryViewModel _viewModel;
   late final TabController _tabController;
+  final TextEditingController _historySearchController =
+      TextEditingController();
+  String? _selectedCollectionId;
   int _lastActiveCount = 0;
 
   bool get _showDownloadsTab => !PlatformInfo.isWeb;
 
-  int get _tabCount => _showDownloadsTab ? 4 : 3;
+  int get _tabCount => _showDownloadsTab ? 5 : 4;
 
   @override
   void initState() {
@@ -94,9 +98,270 @@ class _LibraryScreenState extends State<LibraryScreen>
   @override
   void dispose() {
     widget.offlineRepository.activeDownloads.removeListener(_onActiveChanged);
+    _historySearchController.dispose();
     _tabController.dispose();
     _viewModel.dispose();
     super.dispose();
+  }
+
+  void _showMessage(String message) {
+    if (!mounted || message.isEmpty) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _confirmClearAllWatchHistory() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Xóa toàn bộ lịch sử xem?'),
+        content: const Text(
+          'Toàn bộ lịch sử và tiến trình xem trên hồ sơ hiện tại sẽ bị xóa.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Xóa tất cả'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _viewModel.clearAllWatchHistory();
+    _historySearchController.clear();
+    _viewModel.setHistorySearchQuery('');
+    _showMessage('Đã xóa toàn bộ lịch sử xem.');
+  }
+
+  Future<void> _handlePurgeExpiredDownloads() async {
+    final removed = await _viewModel.purgeExpiredDownloads();
+    if (!mounted) return;
+    if (removed > 0) {
+      _showMessage('Đã dọn $removed bản tải hết hạn.');
+    } else {
+      _showMessage('Không có bản tải hết hạn nào cần dọn.');
+    }
+  }
+
+  Future<void> _showCreateCollectionDialog() async {
+    final nameController = TextEditingController();
+    final createdName = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Tạo bộ sưu tập mới'),
+        content: TextField(
+          controller: nameController,
+          autofocus: true,
+          decoration: const InputDecoration(
+            hintText: 'Ví dụ: Phim cuối tuần, Yêu thích...',
+          ),
+          onSubmitted: (val) => Navigator.of(dialogContext).pop(val.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.of(dialogContext).pop(nameController.text.trim()),
+            child: const Text('Tạo'),
+          ),
+        ],
+      ),
+    );
+    nameController.dispose();
+    if (createdName == null || createdName.isEmpty || !mounted) return;
+    final created = await _viewModel.createCollection(createdName);
+    if (created != null) {
+      _showMessage('Đã tạo bộ sưu tập "${created.name}".');
+    }
+  }
+
+  Future<void> _showRenameCollectionDialog(UserCollection collection) async {
+    final nameController = TextEditingController(text: collection.name);
+    final nextName = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Đổi tên bộ sưu tập'),
+        content: TextField(
+          controller: nameController,
+          autofocus: true,
+          decoration: const InputDecoration(
+            hintText: 'Nhập tên bộ sưu tập...',
+          ),
+          onSubmitted: (val) => Navigator.of(dialogContext).pop(val.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.of(dialogContext).pop(nameController.text.trim()),
+            child: const Text('Lưu'),
+          ),
+        ],
+      ),
+    );
+    nameController.dispose();
+    if (nextName == null || nextName.isEmpty || !mounted) return;
+    await _viewModel.renameCollection(collection.id, nextName);
+    _showMessage('Đã đổi tên bộ sưu tập.');
+  }
+
+  Future<void> _confirmDeleteCollection(UserCollection collection) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Xóa bộ sưu tập?'),
+        content: Text('Xóa bộ sưu tập "${collection.name}"?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Xóa'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _viewModel.deleteCollection(collection.id);
+    if (_selectedCollectionId == collection.id && mounted) {
+      setState(() => _selectedCollectionId = null);
+    }
+    _showMessage('Đã xóa bộ sưu tập "${collection.name}".');
+  }
+
+  Future<void> _showAssignTitleToCollectionDialog(TitleSummary title) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => ListenableBuilder(
+        listenable: _viewModel,
+        builder: (context, _) {
+          final collections = _viewModel.collections;
+          return AlertDialog(
+            title: Text(
+              'Lưu "${title.title}" vào bộ sưu tập',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            content: SizedBox(
+              width: 380,
+              child: collections.isEmpty
+                  ? const Text(
+                      'Bạn chưa có bộ sưu tập nào. Hãy tạo bộ sưu tập mới để phân loại phim.',
+                      style: TextStyle(color: AppTheme.textSecondary),
+                    )
+                  : ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 320),
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: collections.length,
+                        itemBuilder: (context, index) {
+                          final col = collections[index];
+                          final included = col.titleSlugs.contains(title.slug);
+                          return CheckboxListTile(
+                            value: included,
+                            title: Text(
+                              col.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text('${col.titleSlugs.length} phim'),
+                            onChanged: (_) => _viewModel.toggleTitleInCollection(
+                              col.id,
+                              title.slug,
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+            ),
+            actions: [
+              TextButton.icon(
+                onPressed: _showCreateCollectionDialog,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('Tạo mới'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Xong'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _showPickWatchlistTitlesDialog(UserCollection collection) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => ListenableBuilder(
+        listenable: _viewModel,
+        builder: (context, _) {
+          final latest = _viewModel.collections
+                  .where((c) => c.id == collection.id)
+                  .firstOrNull ??
+              collection;
+          final savedTitles = _viewModel.watchlist;
+          return AlertDialog(
+            title: Text('Thêm phim vào "${latest.name}"'),
+            content: SizedBox(
+              width: 420,
+              child: savedTitles.isEmpty
+                  ? const Text(
+                      'Danh sách Đã lưu hiện đang trống. Hãy lưu phim trước rồi thêm vào bộ sưu tập.',
+                      style: TextStyle(color: AppTheme.textSecondary),
+                    )
+                  : ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 360),
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: savedTitles.length,
+                        itemBuilder: (context, index) {
+                          final item = savedTitles[index];
+                          final included =
+                              latest.titleSlugs.contains(item.slug);
+                          return CheckboxListTile(
+                            value: included,
+                            title: Text(
+                              item.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: item.releaseYear != null
+                                ? Text('${item.releaseYear}')
+                                : null,
+                            onChanged: (_) => _viewModel.toggleTitleInCollection(
+                              latest.id,
+                              item.slug,
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Xong'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   String _formatStorageBytes(int bytes) {
@@ -156,6 +421,7 @@ class _LibraryScreenState extends State<LibraryScreen>
             const Tab(text: 'Lịch sử đã xem'),
             const Tab(text: 'Đã lưu'),
             if (_showDownloadsTab) const Tab(text: 'Tải xuống'),
+            const Tab(text: 'Bộ sưu tập'),
           ],
         ),
       ),
@@ -167,7 +433,8 @@ class _LibraryScreenState extends State<LibraryScreen>
               _viewModel.continueWatching.isEmpty &&
               _viewModel.watchHistory.isEmpty &&
               _viewModel.watchlist.isEmpty &&
-              _viewModel.downloads.isEmpty) {
+              _viewModel.downloads.isEmpty &&
+              _viewModel.collections.isEmpty) {
             body = SkeletonPulseScope(
               key: const ValueKey('library-loading'),
               child: Center(
@@ -195,6 +462,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                 _buildWatchHistoryTab(),
                 _buildWatchlistTab(),
                 if (_showDownloadsTab) _buildDownloadsTab(),
+                _buildCollectionsTab(),
               ],
             );
           }
@@ -375,141 +643,254 @@ class _LibraryScreenState extends State<LibraryScreen>
   }
 
   Widget _buildWatchHistoryTab() {
-    final items = _viewModel.watchHistory;
-    if (items.isEmpty) {
-      return _LibraryEmptyState(
-        icon: Icons.history,
-        message: 'Chưa có lịch sử xem phim.',
-        actionLabel: 'Khám phá ngay',
-        onAction: () => context.go('/'),
-      );
-    }
+    final allItems = _viewModel.watchHistory;
+    final items = _viewModel.filteredWatchHistory;
 
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 960),
-        child: RefreshIndicator(
-          onRefresh: () => _viewModel.load(force: true),
-          child: ListView.separated(
-            padding: const EdgeInsets.all(16),
-            itemCount: items.length,
-            separatorBuilder: (_, _) => const SizedBox(height: 12),
-            itemBuilder: (context, index) {
-              final item = items[index];
-              return Card(
-                clipBehavior: Clip.antiAlias,
-                child: TvFocusable(
-                  borderRadius: BorderRadius.circular(12),
-                  ensureVisibleAlignment: 0.35,
-                  semanticLabel: item.displayTitle,
-                  onTap: () async {
-                    await context.push(
-                      buildWatchRoute(
-                        item.titleSlug,
-                        episodeId: item.episodeId,
-                      ),
-                    );
-                    if (mounted) _viewModel.load();
-                  },
-                  builder: (_, _, _) => Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Row(
-                          children: [
-                            _buildProgressThumbnail(item),
-                            const SizedBox(width: 14),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Expanded(
-                                        child: Text(
-                                          item.displayTitle,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.w700,
-                                            fontSize: 15,
-                                          ),
-                                        ),
-                                      ),
-                                      if (item.completed) ...[
-                                        const SizedBox(width: 8),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 8,
-                                            vertical: 3,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: Colors.green
-                                                .withValues(alpha: 0.18),
-                                            borderRadius:
-                                                BorderRadius.circular(999),
-                                          ),
-                                          child: const Text(
-                                            'Đã xem xong',
-                                            style: TextStyle(
-                                              color: Colors.greenAccent,
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w700,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    _formatHistorySubtitle(item),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: AppTheme.textSecondary,
-                                      fontSize: 13,
-                                      fontFeatures: [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            FilledButton.tonal(
-                              onPressed: () async {
-                                await context.push(
-                                  buildWatchRoute(
-                                    item.titleSlug,
-                                    episodeId: item.episodeId,
-                                  ),
-                                );
-                                if (mounted) _viewModel.load();
-                              },
-                              child: Text(item.completed ? 'Xem lại' : 'Tiếp tục'),
-                            ),
-                            IconButton(
-                              tooltip: 'Xóa khỏi lịch sử',
-                              onPressed: () => _viewModel
-                                  .removeFromWatchHistory(item.episodeId),
-                              icon: const Icon(Icons.delete_outline),
-                            ),
-                          ],
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (allItems.isNotEmpty) ...[
+                    ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _historySearchController,
+                      builder: (context, value, _) => TextField(
+                        controller: _historySearchController,
+                        onChanged: _viewModel.setHistorySearchQuery,
+                        decoration: InputDecoration(
+                          isDense: true,
+                          hintText: 'Lọc lịch sử theo tên phim...',
+                          prefixIcon: const Icon(Icons.search, size: 18),
+                          suffixIcon: value.text.isNotEmpty
+                              ? IconButton(
+                                  tooltip: 'Xóa từ khóa',
+                                  onPressed: () {
+                                    _historySearchController.clear();
+                                    _viewModel.setHistorySearchQuery('');
+                                  },
+                                  icon: const Icon(Icons.clear, size: 18),
+                                )
+                              : null,
                         ),
                       ),
-                      if (!item.completed)
-                        LinearProgressIndicator(
-                          value: item.progressRatio,
-                          minHeight: 3,
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Switch.adaptive(
+                            value: _viewModel.isWatchHistoryPaused,
+                            onChanged: _viewModel.setWatchHistoryPaused,
+                          ),
+                          const SizedBox(width: 6),
+                          const Text(
+                            'Tạm dừng lưu lịch sử',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (allItems.isNotEmpty)
+                        TextButton.icon(
+                          onPressed: _confirmClearAllWatchHistory,
+                          icon: const Icon(
+                            Icons.delete_sweep_outlined,
+                            size: 18,
+                            color: AppTheme.danger,
+                          ),
+                          label: const Text(
+                            'Xóa tất cả',
+                            style: TextStyle(color: AppTheme.danger),
+                          ),
                         ),
                     ],
                   ),
-                ),
-              );
-            },
-          ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: allItems.isEmpty
+                  ? _LibraryEmptyState(
+                      icon: Icons.history,
+                      message: 'Chưa có lịch sử xem phim.',
+                      actionLabel: 'Khám phá ngay',
+                      onAction: () => context.go('/'),
+                    )
+                  : items.isEmpty
+                      ? const _LibraryEmptyState(
+                          icon: Icons.search_off,
+                          message: 'Không tìm thấy phim phù hợp trong lịch sử.',
+                        )
+                      : RefreshIndicator(
+                          onRefresh: () => _viewModel.load(force: true),
+                          child: ListView.separated(
+                            padding: const EdgeInsets.all(16),
+                            itemCount: items.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(height: 12),
+                            itemBuilder: (context, index) {
+                              final item = items[index];
+                              return Card(
+                                clipBehavior: Clip.antiAlias,
+                                child: TvFocusable(
+                                  borderRadius: BorderRadius.circular(12),
+                                  ensureVisibleAlignment: 0.35,
+                                  semanticLabel: item.displayTitle,
+                                  onTap: () async {
+                                    await context.push(
+                                      buildWatchRoute(
+                                        item.titleSlug,
+                                        episodeId: item.episodeId,
+                                      ),
+                                    );
+                                    if (mounted) _viewModel.load();
+                                  },
+                                  builder: (_, _, _) => Column(
+                                    children: [
+                                      Padding(
+                                        padding: const EdgeInsets.all(12),
+                                        child: Row(
+                                          children: [
+                                            _buildProgressThumbnail(item),
+                                            const SizedBox(width: 14),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Row(
+                                                    children: [
+                                                      Expanded(
+                                                        child: Text(
+                                                          item.displayTitle,
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                          style:
+                                                              const TextStyle(
+                                                            fontWeight:
+                                                                FontWeight.w700,
+                                                            fontSize: 15,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      if (item.completed) ...[
+                                                        const SizedBox(
+                                                          width: 8,
+                                                        ),
+                                                        Container(
+                                                          padding:
+                                                              const EdgeInsets
+                                                                  .symmetric(
+                                                            horizontal: 8,
+                                                            vertical: 3,
+                                                          ),
+                                                          decoration:
+                                                              BoxDecoration(
+                                                            color: Colors.green
+                                                                .withValues(
+                                                              alpha: 0.18,
+                                                            ),
+                                                            borderRadius:
+                                                                BorderRadius
+                                                                    .circular(
+                                                              999,
+                                                            ),
+                                                          ),
+                                                          child: const Text(
+                                                            'Đã xem xong',
+                                                            style: TextStyle(
+                                                              color: Colors
+                                                                  .greenAccent,
+                                                              fontSize: 11,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w700,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ],
+                                                  ),
+                                                  const SizedBox(height: 4),
+                                                  Text(
+                                                    _formatHistorySubtitle(
+                                                      item,
+                                                    ),
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      color: AppTheme
+                                                          .textSecondary,
+                                                      fontSize: 13,
+                                                      fontFeatures: [
+                                                        FontFeature
+                                                            .tabularFigures(),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            FilledButton.tonal(
+                                              onPressed: () async {
+                                                await context.push(
+                                                  buildWatchRoute(
+                                                    item.titleSlug,
+                                                    episodeId: item.episodeId,
+                                                  ),
+                                                );
+                                                if (mounted) _viewModel.load();
+                                              },
+                                              child: Text(
+                                                item.completed
+                                                    ? 'Xem lại'
+                                                    : 'Tiếp tục',
+                                              ),
+                                            ),
+                                            IconButton(
+                                              tooltip: 'Xóa khỏi lịch sử',
+                                              onPressed: () => _viewModel
+                                                  .removeFromWatchHistory(
+                                                item.episodeId,
+                                              ),
+                                              icon: const Icon(
+                                                Icons.delete_outline,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      if (!item.completed)
+                                        LinearProgressIndicator(
+                                          value: item.progressRatio,
+                                          minHeight: 3,
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+            ),
+          ],
         ),
       ),
     );
@@ -584,20 +965,41 @@ class _LibraryScreenState extends State<LibraryScreen>
                     Positioned(
                       bottom: 42,
                       right: 4,
-                      child: Material(
-                        color: Colors.black.withValues(alpha: 0.72),
-                        shape: const CircleBorder(),
-                        child: IconButton(
-                          tooltip: 'Bỏ lưu',
-                          visualDensity: VisualDensity.compact,
-                          iconSize: 16,
-                          onPressed: () =>
-                              _viewModel.removeFromWatchlist(title.id),
-                          icon: const Icon(
-                            Icons.bookmark_remove_outlined,
-                            color: AppTheme.textPrimary,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Material(
+                            color: Colors.black.withValues(alpha: 0.72),
+                            shape: const CircleBorder(),
+                            child: IconButton(
+                              tooltip: 'Thêm vào bộ sưu tập',
+                              visualDensity: VisualDensity.compact,
+                              iconSize: 16,
+                              onPressed: () =>
+                                  _showAssignTitleToCollectionDialog(title),
+                              icon: const Icon(
+                                Icons.playlist_add,
+                                color: AppTheme.textPrimary,
+                              ),
+                            ),
                           ),
-                        ),
+                          const SizedBox(width: 4),
+                          Material(
+                            color: Colors.black.withValues(alpha: 0.72),
+                            shape: const CircleBorder(),
+                            child: IconButton(
+                              tooltip: 'Bỏ lưu',
+                              visualDensity: VisualDensity.compact,
+                              iconSize: 16,
+                              onPressed: () =>
+                                  _viewModel.removeFromWatchlist(title.id),
+                              icon: const Icon(
+                                Icons.bookmark_remove_outlined,
+                                color: AppTheme.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -617,27 +1019,42 @@ class _LibraryScreenState extends State<LibraryScreen>
           horizontal: 14,
           vertical: 12,
         ),
-        child: Row(
+        child: Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
           children: [
-            const Icon(
-              Icons.folder_outlined,
-              color: AppTheme.primary,
-              size: 20,
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.folder_outlined,
+                  color: AppTheme.primary,
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  '$completedCount tập đã tải · ${_formatStorageBytes(_viewModel.totalStorageBytes)}',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                '$completedCount tập đã tải',
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
-            ),
-            Text(
-              'Dung lượng: ${_formatStorageBytes(_viewModel.totalStorageBytes)}',
-              style: const TextStyle(
-                color: AppTheme.textSecondary,
-                fontWeight: FontWeight.w600,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
+            OutlinedButton.icon(
+              onPressed: _viewModel.isPurgingExpired
+                  ? null
+                  : _handlePurgeExpiredDownloads,
+              icon: _viewModel.isPurgingExpired
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.cleaning_services_outlined, size: 16),
+              label: const Text('Dọn bản hết hạn'),
             ),
           ],
         ),
@@ -898,6 +1315,317 @@ class _LibraryScreenState extends State<LibraryScreen>
               for (final record in items) _buildCompletedDownloadCard(record),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCollectionsTab() {
+    final collections = _viewModel.collections;
+    final selectedCollection = _selectedCollectionId == null
+        ? null
+        : collections.where((c) => c.id == _selectedCollectionId).firstOrNull;
+
+    if (selectedCollection != null) {
+      return _buildCollectionDetailView(selectedCollection);
+    }
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 960),
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Bộ sưu tập (${collections.length})',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ),
+                  FilledButton.icon(
+                    onPressed: _showCreateCollectionDialog,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('Tạo bộ sưu tập'),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: collections.isEmpty
+                  ? _LibraryEmptyState(
+                      icon: Icons.collections_bookmark_outlined,
+                      message:
+                          'Chưa có bộ sưu tập nào. Hãy tạo danh sách để phân loại phim yêu thích.',
+                      actionLabel: 'Tạo bộ sưu tập',
+                      onAction: _showCreateCollectionDialog,
+                    )
+                  : RefreshIndicator(
+                      onRefresh: () => _viewModel.load(force: true),
+                      child: ListView.separated(
+                        padding: const EdgeInsets.all(16),
+                        itemCount: collections.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 12),
+                        itemBuilder: (context, index) {
+                          final col = collections[index];
+                          return Card(
+                            clipBehavior: Clip.antiAlias,
+                            child: TvFocusable(
+                              borderRadius: BorderRadius.circular(12),
+                              ensureVisibleAlignment: 0.35,
+                              semanticLabel: col.name,
+                              onTap: () => setState(
+                                () => _selectedCollectionId = col.id,
+                              ),
+                              builder: (_, _, _) => Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 12,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Container(
+                                      width: 44,
+                                      height: 44,
+                                      decoration: BoxDecoration(
+                                        color: AppTheme.navIndicator,
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: const Icon(
+                                        Icons.collections_bookmark_rounded,
+                                        color: AppTheme.primary,
+                                        size: 22,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 14),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            col.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w700,
+                                              fontSize: 15,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            '${col.titleSlugs.length} phim',
+                                            style: const TextStyle(
+                                              fontSize: 13,
+                                              color: AppTheme.textSecondary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    PopupMenuButton<String>(
+                                      tooltip: 'Tùy chọn',
+                                      onSelected: (action) {
+                                        if (action == 'rename') {
+                                          _showRenameCollectionDialog(col);
+                                        } else if (action == 'delete') {
+                                          _confirmDeleteCollection(col);
+                                        }
+                                      },
+                                      itemBuilder: (_) => const [
+                                        PopupMenuItem(
+                                          value: 'rename',
+                                          child: Text('Đổi tên'),
+                                        ),
+                                        PopupMenuItem(
+                                          value: 'delete',
+                                          child: Text('Xóa'),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCollectionDetailView(UserCollection collection) {
+    final watchlistBySlug = {
+      for (final title in _viewModel.watchlist) title.slug: title,
+    };
+    final slugs = collection.titleSlugs;
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1100),
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 10, 16, 6),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: 'Quay lại',
+                    onPressed: () =>
+                        setState(() => _selectedCollectionId = null),
+                    icon: const Icon(Icons.arrow_back),
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          collection.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        Text(
+                          '${slugs.length} phim',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppTheme.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _showPickWatchlistTitlesDialog(collection),
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('Thêm phim'),
+                  ),
+                  PopupMenuButton<String>(
+                    tooltip: 'Tùy chọn',
+                    onSelected: (action) {
+                      if (action == 'rename') {
+                        _showRenameCollectionDialog(collection);
+                      } else if (action == 'delete') {
+                        _confirmDeleteCollection(collection);
+                      }
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'rename', child: Text('Đổi tên')),
+                      PopupMenuItem(value: 'delete', child: Text('Xóa')),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: slugs.isEmpty
+                  ? _LibraryEmptyState(
+                      icon: Icons.movie_filter_outlined,
+                      message: 'Chưa có phim nào trong bộ sưu tập này.',
+                      actionLabel: 'Thêm phim đã lưu',
+                      onAction: () =>
+                          _showPickWatchlistTitlesDialog(collection),
+                    )
+                  : GridView.builder(
+                      padding: const EdgeInsets.all(16),
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 180,
+                        mainAxisSpacing: 16,
+                        crossAxisSpacing: 16,
+                        childAspectRatio: 0.54,
+                      ),
+                      itemCount: slugs.length,
+                      itemBuilder: (context, index) {
+                        final slug = slugs[index];
+                        final matched = watchlistBySlug[slug];
+                        if (matched != null) {
+                          return Stack(
+                            children: [
+                              TitleCard(
+                                title: matched,
+                                width: double.infinity,
+                                onTap: () async {
+                                  await context.push(buildTitleRoute(slug));
+                                  if (mounted) _viewModel.load();
+                                },
+                              ),
+                              Positioned(
+                                bottom: 42,
+                                right: 4,
+                                child: Material(
+                                  color: Colors.black.withValues(alpha: 0.72),
+                                  shape: const CircleBorder(),
+                                  child: IconButton(
+                                    tooltip: 'Gỡ khỏi bộ sưu tập',
+                                    visualDensity: VisualDensity.compact,
+                                    iconSize: 16,
+                                    onPressed: () =>
+                                        _viewModel.removeTitleFromCollection(
+                                      collection.id,
+                                      slug,
+                                    ),
+                                    icon: const Icon(
+                                      Icons.close,
+                                      color: AppTheme.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        }
+                        return Card(
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () => context.push(buildTitleRoute(slug)),
+                            child: Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const Icon(
+                                    Icons.movie_outlined,
+                                    size: 36,
+                                    color: AppTheme.textSecondary,
+                                  ),
+                                  const SizedBox(height: 10),
+                                  Text(
+                                    slug,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  TextButton(
+                                    onPressed: () =>
+                                        _viewModel.removeTitleFromCollection(
+                                      collection.id,
+                                      slug,
+                                    ),
+                                    child: const Text('Gỡ'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
         ),
       ),
     );

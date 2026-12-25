@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -55,6 +56,10 @@ class ShortsViewModel extends ChangeNotifier {
       ValueNotifier<String?>(null);
   final ValueNotifier<bool> playPauseFeedbackNotifier =
       ValueNotifier<bool>(false);
+  final ValueNotifier<bool> isSpeedBoostActiveNotifier =
+      ValueNotifier<bool>(false);
+
+  bool get isSpeedBoostActive => isSpeedBoostActiveNotifier.value;
 
   String activeTab = 'drama';
   List<ShortVideoItem> items = const [];
@@ -121,6 +126,37 @@ class ShortsViewModel extends ChangeNotifier {
   List<AiDubCue> _aiCues = const [];
   List<String> _normalizedCueTexts = const [];
   final Set<String> _spokenCueKeys = <String>{};
+  final LinkedHashSet<String> _seenShortIds = LinkedHashSet<String>();
+  static const int _maxSeenShortIds = 100;
+
+  List<String> get seenShortIds => List<String>.unmodifiable(_seenShortIds);
+
+  void _markShortSeen(String shortId) {
+    final id = shortId.trim();
+    if (id.isEmpty) return;
+    _seenShortIds.remove(id);
+    while (_seenShortIds.length >= _maxSeenShortIds) {
+      _seenShortIds.remove(_seenShortIds.first);
+    }
+    _seenShortIds.add(id);
+  }
+
+  Future<void> setSpeedBoost(bool active) async {
+    if (_disposed) return;
+    if (isSpeedBoostActiveNotifier.value == active) return;
+    isSpeedBoostActiveNotifier.value = active;
+    try {
+      await _playerEngine?.setPlaybackSpeed(active ? 2.0 : 1.0);
+    } catch (_) {}
+  }
+
+  void _resetSpeedBoost() {
+    if (!isSpeedBoostActiveNotifier.value) return;
+    isSpeedBoostActiveNotifier.value = false;
+    unawaited(
+      _playerEngine?.setPlaybackSpeed(1.0).catchError((_) {}),
+    );
+  }
 
   bool get _isWeb => isWebOverride ?? kIsWeb;
   bool get _enableStandbyEngine =>
@@ -270,6 +306,7 @@ class ShortsViewModel extends ChangeNotifier {
       _pageDebounceTimer = null;
       _autoplayWatchdogTimer?.cancel();
       _autoplayWatchdogTimer = null;
+      _resetSpeedBoost();
       unawaited(_playerEngine?.pause());
       _disposeStandbyEngine();
       await _stopAiAndRelease(keepEnabledFlag: false);
@@ -302,6 +339,7 @@ class ShortsViewModel extends ChangeNotifier {
     _pageDebounceTimer = null;
     _autoplayWatchdogTimer?.cancel();
     _autoplayWatchdogTimer = null;
+    _resetSpeedBoost();
     await _stopAiAndRelease(keepEnabledFlag: false);
     await _playerEngine?.pause();
     _disposeStandbyEngine();
@@ -339,10 +377,24 @@ class ShortsViewModel extends ChangeNotifier {
         page: 1,
         limit: _pageLimit,
         refresh: refresh,
+        excludeIds: refresh && _seenShortIds.isNotEmpty ? seenShortIds : null,
       );
       if (_disposed || epoch != _feedEpoch || targetTab != activeTab) return;
 
-      items = List<ShortVideoItem>.from(response.items);
+      if (refresh && _seenShortIds.isNotEmpty) {
+        final unseen = <ShortVideoItem>[];
+        final seen = <ShortVideoItem>[];
+        for (final item in response.items) {
+          if (_seenShortIds.contains(item.shortId)) {
+            seen.add(item);
+          } else {
+            unseen.add(item);
+          }
+        }
+        items = [...unseen, ...seen];
+      } else {
+        items = List<ShortVideoItem>.from(response.items);
+      }
       _page = response.page;
       hasMore = response.hasMore;
       currentIndex = 0;
@@ -402,7 +454,7 @@ class ShortsViewModel extends ChangeNotifier {
             _activeLoadedIndex == currentIndex &&
             _standbyLoadedIndex == null) {
           unawaited(_prewarmAndPreloadNeighbors(currentIndex));
-        } else {
+        } else if ((items[currentIndex + 1].streamUrl?.trim() ?? '').isEmpty) {
           shortsRepository.prefetchStream(items[currentIndex + 1].shortId);
         }
       }
@@ -418,6 +470,7 @@ class ShortsViewModel extends ChangeNotifier {
     if (index == currentIndex && _activeLoadedIndex == index) return;
 
     currentIndex = index;
+    _resetSpeedBoost();
     isUserPaused = false;
     showPlayPauseFeedback = false;
     itemErrorMessage = null;
@@ -476,6 +529,9 @@ class ShortsViewModel extends ChangeNotifier {
     _standbyLoadedIndex = null;
     _standbyShortId = null;
 
+    if (index >= 0 && index < items.length) {
+      _markShortSeen(items[index].shortId);
+    }
     _snapshotSub = promoted.snapshotStream.listen(_handlePlayerSnapshot);
     playbackSnapshotNotifier.value = promoted.currentSnapshot;
     _safeNotify();
@@ -713,6 +769,7 @@ class ShortsViewModel extends ChangeNotifier {
       return;
     }
 
+    _markShortSeen(initialItem.shortId);
     final engine = _ensurePlayerEngine();
     _activeLoadedIndex = index;
     _lastPositionSeconds = 0.0;
@@ -1514,6 +1571,7 @@ class ShortsViewModel extends ChangeNotifier {
     playbackSnapshotNotifier.dispose();
     activeSubtitleNotifier.dispose();
     playPauseFeedbackNotifier.dispose();
+    isSpeedBoostActiveNotifier.dispose();
     super.dispose();
   }
 }

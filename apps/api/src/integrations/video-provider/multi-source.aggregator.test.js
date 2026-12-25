@@ -53,9 +53,13 @@ import {
   getPersonalizedRecommendations,
   matchesCategoryFilter,
   matchesSourceFilter,
+  mergeAndDeduplicateItems,
+  resetProviderHealthForTests,
   resolveAnyLiveEpisodeById,
   resolveAnyLiveEpisodeByIdAsync,
+  scoreTitleRelevance,
   searchAggregatedTitles,
+  shouldSkipProvider,
 } from './multi-source.aggregator.js';
 import {
   cleanEpisodeTitle,
@@ -82,10 +86,12 @@ import {
   extractDateFromVietnameseText,
   formatReleaseLabel,
   inferTitleStatus,
+  normalizeSearchText,
   normalizeSynopsis,
   parseDurationMinutes,
   parseDurationSeconds,
   parseIsoReleaseDate,
+  recordProviderFailure,
   stripHtml,
 } from './provider-utils.js';
 import { clearVsmovCache } from './vsmov.live.js';
@@ -5692,5 +5698,201 @@ test('GET /v1/catalog/sources requires admin role, curated home rails hide provi
     await new Promise((resolve) => apiServer.close(resolve));
     await new Promise((resolve) => jwksServer.close(resolve));
     await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('mergeAndDeduplicateItems groups cross-source duplicates by imdbId/tmdbId/title+year, retains richest metadata & clean slug, and avoids false merges', () => {
+  const maccmsCard = {
+    id: 'ff-1',
+    slug: 'ff:99812',
+    type: 'movie',
+    title: 'Spider-Man: No Way Home',
+    originalTitle: 'Spider-Man: No Way Home',
+    synopsis: 'Short blurb.',
+    releaseYear: 2021,
+    posterUrl: 'https://img.nguonc.com/small.jpg',
+    backdropUrl: 'https://img.nguonc.com/small.jpg',
+    rating: 7.5,
+    voteCount: 10,
+    imdbId: 'tt10872600',
+    genres: [{ slug: 'hanh-dong', name: 'Hành Động' }],
+    source: 'ffzy',
+  };
+  const phimApiCard = {
+    id: 'phim-1',
+    slug: 'nguoi-nhen-khong-con-nha',
+    type: 'movie',
+    title: 'Người Nhện: Không Còn Nhà',
+    originalTitle: 'Spider-Man: No Way Home',
+    synopsis: 'Peter Parker đối mặt đa vũ trụ sau khi danh tính Người Nhện bị bại lộ trước toàn thế giới.',
+    releaseYear: 2021,
+    posterUrl: 'https://image.tmdb.org/t/p/w780/poster.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/backdrop.jpg',
+    rating: 8.6,
+    voteCount: 500000,
+    tmdbId: '634649',
+    genres: [{ slug: 'vien-tuong', name: 'Viễn Tưởng' }],
+    source: 'phimapi',
+  };
+  const seriesSameTitle = {
+    id: 'series-1',
+    slug: 'nguoi-nhen-series',
+    type: 'series',
+    title: 'Người Nhện: Không Còn Nhà',
+    originalTitle: 'Spider-Man: No Way Home',
+    releaseYear: 2021,
+    imdbId: 'tt10872600',
+    tmdbId: '634649',
+  };
+  const shortTitleA = {
+    id: 'short-a',
+    slug: 'it-a',
+    type: 'movie',
+    title: 'It',
+    releaseYear: 2017,
+  };
+  const shortTitleB = {
+    id: 'short-b',
+    slug: 'it-b',
+    type: 'movie',
+    title: 'It',
+    releaseYear: 2017,
+  };
+  const missingYearA = {
+    id: 'ny-a',
+    slug: 'missing-year-a',
+    type: 'movie',
+    title: 'The Great Adventure',
+    releaseYear: null,
+  };
+  const missingYearB = {
+    id: 'ny-b',
+    slug: 'missing-year-b',
+    type: 'movie',
+    title: 'The Great Adventure',
+    releaseYear: null,
+  };
+
+  const merged = mergeAndDeduplicateItems(
+    [maccmsCard, shortTitleA, missingYearA],
+    [phimApiCard, seriesSameTitle, shortTitleB, missingYearB]
+  );
+
+  assert.equal(merged.length, 6);
+  const spiderMerged = merged[0];
+  assert.equal(spiderMerged.slug, 'nguoi-nhen-khong-con-nha');
+  assert.equal(spiderMerged.title, 'Người Nhện: Không Còn Nhà');
+  assert.equal(spiderMerged.imdbId, 'tt10872600');
+  assert.equal(spiderMerged.tmdbId, '634649');
+  assert.equal(spiderMerged.rating, 8.6);
+  assert.equal(spiderMerged.voteCount, 500000);
+  assert.equal(spiderMerged.posterUrl, 'https://image.tmdb.org/t/p/w780/poster.jpg');
+  assert.equal(spiderMerged.backdropUrl, 'https://image.tmdb.org/t/p/w1280/backdrop.jpg');
+  assert.equal(spiderMerged.synopsis, phimApiCard.synopsis);
+  assert.deepEqual(
+    spiderMerged.genres.map((g) => g.slug).sort(),
+    ['hanh-dong', 'vien-tuong']
+  );
+
+  assert.ok(merged.some((item) => item.slug === 'nguoi-nhen-series' && item.type === 'series'));
+  assert.ok(merged.some((item) => item.slug === 'it-a'));
+  assert.ok(merged.some((item) => item.slug === 'it-b'));
+  assert.ok(merged.some((item) => item.slug === 'missing-year-a'));
+  assert.ok(merged.some((item) => item.slug === 'missing-year-b'));
+});
+
+test('fuzzy typo relevance ranks exact matches cleanly above fuzzy typo matches and caches recommendations with capped fan-out', async () => {
+  const exactScore = scoreTitleRelevance(
+    { title: 'Người Nhện: Không Còn Nhà', originalTitle: 'Spider-Man: No Way Home' },
+    [normalizeSearchText('nguoi nhen')],
+    ['nguoi nhen']
+  );
+  const fuzzyScore = scoreTitleRelevance(
+    { title: 'Người Nhện: Không Còn Nhà', originalTitle: 'Spider-Man: No Way Home' },
+    [normalizeSearchText('nguo nhen')],
+    ['nguo nhen']
+  );
+  const avngerScore = scoreTitleRelevance(
+    { title: 'Biệt Đội Siêu Anh Hùng', originalTitle: 'Avengers: Endgame' },
+    [normalizeSearchText('avnger')],
+    ['avnger']
+  );
+  assert.ok(exactScore > fuzzyScore);
+  assert.ok(fuzzyScore > 0);
+  assert.ok(avngerScore > 0);
+
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const savedProviderEnv = snapshotAndClearProviderEnv();
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = 'https://nguonc.test';
+  clearPhimApiCache();
+  clearNguonCCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  let upstreamCalls = 0;
+  let nguoncCalls = 0;
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'nguonc.test') {
+      nguoncCalls += 1;
+      return jsonResponse({ status: 'success', items: [] });
+    }
+    upstreamCalls += 1;
+    if (parsed.pathname.startsWith('/v1/api/the-loai/')) {
+      return jsonResponse({
+        data: {
+          items: [
+            {
+              slug: `rec-${parsed.pathname.split('/').pop()}`,
+              name: 'Phim Gợi Ý',
+              type: 'single',
+              tmdb: { vote_average: 8.2, vote_count: 100 },
+              category: [{ slug: 'hanh-dong', name: 'Hành Động' }],
+              country: [{ slug: 'han-quoc', name: 'Hàn Quốc' }],
+            },
+          ],
+          params: { pagination: { totalItems: 1 } },
+        },
+      });
+    }
+    return jsonResponse({ data: { items: [], params: { pagination: { totalItems: 0 } } } });
+  };
+
+  try {
+    resetProviderHealthForTests();
+    recordProviderFailure('nguonc', 'timeout');
+    recordProviderFailure('nguonc', 'timeout');
+    recordProviderFailure('nguonc', 'timeout');
+    assert.equal(shouldSkipProvider('nguonc'), true);
+
+    const first = await getPersonalizedRecommendations({
+      preferredGenres: ['hanh-dong', 'vien-tuong'],
+      preferredCountries: ['han-quoc'],
+      excludeSlugs: ['done-1'],
+      limit: 6,
+    });
+    assert.ok(first.items.length >= 1);
+    assert.equal(nguoncCalls, 0);
+    const callsAfterFirst = upstreamCalls;
+    assert.ok(callsAfterFirst <= 2);
+
+    const second = await getPersonalizedRecommendations({
+      preferredGenres: ['HANH-DONG', 'vien-tuong'],
+      preferredCountries: ['HAN-QUOC'],
+      excludeSlugs: ['DONE-1'],
+      limit: 6,
+    });
+    assert.deepEqual(second, first);
+    assert.equal(upstreamCalls, callsAfterFirst);
+  } finally {
+    globalThis.fetch = originalFetch;
+    dns.lookup = originalLookup;
+    restoreProviderEnv(savedProviderEnv);
+    clearPhimApiCache();
+    clearNguonCCache();
+    clearAggregatorCache();
   }
 });

@@ -7,6 +7,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../../core/platform/platform_info.dart';
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/playback_repository.dart';
@@ -79,6 +80,7 @@ class _ShortsScreenState extends State<ShortsScreen>
   DateTime? _lastWheelPageChangeAt;
   bool _isLifecycleActive = true;
   bool _sheetOpen = false;
+  bool _isCleanMode = false;
 
   @override
   void initState() {
@@ -283,6 +285,23 @@ class _ShortsScreenState extends State<ShortsScreen>
     _showToast(msg);
   }
 
+  Future<void> _handleShare(ShortVideoItem item) async {
+    final route = item.titleSlug.isNotEmpty
+        ? buildTitleRoute(item.titleSlug)
+        : '/shorts';
+    final origin = PlatformInfo.webOrigin?.trim();
+    final base = (origin != null && origin.isNotEmpty)
+        ? origin.replaceFirst(RegExp(r'/+$'), '')
+        : widget.authSession.apiBaseUrl.replaceFirst(RegExp(r'/+$'), '');
+    final shareUrl = base.isNotEmpty ? '$base$route' : route;
+    await Clipboard.setData(ClipboardData(text: shareUrl));
+    _showToast('Đã sao chép liên kết');
+  }
+
+  void _toggleCleanMode() {
+    setState(() => _isCleanMode = !_isCleanMode);
+  }
+
   Future<void> _handleOpenEpisodes(ShortVideoItem item) async {
     if (_sheetOpen) return;
     _sheetOpen = true;
@@ -464,23 +483,24 @@ class _ShortsScreenState extends State<ShortsScreen>
                       slideOffsetY: 0.0,
                       child: _buildMainBody(vm, constraints, isWide),
                     ),
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      child: SafeArea(
-                        bottom: false,
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                          child: _TopShortsBar(
-                            activeTab: vm.activeTab,
-                            isLoading: vm.isLoading,
-                            onSelectTab: _handleSwitchTab,
-                            onRefresh: () => unawaited(vm.refreshFeed()),
+                    if (!_isCleanMode)
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        child: SafeArea(
+                          bottom: false,
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                            child: _TopShortsBar(
+                              activeTab: vm.activeTab,
+                              isLoading: vm.isLoading,
+                              onSelectTab: _handleSwitchTab,
+                              onRefresh: () => unawaited(vm.refreshFeed()),
+                            ),
                           ),
                         ),
                       ),
-                    ),
                   ],
                 ),
               );
@@ -618,24 +638,41 @@ class _ShortsScreenState extends State<ShortsScreen>
           pageEngine: pageEngine,
           pageSlotId: pageSlotId,
         ),
-        _buildBottomScrim(),
-        Positioned(
-          right: 12,
-          bottom: 34,
-          child: SafeArea(
-            top: false,
-            child: _buildActionRail(vm, item, isActivePage),
+        if (!_isCleanMode) _buildBottomScrim(),
+        if (!_isCleanMode)
+          Positioned(
+            right: 12,
+            top: 76,
+            bottom: 34,
+            child: SafeArea(
+              top: false,
+              child: Align(
+                alignment: Alignment.bottomRight,
+                child: SingleChildScrollView(
+                  child: _buildActionRail(vm, item, isActivePage),
+                ),
+              ),
+            ),
           ),
-        ),
-        Positioned(
-          left: 14,
-          right: 76,
-          bottom: 20,
-          child: SafeArea(
-            top: false,
-            child: _buildMetadataColumn(vm, item, isActivePage),
+        if (!_isCleanMode)
+          Positioned(
+            left: 14,
+            right: 76,
+            bottom: 20,
+            child: SafeArea(
+              top: false,
+              child: _buildMetadataColumn(vm, item, isActivePage),
+            ),
           ),
-        ),
+        if (_isCleanMode && isActivePage)
+          Positioned(
+            right: 14,
+            bottom: 36,
+            child: SafeArea(
+              top: false,
+              child: _buildExitCleanModeButton(),
+            ),
+          ),
         if (isActivePage)
           Positioned(
             left: 0,
@@ -716,13 +753,20 @@ class _ShortsScreenState extends State<ShortsScreen>
                     pageEngine: pageEngine,
                     pageSlotId: pageSlotId,
                   ),
-                  _buildBottomScrim(),
-                  Positioned(
-                    left: 16,
-                    right: 16,
-                    bottom: 18,
-                    child: _buildMetadataColumn(vm, item, isActivePage),
-                  ),
+                  if (!_isCleanMode) _buildBottomScrim(),
+                  if (!_isCleanMode)
+                    Positioned(
+                      left: 16,
+                      right: 16,
+                      bottom: 18,
+                      child: _buildMetadataColumn(vm, item, isActivePage),
+                    ),
+                  if (_isCleanMode && isActivePage)
+                    Positioned(
+                      right: 14,
+                      bottom: 32,
+                      child: _buildExitCleanModeButton(),
+                    ),
                   if (isActivePage)
                     Positioned(
                       left: 0,
@@ -735,11 +779,18 @@ class _ShortsScreenState extends State<ShortsScreen>
                 ],
               ),
             ),
-            const SizedBox(width: 14),
-            Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: _buildActionRail(vm, item, isActivePage),
-            ),
+            if (!_isCleanMode) ...[
+              const SizedBox(width: 14),
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: frameHeight),
+                child: SingleChildScrollView(
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: _buildActionRail(vm, item, isActivePage),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -765,6 +816,12 @@ class _ShortsScreenState extends State<ShortsScreen>
         onTap: isActivePage ? vm.togglePlayPause : null,
         onDoubleTapDown: isActivePage ? _handleDoubleTap : null,
         onDoubleTap: isActivePage ? () {} : null,
+        onLongPressStart:
+            isActivePage ? (_) => unawaited(vm.setSpeedBoost(true)) : null,
+        onLongPressEnd:
+            isActivePage ? (_) => unawaited(vm.setSpeedBoost(false)) : null,
+        onLongPressCancel:
+            isActivePage ? () => unawaited(vm.setSpeedBoost(false)) : null,
         child: Stack(
           fit: StackFit.expand,
           children: [
@@ -924,6 +981,55 @@ class _ShortsScreenState extends State<ShortsScreen>
                 ),
               ),
             if (isActivePage)
+              ValueListenableBuilder<bool>(
+                valueListenable: vm.isSpeedBoostActiveNotifier,
+                builder: (context, speedBoostActive, _) {
+                  if (!speedBoostActive) return const SizedBox.shrink();
+                  return Positioned(
+                    top: 66,
+                    left: 0,
+                    right: 0,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: AppTheme.primary.withValues(alpha: 0.8),
+                            ),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.fast_forward_rounded,
+                                size: 15,
+                                color: AppTheme.primary,
+                              ),
+                              SizedBox(width: 4),
+                              Text(
+                                '2x',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.white,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            if (isActivePage)
               Positioned.fill(
                 child: RepaintBoundary(
                   child: _HeartBurstLayer(
@@ -933,6 +1039,32 @@ class _ShortsScreenState extends State<ShortsScreen>
                 ),
               ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildExitCleanModeButton() {
+    return TvFocusable(
+      borderRadius: BorderRadius.circular(999),
+      ensureVisible: false,
+      semanticLabel: 'Thoát chế độ gọn',
+      onTap: _toggleCleanMode,
+      builder: (_, _, isHovered) => Container(
+        width: 42,
+        height: 42,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: Colors.black.withValues(alpha: isHovered ? 0.72 : 0.48),
+          border: Border.all(
+            color: Colors.white.withValues(alpha: isHovered ? 0.45 : 0.2),
+          ),
+        ),
+        alignment: Alignment.center,
+        child: const Icon(
+          Icons.visibility_rounded,
+          size: 20,
+          color: Colors.white,
         ),
       ),
     );
@@ -980,6 +1112,9 @@ class _ShortsScreenState extends State<ShortsScreen>
       onOpenEpisodes: () => unawaited(_handleOpenEpisodes(item)),
       onToggleAi: () => unawaited(vm.toggleAiSubtitlesAndDubbing()),
       onToggleMute: () => unawaited(vm.toggleMute()),
+      onShare: () => unawaited(_handleShare(item)),
+      isCleanMode: _isCleanMode,
+      onToggleCleanMode: _toggleCleanMode,
     );
     if (!isActivePage) return rail;
     return FocusScope(

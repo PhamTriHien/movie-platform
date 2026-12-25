@@ -11,10 +11,29 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
           subtitleFontSize: style.fontSize,
           subtitleColorHex: style.colorHex,
           subtitleBgOpacity: style.backgroundOpacity,
+          subtitleOutlineEnabled: style.outlineEnabled,
+          subtitleBottomOffset: style.bottomOffset,
         ),
       );
     } else if (!_disposed) {
       _notifyStateChanged();
+    }
+  }
+
+  void _setAiDubError(String message) {
+    final trimmed = message.trim();
+    final effective = trimmed.isNotEmpty
+        ? trimmed
+        : 'Không thể phát âm thanh lồng tiếng lúc này.';
+    final alreadySameError =
+        aiDubState == AiDubState.error && aiDubError == effective;
+    aiDubState = AiDubState.error;
+    aiDubError = effective;
+    if (!alreadySameError) {
+      final concise = effective.length <= 76
+          ? 'Lồng tiếng AI: $effective'
+          : 'Lồng tiếng AI tạm gián đoạn. Mở bảng Lồng tiếng để thử lại.';
+      _showPlayerNotice(concise);
     }
   }
 
@@ -492,8 +511,7 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
       _cancelAiSubtitleGeneration(clearStatus: false);
       aiSubtitleStatusMessage = formatUserError(e);
       if (isAiDubbingEnabled && selectedSubtitle == null) {
-        aiDubState = AiDubState.error;
-        aiDubError = aiSubtitleStatusMessage;
+        _setAiDubError(aiSubtitleStatusMessage!);
       }
       _notifyStateChanged();
     } finally {
@@ -598,15 +616,16 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
 
     if (snapshot.status == 'error') {
       _cancelAiSubtitleGeneration(clearStatus: false);
-      aiSubtitleStatusMessage = snapshot.error ?? 'Không thể tạo phụ đề AI từ âm thanh.';
+      aiSubtitleStatusMessage =
+          snapshot.error ?? 'Không thể tạo phụ đề AI từ âm thanh.';
       if (isAiDubbingEnabled && selectedSubtitle == null) {
-        aiDubState = AiDubState.error;
-        aiDubError = aiSubtitleStatusMessage;
+        _setAiDubError(aiSubtitleStatusMessage!);
       }
       if (!_disposed) _notifyStateChanged();
       return;
     }
 
+    final stageLabel = _playbackRepository.getAsrJobStageLabel(snapshot.jobId);
     if (snapshot.status == 'completed') {
       _aiSubtitlePollTimer?.cancel();
       _aiSubtitlePollTimer = null;
@@ -626,10 +645,13 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
       final pct = snapshot.progress != null
           ? ' (${(snapshot.progress! * 100).round()}%)'
           : '';
-      aiSubtitleStatusMessage =
-          'Đã nhận diện ${snapshot.cueCount} câu thoại, đang dịch tiếp$pct...';
+      aiSubtitleStatusMessage = (stageLabel != null && stageLabel.isNotEmpty)
+          ? '$stageLabel · ${snapshot.cueCount} câu$pct'
+          : 'Đã nhận diện ${snapshot.cueCount} câu thoại, đang dịch tiếp$pct...';
     } else {
-      aiSubtitleStatusMessage = 'Đang nghe và nhận diện lời thoại từ âm thanh...';
+      aiSubtitleStatusMessage = (stageLabel != null && stageLabel.isNotEmpty)
+          ? stageLabel
+          : 'Đang nghe và nhận diện lời thoại từ âm thanh...';
     }
 
     final track = snapshot.track;
@@ -781,8 +803,7 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
       _cancelAiSubtitleGeneration(clearStatus: false);
       aiSubtitleStatusMessage = formatUserError(e);
       if (isAiDubbingEnabled && selectedSubtitle == null) {
-        aiDubState = AiDubState.error;
-        aiDubError = aiSubtitleStatusMessage;
+        _setAiDubError(aiSubtitleStatusMessage!);
       }
       _notifyStateChanged();
       return false;
@@ -1071,8 +1092,7 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
         if (_disposed || epoch != _aiDubCueLoadEpoch) return false;
         if (localText == null || localText.trim().isEmpty) {
           if (!_disposed && isAiDubbingEnabled) {
-            aiDubState = AiDubState.error;
-            aiDubError = 'Không thể đọc tệp phụ đề cục bộ để lồng tiếng.';
+            _setAiDubError('Không thể đọc tệp phụ đề cục bộ để lồng tiếng.');
             _notifyStateChanged();
           }
           return false;
@@ -1128,8 +1148,7 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
       return true;
     } catch (e) {
       if (!_disposed && epoch == _aiDubCueLoadEpoch) {
-        aiDubState = AiDubState.error;
-        aiDubError = formatUserError(e);
+        _setAiDubError(formatUserError(e));
         _notifyStateChanged();
       }
       return false;
@@ -1378,9 +1397,9 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
           _consecutiveAiDubTtsErrors += 1;
           if (_consecutiveAiDubTtsErrors >= 3) {
             final changed = aiDubState != AiDubState.error;
-            aiDubState = AiDubState.error;
-            aiDubError =
-                'Không thể phát âm thanh lồng tiếng lúc này. Vui lòng kiểm tra kết nối và thử lại.';
+            _setAiDubError(
+              'Không thể phát âm thanh lồng tiếng lúc này. Vui lòng kiểm tra kết nối và thử lại.',
+            );
             if (changed && !_disposed) {
               _notifyStateChanged();
             }

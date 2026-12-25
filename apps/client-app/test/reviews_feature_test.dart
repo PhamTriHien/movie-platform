@@ -97,6 +97,17 @@ class _TestAuthSession extends ChangeNotifier implements AuthSessionPort {
       throw UnimplementedError();
 
   @override
+  Future<OAuthSignInResult> signInWithOAuthProvider(
+    String provider, {
+    Future<bool> Function(Uri uri)? openExternalUrl,
+    void Function(Uri authorizeUri)? onAuthorizeUriReady,
+  }) async =>
+      const OAuthSignInResult(status: OAuthSignInStatus.cancelled);
+
+  @override
+  Future<void> cancelPendingOAuth() async {}
+
+  @override
   Future<AuthSession?> signUp({
     required String email,
     required String password,

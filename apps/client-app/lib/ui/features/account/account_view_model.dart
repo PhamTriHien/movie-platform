@@ -2,21 +2,26 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
-import '../../../core/platform/platform_info.dart';
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/billing_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
-import '../../../data/services/oauth_loopback_listener.dart';
-import '../../../data/services/oauth_relay_client.dart';
 import '../../../domain/models/api_error.dart';
 import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/auth_models.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../core/user_error_formatter.dart';
+
+typedef AppUpdateSnapshot = ({
+  String currentVersion,
+  String latestVersion,
+  bool hasUpdate,
+  String releaseUrl,
+  String? releaseNotes,
+});
 
 class AccountViewModel extends ChangeNotifier {
   AccountViewModel({
@@ -27,9 +32,9 @@ class AccountViewModel extends ChangeNotifier {
     this.coinRepository,
     this.userSyncRepository,
     this.activityBus,
-    OAuthRelayClient? oauthRelayClient,
-  })  : _relayClient = oauthRelayClient ?? OAuthRelayClient(),
-        _ownsRelayClient = oauthRelayClient == null {
+    this._loadAppVersion,
+    this._checkAppUpdate,
+  }) {
     _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
     _lastNotificationsVersion = activityBus?.notificationsVersion ?? 0;
     _authSession.addListener(_onAuthChanged);
@@ -47,8 +52,8 @@ class AccountViewModel extends ChangeNotifier {
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
   final UserActivityBus? activityBus;
-  final OAuthRelayClient _relayClient;
-  final bool _ownsRelayClient;
+  final Future<String> Function()? _loadAppVersion;
+  final Future<AppUpdateSnapshot> Function()? _checkAppUpdate;
   int _lastEntitlementVersion = 0;
   int _lastNotificationsVersion = 0;
 
@@ -83,8 +88,7 @@ class AccountViewModel extends ChangeNotifier {
   Uri? pendingOAuthUri;
   String? pendingOAuthProvider;
   int _oauthAttemptId = 0;
-  OAuthRelaySession? _activeRelaySession;
-  OAuthLoopbackListener? _activeLoopbackListener;
+  bool _oauthInFlight = false;
   bool _disposed = false;
   bool _wasSignedIn = false;
   String? errorMessage;
@@ -95,6 +99,12 @@ class AccountViewModel extends ChangeNotifier {
   List<UserDevice> devices = const [];
   String? currentFingerprint;
   int? coinBalance;
+
+  String? appVersion;
+  bool isCheckingUpdate = false;
+  bool hasCheckedForUpdate = false;
+  AppUpdateSnapshot? latestUpdateInfo;
+  String? updateErrorMessage;
 
   String _formatError(Object error) => formatUserError(error);
 
@@ -149,11 +159,42 @@ class AccountViewModel extends ChangeNotifier {
     await repo.syncNow();
   }
 
+  Future<void> checkForUpdates() async {
+    final checker = _checkAppUpdate;
+    if (checker == null || isCheckingUpdate || _disposed) return;
+    isCheckingUpdate = true;
+    updateErrorMessage = null;
+    notifyListeners();
+
+    try {
+      final result = await checker();
+      if (_disposed) return;
+      appVersion = result.currentVersion;
+      latestUpdateInfo = result;
+      hasCheckedForUpdate = true;
+    } catch (e) {
+      if (_disposed) return;
+      updateErrorMessage = _formatError(e);
+    } finally {
+      if (!_disposed) {
+        isCheckingUpdate = false;
+        notifyListeners();
+      }
+    }
+  }
+
   void _onAuthChanged() {
     if (_disposed) return;
     final nowSignedIn = _authSession.isSignedIn;
     if (nowSignedIn && !_wasSignedIn) {
       _wasSignedIn = true;
+      if (_oauthInFlight) {
+        isOAuthPending = false;
+        pendingOAuthUri = null;
+        pendingOAuthProvider = null;
+        notifyListeners();
+        return;
+      }
       _clearPendingOAuthAsync();
       load();
       return;
@@ -176,6 +217,11 @@ class AccountViewModel extends ChangeNotifier {
     notifyListeners();
 
     try {
+      if (appVersion == null && _loadAppVersion != null) {
+        try {
+          appVersion = await _loadAppVersion();
+        } catch (_) {}
+      }
       await _profileRepository?.load();
       currentFingerprint = await _authSession.getOrCreateDeviceFingerprint();
       enabledOAuthProviders =
@@ -367,40 +413,25 @@ class AccountViewModel extends ChangeNotifier {
     }
   }
 
-  ({OAuthLoopbackListener? listener, OAuthRelaySession? relaySession})
-      _detachPendingOAuthState() {
+  void _clearPendingOAuthLocalState() {
     _oauthAttemptId++;
-    final listener = _activeLoopbackListener;
-    final relaySession = _activeRelaySession;
-    _activeLoopbackListener = null;
-    _activeRelaySession = null;
+    _oauthInFlight = false;
     isOAuthPending = false;
     pendingOAuthUri = null;
     pendingOAuthProvider = null;
-    return (listener: listener, relaySession: relaySession);
   }
 
   void _clearPendingOAuthAsync() {
-    final detached = _detachPendingOAuthState();
-    if (detached.listener != null) {
-      unawaited(detached.listener!.cancel());
-    }
-    if (detached.relaySession != null) {
-      unawaited(_relayClient.cancelSession(apiBaseUrl, detached.relaySession!));
-    }
+    _clearPendingOAuthLocalState();
+    unawaited(_authSession.cancelPendingOAuth());
   }
 
   Future<void> cancelPendingOAuth() async {
-    final detached = _detachPendingOAuthState();
+    _clearPendingOAuthLocalState();
     if (!_disposed) {
       notifyListeners();
     }
-    if (detached.listener != null) {
-      await detached.listener!.cancel();
-    }
-    if (detached.relaySession != null) {
-      unawaited(_relayClient.cancelSession(apiBaseUrl, detached.relaySession!));
-    }
+    await _authSession.cancelPendingOAuth();
   }
 
   Future<void> signInWithOAuthProvider(
@@ -408,37 +439,51 @@ class AccountViewModel extends ChangeNotifier {
     Future<bool> Function(Uri uri)? openExternalUrl,
   }) async {
     if (_disposed || isLoading) return;
-    final previous = _detachPendingOAuthState();
+    _clearPendingOAuthLocalState();
     final attemptId = ++_oauthAttemptId;
+    _oauthInFlight = true;
     errorMessage = null;
     infoMessage = null;
     notifyListeners();
 
-    if (previous.listener != null) {
-      await previous.listener!.cancel();
-    }
-    if (previous.relaySession != null) {
-      unawaited(_relayClient.cancelSession(apiBaseUrl, previous.relaySession!));
-    }
-    if (_disposed || attemptId != _oauthAttemptId) return;
-
     try {
-      if (PlatformInfo.isWeb && PlatformInfo.isEmbeddedBrowser) {
-        await _signInViaRelay(provider, attemptId);
-      } else if (PlatformInfo.isWeb) {
-        await _signInViaWebPopupOrRedirect(provider, attemptId);
-      } else if (PlatformInfo.isDesktop) {
-        await _signInViaDesktopLoopback(
-          provider,
-          attemptId,
-          openExternalUrl: openExternalUrl,
-        );
-      } else {
-        await _signInViaMobileBrowser(
-          provider,
-          attemptId,
-          openExternalUrl: openExternalUrl,
-        );
+      final result = await _authSession.signInWithOAuthProvider(
+        provider,
+        openExternalUrl: openExternalUrl,
+        onAuthorizeUriReady: (authorizeUri) {
+          if (_disposed || attemptId != _oauthAttemptId) return;
+          isOAuthPending = true;
+          pendingOAuthUri = authorizeUri;
+          pendingOAuthProvider = provider;
+          notifyListeners();
+        },
+      );
+      if (_disposed || attemptId != _oauthAttemptId) return;
+
+      switch (result.status) {
+        case OAuthSignInStatus.completed:
+          isOAuthPending = false;
+          pendingOAuthUri = null;
+          pendingOAuthProvider = null;
+          isLoading = true;
+          notifyListeners();
+          await userSyncRepository?.syncNow();
+          if (!_disposed) {
+            await load();
+          }
+        case OAuthSignInStatus.cancelled:
+          isOAuthPending = false;
+          pendingOAuthUri = null;
+          pendingOAuthProvider = null;
+          notifyListeners();
+        case OAuthSignInStatus.pendingExternalCallback:
+          if (result.infoMessage != null && result.infoMessage!.isNotEmpty) {
+            isOAuthPending = false;
+            pendingOAuthUri = null;
+            pendingOAuthProvider = null;
+            infoMessage = result.infoMessage;
+          }
+          notifyListeners();
       }
     } catch (e) {
       if (_disposed || attemptId != _oauthAttemptId) return;
@@ -446,207 +491,10 @@ class AccountViewModel extends ChangeNotifier {
       isLoading = false;
       errorMessage = _formatError(e);
       notifyListeners();
-    }
-  }
-
-  Future<void> _signInViaRelay(String provider, int attemptId) async {
-    OAuthRelaySession? relay;
-    try {
-      relay = await _relayClient.createSession(apiBaseUrl);
-    } catch (_) {
-      relay = null;
-    }
-    if (_disposed || attemptId != _oauthAttemptId) {
-      if (relay != null) {
-        unawaited(_relayClient.cancelSession(apiBaseUrl, relay));
+    } finally {
+      if (attemptId == _oauthAttemptId) {
+        _oauthInFlight = false;
       }
-      return;
-    }
-
-    if (relay == null) {
-      final authorizeUri = await _authSession.startOAuthSignIn(provider);
-      if (_disposed || attemptId != _oauthAttemptId) return;
-      PlatformInfo.navigateWebSameTab(authorizeUri);
-      return;
-    }
-
-    final authorizeUri = await _authSession.startOAuthSignIn(
-      provider,
-      redirectTo: relay.callbackUrl,
-    );
-    if (_disposed || attemptId != _oauthAttemptId) {
-      unawaited(_relayClient.cancelSession(apiBaseUrl, relay));
-      return;
-    }
-
-    _activeRelaySession = relay;
-    isOAuthPending = true;
-    pendingOAuthUri = authorizeUri;
-    pendingOAuthProvider = provider;
-    notifyListeners();
-
-    if (relay.canOpenSystemBrowser) {
-      await _relayClient.openSystemBrowser(apiBaseUrl, relay, authorizeUri);
-      if (_disposed || attemptId != _oauthAttemptId) return;
-    }
-
-    final result = await _relayClient.waitForResult(
-      apiBaseUrl,
-      relay,
-      isCancelled: () => _disposed || attemptId != _oauthAttemptId,
-    );
-    if (_disposed || attemptId != _oauthAttemptId) return;
-
-    _activeRelaySession = null;
-    isOAuthPending = false;
-    pendingOAuthUri = null;
-    pendingOAuthProvider = null;
-
-    if (result.cancelled) {
-      notifyListeners();
-      return;
-    }
-    if (result.expired) {
-      errorMessage = 'Phiên đăng nhập đã hết hạn. Vui lòng thử lại.';
-      notifyListeners();
-      return;
-    }
-
-    final hasError = (result.error?.trim().isNotEmpty ?? false) ||
-        (result.errorDescription?.trim().isNotEmpty ?? false);
-    if (hasError) {
-      await _authSession.completeOAuthCallback(
-        Uri(
-          path: '/auth/callback',
-          queryParameters: {
-            if (result.error != null && result.error!.trim().isNotEmpty)
-              'error': result.error!.trim(),
-            if (result.errorDescription != null &&
-                result.errorDescription!.trim().isNotEmpty)
-              'error_description': result.errorDescription!.trim(),
-          },
-        ),
-      );
-      return;
-    }
-
-    final code = result.code?.trim();
-    if (code != null && code.isNotEmpty) {
-      await _completeOAuthAndSync(
-        Uri(path: '/auth/callback', queryParameters: {'code': code}),
-      );
-      return;
-    }
-
-    errorMessage = 'Phiên đăng nhập đã hết hạn. Vui lòng thử lại.';
-    notifyListeners();
-  }
-
-  Future<void> _signInViaWebPopupOrRedirect(
-    String provider,
-    int attemptId,
-  ) async {
-    final authorizeUri = await _authSession.startOAuthSignIn(provider);
-    if (_disposed || attemptId != _oauthAttemptId) return;
-
-    final opened = PlatformInfo.openWebPopup(authorizeUri);
-    if (opened) {
-      isOAuthPending = true;
-      pendingOAuthUri = authorizeUri;
-      pendingOAuthProvider = provider;
-      notifyListeners();
-      return;
-    }
-
-    PlatformInfo.navigateWebSameTab(authorizeUri);
-  }
-
-  Future<void> _signInViaDesktopLoopback(
-    String provider,
-    int attemptId, {
-    Future<bool> Function(Uri uri)? openExternalUrl,
-  }) async {
-    final listener = await OAuthLoopbackListener.start();
-    if (_disposed || attemptId != _oauthAttemptId) {
-      await listener.cancel();
-      return;
-    }
-    _activeLoopbackListener = listener;
-
-    final authorizeUri = await _authSession.startOAuthSignIn(
-      provider,
-      redirectTo: listener.callbackUri.toString(),
-    );
-    if (_disposed || attemptId != _oauthAttemptId) {
-      await listener.cancel();
-      return;
-    }
-
-    isOAuthPending = true;
-    pendingOAuthUri = authorizeUri;
-    pendingOAuthProvider = provider;
-    notifyListeners();
-
-    final launched =
-        await (openExternalUrl?.call(authorizeUri) ?? Future<bool>.value(false));
-    if (_disposed || attemptId != _oauthAttemptId) return;
-
-    if (!launched) {
-      _activeLoopbackListener = null;
-      isOAuthPending = false;
-      pendingOAuthUri = null;
-      pendingOAuthProvider = null;
-      await listener.cancel();
-      if (_disposed || attemptId != _oauthAttemptId) return;
-      errorMessage = 'Không thể mở trình duyệt để đăng nhập.';
-      notifyListeners();
-      return;
-    }
-
-    final callbackUri = await listener.waitForCallback();
-    if (_disposed || attemptId != _oauthAttemptId) return;
-
-    _activeLoopbackListener = null;
-    isOAuthPending = false;
-    pendingOAuthUri = null;
-    pendingOAuthProvider = null;
-
-    if (callbackUri == null) {
-      errorMessage = 'Hết thời gian chờ đăng nhập. Vui lòng thử lại.';
-      notifyListeners();
-      return;
-    }
-
-    await _completeOAuthAndSync(callbackUri);
-  }
-
-  Future<void> _signInViaMobileBrowser(
-    String provider,
-    int attemptId, {
-    Future<bool> Function(Uri uri)? openExternalUrl,
-  }) async {
-    final authorizeUri = await _authSession.startOAuthSignIn(provider);
-    if (_disposed || attemptId != _oauthAttemptId) return;
-
-    final launched =
-        await (openExternalUrl?.call(authorizeUri) ?? Future<bool>.value(false));
-    if (_disposed || attemptId != _oauthAttemptId) return;
-
-    if (launched) {
-      infoMessage = 'Đã mở trình duyệt để xác thực tài khoản.';
-    } else {
-      errorMessage = 'Không thể mở trình duyệt để đăng nhập.';
-    }
-    notifyListeners();
-  }
-
-  Future<void> _completeOAuthAndSync(Uri callbackUri) async {
-    isLoading = true;
-    notifyListeners();
-    await _authSession.completeOAuthCallback(callbackUri);
-    await userSyncRepository?.syncNow();
-    if (!_disposed) {
-      await load();
     }
   }
 
@@ -780,9 +628,6 @@ class AccountViewModel extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _clearPendingOAuthAsync();
-    if (_ownsRelayClient) {
-      _relayClient.dispose();
-    }
     _authSession.removeListener(_onAuthChanged);
     _settingsRepository.removeListener(_onSettingsChanged);
     _profileRepository?.removeListener(_onProfilesChanged);

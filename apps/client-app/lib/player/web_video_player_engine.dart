@@ -44,7 +44,15 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   SubtitleTrack? _activeSubtitleTrack;
   bool _subtitlesExplicitlyDisabled = false;
   double _subtitleDelaySeconds = 0.0;
+  double _subtitleBottomOffset = 0.0;
   final Map<String, List<(double, double)>> _originalCueTimesByTrackUrl = {};
+  String _audioEnhancementMode = 'normal';
+  web.AudioContext? _audioContext;
+  web.HTMLVideoElement? _audioGraphVideo;
+  web.MediaElementAudioSourceNode? _mediaSourceNode;
+  web.DynamicsCompressorNode? _compressorNode;
+  web.GainNode? _gainNode;
+  bool _audioGraphFailed = false;
 
   void _emit(PlayerSnapshot next) {
     _snapshot = next;
@@ -110,8 +118,97 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     _positionTicker = null;
   }
 
+  void _teardownAudioGraph() {
+    try {
+      _mediaSourceNode?.disconnect();
+    } catch (_) {}
+    try {
+      _compressorNode?.disconnect();
+    } catch (_) {}
+    try {
+      _gainNode?.disconnect();
+    } catch (_) {}
+    final ctx = _audioContext;
+    _mediaSourceNode = null;
+    _compressorNode = null;
+    _gainNode = null;
+    _audioGraphVideo = null;
+    _audioContext = null;
+    if (ctx != null) {
+      try {
+        unawaited(ctx.close().toDart.catchError((_) => null));
+      } catch (_) {}
+    }
+  }
+
+  void _applyWebAudioEnhancement() {
+    final video = _videoElement;
+    if (video == null || _disposed || _audioGraphFailed) return;
+    if (_audioEnhancementMode == 'normal' && _audioContext == null) {
+      return;
+    }
+    try {
+      if (_audioContext == null || _audioGraphVideo != video) {
+        _teardownAudioGraph();
+        final ctx = web.AudioContext();
+        final source = ctx.createMediaElementSource(video);
+        final compressor = ctx.createDynamicsCompressor();
+        final gain = ctx.createGain();
+        source.connect(compressor);
+        compressor.connect(gain);
+        gain.connect(ctx.destination);
+        _audioContext = ctx;
+        _audioGraphVideo = video;
+        _mediaSourceNode = source;
+        _compressorNode = compressor;
+        _gainNode = gain;
+      }
+      final ctx = _audioContext!;
+      final compressor = _compressorNode!;
+      final gain = _gainNode!;
+      final now = ctx.currentTime;
+      switch (_audioEnhancementMode) {
+        case 'loudness':
+          compressor.threshold.setValueAtTime(-24.0, now);
+          compressor.knee.setValueAtTime(24.0, now);
+          compressor.ratio.setValueAtTime(4.0, now);
+          compressor.attack.setValueAtTime(0.005, now);
+          compressor.release.setValueAtTime(0.25, now);
+          gain.gain.setValueAtTime(1.25, now);
+        case 'night':
+          compressor.threshold.setValueAtTime(-36.0, now);
+          compressor.knee.setValueAtTime(30.0, now);
+          compressor.ratio.setValueAtTime(10.0, now);
+          compressor.attack.setValueAtTime(0.003, now);
+          compressor.release.setValueAtTime(0.2, now);
+          gain.gain.setValueAtTime(1.35, now);
+        case 'boost':
+          compressor.threshold.setValueAtTime(-12.0, now);
+          compressor.knee.setValueAtTime(12.0, now);
+          compressor.ratio.setValueAtTime(6.0, now);
+          compressor.attack.setValueAtTime(0.003, now);
+          compressor.release.setValueAtTime(0.15, now);
+          gain.gain.setValueAtTime(1.5, now);
+        case 'normal':
+        default:
+          compressor.threshold.setValueAtTime(0.0, now);
+          compressor.knee.setValueAtTime(0.0, now);
+          compressor.ratio.setValueAtTime(1.0, now);
+          gain.gain.setValueAtTime(1.0, now);
+      }
+      if (ctx.state == 'suspended') {
+        unawaited(ctx.resume().toDart.catchError((_) => null));
+      }
+    } catch (_) {
+      _teardownAudioGraph();
+      _audioGraphFailed = true;
+    }
+  }
+
   void _clearMediaElements() {
     _stopPositionTicker();
+    _teardownAudioGraph();
+    _audioGraphFailed = false;
     for (final cleanup in _listenerCleanups) {
       cleanup();
     }
@@ -340,6 +437,13 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
     on('playing', (_) {
       if (_disposed) return;
+      if (_audioEnhancementMode != 'normal') {
+        _applyWebAudioEnhancement();
+      } else if (_audioContext != null && _audioContext!.state == 'suspended') {
+        try {
+          unawaited(_audioContext!.resume().toDart.catchError((_) => null));
+        } catch (_) {}
+      }
       _emit(_snapshot.copyWith(status: PlayerStatus.playing, clearError: true));
       _startPositionTicker(video);
     });
@@ -650,6 +754,11 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   @override
   Future<void> play() async {
     _autoPlay = true;
+    if (_audioContext != null && _audioContext!.state == 'suspended') {
+      try {
+        unawaited(_audioContext!.resume().toDart.catchError((_) => null));
+      } catch (_) {}
+    }
     final video = _videoElement;
     if (video != null) {
       await video.play().toDart.catchError((_) => null);
@@ -687,6 +796,16 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
       video.muted = safe <= 0.0;
     }
     _emit(_snapshot.copyWith(volume: safe));
+  }
+
+  @override
+  Future<void> setAudioEnhancement(String mode) async {
+    final normalized = mode.trim().toLowerCase();
+    _audioEnhancementMode = switch (normalized) {
+      'loudness' || 'night' || 'boost' => normalized,
+      _ => 'normal',
+    };
+    _applyWebAudioEnhancement();
   }
 
   web.HTMLTrackElement _createTrackElement(
@@ -768,6 +887,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     }
 
     final delay = _subtitleDelaySeconds;
+    final lineOffset = -1 - (_subtitleBottomOffset / 24.0).round();
     for (var i = 0; i < cues.length; i += 1) {
       final (origStart, origEnd) = originals[i];
       final shiftedStart = (origStart + delay).clamp(0.0, double.infinity);
@@ -779,6 +899,11 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
       } else {
         cue.startTime = shiftedStart;
         cue.endTime = shiftedEnd;
+      }
+      if (_subtitleBottomOffset > 0.5) {
+        try {
+          (cue as JSObject).setProperty('line'.toJS, lineOffset.toJS);
+        } catch (_) {}
       }
     }
   }
@@ -868,17 +993,24 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> setSubtitleStyle(SubtitleStyleConfig style) async {
+    _subtitleBottomOffset = style.bottomOffset.clamp(0.0, 120.0).toDouble();
     final fontSizePx = style.fontSize.clamp(12.0, 48.0).round();
     final rgbHex = (style.colorHex & 0x00FFFFFF)
         .toRadixString(16)
         .padLeft(6, '0')
         .toUpperCase();
     final opacity = style.backgroundOpacity.clamp(0.0, 1.0).toStringAsFixed(2);
+    final weight = style.fontWeight.value;
+    final textShadow = style.outlineEnabled
+        ? '-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000, 0 2px 4px rgba(0, 0, 0, 0.85)'
+        : 'none';
     final css = '''
 video::cue {
   font-size: ${fontSizePx}px;
+  font-weight: $weight;
   color: #$rgbHex;
   background-color: rgba(0, 0, 0, $opacity);
+  text-shadow: $textShadow;
 }
 ''';
     try {
@@ -891,6 +1023,16 @@ video::cue {
       }
       styleEl.textContent = css;
     } catch (_) {}
+
+    final video = _videoElement;
+    if (video != null) {
+      final trackEls = video.querySelectorAll('track');
+      for (var i = 0; i < trackEls.length; i += 1) {
+        final node = trackEls.item(i);
+        if (node == null) continue;
+        _applyDelayToTrackElement(node as web.HTMLTrackElement);
+      }
+    }
   }
 
   @override

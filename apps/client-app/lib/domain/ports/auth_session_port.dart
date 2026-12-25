@@ -2,6 +2,26 @@ import 'package:flutter/foundation.dart';
 
 import '../models/auth_models.dart';
 
+enum OAuthSignInStatus {
+  completed,
+  pendingExternalCallback,
+  cancelled,
+}
+
+class OAuthSignInResult {
+  const OAuthSignInResult({
+    required this.status,
+    this.session,
+    this.authorizeUri,
+    this.infoMessage,
+  });
+
+  final OAuthSignInStatus status;
+  final AuthSession? session;
+  final Uri? authorizeUri;
+  final String? infoMessage;
+}
+
 abstract class AuthSessionPort implements Listenable {
   AuthSession? get currentSession;
   bool get isSignedIn;
@@ -34,5 +54,11 @@ abstract class AuthSessionPort implements Listenable {
   Future<Set<String>> fetchEnabledOAuthProviders({bool forceRefresh = false});
   Future<Uri> startOAuthSignIn(String provider, {String? redirectTo});
   Future<AuthSession> completeOAuthCallback(Uri callbackUri);
+  Future<OAuthSignInResult> signInWithOAuthProvider(
+    String provider, {
+    Future<bool> Function(Uri uri)? openExternalUrl,
+    void Function(Uri authorizeUri)? onAuthorizeUriReady,
+  });
+  Future<void> cancelPendingOAuth();
   Future<void> updateApiBaseUrl(String url);
 }

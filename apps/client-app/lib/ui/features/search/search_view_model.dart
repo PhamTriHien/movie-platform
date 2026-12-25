@@ -84,6 +84,7 @@ class SearchViewModel extends ChangeNotifier {
     final nextIsKids = profileRepository?.isKidsMode ?? false;
     if (nextProfileId != _lastProfileId || nextIsKids != _lastIsKids) {
       _debounce?.cancel();
+      _suggestionDebounce?.cancel();
       _lastProfileId = nextProfileId;
       _lastIsKids = nextIsKids;
       if (nextIsKids && selectedGenre == null && selectedCategory == null) {
@@ -136,15 +137,23 @@ class SearchViewModel extends ChangeNotifier {
   final ValueNotifier<List<String>> searchHistoryNotifier =
       ValueNotifier<List<String>>(const []);
   List<String> get searchHistory => searchHistoryNotifier.value;
+  List<String> suggestions = const [];
+  List<String> trending = const [];
+  String? didYouMean;
   List<TitleSummary> results = const [];
   int total = 0;
   int currentPage = 1;
   static const int pageSize = 20;
+  static const Duration _suggestionDebounceDelay = Duration(milliseconds: 180);
   static const Duration _loadMoreErrorCooldown = Duration(seconds: 3);
   Timer? _debounce;
+  Timer? _suggestionDebounce;
   bool _disposed = false;
+  bool _trendingLoaded = false;
+  String? _lastSuggestedQuery;
   int _searchEpoch = 0;
   int _filtersEpoch = 0;
+  int _suggestionEpoch = 0;
   int _serverLoadedCount = 0;
   bool _hasMoreServerPages = false;
   DateTime? _loadMoreErrorCooldownUntil;
@@ -196,6 +205,10 @@ class SearchViewModel extends ChangeNotifier {
     int? initialYear,
   }) {
     _debounce?.cancel();
+    _suggestionDebounce?.cancel();
+    suggestions = const [];
+    didYouMean = null;
+    _lastSuggestedQuery = null;
     query = initialQuery?.trim() ?? '';
     final normalizedSort = _normalizeParam(initialSort);
     if (normalizedSort != null &&
@@ -220,23 +233,38 @@ class SearchViewModel extends ChangeNotifier {
 
   Future<void> loadInitialFilters() async {
     final epoch = ++_filtersEpoch;
+    final shouldFetchTrending = !_trendingLoaded;
+    final trendingFuture = shouldFetchTrending
+        ? _catalogRepository.fetchSearchSuggestions('', limit: 8)
+        : Future<SearchSuggestionsResponse?>.value(null);
     try {
       final homeFuture = _catalogRepository.getCachedOrFetchHome();
       final historyFuture = _catalogRepository.getSearchHistory();
       final home = await homeFuture;
       final history = await historyFuture;
+      final suggestionsRes = await trendingFuture;
       if (_disposed || epoch != _filtersEpoch) return;
       genres = isKidsMode
           ? home.genres.where(isKidsSafeGenre).toList(growable: false)
           : home.genres;
       countries = home.countries;
       searchHistoryNotifier.value = history;
+      if (shouldFetchTrending && suggestionsRes != null) {
+        trending = suggestionsRes.trending;
+        _trendingLoaded = true;
+      }
       notifyListeners();
     } catch (_) {
       try {
         final history = await _catalogRepository.getSearchHistory();
+        final suggestionsRes = await trendingFuture;
         if (_disposed || epoch != _filtersEpoch) return;
         searchHistoryNotifier.value = history;
+        if (shouldFetchTrending && suggestionsRes != null) {
+          trending = suggestionsRes.trending;
+          _trendingLoaded = true;
+          notifyListeners();
+        }
       } catch (_) {}
     }
   }
@@ -244,7 +272,59 @@ class SearchViewModel extends ChangeNotifier {
   void onQueryChanged(String value) {
     query = value;
     _debounce?.cancel();
+    _suggestionDebounce?.cancel();
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) {
+      final hadSuggestions = suggestions.isNotEmpty || didYouMean != null;
+      _suggestionEpoch += 1;
+      suggestions = const [];
+      didYouMean = null;
+      _lastSuggestedQuery = null;
+      if (hadSuggestions) {
+        notifyListeners();
+      }
+    } else {
+      _suggestionDebounce = Timer(
+        _suggestionDebounceDelay,
+        () => unawaited(_fetchSuggestionsForQuery(trimmed)),
+      );
+    }
     _debounce = Timer(const Duration(milliseconds: 350), search);
+  }
+
+  Future<void> _fetchSuggestionsForQuery(
+    String trimmedQuery, {
+    bool updateDropdown = true,
+  }) async {
+    if (_disposed || trimmedQuery.isEmpty || query.trim() != trimmedQuery) {
+      return;
+    }
+    final epoch = ++_suggestionEpoch;
+    final response = await _catalogRepository.fetchSearchSuggestions(
+      trimmedQuery,
+      limit: 8,
+    );
+    if (_disposed || epoch != _suggestionEpoch || query.trim() != trimmedQuery) {
+      return;
+    }
+    _lastSuggestedQuery = trimmedQuery;
+    if (updateDropdown) {
+      suggestions = response.suggestions;
+    }
+    didYouMean = response.didYouMean;
+    if (trending.isEmpty && response.trending.isNotEmpty) {
+      trending = response.trending;
+      _trendingLoaded = true;
+    }
+    notifyListeners();
+  }
+
+  void clearSuggestions() {
+    _suggestionDebounce?.cancel();
+    _suggestionEpoch += 1;
+    if (suggestions.isEmpty) return;
+    suggestions = const [];
+    notifyListeners();
   }
 
   void setSort(String sortKey) {
@@ -310,9 +390,25 @@ class SearchViewModel extends ChangeNotifier {
     search();
   }
 
-  Future<void> submitSearch() => search(recordHistory: true);
+  Future<void> submitSearch() {
+    clearSuggestions();
+    return search(recordHistory: true);
+  }
+
+  Future<void> selectSuggestion(String value) async {
+    final trimmed = value.trim();
+    query = trimmed;
+    _debounce?.cancel();
+    _suggestionDebounce?.cancel();
+    _suggestionEpoch += 1;
+    suggestions = const [];
+    didYouMean = null;
+    _lastSuggestedQuery = trimmed;
+    await search(recordHistory: true);
+  }
 
   void recordHistoryForCurrentQuery() {
+    clearSuggestions();
     final trimmed = query.trim();
     if (trimmed.isNotEmpty) {
       unawaited(_recordSearchHistoryNonBlocking(trimmed));
@@ -320,9 +416,7 @@ class SearchViewModel extends ChangeNotifier {
   }
 
   Future<void> selectHistoryQuery(String value) async {
-    query = value;
-    _debounce?.cancel();
-    await search(recordHistory: true);
+    await selectSuggestion(value);
   }
 
   Future<void> removeHistoryQuery(String value) async {
@@ -389,6 +483,15 @@ class SearchViewModel extends ChangeNotifier {
     notifyListeners();
 
     final trimmedQuery = query.trim();
+    if (trimmedQuery.isEmpty) {
+      _suggestionDebounce?.cancel();
+      suggestions = const [];
+      didYouMean = null;
+      _lastSuggestedQuery = null;
+    } else if (recordHistory) {
+      _suggestionDebounce?.cancel();
+      suggestions = const [];
+    }
     if (recordHistory && trimmedQuery.isNotEmpty) {
       unawaited(_recordSearchHistoryNonBlocking(trimmedQuery));
     }
@@ -404,6 +507,17 @@ class SearchViewModel extends ChangeNotifier {
       _serverLoadedCount = response.items.length;
       _hasMoreServerPages =
           response.items.isNotEmpty && _serverLoadedCount < response.total;
+      if (trimmedQuery.isNotEmpty &&
+          results.length < 3 &&
+          didYouMean == null &&
+          _lastSuggestedQuery != trimmedQuery) {
+        unawaited(
+          _fetchSuggestionsForQuery(
+            trimmedQuery,
+            updateDropdown: !recordHistory,
+          ),
+        );
+      }
     } catch (e) {
       if (_disposed || epoch != _searchEpoch) return;
       errorMessage = formatUserError(e);
@@ -458,6 +572,7 @@ class SearchViewModel extends ChangeNotifier {
     userSyncRepository?.removeListener(_onSyncChanged);
     activityBus?.removeListener(_onActivityBusChanged);
     _debounce?.cancel();
+    _suggestionDebounce?.cancel();
     searchHistoryNotifier.dispose();
     super.dispose();
   }

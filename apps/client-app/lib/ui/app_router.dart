@@ -7,18 +7,138 @@ import 'core/app_shell.dart';
 import 'core/app_theme.dart';
 import 'core/app_transitions.dart';
 import 'features/account/account_screen.dart';
-import 'features/admin/admin_screen.dart';
+import 'features/admin/admin_screen.dart' deferred as admin_screen_lib;
 import 'features/home/home_screen.dart';
 import 'features/library/library_screen.dart';
 import 'features/notifications/notifications_screen.dart';
-import 'features/plans/plans_screen.dart';
-import 'features/rewards/rewards_screen.dart';
+import 'features/plans/plans_screen.dart' deferred as plans_screen_lib;
+import 'features/rewards/rewards_screen.dart' deferred as rewards_screen_lib;
 import 'features/schedule/schedule_screen.dart';
 import 'features/search/search_screen.dart';
-import 'features/shorts/shorts_screen.dart';
+import 'features/shorts/shorts_screen.dart' deferred as shorts_screen_lib;
 import 'features/support/support_screen.dart';
-import 'features/title_detail/title_detail_screen.dart';
-import 'features/watch/watch_screen.dart';
+import 'features/title_detail/title_detail_screen.dart'
+    deferred as title_detail_screen_lib;
+import 'features/watch/watch_screen.dart' deferred as watch_screen_lib;
+
+final Map<String, bool> _loadedLibraries = <String, bool>{};
+final Map<String, Future<void>> _inFlightLibraryLoads =
+    <String, Future<void>>{};
+
+class _DeferredScreenLoader extends StatefulWidget {
+  const _DeferredScreenLoader({
+    required this.libraryKey,
+    required this.loadLibrary,
+    required this.builder,
+  });
+
+  final String libraryKey;
+  final Future<void> Function() loadLibrary;
+  final WidgetBuilder builder;
+
+  @override
+  State<_DeferredScreenLoader> createState() => _DeferredScreenLoaderState();
+}
+
+class _DeferredScreenLoaderState extends State<_DeferredScreenLoader> {
+  late bool _isLoaded;
+  Object? _loadError;
+
+  @override
+  void initState() {
+    super.initState();
+    _isLoaded = _loadedLibraries[widget.libraryKey] == true;
+    if (!_isLoaded) {
+      _triggerLoad();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _DeferredScreenLoader oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.libraryKey != widget.libraryKey) {
+      _loadError = null;
+      _isLoaded = _loadedLibraries[widget.libraryKey] == true;
+      if (!_isLoaded) {
+        _triggerLoad();
+      }
+    }
+  }
+
+  void _triggerLoad() {
+    final key = widget.libraryKey;
+    var future = _inFlightLibraryLoads[key];
+    if (future == null) {
+      late final Future<void> created;
+      created = widget.loadLibrary().then((_) {
+        _loadedLibraries[key] = true;
+      }).whenComplete(() {
+        if (identical(_inFlightLibraryLoads[key], created)) {
+          _inFlightLibraryLoads.remove(key);
+        }
+      });
+      _inFlightLibraryLoads[key] = created;
+      future = created;
+    }
+
+    future.then(
+      (_) {
+        if (!mounted || widget.libraryKey != key) return;
+        setState(() {
+          _isLoaded = true;
+          _loadError = null;
+        });
+      },
+      onError: (Object error) {
+        if (!mounted || widget.libraryKey != key) return;
+        setState(() {
+          _loadError = error;
+        });
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_isLoaded) {
+      return widget.builder(context);
+    }
+    if (_loadError != null) {
+      return Scaffold(
+        backgroundColor: AppTheme.background,
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.cloud_off_rounded,
+                  size: 44,
+                  color: AppTheme.textSecondary,
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'Không thể tải màn hình. Vui lòng thử lại.',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 16),
+                FilledButton(
+                  onPressed: () {
+                    setState(() => _loadError = null);
+                    _triggerLoad();
+                  },
+                  child: const Text('Thử lại'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    return const ColoredBox(color: AppTheme.background);
+  }
+}
 
 String buildTitleRoute(String slug) => '/title/${Uri.encodeComponent(slug)}';
 
@@ -268,15 +388,19 @@ GoRouter createAppRouter(
                 path: '/shorts',
                 pageBuilder: (context, state) => buildShellTabPage(
                   key: state.pageKey,
-                  child: ShortsScreen(
-                    shortsRepository: deps.shortsRepository,
-                    catalogRepository: deps.catalogRepository,
-                    playbackRepository: deps.playbackRepository,
-                    reviewRepository: deps.reviewRepository,
-                    authSession: deps.authRepository,
-                    playerEngineFactory: deps.playerEngineFactory,
-                    isTabActiveListenable: shortsActiveSignal,
-                    activityBus: deps.activityBus,
+                  child: _DeferredScreenLoader(
+                    libraryKey: 'shorts',
+                    loadLibrary: shorts_screen_lib.loadLibrary,
+                    builder: (_) => shorts_screen_lib.ShortsScreen(
+                      shortsRepository: deps.shortsRepository,
+                      catalogRepository: deps.catalogRepository,
+                      playbackRepository: deps.playbackRepository,
+                      reviewRepository: deps.reviewRepository,
+                      authSession: deps.authRepository,
+                      playerEngineFactory: deps.playerEngineFactory,
+                      isTabActiveListenable: shortsActiveSignal,
+                      activityBus: deps.activityBus,
+                    ),
                   ),
                 ),
               ),
@@ -403,13 +527,17 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: PlansScreen(
-            billingRepository: deps.billingRepository,
-            authSession: deps.authRepository,
-            commercialRepository: deps.commercialRepository,
-            userSyncRepository: deps.userSyncRepository,
-            activityBus: deps.activityBus,
-            initialPaymentStatus: state.uri.queryParameters['status'],
+          child: _DeferredScreenLoader(
+            libraryKey: 'plans',
+            loadLibrary: plans_screen_lib.loadLibrary,
+            builder: (_) => plans_screen_lib.PlansScreen(
+              billingRepository: deps.billingRepository,
+              authSession: deps.authRepository,
+              commercialRepository: deps.commercialRepository,
+              userSyncRepository: deps.userSyncRepository,
+              activityBus: deps.activityBus,
+              initialPaymentStatus: state.uri.queryParameters['status'],
+            ),
           ),
         ),
       ),
@@ -418,10 +546,14 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: RewardsScreen(
-            coinRepository: deps.coinRepository,
-            authSession: deps.authRepository,
-            activityBus: deps.activityBus,
+          child: _DeferredScreenLoader(
+            libraryKey: 'rewards',
+            loadLibrary: rewards_screen_lib.loadLibrary,
+            builder: (_) => rewards_screen_lib.RewardsScreen(
+              coinRepository: deps.coinRepository,
+              authSession: deps.authRepository,
+              activityBus: deps.activityBus,
+            ),
           ),
         ),
       ),
@@ -430,12 +562,16 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: AdminScreen(
-            reviewRepository: deps.reviewRepository,
-            catalogRepository: deps.catalogRepository,
-            authSession: deps.authRepository,
-            commercialRepository: deps.commercialRepository,
-            billingRepository: deps.billingRepository,
+          child: _DeferredScreenLoader(
+            libraryKey: 'admin',
+            loadLibrary: admin_screen_lib.loadLibrary,
+            builder: (_) => admin_screen_lib.AdminScreen(
+              reviewRepository: deps.reviewRepository,
+              catalogRepository: deps.catalogRepository,
+              authSession: deps.authRepository,
+              commercialRepository: deps.commercialRepository,
+              billingRepository: deps.billingRepository,
+            ),
           ),
         ),
       ),
@@ -446,17 +582,21 @@ GoRouter createAppRouter(
           final slug = state.pathParameters['slug']!;
           return buildDetailTransitionPage(
             key: state.pageKey,
-            child: TitleDetailScreen(
-              slug: slug,
-              catalogRepository: deps.catalogRepository,
-              offlineRepository: deps.offlineRepository,
-              reviewRepository: deps.reviewRepository,
-              authSession: deps.authRepository,
-              billingRepository: deps.billingRepository,
-              commercialRepository: deps.commercialRepository,
-              coinRepository: deps.coinRepository,
-              userSyncRepository: deps.userSyncRepository,
-              activityBus: deps.activityBus,
+            child: _DeferredScreenLoader(
+              libraryKey: 'title_detail',
+              loadLibrary: title_detail_screen_lib.loadLibrary,
+              builder: (_) => title_detail_screen_lib.TitleDetailScreen(
+                slug: slug,
+                catalogRepository: deps.catalogRepository,
+                offlineRepository: deps.offlineRepository,
+                reviewRepository: deps.reviewRepository,
+                authSession: deps.authRepository,
+                billingRepository: deps.billingRepository,
+                commercialRepository: deps.commercialRepository,
+                coinRepository: deps.coinRepository,
+                userSyncRepository: deps.userSyncRepository,
+                activityBus: deps.activityBus,
+              ),
             ),
           );
         },
@@ -468,22 +608,26 @@ GoRouter createAppRouter(
           final slug = state.pathParameters['slug']!;
           return buildCinemaPlayerTransitionPage(
             key: state.pageKey,
-            child: WatchScreen(
-              slug: slug,
-              episodeId: state.uri.queryParameters['episodeId'],
-              offlineId: state.uri.queryParameters['offlineId'],
-              catalogRepository: deps.catalogRepository,
-              playbackRepository: deps.playbackRepository,
-              offlineRepository: deps.offlineRepository,
-              authSession: deps.authRepository,
-              windowControl: deps.windowControl,
-              playerEngineFactory: deps.playerEngineFactory,
-              settingsRepository: deps.settingsRepository,
-              reviewRepository: deps.reviewRepository,
-              commercialRepository: deps.commercialRepository,
-              watchPartyRepository: deps.watchPartyRepository,
-              coinRepository: deps.coinRepository,
-              activityBus: deps.activityBus,
+            child: _DeferredScreenLoader(
+              libraryKey: 'watch',
+              loadLibrary: watch_screen_lib.loadLibrary,
+              builder: (_) => watch_screen_lib.WatchScreen(
+                slug: slug,
+                episodeId: state.uri.queryParameters['episodeId'],
+                offlineId: state.uri.queryParameters['offlineId'],
+                catalogRepository: deps.catalogRepository,
+                playbackRepository: deps.playbackRepository,
+                offlineRepository: deps.offlineRepository,
+                authSession: deps.authRepository,
+                windowControl: deps.windowControl,
+                playerEngineFactory: deps.playerEngineFactory,
+                settingsRepository: deps.settingsRepository,
+                reviewRepository: deps.reviewRepository,
+                commercialRepository: deps.commercialRepository,
+                watchPartyRepository: deps.watchPartyRepository,
+                coinRepository: deps.coinRepository,
+                activityBus: deps.activityBus,
+              ),
             ),
           );
         },

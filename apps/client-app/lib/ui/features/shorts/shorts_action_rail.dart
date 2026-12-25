@@ -32,6 +32,9 @@ class ShortsActionRail extends StatelessWidget {
     required this.onOpenEpisodes,
     required this.onToggleAi,
     required this.onToggleMute,
+    this.onShare,
+    this.isCleanMode = false,
+    this.onToggleCleanMode,
     this.firstFocusNode,
   });
 
@@ -46,6 +49,9 @@ class ShortsActionRail extends StatelessWidget {
   final VoidCallback onOpenEpisodes;
   final VoidCallback onToggleAi;
   final VoidCallback onToggleMute;
+  final VoidCallback? onShare;
+  final bool isCleanMode;
+  final VoidCallback? onToggleCleanMode;
   final FocusNode? firstFocusNode;
 
   @override
@@ -65,14 +71,14 @@ class ShortsActionRail extends StatelessWidget {
             semanticLabel: item.likedByMe ? 'Bỏ thích' : 'Thích',
             onTap: onToggleLike,
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
           _RailActionButton(
             icon: Icons.chat_bubble_rounded,
             label: 'Bình luận',
             semanticLabel: 'Bình luận',
             onTap: onOpenComments,
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
           _RailActionButton(
             icon: isSaved
                 ? Icons.bookmark_rounded
@@ -82,8 +88,17 @@ class ShortsActionRail extends StatelessWidget {
             semanticLabel: isSaved ? 'Bỏ lưu' : 'Lưu vào thư viện',
             onTap: onToggleBookmark,
           ),
+          if (onShare != null) ...[
+            const SizedBox(height: 10),
+            _RailActionButton(
+              icon: Icons.share_rounded,
+              label: 'Chia sẻ',
+              semanticLabel: 'Chia sẻ',
+              onTap: onShare!,
+            ),
+          ],
           if (item.hasMultipleEpisodes) ...[
-            const SizedBox(height: 14),
+            const SizedBox(height: 10),
             _RailActionButton(
               icon: Icons.video_library_rounded,
               label: 'Tập',
@@ -92,7 +107,7 @@ class ShortsActionRail extends StatelessWidget {
             ),
           ],
           if (item.supportsAiSubtitles) ...[
-            const SizedBox(height: 14),
+            const SizedBox(height: 10),
             _RailActionButton(
               icon: Icons.subtitles_rounded,
               iconColor: isAiEnabled ? AppTheme.primary : Colors.white,
@@ -104,7 +119,7 @@ class ShortsActionRail extends StatelessWidget {
               onTap: onToggleAi,
             ),
           ],
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
           _RailActionButton(
             icon: isMuted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
             iconColor: isMuted ? AppTheme.textSecondary : Colors.white,
@@ -112,6 +127,19 @@ class ShortsActionRail extends StatelessWidget {
             semanticLabel: isMuted ? 'Bật âm thanh' : 'Tắt âm thanh',
             onTap: onToggleMute,
           ),
+          if (onToggleCleanMode != null) ...[
+            const SizedBox(height: 10),
+            _RailActionButton(
+              icon: isCleanMode
+                  ? Icons.visibility_rounded
+                  : Icons.visibility_off_outlined,
+              iconColor: isCleanMode ? AppTheme.primary : Colors.white,
+              label: 'Chế độ gọn',
+              semanticLabel:
+                  isCleanMode ? 'Thoát chế độ gọn' : 'Bật chế độ gọn',
+              onTap: onToggleCleanMode!,
+            ),
+          ],
         ],
       ),
     );
@@ -162,8 +190,8 @@ class _RailActionButton extends StatelessWidget {
             return AnimatedContainer(
               duration: AppMotion.duration(context, AppMotion.fast),
               curve: AppMotion.easeOut,
-              width: 46,
-              height: 46,
+              width: 44,
+              height: 44,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: Colors.black.withValues(alpha: isHovered ? 0.65 : 0.46),

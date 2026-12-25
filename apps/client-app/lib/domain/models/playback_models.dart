@@ -371,6 +371,32 @@ class PlaybackSession {
     );
   }
 
+  PlaybackSession copyWith({
+    String? manifestUrl,
+    String? directManifestUrl,
+    DrmConfig? drm,
+    DateTime? expiresAt,
+    List<PlaybackSource>? sources,
+  }) {
+    return PlaybackSession(
+      sessionId: sessionId,
+      episodeId: episodeId,
+      streamType: streamType,
+      manifestUrl: manifestUrl ?? this.manifestUrl,
+      directManifestUrl: directManifestUrl ?? this.directManifestUrl,
+      maxResolution: maxResolution,
+      resumePositionSeconds: resumePositionSeconds,
+      drm: drm ?? this.drm,
+      subtitles: subtitles,
+      expiresAt: expiresAt ?? this.expiresAt,
+      activeSourceId: activeSourceId,
+      sources: sources ?? this.sources,
+      skipMarkers: skipMarkers,
+      entitlement: entitlement,
+      capabilities: capabilities,
+    );
+  }
+
   Map<String, dynamic> toJson() => {
         'sessionId': sessionId,
         'episodeId': episodeId,
@@ -391,6 +417,88 @@ class PlaybackSession {
       };
 }
 
+class ActivePlaybackSession {
+  const ActivePlaybackSession({
+    required this.sessionId,
+    this.deviceId,
+    required this.deviceName,
+    required this.platform,
+    this.episodeId,
+    this.titleSlug = '',
+    this.title = '',
+    this.episodeTitle = '',
+    this.startedAt,
+    this.expiresAt,
+  });
+
+  final String sessionId;
+  final String? deviceId;
+  final String deviceName;
+  final String platform;
+  final String? episodeId;
+  final String titleSlug;
+  final String title;
+  final String episodeTitle;
+  final DateTime? startedAt;
+  final DateTime? expiresAt;
+
+  factory ActivePlaybackSession.fromJson(Map<String, dynamic> json) {
+    DateTime? parseDate(Object? raw) {
+      if (raw is String && raw.trim().isNotEmpty) {
+        return DateTime.tryParse(raw.trim());
+      }
+      return null;
+    }
+
+    return ActivePlaybackSession(
+      sessionId: json['sessionId']?.toString() ?? '',
+      deviceId: json['deviceId']?.toString(),
+      deviceName: json['deviceName']?.toString() ?? 'Thiết bị khác',
+      platform: json['platform']?.toString() ?? '',
+      episodeId: json['episodeId']?.toString(),
+      titleSlug: json['titleSlug']?.toString() ?? '',
+      title: json['title']?.toString() ?? '',
+      episodeTitle: json['episodeTitle']?.toString() ?? '',
+      startedAt: parseDate(json['startedAt']),
+      expiresAt: parseDate(json['expiresAt']),
+    );
+  }
+}
+
+class RefreshedPlaybackTokens {
+  const RefreshedPlaybackTokens({
+    this.streamUrl,
+    this.embedUrl,
+    this.drmLicenseToken,
+    this.expiresAt,
+  });
+
+  final String? streamUrl;
+  final String? embedUrl;
+  final String? drmLicenseToken;
+  final DateTime? expiresAt;
+
+  bool get isEmpty =>
+      (streamUrl == null || streamUrl!.isEmpty) &&
+      (embedUrl == null || embedUrl!.isEmpty) &&
+      (drmLicenseToken == null || drmLicenseToken!.isEmpty);
+
+  factory RefreshedPlaybackTokens.fromJson(Map<String, dynamic> json) {
+    String? nonEmpty(Object? raw) {
+      final value = raw?.toString().trim();
+      return (value != null && value.isNotEmpty) ? value : null;
+    }
+
+    final rawExpires = nonEmpty(json['expiresAt']);
+    return RefreshedPlaybackTokens(
+      streamUrl: nonEmpty(json['streamUrl']),
+      embedUrl: nonEmpty(json['embedUrl']),
+      drmLicenseToken: nonEmpty(json['drmLicenseToken']),
+      expiresAt: rawExpires != null ? DateTime.tryParse(rawExpires) : null,
+    );
+  }
+}
+
 class CreatePlaybackSessionRequest {
   const CreatePlaybackSessionRequest({
     required this.episodeId,
@@ -400,6 +508,7 @@ class CreatePlaybackSessionRequest {
     this.sourceId,
     this.profileId,
     this.titleSlug,
+    this.forceTakeover = false,
   });
 
   final String episodeId;
@@ -409,6 +518,7 @@ class CreatePlaybackSessionRequest {
   final String? sourceId;
   final String? profileId;
   final String? titleSlug;
+  final bool forceTakeover;
 
   Map<String, dynamic> toJson() => {
         'episodeId': episodeId,
@@ -420,6 +530,7 @@ class CreatePlaybackSessionRequest {
         if (profileId != null && profileId!.isNotEmpty) 'profileId': profileId,
         if (titleSlug != null && titleSlug!.trim().isNotEmpty)
           'titleSlug': titleSlug!.trim(),
+        if (forceTakeover) 'forceTakeover': true,
       };
 }
 
@@ -427,15 +538,26 @@ class PlaybackHeartbeatResponse {
   const PlaybackHeartbeatResponse({
     required this.ok,
     required this.expiresAt,
+    this.refreshedTokens,
   });
 
   final bool ok;
   final DateTime expiresAt;
+  final RefreshedPlaybackTokens? refreshedTokens;
 
   factory PlaybackHeartbeatResponse.fromJson(Map<String, dynamic> json) {
+    final rawTokens = json['refreshedTokens'];
+    final tokens = rawTokens is Map<String, dynamic>
+        ? RefreshedPlaybackTokens.fromJson(rawTokens)
+        : (rawTokens is Map
+            ? RefreshedPlaybackTokens.fromJson(
+                Map<String, dynamic>.from(rawTokens),
+              )
+            : null);
     return PlaybackHeartbeatResponse(
       ok: (json['ok'] as bool?) ?? false,
       expiresAt: DateTime.parse(json['expiresAt'] as String),
+      refreshedTokens: (tokens != null && !tokens.isEmpty) ? tokens : null,
     );
   }
 }

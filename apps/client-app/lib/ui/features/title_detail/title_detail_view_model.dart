@@ -16,8 +16,8 @@ import '../../../domain/models/billing_models.dart';
 import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/review_models.dart';
 import '../../../domain/models/title_models.dart';
+import '../../../domain/models/offline_vault_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
-import '../../../offline/desktop_offline_vault.dart';
 import '../../core/user_error_formatter.dart';
 
 class TitleDetailViewModel extends ChangeNotifier {

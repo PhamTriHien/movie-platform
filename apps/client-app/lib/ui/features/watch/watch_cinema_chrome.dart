@@ -391,7 +391,7 @@ class _TopCinemaBar extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              if (isDesktop && !isWeb)
+              if (isDesktop && !isWeb) ...[
                 _GlassCircleButton(
                   tooltip: isAlwaysOnTop ? 'Bỏ ghim nổi' : 'Ghim cửa sổ nổi',
                   icon: isAlwaysOnTop
@@ -400,22 +400,22 @@ class _TopCinemaBar extends StatelessWidget {
                   iconColor:
                       isAlwaysOnTop ? AppTheme.primary : AppTheme.textPrimary,
                   onPressed: onToggleAlwaysOnTop,
-                )
-              else ...[
-                if (showPip)
-                  _GlassCircleButton(
-                    tooltip: 'Cửa sổ nổi',
-                    icon: Icons.picture_in_picture_alt_outlined,
-                    onPressed: onEnterPip,
-                  ),
-                if (isTouch) ...[
-                  if (showPip) const SizedBox(width: 8),
-                  _GlassCircleButton(
-                    tooltip: 'Khóa cảm ứng',
-                    icon: Icons.lock_outline_rounded,
-                    onPressed: onLockTouch,
-                  ),
-                ],
+                ),
+                if (showPip) const SizedBox(width: 8),
+              ],
+              if (showPip)
+                _GlassCircleButton(
+                  tooltip: 'Cửa sổ nổi',
+                  icon: Icons.picture_in_picture_alt_outlined,
+                  onPressed: onEnterPip,
+                ),
+              if (isTouch) ...[
+                if (showPip) const SizedBox(width: 8),
+                _GlassCircleButton(
+                  tooltip: 'Khóa cảm ứng',
+                  icon: Icons.lock_outline_rounded,
+                  onPressed: onLockTouch,
+                ),
               ],
             ],
           ),
@@ -480,12 +480,14 @@ class _PlayerPillButton extends StatelessWidget {
     this.icon,
     this.highlighted = false,
     this.focused = false,
+    this.showWarningDot = false,
   });
 
   final String? label;
   final IconData? icon;
   final bool highlighted;
   final bool focused;
+  final bool showWarningDot;
 
   @override
   Widget build(BuildContext context) {
@@ -512,10 +514,32 @@ class _PlayerPillButton extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           if (icon != null) ...[
-            Icon(
-              icon,
-              size: 16,
-              color: highlighted ? AppTheme.primary : AppTheme.textPrimary,
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Icon(
+                  icon,
+                  size: 16,
+                  color: highlighted ? AppTheme.primary : AppTheme.textPrimary,
+                ),
+                if (showWarningDot)
+                  Positioned(
+                    top: -2,
+                    right: -2,
+                    child: Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: Colors.amberAccent,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: Colors.black,
+                          width: 1,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
             if (label != null) const SizedBox(width: 5),
           ],
@@ -992,6 +1016,7 @@ class _BottomCinemaBar extends StatelessWidget {
     this.hasAiDub = true,
     required this.isAiDubOpen,
     required this.isAiDubActive,
+    this.isAiDubError = false,
     required this.isSettingsOpen,
     required this.isMuted,
     required this.volume,
@@ -1037,6 +1062,7 @@ class _BottomCinemaBar extends StatelessWidget {
   final bool hasAiDub;
   final bool isAiDubOpen;
   final bool isAiDubActive;
+  final bool isAiDubError;
   final bool isSettingsOpen;
   final bool isMuted;
   final double volume;
@@ -1319,6 +1345,7 @@ class _BottomCinemaBar extends StatelessWidget {
                           icon: Icons.record_voice_over_outlined,
                           highlighted: isAiDubOpen || isAiDubActive,
                           focused: isFocused,
+                          showWarningDot: isAiDubError,
                         ),
                       ),
                     ),
@@ -1381,6 +1408,8 @@ class _ExternalSubtitleImportDialogState
   final _labelController = TextEditingController(text: 'Vietsub ngoài');
   bool _translateToVi = true;
   bool _isSubmitting = false;
+  bool _isPickingFile = false;
+  String? _pickedFileName;
   String? _validationError;
 
   @override
@@ -1389,6 +1418,60 @@ class _ExternalSubtitleImportDialogState
     _contentController.dispose();
     _labelController.dispose();
     super.dispose();
+  }
+
+  Future<void> _pickLocalSubtitleFile() async {
+    if (_isSubmitting || _isPickingFile) return;
+    setState(() {
+      _isPickingFile = true;
+      _validationError = null;
+    });
+    try {
+      final file = await openFile(
+        acceptedTypeGroups: const [
+          XTypeGroup(
+            label: 'Phụ đề',
+            extensions: ['srt', 'vtt', 'ass'],
+          ),
+        ],
+      );
+      if (file == null || !mounted) {
+        if (mounted) {
+          setState(() => _isPickingFile = false);
+        }
+        return;
+      }
+      final bytes = await file.readAsBytes();
+      final decoded = utf8.decode(bytes, allowMalformed: true).trim();
+      if (!mounted) return;
+      if (decoded.isEmpty) {
+        setState(() {
+          _isPickingFile = false;
+          _validationError = 'Tệp phụ đề được chọn không có nội dung.';
+        });
+        return;
+      }
+      final baseName = file.name.replaceFirst(RegExp(r'\.[^.]+$'), '').trim();
+      setState(() {
+        _isPickingFile = false;
+        _pickedFileName = file.name;
+        _contentController.text = decoded;
+        if (file.path.trim().isNotEmpty) {
+          _pathController.text = file.path.trim();
+        }
+        if (baseName.isNotEmpty &&
+            (_labelController.text.trim().isEmpty ||
+                _labelController.text.trim() == 'Vietsub ngoài')) {
+          _labelController.text = baseName;
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isPickingFile = false;
+        _validationError = formatUserError(e);
+      });
+    }
   }
 
   Future<void> _submit() async {
@@ -1480,11 +1563,40 @@ class _ExternalSubtitleImportDialogState
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: (_isSubmitting || _isPickingFile)
+                        ? null
+                        : _pickLocalSubtitleFile,
+                    icon: const Icon(Icons.folder_open_outlined, size: 18),
+                    label: Text(
+                      _isPickingFile ? 'Đang mở...' : 'Chọn file từ máy',
+                    ),
+                  ),
+                  if (_pickedFileName != null) ...[
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        _pickedFileName!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppTheme.primary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 12),
               TextField(
                 controller: _pathController,
                 decoration: const InputDecoration(
                   labelText: 'Liên kết tệp phụ đề (.srt / .vtt)',
-                  hintText: 'https://... (hoặc bỏ trống nếu dán bên dưới)',
+                  hintText: 'https://... (hoặc bỏ trống nếu chọn tệp / dán bên dưới)',
                 ),
               ),
               const SizedBox(height: 12),

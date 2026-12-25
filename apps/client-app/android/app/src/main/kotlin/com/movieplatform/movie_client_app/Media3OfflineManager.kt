@@ -4,15 +4,15 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.annotation.OptIn
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.dash.DashUtil
@@ -22,33 +22,55 @@ import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadHelper
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.DownloadRequest
+import androidx.media3.exoplayer.offline.DownloadService
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.security.KeyStore
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 @OptIn(UnstableApi::class)
 class Media3OfflineManager(
     private val context: Context,
     messenger: BinaryMessenger,
+    private val secureStorage: AndroidKeystoreStorage? = null,
 ) : MethodChannel.MethodCallHandler {
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val executor = Executors.newFixedThreadPool(4)
-    private val prefs = context.getSharedPreferences("media3_offline_keys", Context.MODE_PRIVATE)
+    companion object {
+        private const val LEGACY_PREFS_NAME = "media3_offline_keys"
+        private const val FALLBACK_ENC_PREFS_NAME = "media3_offline_keys_enc"
+        private const val FALLBACK_KEY_ALIAS = "movie_platform_offline_drm_key_v1"
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_TAG_LENGTH_BITS = 128
+        private const val SECURE_KEY_PREFIX = "media3_offline_key_"
+        private const val SECURE_LIC_PREFIX = "media3_offline_lic_"
+    }
 
-    private val databaseProvider by lazy { StandaloneDatabaseProvider(context) }
-    val downloadCache: SimpleCache by lazy {
-        val dir = File(context.filesDir, "media3_offline_cache")
-        SimpleCache(dir, NoOpCacheEvictor(), databaseProvider)
-    }
-    private val httpDataSourceFactory by lazy {
-        DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
-    }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val executor: ExecutorService
+        get() = Media3DownloadService.getDownloadExecutor()
+    private val legacyPrefs =
+        context.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+    private val fallbackEncPrefs =
+        context.getSharedPreferences(FALLBACK_ENC_PREFS_NAME, Context.MODE_PRIVATE)
+    private val keystoreLock = Any()
+
+    val downloadCache: SimpleCache
+        get() = Media3DownloadService.getDownloadCache(context)
+
+    private val httpDataSourceFactory: DefaultHttpDataSource.Factory
+        get() = Media3DownloadService.getHttpDataSourceFactory()
+
     private var eventSink: EventChannel.EventSink? = null
     private var isTickerRunning = false
 
@@ -70,42 +92,41 @@ class Media3OfflineManager(
         }
     }
 
-    private val downloadManager by lazy {
-        DownloadManager(
-            context,
-            databaseProvider,
-            downloadCache,
-            httpDataSourceFactory,
-            executor,
-        ).apply {
-            maxParallelDownloads = 2
-            addListener(object : DownloadManager.Listener {
-                override fun onDownloadChanged(
-                    downloadManager: DownloadManager,
-                    download: Download,
-                    finalException: Exception?,
-                ) {
-                    emitDownloadEvent(download)
-                    if (downloadManager.currentDownloads.isNotEmpty()) {
-                        ensureTickerStarted()
-                    }
-                }
+    private val downloadManagerListener = object : DownloadManager.Listener {
+        override fun onDownloadChanged(
+            downloadManager: DownloadManager,
+            download: Download,
+            finalException: Exception?,
+        ) {
+            emitDownloadEvent(download)
+            if (downloadManager.currentDownloads.isNotEmpty()) {
+                ensureTickerStarted()
+            }
+        }
 
-                override fun onDownloadRemoved(
-                    downloadManager: DownloadManager,
-                    download: Download,
-                ) {
-                    emitEventMap(
-                        mapOf(
-                            "id" to download.request.id,
-                            "status" to "removing",
-                            "progressPercent" to 0,
-                            "bytesDownloaded" to 0L,
-                            "contentLength" to -1L,
-                        ),
-                    )
-                }
-            })
+        override fun onDownloadRemoved(
+            downloadManager: DownloadManager,
+            download: Download,
+        ) {
+            emitEventMap(
+                mapOf(
+                    "id" to download.request.id,
+                    "status" to "removing",
+                    "progressPercent" to 0,
+                    "bytesDownloaded" to 0L,
+                    "contentLength" to -1L,
+                ),
+            )
+            executor.execute {
+                cleanupDownloadDiskArtifacts(download.request)
+            }
+        }
+    }
+
+    private val downloadManager: DownloadManager by lazy {
+        Media3DownloadService.ensureNotificationChannel(context)
+        Media3DownloadService.getDownloadManager(context).apply {
+            addListener(downloadManagerListener)
             resumeDownloads()
         }
     }
@@ -128,6 +149,169 @@ class Media3OfflineManager(
                     mainHandler.removeCallbacks(progressTicker)
                 }
             })
+    }
+
+    private fun invokeSecureStorage(method: String, args: Map<String, Any?>): String? {
+        val storage = secureStorage ?: return null
+        var output: String? = null
+        synchronized(keystoreLock) {
+            storage.onMethodCall(
+                MethodCall(method, args),
+                object : MethodChannel.Result {
+                    override fun success(result: Any?) {
+                        output = result as? String
+                    }
+
+                    override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                        output = null
+                    }
+
+                    override fun notImplemented() {
+                        output = null
+                    }
+                },
+            )
+        }
+        return output
+    }
+
+    private fun getOrCreateFallbackSecretKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        val existing = keyStore.getKey(FALLBACK_KEY_ALIAS, null) as? SecretKey
+        if (existing != null) {
+            return existing
+        }
+        val keyGenerator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            KEYSTORE_PROVIDER,
+        )
+        val spec = KeyGenParameterSpec.Builder(
+            FALLBACK_KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        keyGenerator.init(spec)
+        return keyGenerator.generateKey()
+    }
+
+    private fun writeSecureValue(secureKey: String, legacyKey: String, value: String) {
+        if (secureStorage != null) {
+            invokeSecureStorage("write", mapOf("key" to secureKey, "value" to value))
+        } else {
+            synchronized(keystoreLock) {
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.ENCRYPT_MODE, getOrCreateFallbackSecretKey())
+                val ivEncoded = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+                val dataEncoded = Base64.encodeToString(
+                    cipher.doFinal(value.toByteArray(StandardCharsets.UTF_8)),
+                    Base64.NO_WRAP,
+                )
+                fallbackEncPrefs.edit().putString(secureKey, "$ivEncoded:$dataEncoded").apply()
+            }
+        }
+        if (legacyPrefs.contains(legacyKey)) {
+            legacyPrefs.edit().remove(legacyKey).apply()
+        }
+    }
+
+    private fun readSecureValue(secureKey: String, legacyKey: String): String? {
+        val stored = if (secureStorage != null) {
+            invokeSecureStorage("read", mapOf("key" to secureKey))
+        } else {
+            synchronized(keystoreLock) {
+                val encoded = fallbackEncPrefs.getString(secureKey, null) ?: return@synchronized null
+                val parts = encoded.split(":")
+                if (parts.size != 2) return@synchronized null
+                try {
+                    val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+                    val cipherBytes = Base64.decode(parts[1], Base64.NO_WRAP)
+                    val cipher = Cipher.getInstance(TRANSFORMATION)
+                    cipher.init(
+                        Cipher.DECRYPT_MODE,
+                        getOrCreateFallbackSecretKey(),
+                        GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv),
+                    )
+                    String(cipher.doFinal(cipherBytes), StandardCharsets.UTF_8)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+        if (!stored.isNullOrEmpty()) {
+            return stored
+        }
+
+        val legacy = legacyPrefs.getString(legacyKey, null)
+        if (!legacy.isNullOrEmpty()) {
+            try {
+                writeSecureValue(secureKey, legacyKey, legacy)
+            } catch (_: Exception) {
+            }
+            return legacy
+        }
+        return null
+    }
+
+    private fun deleteSecureValue(secureKey: String, legacyKey: String) {
+        if (secureStorage != null) {
+            invokeSecureStorage("delete", mapOf("key" to secureKey))
+        } else {
+            fallbackEncPrefs.edit().remove(secureKey).apply()
+        }
+        if (legacyPrefs.contains(legacyKey)) {
+            legacyPrefs.edit().remove(legacyKey).apply()
+        }
+    }
+
+    private fun cleanupDownloadDiskArtifacts(request: DownloadRequest) {
+        try {
+            val cacheKey = request.customCacheKey
+            if (!cacheKey.isNullOrEmpty()) {
+                downloadCache.removeResource(cacheKey)
+            }
+            downloadCache.removeResource(request.uri.toString())
+        } catch (_: Exception) {
+        }
+
+        try {
+            if (request.uri.scheme == "file") {
+                val filePath = request.uri.path
+                if (!filePath.isNullOrEmpty()) {
+                    val target = File(filePath).canonicalFile
+                    val appFiles = context.filesDir.canonicalFile
+                    val appCache = context.cacheDir.canonicalFile
+                    val isInsideAppStorage =
+                        target.path.startsWith(appFiles.path + File.separator) ||
+                            target.path.startsWith(appCache.path + File.separator)
+                    if (isInsideAppStorage && target.exists()) {
+                        target.deleteRecursively()
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        try {
+            val cacheDir = Media3DownloadService.getCacheDirectory(context)
+            pruneEmptySubdirectories(cacheDir, keepRoot = true)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun pruneEmptySubdirectories(dir: File, keepRoot: Boolean) {
+        if (!dir.exists() || !dir.isDirectory) return
+        val children = dir.listFiles() ?: return
+        for (child in children) {
+            if (child.isDirectory) {
+                pruneEmptySubdirectories(child, keepRoot = false)
+            }
+        }
+        if (!keepRoot && dir.listFiles()?.isEmpty() == true) {
+            dir.delete()
+        }
     }
 
     private fun ensureTickerStarted() {
@@ -171,10 +355,68 @@ class Media3OfflineManager(
             "enqueueDownload" -> handleEnqueueDownload(call, result)
             "listDownloads" -> handleListDownloads(result)
             "removeDownload" -> handleRemoveDownload(call, result)
+            "purgeExpired" -> handlePurgeExpired(call, result)
             "getStorageBytes" -> handleGetStorageBytes(result)
             "pauseDownload" -> handlePauseDownload(call, result)
             "resumeDownload" -> handleResumeDownload(call, result)
             else -> result.notImplemented()
+        }
+    }
+
+    private fun dispatchAddDownload(request: DownloadRequest) {
+        downloadManager
+        try {
+            DownloadService.sendAddDownload(
+                context,
+                Media3DownloadService::class.java,
+                request,
+                false,
+            )
+        } catch (_: Exception) {
+            downloadManager.addDownload(request)
+            downloadManager.resumeDownloads()
+        }
+    }
+
+    private fun dispatchRemoveDownload(id: String) {
+        downloadManager
+        try {
+            DownloadService.sendRemoveDownload(
+                context,
+                Media3DownloadService::class.java,
+                id,
+                false,
+            )
+        } catch (_: Exception) {
+            downloadManager.removeDownload(id)
+        }
+    }
+
+    private fun dispatchSetStopReason(id: String, stopReason: Int) {
+        downloadManager
+        try {
+            DownloadService.sendSetStopReason(
+                context,
+                Media3DownloadService::class.java,
+                id,
+                stopReason,
+                false,
+            )
+        } catch (_: Exception) {
+            downloadManager.setStopReason(id, stopReason)
+        }
+    }
+
+    private fun dispatchResumeDownloads() {
+        downloadManager
+        try {
+            DownloadService.sendResumeDownloads(
+                context,
+                Media3DownloadService::class.java,
+                false,
+            )
+        } catch (_: Exception) {
+            downloadManager.resumeDownloads()
         }
     }
 
@@ -221,10 +463,16 @@ class Media3OfflineManager(
                         if (formatWithDrm != null) {
                             keySetBytes = offlineLicenseHelper.downloadLicense(formatWithDrm)
                             keySetBase64 = Base64.encodeToString(keySetBytes, Base64.NO_WRAP)
-                            prefs.edit()
-                                .putString("key_$id", keySetBase64)
-                                .putString("lic_$id", drmLicenseUrl)
-                                .apply()
+                            writeSecureValue(
+                                "$SECURE_KEY_PREFIX$id",
+                                "key_$id",
+                                keySetBase64,
+                            )
+                            writeSecureValue(
+                                "$SECURE_LIC_PREFIX$id",
+                                "lic_$id",
+                                drmLicenseUrl,
+                            )
                         }
                     } finally {
                         offlineLicenseHelper.release()
@@ -243,8 +491,7 @@ class Media3OfflineManager(
                 val request = requestBuilder.build()
 
                 mainHandler.post {
-                    downloadManager.addDownload(request)
-                    downloadManager.resumeDownloads()
+                    dispatchAddDownload(request)
                     ensureTickerStarted()
                     result.success(
                         mapOf(
@@ -334,15 +581,8 @@ class Media3OfflineManager(
                     while (it.moveToNext()) {
                         val download = it.download
                         val id = download.request.id
-                        val status = when (download.state) {
-                            Download.STATE_COMPLETED -> "completed"
-                            Download.STATE_DOWNLOADING -> "downloading"
-                            Download.STATE_FAILED -> "failed"
-                            Download.STATE_REMOVING -> "removing"
-                            Download.STATE_STOPPED -> "stopped"
-                            else -> "queued"
-                        }
-                        val keySetId = prefs.getString("key_$id", null)
+                        val status = mapDownloadState(download.state)
+                        val keySetId = readSecureValue("$SECURE_KEY_PREFIX$id", "key_$id")
                         items.add(
                             mapOf(
                                 "id" to id,
@@ -363,6 +603,39 @@ class Media3OfflineManager(
         }
     }
 
+    private fun releaseAndPurgeDownloadOnWorker(id: String) {
+        val keySetBase64 = readSecureValue("$SECURE_KEY_PREFIX$id", "key_$id")
+        val licenseUrl = readSecureValue("$SECURE_LIC_PREFIX$id", "lic_$id")
+        if (!keySetBase64.isNullOrEmpty() && !licenseUrl.isNullOrEmpty()) {
+            val offlineLicenseHelper = OfflineLicenseHelper.newWidevineInstance(
+                licenseUrl,
+                false,
+                httpDataSourceFactory,
+                emptyMap(),
+                DrmSessionEventListener.EventDispatcher(),
+            )
+            try {
+                offlineLicenseHelper.releaseLicense(
+                    Base64.decode(keySetBase64, Base64.DEFAULT),
+                )
+            } catch (_: Exception) {
+            } finally {
+                offlineLicenseHelper.release()
+            }
+        }
+        deleteSecureValue("$SECURE_KEY_PREFIX$id", "key_$id")
+        deleteSecureValue("$SECURE_LIC_PREFIX$id", "lic_$id")
+
+        val existing = try {
+            downloadManager.downloadIndex.getDownload(id)
+        } catch (_: Exception) {
+            null
+        }
+        if (existing != null) {
+            cleanupDownloadDiskArtifacts(existing.request)
+        }
+    }
+
     private fun handleRemoveDownload(call: MethodCall, result: MethodChannel.Result) {
         val id = call.argument<String>("id")
         if (id.isNullOrEmpty()) {
@@ -372,29 +645,9 @@ class Media3OfflineManager(
 
         executor.execute {
             try {
-                val keySetBase64 = prefs.getString("key_$id", null)
-                val licenseUrl = prefs.getString("lic_$id", null)
-                if (!keySetBase64.isNullOrEmpty() && !licenseUrl.isNullOrEmpty()) {
-                    val offlineLicenseHelper = OfflineLicenseHelper.newWidevineInstance(
-                        licenseUrl,
-                        false,
-                        httpDataSourceFactory,
-                        emptyMap(),
-                        DrmSessionEventListener.EventDispatcher(),
-                    )
-                    try {
-                        offlineLicenseHelper.releaseLicense(
-                            Base64.decode(keySetBase64, Base64.DEFAULT),
-                        )
-                    } catch (_: Exception) {
-                        // Local license removal should still proceed cleanly.
-                    } finally {
-                        offlineLicenseHelper.release()
-                    }
-                }
-                prefs.edit().remove("key_$id").remove("lic_$id").apply()
+                releaseAndPurgeDownloadOnWorker(id)
                 mainHandler.post {
-                    downloadManager.removeDownload(id)
+                    dispatchRemoveDownload(id)
                     result.success(null)
                 }
             } catch (e: Exception) {
@@ -405,10 +658,32 @@ class Media3OfflineManager(
         }
     }
 
+    private fun handlePurgeExpired(call: MethodCall, result: MethodChannel.Result) {
+        val rawIds = call.argument<List<*>>("ids") ?: emptyList<Any>()
+        val ids = rawIds.mapNotNull { (it as? String)?.trim()?.takeIf { value -> value.isNotEmpty() } }
+        executor.execute {
+            try {
+                for (id in ids) {
+                    releaseAndPurgeDownloadOnWorker(id)
+                }
+                mainHandler.post {
+                    for (id in ids) {
+                        dispatchRemoveDownload(id)
+                    }
+                    result.success(ids.size)
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    result.error("purge_error", e.message, null)
+                }
+            }
+        }
+    }
+
     private fun handleGetStorageBytes(result: MethodChannel.Result) {
         executor.execute {
             try {
-                val cacheDir = File(context.filesDir, "media3_offline_cache")
+                val cacheDir = Media3DownloadService.getCacheDirectory(context)
                 val totalBytes = sumDirectoryBytes(cacheDir)
                 mainHandler.post { result.success(totalBytes) }
             } catch (e: Exception) {
@@ -437,7 +712,7 @@ class Media3OfflineManager(
             return
         }
         mainHandler.post {
-            downloadManager.setStopReason(id, 1)
+            dispatchSetStopReason(id, 1)
             result.success(null)
         }
     }
@@ -449,8 +724,8 @@ class Media3OfflineManager(
             return
         }
         mainHandler.post {
-            downloadManager.setStopReason(id, Download.STOP_REASON_NONE)
-            downloadManager.resumeDownloads()
+            dispatchSetStopReason(id, Download.STOP_REASON_NONE)
+            dispatchResumeDownloads()
             ensureTickerStarted()
             result.success(null)
         }

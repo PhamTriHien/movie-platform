@@ -833,6 +833,12 @@ components:
           format: uuid
         profileId:
           type: string
+        preferredLanguage:
+          type: string
+        forceTakeover:
+          type: boolean
+          default: false
+          description: Evicts the oldest active session when at the concurrent stream limit.
     PlaybackSource:
       type: object
       required: [id, label, serverName, streamType, manifestUrl, directManifestUrl, isDefault]
@@ -901,6 +907,46 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SubtitleTrack"
+        expiresAt:
+          type: string
+          format: date-time
+    ActivePlaybackSession:
+      type: object
+      required: [sessionId, deviceName]
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+        deviceId:
+          type: [string, "null"]
+        deviceName:
+          type: string
+        platform:
+          type: [string, "null"]
+        episodeId:
+          type: [string, "null"]
+        titleSlug:
+          type: string
+        title:
+          type: string
+        episodeTitle:
+          type: string
+        startedAt:
+          type: [string, "null"]
+          format: date-time
+        expiresAt:
+          type: [string, "null"]
+          format: date-time
+    RefreshedPlaybackTokens:
+      type: object
+      required: [expiresAt]
+      properties:
+        streamUrl:
+          type: string
+        embedUrl:
+          type: string
+        drmLicenseToken:
+          type: string
         expiresAt:
           type: string
           format: date-time
@@ -1779,6 +1825,38 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PagedTitlesResponse"
+  /v1/search/suggestions:
+    get:
+      summary: Get fast search typeahead suggestions, trending keywords, and did-you-mean hint
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 8
+      responses:
+        "200":
+          description: Search suggestions, trending terms, and optional typo correction
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  suggestions:
+                    type: array
+                    items:
+                      type: string
+                  trending:
+                    type: array
+                    items:
+                      type: string
+                  didYouMean:
+                    type: string
+                    nullable: true
   /v1/playback/session:
     post:
       summary: Authorize and create a playback session
@@ -1799,9 +1877,33 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PlaybackSessionResponse"
+        "429":
+          description: Concurrent stream limit reached with activeSessions metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  statusCode:
+                    type: integer
+                  code:
+                    type: string
+                  message:
+                    type: string
+                  details:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                      maxConcurrentStreams:
+                        type: integer
+                      activeSessions:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/ActivePlaybackSession"
   /v1/playback/heartbeat:
     post:
-      summary: Extend playback lease and update watch progress
+      summary: Extend playback lease, update watch progress, and refresh signed media tokens
       requestBody:
         required: true
         content:
@@ -1819,9 +1921,65 @@ paths:
                 properties:
                   ok:
                     type: boolean
+                  sessionId:
+                    type: string
+                    format: uuid
                   expiresAt:
                     type: string
                     format: date-time
+                  leaseExpiresAt:
+                    type: string
+                    format: date-time
+                  positionSeconds:
+                    type: integer
+                    minimum: 0
+                  refreshedTokens:
+                    $ref: "#/components/schemas/RefreshedPlaybackTokens"
+  /v1/playback/sessions:
+    get:
+      summary: List current user's active playback sessions
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Active playback sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions, activeCount]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ActivePlaybackSession"
+                  activeCount:
+                    type: integer
+  /v1/playback/sessions/{sessionId}:
+    delete:
+      summary: Release a specific active playback session owned by the current user
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Session released
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [released]
+                properties:
+                  released:
+                    type: boolean
   /v1/playback/session/{sessionId}:
     delete:
       summary: Release playback lease immediately
@@ -1844,6 +2002,17 @@ paths:
                   released:
                     type: boolean
   /v1/playback/hls-proxy:
+    head:
+      summary: Probe upstream headers for a signed HLS manifest or segment
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Upstream media headers
     get:
       summary: CORS-safe HLS manifest and segment proxy with signed token
       parameters:
@@ -3376,6 +3545,11 @@ paths:
           schema:
             type: string
             enum: ["0", "1", "true", "false"]
+        - name: excludeIds
+          in: query
+          schema:
+            type: string
+          description: Comma-separated short IDs already seen by the viewer to deprioritize on refresh
       responses:
         "200":
           description: Short video feed items with pagination

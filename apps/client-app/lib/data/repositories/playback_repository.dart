@@ -22,9 +22,32 @@ class PlaybackRepository {
   final LocalOfflineDb? _localDb;
   final String Function()? _activeProfileIdProvider;
   final UserActivityBus? activityBus;
+  final Map<String, ({String? stage, String? stageLabel})> _asrJobStages = {};
 
   String get _activeProfileId =>
       _activeProfileIdProvider?.call() ?? ViewerProfile.defaultProfileId;
+
+  String? getAsrJobStage(String jobId) => _asrJobStages[jobId]?.stage;
+
+  String? getAsrJobStageLabel(String jobId) => _asrJobStages[jobId]?.stageLabel;
+
+  void _recordAsrStageFromJson(Map<String, dynamic> json, String jobId) {
+    if (jobId.isEmpty) return;
+    final stage = json['stage']?.toString().trim();
+    final stageLabel = json['stageLabel']?.toString().trim();
+    if ((stage == null || stage.isEmpty) &&
+        (stageLabel == null || stageLabel.isEmpty)) {
+      return;
+    }
+    if (_asrJobStages.length >= 24 && !_asrJobStages.containsKey(jobId)) {
+      _asrJobStages.remove(_asrJobStages.keys.first);
+    }
+    _asrJobStages[jobId] = (
+      stage: stage != null && stage.isNotEmpty ? stage : null,
+      stageLabel:
+          stageLabel != null && stageLabel.isNotEmpty ? stageLabel : null,
+    );
+  }
 
   SubtitleTrack _resolveSubtitleTrack(SubtitleTrack track) {
     final resolvedUrl = _apiClient.resolveApiUrl(track.url);
@@ -88,6 +111,7 @@ class PlaybackRepository {
     String? sourceId,
     String? titleSlug,
     String? preferredLanguage,
+    bool forceTakeover = false,
   }) async {
     final fingerprint = await _authSession.getOrCreateDeviceFingerprint();
     final request = CreatePlaybackSessionRequest(
@@ -98,6 +122,7 @@ class PlaybackRepository {
       sourceId: sourceId,
       profileId: _activeProfileId,
       titleSlug: titleSlug,
+      forceTakeover: forceTakeover,
     );
     final body = request.toJson();
     final normalizedLang = preferredLanguage?.trim();
@@ -147,7 +172,41 @@ class PlaybackRepository {
         'durationSeconds': ?durationSeconds,
       },
     );
-    return PlaybackHeartbeatResponse.fromJson(json as Map<String, dynamic>);
+    final parsed = PlaybackHeartbeatResponse.fromJson(
+      json as Map<String, dynamic>,
+    );
+    final tokens = parsed.refreshedTokens;
+    if (tokens == null) return parsed;
+    final resolvedStream = tokens.streamUrl != null
+        ? _apiClient.resolveApiUrl(tokens.streamUrl!)
+        : null;
+    final resolvedEmbed = tokens.embedUrl != null
+        ? _apiClient.resolveApiUrl(tokens.embedUrl!)
+        : null;
+    return PlaybackHeartbeatResponse(
+      ok: parsed.ok,
+      expiresAt: parsed.expiresAt,
+      refreshedTokens: RefreshedPlaybackTokens(
+        streamUrl: resolvedStream,
+        embedUrl: resolvedEmbed,
+        drmLicenseToken: tokens.drmLicenseToken,
+        expiresAt: tokens.expiresAt,
+      ),
+    );
+  }
+
+  Future<List<ActivePlaybackSession>> listActiveSessions() async {
+    final json = await _apiClient.getJson('/v1/playback/sessions');
+    final map = json as Map<String, dynamic>;
+    final raw = (map['sessions'] as List<dynamic>?) ?? const [];
+    return raw
+        .whereType<Map>()
+        .map(
+          (item) => ActivePlaybackSession.fromJson(
+            Map<String, dynamic>.from(item),
+          ),
+        )
+        .toList(growable: false);
   }
 
   Future<void> releaseSession(String sessionId) async {
@@ -329,6 +388,9 @@ class PlaybackRepository {
     final progressiveJob = rawJob is Map<String, dynamic>
         ? _resolveJobSnapshot(AiSubtitleJobSnapshot.fromJson(rawJob))
         : null;
+    if (rawJob is Map<String, dynamic> && progressiveJob != null) {
+      _recordAsrStageFromJson(rawJob, progressiveJob.jobId);
+    }
     return (track: track, progressiveJob: progressiveJob);
   }
 
@@ -387,7 +449,13 @@ class PlaybackRepository {
           ? _resolveSubtitleTrack(SubtitleTrack.fromJson(rawTrack))
           : null,
       progressiveJob: rawJob is Map<String, dynamic>
-          ? _resolveJobSnapshot(AiSubtitleJobSnapshot.fromJson(rawJob))
+          ? () {
+              final snap = _resolveJobSnapshot(
+                AiSubtitleJobSnapshot.fromJson(rawJob),
+              );
+              _recordAsrStageFromJson(rawJob, snap.jobId);
+              return snap;
+            }()
           : null,
     );
   }
@@ -438,9 +506,10 @@ class PlaybackRepository {
       },
       timeout: const Duration(seconds: 30),
     );
-    return _resolveJobSnapshot(
-      AiSubtitleJobSnapshot.fromJson(json as Map<String, dynamic>),
-    );
+    final map = json as Map<String, dynamic>;
+    final snapshot = _resolveJobSnapshot(AiSubtitleJobSnapshot.fromJson(map));
+    _recordAsrStageFromJson(map, snapshot.jobId);
+    return snapshot;
   }
 
   Future<AiSubtitleJobSnapshot> fetchAutoGenerateVietsubStatus(
@@ -454,12 +523,14 @@ class PlaybackRepository {
           : null,
       timeout: const Duration(seconds: 15),
     );
-    return _resolveJobSnapshot(
-      AiSubtitleJobSnapshot.fromJson(json as Map<String, dynamic>),
-    );
+    final map = json as Map<String, dynamic>;
+    final snapshot = _resolveJobSnapshot(AiSubtitleJobSnapshot.fromJson(map));
+    _recordAsrStageFromJson(map, snapshot.jobId);
+    return snapshot;
   }
 
   Future<void> cancelAutoGenerateVietsub(String jobId) async {
+    _asrJobStages.remove(jobId);
     await _apiClient.deleteJson(
       '/v1/playback/subtitles/auto-generate/${Uri.encodeComponent(jobId)}',
     );
