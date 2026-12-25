@@ -228,7 +228,7 @@ void main() {
         'updateMediaMetadata',
         if (supportsDesktopWindow) 'setAlwaysOnTop',
         if (supportsDesktopWindow) 'setFullscreen',
-        'setKeepScreenOn',
+        if (supportsPip) 'setKeepScreenOn',
       ];
       expect(
         recordedCalls.map((c) => c.method).toList(),
