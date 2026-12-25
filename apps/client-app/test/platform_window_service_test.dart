@@ -191,15 +191,19 @@ void main() {
 
     test('forwards PiP, window drag, playback state, and media metadata calls',
         () async {
-      expect(await service.enterPictureInPicture(), isTrue);
-      expect(await service.exitPictureInPicture(), isTrue);
-      expect(await service.startWindowDrag(), isTrue);
+      final supportsPip = Platform.isAndroid || Platform.isWindows;
+      final supportsDesktopWindow =
+          Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+
+      expect(await service.enterPictureInPicture(), supportsPip);
+      expect(await service.exitPictureInPicture(), supportsPip);
+      expect(await service.startWindowDrag(), supportsDesktopWindow);
       expect(
         await service.setPipPlaybackState(
           isPlaying: true,
           autoEnterEnabled: true,
         ),
-        isTrue,
+        supportsPip,
       );
       expect(
         await service.updateMediaMetadata(
@@ -216,25 +220,32 @@ void main() {
       await service.setFullscreen(true);
       await service.setKeepScreenOn(true);
 
+      final expectedMethods = <String>[
+        if (supportsPip) 'enterPictureInPicture',
+        if (supportsPip) 'exitPictureInPicture',
+        if (supportsDesktopWindow) 'startWindowDrag',
+        if (supportsPip) 'setPipPlaybackState',
+        'updateMediaMetadata',
+        if (supportsDesktopWindow) 'setAlwaysOnTop',
+        if (supportsDesktopWindow) 'setFullscreen',
+        'setKeepScreenOn',
+      ];
       expect(
         recordedCalls.map((c) => c.method).toList(),
-        [
-          'enterPictureInPicture',
-          'exitPictureInPicture',
-          'startWindowDrag',
-          'setPipPlaybackState',
-          'updateMediaMetadata',
-          'setAlwaysOnTop',
-          'setFullscreen',
-          'setKeepScreenOn',
-        ],
+        expectedMethods,
       );
 
-      final pipStateArgs = recordedCalls[3].arguments as Map<Object?, Object?>;
-      expect(pipStateArgs['isPlaying'], isTrue);
-      expect(pipStateArgs['autoEnterEnabled'], isTrue);
+      if (supportsPip) {
+        final pipStateCall = recordedCalls
+            .firstWhere((c) => c.method == 'setPipPlaybackState');
+        final pipStateArgs = pipStateCall.arguments as Map<Object?, Object?>;
+        expect(pipStateArgs['isPlaying'], isTrue);
+        expect(pipStateArgs['autoEnterEnabled'], isTrue);
+      }
 
-      final metaArgs = recordedCalls[4].arguments as Map<Object?, Object?>;
+      final metaCall = recordedCalls
+          .firstWhere((c) => c.method == 'updateMediaMetadata');
+      final metaArgs = metaCall.arguments as Map<Object?, Object?>;
       expect(metaArgs['title'], 'Phim Hành Động');
       expect(metaArgs['subtitle'], 'Tập 2');
       expect(metaArgs['artworkUrl'], 'https://cdn.example.com/poster.jpg');
