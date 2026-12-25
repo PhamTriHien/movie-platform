@@ -1376,7 +1376,6 @@ async function settleBriefly(queuePromise, maxWaitMs = 250) {
     queuePromise,
     new Promise((resolve) => {
       timer = setTimeout(resolve, maxWaitMs);
-      timer.unref?.();
     }),
   ]).finally(() => {
     if (timer) {
@@ -1491,8 +1490,7 @@ export async function startAutoSubtitleJob({
     });
 
     await new Promise((resolve) => {
-      const t = setTimeout(resolve, 120);
-      t.unref?.();
+      setTimeout(resolve, 120);
     });
     await settleBriefly(existing.queue, 250);
     return formatJobSnapshot(existing);
@@ -1571,8 +1569,7 @@ export async function startAutoSubtitleJob({
         startSeconds: safeStart,
       });
       await new Promise((resolve) => {
-        const t = setTimeout(resolve, 120);
-        t.unref?.();
+        setTimeout(resolve, 120);
       });
       await settleBriefly(hydratedJob.queue, 250);
     }
@@ -1637,8 +1634,7 @@ export async function startAutoSubtitleJob({
   });
 
   await new Promise((resolve) => {
-    const t = setTimeout(resolve, 120);
-    t.unref?.();
+    setTimeout(resolve, 120);
   });
   await settleBriefly(job.queue, 250);
 

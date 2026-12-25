@@ -415,7 +415,6 @@ function waitRetryDelay(baseMs, signal) {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, delayMs);
-    timer.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }

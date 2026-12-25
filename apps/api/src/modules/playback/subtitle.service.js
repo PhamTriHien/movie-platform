@@ -650,8 +650,7 @@ function parseRetryAfterMs(headerVal, attempt) {
 async function sleepUnref(ms) {
   if (ms <= 0) return;
   await new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
+    setTimeout(resolve, ms);
   });
 }
 

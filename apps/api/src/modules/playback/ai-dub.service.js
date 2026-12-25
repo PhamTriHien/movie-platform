@@ -548,7 +548,6 @@ function dispatchNeuralRequest(params, signal) {
       sendWorkerControl(proc, { type: 'cancel', id: reqId });
       reject(new Error('Neural TTS worker timeout'));
     }, timeoutMs);
-    timer.unref?.();
 
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
@@ -844,7 +843,6 @@ async function fetchTtsChunkAudio(chunk, lang = 'vi', signal = null) {
         signal?.removeEventListener('abort', onAbort);
         resolve();
       }, maxRetryDelayMs);
-      t.unref?.();
       const onAbort = () => {
         clearTimeout(t);
         reject(createAbortError());

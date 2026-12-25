@@ -9,8 +9,7 @@ const DEFAULT_RENAME_RETRY_DELAYS_MS = [40, 80, 160, 320, 640];
 
 function sleep(ms) {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    setTimeout(resolve, ms);
   });
 }
 

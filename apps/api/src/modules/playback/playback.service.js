@@ -1974,7 +1974,6 @@ function readChunkWithStallTimeout(reader, stallTimeoutMs, signal) {
       reader.cancel().catch(() => {});
       reject(new HttpError(504, 'Upstream media stream stalled', 'Gateway Timeout'));
     }, stallTimeoutMs);
-    timer.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
 
     reader.read().then(
