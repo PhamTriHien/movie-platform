@@ -30,6 +30,10 @@ class FlutterWindow : public Win32Window {
  private:
   void SetAlwaysOnTop(bool enabled);
   void SetFullscreen(bool enabled);
+  void SetKeepScreenOn(bool enabled);
+  bool TogglePictureInPicture();
+  void RestoreWindowState();
+  void SaveWindowState();
 
   // The project to run.
   flutter::DartProject project_;
@@ -42,8 +46,13 @@ class FlutterWindow : public Win32Window {
       deep_link_channel_;
   std::string initial_deep_link_;
   bool is_fullscreen_ = false;
+  bool is_pip_ = false;
+  bool pending_maximize_ = false;
+  bool saved_pip_topmost_ = false;
   WINDOWPLACEMENT saved_placement_{sizeof(WINDOWPLACEMENT)};
   LONG saved_style_ = 0;
+  WINDOWPLACEMENT saved_pip_placement_{sizeof(WINDOWPLACEMENT)};
+  LONG saved_pip_style_ = 0;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

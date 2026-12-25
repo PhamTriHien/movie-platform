@@ -23,6 +23,14 @@ import {
 
 export const catalogRouter = Router();
 
+const PUBLIC_CATALOG_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=120';
+const HOME_REFRESH_COOLDOWN_MS = 30_000;
+let lastHomeForceRefreshAtMs = 0;
+
+function setPublicCatalogCache(res) {
+  res.setHeader('Cache-Control', PUBLIC_CATALOG_CACHE_CONTROL);
+}
+
 function matchesIfNoneMatch(headerValue, etag) {
   if (!etag) {
     return false;
@@ -100,11 +108,13 @@ catalogRouter.get('/upcoming', async (req, res) => {
   const limit = req.query.limit !== undefined ? Number.parseInt(String(req.query.limit), 10) : 24;
 
   const data = await getUpcomingCatalog({ year, month, page, limit });
+  setPublicCatalogCache(res);
   res.json(data);
 });
 
 catalogRouter.get('/schedule', async (_req, res) => {
   const data = await getReleaseSchedule();
+  setPublicCatalogCache(res);
   res.json(data);
 });
 
@@ -115,6 +125,7 @@ catalogRouter.get('/episodes/:episodeSlug', async (req, res) => {
     episodeSlug: req.params.episodeSlug,
     titleSlug,
   });
+  setPublicCatalogCache(res);
   res.json(payload);
 });
 
@@ -131,6 +142,7 @@ catalogRouter.get('/top-rated', async (req, res) => {
   const limit = req.query.limit !== undefined ? Number.parseInt(String(req.query.limit), 10) : 24;
 
   const data = await getTopRatedTitles({ page, limit });
+  setPublicCatalogCache(res);
   res.json(data);
 });
 
@@ -167,13 +179,28 @@ catalogRouter.get('/latest', async (req, res) => {
   const limit = req.query.limit !== undefined ? Number.parseInt(String(req.query.limit), 10) : 24;
 
   const data = await listLatestTitles({ source, category, page, limit });
+  setPublicCatalogCache(res);
   res.json(data);
 });
 
-catalogRouter.get('/home', async (req, res) => {
+catalogRouter.get('/home', optionalAuth, async (req, res) => {
   const refreshParam = typeof req.query.refresh === 'string' ? req.query.refresh.trim().toLowerCase() : '';
-  const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+  const wantsRefresh = refreshParam === '1' || refreshParam === 'true';
+  const isAdmin = req.user?.role === 'admin';
+  let forceRefresh = false;
+  if (wantsRefresh) {
+    const now = Date.now();
+    if (isAdmin || now - lastHomeForceRefreshAtMs >= HOME_REFRESH_COOLDOWN_MS) {
+      forceRefresh = true;
+      if (!isAdmin) {
+        lastHomeForceRefreshAtMs = now;
+      }
+    }
+  }
   const data = await getHomeCatalog({ forceRefresh });
+  if (!forceRefresh) {
+    setPublicCatalogCache(res);
+  }
   res.json(data);
 });
 
@@ -190,15 +217,18 @@ catalogRouter.get('/titles', async (req, res) => {
   const limit = req.query.limit !== undefined ? Number.parseInt(String(req.query.limit), 10) : 20;
 
   const data = await listTitles({ type, genre, country, year, page, limit });
+  setPublicCatalogCache(res);
   res.json(data);
 });
 
 catalogRouter.get('/titles/:slug', async (req, res) => {
   const data = await getTitleBySlug(req.params.slug);
+  setPublicCatalogCache(res);
   res.json(data);
 });
 
 catalogRouter.get('/sitemap', async (_req, res) => {
   const entries = await getSitemapEntries();
+  setPublicCatalogCache(res);
   res.json(entries);
 });

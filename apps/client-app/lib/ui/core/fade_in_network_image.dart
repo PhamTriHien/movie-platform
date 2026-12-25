@@ -135,7 +135,10 @@ class _FadeInNetworkImageState extends State<FadeInNetworkImage>
           return ColoredBox(color: widget.placeholderColor);
         }
         _scheduleFadeIn();
-        return child;
+        return ColoredBox(
+          color: widget.placeholderColor,
+          child: child,
+        );
       },
     );
   }

@@ -10,7 +10,7 @@ const RAW_CACHE_MAX_BYTES = 40 * 1024 * 1024;
 const RESIZED_CACHE_MAX_ENTRIES = 1200;
 const RESIZED_CACHE_MAX_BYTES = 100 * 1024 * 1024;
 const MAX_CONCURRENT_FETCHES = 12;
-const MAX_CONCURRENT_TRANSFORMS = 3;
+const MAX_SHARP_CONCURRENCY = 6;
 const MAX_SINGLE_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const FETCH_DEADLINE_MS = 12_000;
@@ -21,6 +21,8 @@ const MAX_RESIZE_DIMENSION = 2560;
 const MIN_WEBP_QUALITY = 50;
 const MAX_WEBP_QUALITY = 92;
 const DEFAULT_WEBP_QUALITY = 82;
+const DIMENSION_BUCKETS = [160, 240, 320, 480, 640, 720, 960, 1280, 1600];
+const QUALITY_BUCKETS = [70, 80, 82, 85];
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/jpeg',
@@ -182,7 +184,7 @@ function createImageCache({ maxEntries, maxBytes, ttlMs, sweepIntervalMs }) {
 }
 
 const fetchSemaphore = createSemaphore(MAX_CONCURRENT_FETCHES);
-const transformSemaphore = createSemaphore(MAX_CONCURRENT_TRANSFORMS);
+const transformSemaphore = createSemaphore(MAX_SHARP_CONCURRENCY);
 const rawImageCache = createImageCache({
   maxEntries: RAW_CACHE_MAX_ENTRIES,
   maxBytes: RAW_CACHE_MAX_BYTES,
@@ -419,6 +421,43 @@ export function normalizeResizeOptions(options = {}) {
   return { width, height, fit, quality };
 }
 
+function snapDimensionBucket(value) {
+  if (!value) {
+    return null;
+  }
+  for (const bucket of DIMENSION_BUCKETS) {
+    if (value <= bucket) {
+      return bucket;
+    }
+  }
+  return DIMENSION_BUCKETS[DIMENSION_BUCKETS.length - 1];
+}
+
+function snapQualityBucket(value) {
+  let best = QUALITY_BUCKETS[0];
+  let bestDiff = Math.abs(value - best);
+  for (let i = 1; i < QUALITY_BUCKETS.length; i += 1) {
+    const diff = Math.abs(value - QUALITY_BUCKETS[i]);
+    if (diff < bestDiff) {
+      best = QUALITY_BUCKETS[i];
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
+
+function quantizeResizeOptions(resize) {
+  if (!resize) {
+    return null;
+  }
+  return {
+    width: snapDimensionBucket(resize.width),
+    height: snapDimensionBucket(resize.height),
+    fit: resize.fit,
+    quality: snapQualityBucket(resize.quality),
+  };
+}
+
 async function resolveRawImage(cacheKey) {
   const cached = rawImageCache.get(cacheKey);
   if (cached) {
@@ -519,7 +558,7 @@ export async function proxyRemoteImage(rawUrl, options = {}) {
   }
 
   const cacheKey = parsed.toString();
-  const resize = normalizeResizeOptions(options);
+  const resize = quantizeResizeOptions(normalizeResizeOptions(options));
   if (!resize) {
     return resolveRawImage(cacheKey);
   }

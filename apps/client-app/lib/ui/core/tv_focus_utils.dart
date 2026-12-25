@@ -57,8 +57,6 @@ class _TvFocusableState extends State<TvFocusable> {
   bool _isFocused = false;
   bool _isHovered = false;
   bool _isPressed = false;
-  bool _hasEverFocused = false;
-  bool _hasEverAnimated = false;
   late final Map<Type, Action<Intent>> _activateActions =
       <Type, Action<Intent>>{
     ActivateIntent: CallbackAction<ActivateIntent>(
@@ -91,9 +89,6 @@ class _TvFocusableState extends State<TvFocusable> {
   }
 
   void _handleMouseEnter(PointerEnterEvent _) {
-    if (widget.scaleOnHover != 1.0) {
-      _hasEverAnimated = true;
-    }
     if (!_isHovered) {
       setState(() => _isHovered = true);
     }
@@ -110,11 +105,8 @@ class _TvFocusableState extends State<TvFocusable> {
 
   void _handleTapDown(TapDownDetails _) {
     if (widget.onTap == null) return;
-    if (widget.scaleOnPress != 1.0) {
-      _hasEverAnimated = true;
-      if (!_isPressed) {
-        setState(() => _isPressed = true);
-      }
+    if (widget.scaleOnPress != 1.0 && !_isPressed) {
+      setState(() => _isPressed = true);
     }
   }
 
@@ -125,12 +117,6 @@ class _TvFocusableState extends State<TvFocusable> {
   }
 
   void _handleFocusChange(bool focused) {
-    if (focused) {
-      _hasEverFocused = true;
-      if (widget.scaleOnFocus != 1.0) {
-        _hasEverAnimated = true;
-      }
-    }
     if (_isFocused != focused) {
       setState(() => _isFocused = focused);
     }
@@ -172,7 +158,7 @@ class _TvFocusableState extends State<TvFocusable> {
     final radius = widget.borderRadius ?? BorderRadius.circular(10);
     Widget content = widget.builder(context, _isFocused, _isHovered);
 
-    if (widget.showFocusRing && _hasEverFocused) {
+    if (widget.showFocusRing) {
       final showRing = _isFocused && enabled;
       content = AnimatedContainer(
         duration: AppMotion.duration(context, AppMotion.fast),
@@ -203,7 +189,9 @@ class _TvFocusableState extends State<TvFocusable> {
       );
     }
 
-    if (_hasEverAnimated) {
+    if (widget.scaleOnPress != 1.0 ||
+        widget.scaleOnHover != 1.0 ||
+        widget.scaleOnFocus != 1.0) {
       final targetScale = !enabled
           ? 1.0
           : _isPressed

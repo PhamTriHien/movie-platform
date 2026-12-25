@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'app_theme.dart';
+
 class AppMotion {
   const AppMotion._();
 
@@ -66,11 +68,23 @@ class AppStateSwitcher extends StatelessWidget {
   }
 }
 
+final Animatable<double> _dialogFadeTween = CurveTween(curve: AppMotion.easeOut);
+final Animatable<double> _dialogScaleTween = Tween<double>(
+  begin: 0.94,
+  end: 1.0,
+).chain(CurveTween(curve: AppMotion.easeOut));
+
+final Animatable<double> _drawerFadeTween = CurveTween(curve: AppMotion.drawer);
+final Animatable<Offset> _drawerSlideTween = Tween<Offset>(
+  begin: const Offset(1.0, 0.0),
+  end: Offset.zero,
+).chain(CurveTween(curve: AppMotion.drawer));
+
 Future<T?> showAppDialog<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   bool barrierDismissible = true,
-  Color barrierColor = const Color(0x99000000),
+  Color barrierColor = AppTheme.scrim,
   String? barrierLabel,
   bool useRootNavigator = true,
   RouteSettings? routeSettings,
@@ -88,18 +102,97 @@ Future<T?> showAppDialog<T>({
     pageBuilder: (dialogContext, _, _) => builder(dialogContext),
     transitionBuilder: (_, animation, _, child) {
       if (reduced) return child;
-      final curved = CurvedAnimation(
-        parent: animation,
-        curve: AppMotion.easeOut,
-        reverseCurve: Curves.easeInCubic,
-      );
       return FadeTransition(
-        opacity: curved,
+        opacity: animation.drive(_dialogFadeTween),
         child: ScaleTransition(
-          scale: Tween<double>(begin: 0.94, end: 1.0).animate(curved),
+          scale: animation.drive(_dialogScaleTween),
           child: child,
         ),
       );
     },
+  );
+}
+
+Future<T?> showAppAdaptiveSheet<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+  double desktopWidth = 420,
+  String? barrierLabel,
+}) {
+  final reduced = AppMotion.isReduced(context);
+  final screenWidth = MediaQuery.sizeOf(context).width;
+  if (screenWidth >= 720) {
+    final resolvedWidth = desktopWidth.clamp(0.0, screenWidth);
+    return showGeneralDialog<T>(
+      context: context,
+      barrierDismissible: true,
+      barrierColor: AppTheme.scrim,
+      barrierLabel: barrierLabel ??
+          MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      transitionDuration: reduced ? Duration.zero : AppMotion.medium,
+      pageBuilder: (sheetContext, _, _) => Align(
+        alignment: Alignment.centerRight,
+        child: SizedBox(
+          width: resolvedWidth,
+          height: double.infinity,
+          child: Material(
+            color: AppTheme.surface,
+            borderRadius: const BorderRadius.horizontal(left: Radius.circular(18)),
+            clipBehavior: Clip.antiAlias,
+            child: DecoratedBox(
+              position: DecorationPosition.foreground,
+              decoration: const BoxDecoration(
+                border: Border(
+                  left: BorderSide(color: AppTheme.borderHighlight),
+                ),
+              ),
+              child: SafeArea(
+                left: false,
+                child: builder(sheetContext),
+              ),
+            ),
+          ),
+        ),
+      ),
+      transitionBuilder: (_, animation, _, child) {
+        if (reduced) return child;
+        return FadeTransition(
+          opacity: animation.drive(_drawerFadeTween),
+          child: SlideTransition(
+            position: animation.drive(_drawerSlideTween),
+            child: child,
+          ),
+        );
+      },
+    );
+  }
+
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    backgroundColor: AppTheme.surface,
+    barrierColor: AppTheme.scrim,
+    sheetAnimationStyle: reduced ? AnimationStyle.noAnimation : null,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      side: BorderSide(color: AppTheme.borderHighlight),
+    ),
+    builder: (sheetContext) => Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Padding(
+          padding: EdgeInsets.only(top: 10, bottom: 6),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: Color(0x40FFFFFF),
+              borderRadius: BorderRadius.all(Radius.circular(999)),
+            ),
+            child: SizedBox(width: 36, height: 4),
+          ),
+        ),
+        Flexible(child: builder(sheetContext)),
+      ],
+    ),
   );
 }

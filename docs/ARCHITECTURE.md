@@ -41,7 +41,7 @@ Mọi quyết định chọn **Adapter** cụ thể chỉ nằm tại đúng m�
 
 Theo nguyên tắc Clean Architecture:
 - **Backend (`apps/api`) sở hữu toàn bộ luật nghiệp vụ**: quyền xem theo `Plan` và `Subscription`, số luồng xem đồng thời (`Playback Lease`), hạn mức `Offline Authorization`, xác thực chữ ký thanh toán `PayOS` / `Google Play`, và kiểm tra `SSRF` cho proxy.
-- **Clients (`client-app`, `client-web`) không tự tính lại quyền**: Client gửi yêu cầu cấp phiên phát hoặc tải ngoại tuyến lên `apps/api` và thực thi đúng quyết định trả về (`manifestUrl`, `drm`, `maxResolution`, `licenseExpiresAt`). Logic trình bày (format thời lượng, nhãn hiển thị, responsive breakpoint) nằm ở ViewModel/UI.
+- **Clients (`client-app` trên Web/Android/Desktop) không tự tính lại quyền**: Client gửi yêu cầu cấp phiên phát hoặc tải ngoại tuyến lên `apps/api` và thực thi đúng quyết định trả về (`manifestUrl`, `drm`, `maxResolution`, `licenseExpiresAt`). Logic trình bày (format thời lượng, nhãn hiển thị, responsive breakpoint) nằm ở ViewModel/UI.
 
 ---
 
@@ -86,8 +86,8 @@ Một **Seam** chỉ thực sự có giá trị khi có từ **hai Adapter trở
 ### Layer Structure Review
 
 - **Entities / Domain Models:** `Good` — `apps/client-app/lib/domain/models/*.dart` hoàn toàn thuần túy, chỉ chứa model bất biến và parse JSON, không import `http`, `sqflite`, hay Flutter UI (`playback_models.dart` chỉ import `title_models.dart`).
-- **Use Cases / Backend Services:** `Good` — Toàn bộ module backend (`catalog`, `search`, `billing`, `playback`, `activity`, `devices`, `offline`) đã tách nghiệp vụ và SQL vào tầng `*.service.js`; `catalog`, `search`, `playback` hỗ trợ fallback liền mạch sang live PhimAPI (`phimapi.live.js`) khi chưa cấu hình `DATABASE_URL`.
-- **Interface Adapters:** `Good` — `apps/client-web`, `AppPlayerEngine`, `apps/client-app/lib/ui/**` và toàn bộ `apps/api/src/modules/**/*.routes.js` chỉ đóng vai trò HTTP/UI Adapter mỏng.
+- **Use Cases / Backend Services:** `Good` — Toàn bộ module backend (`catalog`, `search`, `billing`, `playback`, `activity`, `devices`, `offline`, `shorts`) đã tách nghiệp vụ và SQL vào tầng `*.service.js`; `catalog`, `search`, `playback` và `shorts` hỗ trợ tổng hợp đa nguồn trực tiếp qua `multi-source.aggregator.js` (`phimapi.live.js`, `maccms.live.js`, `nguonc`, `archive`, `peertube`, `odysee`, `acfun`, ...) khi chưa cấu hình `DATABASE_URL`.
+- **Interface Adapters:** `Good` — Flutter Unified Web (`apps/client-app` + `scripts/serve-flutter-web.js`), `AppPlayerEngine` (`WebVideoPlayerEngine`, `AndroidMedia3PlayerEngine`, `DesktopMpvPlayerEngine`), `apps/client-app/lib/ui/**` và toàn bộ `apps/api/src/modules/**/*.routes.js` chỉ đóng vai trò HTTP/UI Adapter mỏng.
 - **Infrastructure:** `Good` — PostgreSQL pool (`db.js`), Redis Lua leases (`redis.js`), SSRF guard (`ssrf.js`), Android Kotlin Media3, Desktop AES-256 Vault, và `MediaSourceRegistry` (`workers/media-sync/src/providers/`) được đóng gói gọn và có test kiểm chứng độc lập.
 
 ### Recommendations

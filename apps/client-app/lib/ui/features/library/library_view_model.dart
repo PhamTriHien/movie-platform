@@ -8,6 +8,7 @@ import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../core/user_error_formatter.dart';
 
 class LibraryViewModel extends ChangeNotifier {
   LibraryViewModel({
@@ -156,7 +157,7 @@ class LibraryViewModel extends ChangeNotifier {
       }
     } catch (e) {
       if (_disposed || epoch != _loadEpoch) return;
-      errorMessage = e.toString();
+      errorMessage = formatUserError(e);
     } finally {
       if (!_disposed && epoch == _loadEpoch) {
         _lastLoadCompletedAt = DateTime.now();

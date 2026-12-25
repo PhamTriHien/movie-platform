@@ -9,6 +9,7 @@ import { purgeUserActivityData } from '../activity/activity.service.js';
 import { purgeUserNotificationsAndReminders } from '../notifications/notifications.service.js';
 import { clearLiveLeasesForUser } from '../playback/playback.service.js';
 import { purgeUserDevices } from './devices.service.js';
+import { invalidateUserProfileCache } from './supabase-auth.middleware.js';
 
 const profileStore = createJsonStore(
   () => path.join(env.dataDir, 'user-profiles.json'),
@@ -105,6 +106,7 @@ export async function updateUserProfile({ user, displayName, avatarUrl, accessTo
     );
 
     const row = result.rows[0];
+    invalidateUserProfileCache(user.id);
     return {
       id: user.id,
       email: user.email ?? null,
@@ -130,6 +132,7 @@ export async function updateUserProfile({ user, displayName, avatarUrl, accessTo
       },
       { accessToken }
     );
+    invalidateUserProfileCache(user.id);
     return {
       id: user.id,
       email: user.email ?? null,
@@ -162,6 +165,7 @@ export async function updateUserProfile({ user, displayName, avatarUrl, accessTo
       updatedAt: new Date().toISOString(),
     };
     state.profiles[user.id] = saved;
+    invalidateUserProfileCache(user.id);
 
     return {
       id: user.id,
@@ -216,6 +220,7 @@ export async function deleteOwnAccountData({ user, accessToken = null } = {}) {
     });
   }
 
+  invalidateUserProfileCache(user.id);
   clearLiveLeasesForUser(user.id);
   if (redis.isConfigured()) {
     await redis.clearUserLeases(user.id).catch(() => {});

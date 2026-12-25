@@ -8,6 +8,7 @@ import '../../app_router.dart';
 import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
+import '../../core/user_error_formatter.dart';
 
 class NotificationsScreen extends StatefulWidget {
   const NotificationsScreen({
@@ -78,7 +79,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _errorMessage = e.toString());
+      setState(() => _errorMessage = formatUserError(e));
     } finally {
       if (mounted) {
         setState(() => _isLoading = false);
@@ -101,7 +102,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.toString())),
+        SnackBar(content: Text(formatUserError(e))),
       );
     } finally {
       if (mounted) {

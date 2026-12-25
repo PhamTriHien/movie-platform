@@ -200,6 +200,9 @@ class _TestWindowControl implements WindowControlPort {
   }
 
   @override
+  Future<void> setKeepScreenOn(bool enabled) async {}
+
+  @override
   Future<void> setScreenBrightness(double brightness) async {}
 }
 

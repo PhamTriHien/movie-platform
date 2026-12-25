@@ -446,7 +446,7 @@ void main() {
         expect(find.widgetWithText(ChoiceChip, 'Phim AI'), findsOneWidget);
 
         final sheetScrollable = find.descendant(
-          of: find.byType(DraggableScrollableSheet),
+          of: find.byKey(const ValueKey('search-filter-list')),
           matching: find.byType(Scrollable),
         ).first;
 

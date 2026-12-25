@@ -7,9 +7,9 @@ import 'package:flutter/services.dart';
 import 'core/app_dependencies.dart';
 import 'core/bootstrap/platform_bootstrap.dart';
 import 'core/platform/platform_info.dart';
-import 'domain/models/api_error.dart';
 import 'ui/app_router.dart';
 import 'ui/core/app_theme.dart';
+import 'ui/core/user_error_formatter.dart';
 
 class AppScrollBehavior extends MaterialScrollBehavior {
   const AppScrollBehavior();
@@ -53,8 +53,10 @@ Future<void> main() async {
     deps.profileRepository.load(),
     deps.settingsRepository.load(),
   ]);
-  await ensureLocalApiServerRunning(
-    apiBaseUrl: deps.authRepository.apiBaseUrl,
+  unawaited(
+    ensureLocalApiServerRunning(
+      apiBaseUrl: deps.authRepository.apiBaseUrl,
+    ),
   );
   var handledWebAuthCallback = false;
   if (PlatformInfo.isWeb) {
@@ -76,8 +78,7 @@ Future<void> main() async {
           PlatformInfo.closeWebWindowIfPopup();
         }
       } catch (e) {
-        deps.pendingAuthError =
-            e is DomainApiException ? e.message : e.toString();
+        deps.pendingAuthError = formatUserError(e);
       }
       PlatformInfo.replaceWebPath('/account');
     }
@@ -174,11 +175,6 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if ((state == AppLifecycleState.paused ||
-            state == AppLifecycleState.hidden) &&
-        (PlatformInfo.isAndroid || PlatformInfo.isIOS)) {
-      PaintingBinding.instance.imageCache.clear();
-    }
     if (state == AppLifecycleState.resumed) {
       unawaited(
         widget.dependencies.syncIfSignedIn(
@@ -214,7 +210,7 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
       } catch (e) {
         if (!mounted) return;
         _router.go('/account');
-        final msg = e is DomainApiException ? e.message : e.toString();
+        final msg = formatUserError(e);
         _scaffoldMessengerKey.currentState?.showSnackBar(
           SnackBar(content: Text(msg)),
         );
@@ -238,6 +234,7 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
     WidgetsBinding.instance.removeObserver(this);
     _stopWebStorageListener?.call();
     _deepLinkSub?.cancel();
+    shutdownOwnedLocalApiServer();
     widget.dependencies.dispose();
     _router.dispose();
     super.dispose();

@@ -1218,6 +1218,7 @@ class _AccountScreenState extends State<AccountScreen> {
                     fontSize: 12,
                     fontWeight: FontWeight.w800,
                     color: AppTheme.primary,
+                    fontFeatures: [FontFeature.tabularFigures()],
                   ),
                 ),
               ),
@@ -1991,7 +1992,6 @@ class _AccountScreenState extends State<AccountScreen> {
                                       height: 44,
                                       fit: BoxFit.cover,
                                       cacheWidth: kIsWeb ? null : 128,
-                                      cacheHeight: kIsWeb ? null : 128,
                                       filterQuality: FilterQuality.low,
                                       gaplessPlayback: true,
                                       errorBuilder: (_, _, _) => const Icon(

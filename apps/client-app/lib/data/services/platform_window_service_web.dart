@@ -47,4 +47,7 @@ class PlatformWindowService implements WindowControlPort {
 
   @override
   Future<void> setScreenBrightness(double brightness) async {}
+
+  @override
+  Future<void> setKeepScreenOn(bool enabled) async {}
 }

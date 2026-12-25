@@ -26,6 +26,7 @@ import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
 import '../../core/trailer_player_dialog.dart';
 import '../../core/tv_focus_utils.dart';
+import '../../core/user_error_formatter.dart';
 import 'title_detail_view_model.dart';
 
 class TitleDetailScreen extends StatefulWidget {
@@ -283,7 +284,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.toString())),
+        SnackBar(content: Text(formatUserError(e))),
       );
     }
   }
@@ -1127,6 +1128,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                               );
                             },
                             childCount: relatedTitles.length,
+                            addAutomaticKeepAlives: false,
                           ),
                         ),
                       ),
@@ -1331,7 +1333,6 @@ class _BackdropBanner extends StatelessWidget {
                 url: resolvedUrl,
                 fit: BoxFit.cover,
                 cacheWidth: kIsWeb ? null : bucketedWidth,
-                cacheHeight: kIsWeb ? null : bucketedHeight,
                 filterQuality: kIsWeb ? FilterQuality.low : FilterQuality.medium,
                 errorBuilder: (_, _, _) =>
                     const ColoredBox(color: AppTheme.surfaceElevated),
@@ -1700,16 +1701,21 @@ class _MetadataSectionState extends State<_MetadataSection> {
         ),
         const SizedBox(height: 8),
         if (synopsis != null && synopsis.isNotEmpty) ...[
-          Text(
-            synopsis,
-            maxLines: (!isLongSynopsis || _synopsisExpanded) ? null : 4,
-            overflow: (!isLongSynopsis || _synopsisExpanded)
-                ? TextOverflow.visible
-                : TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: AppTheme.textPrimary.withValues(alpha: 0.9),
-                  height: 1.6,
-                ),
+          AnimatedSize(
+            duration: AppMotion.duration(context, AppMotion.medium),
+            curve: AppMotion.easeOut,
+            alignment: Alignment.topLeft,
+            child: Text(
+              synopsis,
+              maxLines: (!isLongSynopsis || _synopsisExpanded) ? null : 4,
+              overflow: (!isLongSynopsis || _synopsisExpanded)
+                  ? TextOverflow.visible
+                  : TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: AppTheme.textPrimary.withValues(alpha: 0.9),
+                    height: 1.6,
+                  ),
+            ),
           ),
           if (isLongSynopsis)
             Align(
@@ -2191,6 +2197,7 @@ class _EpisodeTile extends StatelessWidget {
 
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
+      clipBehavior: Clip.antiAlias,
       shape: isCurrentProgress
           ? RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(12),
@@ -2202,93 +2209,103 @@ class _EpisodeTile extends StatelessWidget {
         child: Row(
           children: [
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          tileTitle,
-                          style: const TextStyle(fontWeight: FontWeight.w600),
+              child: TvFocusable(
+                borderRadius: BorderRadius.circular(8),
+                ensureVisibleAlignment: 0.35,
+                semanticLabel: tileTitle,
+                onTap: onWatch,
+                builder: (_, _, _) => Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            tileTitle,
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
                         ),
-                      ),
-                      if (isLocked) ...[
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: AppTheme.surfaceElevated,
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(
-                              color: AppTheme.primary.withValues(alpha: 0.45),
+                        if (isLocked) ...[
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
                             ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.lock_outline,
-                                size: 12,
-                                color: AppTheme.primary,
+                            decoration: BoxDecoration(
+                              color: AppTheme.surfaceElevated,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: AppTheme.primary.withValues(alpha: 0.45),
                               ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '$unlockCostCoins Xu',
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.lock_outline,
+                                  size: 12,
                                   color: AppTheme.primary,
                                 ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ] else if (isUnlockedByCoins) ...[
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.green.withValues(alpha: 0.16),
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: const Text(
-                            'Đã mở bằng Xu',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: Colors.greenAccent,
+                                const SizedBox(width: 4),
+                                Text(
+                                  '$unlockCostCoins Xu',
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppTheme.primary,
+                                    fontFeatures: [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        ),
+                        ] else if (isUnlockedByCoins) ...[
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.green.withValues(alpha: 0.16),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: const Text(
+                              'Đã mở bằng Xu',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.greenAccent,
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
-                    ],
-                  ),
-                  if (subtitleText != null) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      subtitleText,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AppTheme.textSecondary,
+                    ),
+                    if (subtitleText != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        subtitleText,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppTheme.textSecondary,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
                       ),
-                    ),
+                    ],
+                    if (isDownloading) ...[
+                      const SizedBox(height: 8),
+                      LinearProgressIndicator(
+                        value: (downloadProgress ?? 0) > 0
+                            ? downloadProgress
+                            : null,
+                      ),
+                    ],
                   ],
-                  if (isDownloading) ...[
-                    const SizedBox(height: 8),
-                    LinearProgressIndicator(
-                      value: (downloadProgress ?? 0) > 0
-                          ? downloadProgress
-                          : null,
-                    ),
-                  ],
-                ],
+                ),
               ),
             ),
             if (!PlatformInfo.isWeb &&

@@ -27,10 +27,38 @@
       color: #F3F4F6;
       overflow: hidden;
     }
+    #app-splash {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background-color: #0B0F17;
+      z-index: 9999;
+      transition: opacity 180ms ease;
+    }
+    #app-splash-spinner {
+      width: 36px;
+      height: 36px;
+      border: 3px solid rgba(255, 255, 255, 0.14);
+      border-top-color: #E50914;
+      border-radius: 50%;
+      animation: app-splash-spin 0.8s linear infinite;
+    }
+    @keyframes app-splash-spin {
+      to { transform: rotate(360deg); }
+    }
   </style>
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js" defer></script>
 </head>
 <body>
+  <div id="app-splash" aria-hidden="true"><div id="app-splash-spinner"></div></div>
+  <script>
+    window.addEventListener('flutter-first-frame', function () {
+      var splash = document.getElementById('app-splash');
+      if (splash) splash.remove();
+    }, { once: true });
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

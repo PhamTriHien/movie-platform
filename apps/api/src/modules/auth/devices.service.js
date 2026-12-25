@@ -6,6 +6,7 @@ import { createJsonStore } from '../../common/json-store.js';
 import { env } from '../../config/env.js';
 import { query, withTransaction } from '../../database/db.js';
 import { isSupabaseRestEnabled, supabaseRestRequest } from '../../database/supabase-rest.js';
+import { releaseLiveLeasesForDevice } from '../playback/playback.service.js';
 
 export const MAX_ACTIVE_DEVICES = 10;
 const VALID_PLATFORMS = new Set(['android', 'windows', 'macos', 'linux', 'web']);
@@ -314,14 +315,18 @@ export async function revokeUserDevice({ userId, deviceId, accessToken = null })
     if (!Array.isArray(rows) || rows.length === 0) {
       throw new HttpError(404, 'Device not found');
     }
+    const revokedFp = rows[0]?.device_fingerprint || '';
+    if (revokedFp) {
+      releaseLiveLeasesForDevice(userId, revokedFp);
+    }
     if (redis.isConfigured()) {
-      await redis.clearUserLeases(userId).catch(() => {});
+      await redis.releaseDeviceLease({ userId, deviceId }).catch(() => {});
     }
     return { revoked: true };
   }
 
   if (!env.hasDatabaseUrl) {
-    return devicesStore.mutate((state) => {
+    const revokedFp = await devicesStore.mutate((state) => {
       if (!Array.isArray(state.devices)) {
         state.devices = [];
       }
@@ -330,20 +335,32 @@ export async function revokeUserDevice({ userId, deviceId, accessToken = null })
         throw new HttpError(404, 'Device not found');
       }
       device.revokedAt = new Date().toISOString();
-      return { revoked: true };
+      return device.deviceFingerprint || '';
     });
+    if (revokedFp) {
+      releaseLiveLeasesForDevice(userId, revokedFp);
+    }
+    if (redis.isConfigured()) {
+      await redis.releaseDeviceLease({ userId, deviceId }).catch(() => {});
+    }
+    return { revoked: true };
   }
 
   const result = await query(
     `UPDATE movie.user_devices
      SET revoked_at = now()
      WHERE id = $1 AND user_id = $2
-     RETURNING id`,
+     RETURNING id, device_fingerprint`,
     [deviceId, userId]
   );
 
   if (result.rowCount === 0) {
     throw new HttpError(404, 'Device not found');
+  }
+
+  const revokedFp = result.rows[0]?.device_fingerprint || '';
+  if (revokedFp) {
+    releaseLiveLeasesForDevice(userId, revokedFp);
   }
 
   await query(
@@ -353,7 +370,7 @@ export async function revokeUserDevice({ userId, deviceId, accessToken = null })
   );
 
   if (redis.isConfigured()) {
-    await redis.clearUserLeases(userId).catch(() => {});
+    await redis.releaseDeviceLease({ userId, deviceId }).catch(() => {});
   }
 
   return { revoked: true };

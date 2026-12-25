@@ -63,6 +63,7 @@ class DesktopOfflineVault {
   static const int macLength = 16;
   static const int keyLengthBytes = 32;
   static const int mp4ChunkSizeBytes = 512 * 1024;
+  static const int _maxConcurrentSegmentDownloads = 4;
   static const int _progressThrottleMs = 150;
   static const String _keyStorageName = 'movie_platform_desktop_vault_key_v1';
 
@@ -200,9 +201,12 @@ class DesktopOfflineVault {
     final lines = const LineSplitter().convert(mediaResolution.content);
 
     final segmentEntries = <_PlaylistSegmentTarget>[];
+    final keyNameByRemoteUri = <String, String>{};
     final rewrittenLines = <String>[];
+    final uriAttrRegex = RegExp(r'URI="([^"]+)"');
     var segmentIndex = 0;
     var initIndex = 0;
+    var keyIndex = 0;
 
     for (final line in lines) {
       final trimmed = line.trim();
@@ -211,8 +215,30 @@ class DesktopOfflineVault {
         continue;
       }
 
+      if (trimmed.startsWith('#EXT-X-KEY:') && !trimmed.contains('METHOD=NONE')) {
+        final match = uriAttrRegex.firstMatch(trimmed);
+        if (match != null) {
+          final remoteKeyUri = mediaUri.resolve(match.group(1)!);
+          final remoteKeyStr = remoteKeyUri.toString();
+          var localName = keyNameByRemoteUri[remoteKeyStr];
+          if (localName == null) {
+            localName = 'key_${keyIndex.toString().padLeft(4, '0')}.enc';
+            keyIndex++;
+            keyNameByRemoteUri[remoteKeyStr] = localName;
+            segmentEntries.add(_PlaylistSegmentTarget(
+              remoteUri: remoteKeyUri,
+              localFileName: localName,
+            ));
+          }
+          rewrittenLines.add(
+            trimmed.replaceFirst(match.group(0)!, 'URI="$localName"'),
+          );
+          continue;
+        }
+      }
+
       if (trimmed.startsWith('#EXT-X-MAP:')) {
-        final match = RegExp(r'URI="([^"]+)"').firstMatch(trimmed);
+        final match = uriAttrRegex.firstMatch(trimmed);
         if (match != null) {
           final remoteMapUri = mediaUri.resolve(match.group(1)!);
           final localName = 'init_${initIndex.toString().padLeft(4, '0')}.enc';
@@ -249,6 +275,12 @@ class DesktopOfflineVault {
 
     final total = segmentEntries.length;
     var completed = 0;
+    var nextIndex = 0;
+    var stopped = false;
+    var cancelledByUser = false;
+    Object? firstError;
+    StackTrace? firstStack;
+    var commitChain = Future<void>.value();
     final progressWatch = onProgress == null ? null : (Stopwatch()..start());
     var hasEmittedProgress = false;
 
@@ -265,27 +297,106 @@ class DesktopOfflineVault {
       onProgress(done, totalCount);
     }
 
-    for (final target in segmentEntries) {
-      if (waitIfPaused != null) {
-        await waitIfPaused();
+    Future<void> runSerializedCommit(Future<void> Function() action) {
+      final completer = Completer<void>();
+      commitChain = commitChain.then((_) async {
+        try {
+          await action();
+          completer.complete();
+        } catch (err, st) {
+          completer.completeError(err, st);
+        }
+      });
+      return completer.future;
+    }
+
+    Future<void> worker() async {
+      while (!stopped) {
+        final idx = nextIndex;
+        if (idx >= segmentEntries.length) {
+          return;
+        }
+        nextIndex = idx + 1;
+        final target = segmentEntries[idx];
+        final outFile = File(p.join(episodeDir.path, target.localFileName));
+
+        if (await outFile.exists()) {
+          final existingLen = await outFile.length();
+          if (existingLen >= nonceLength + macLength) {
+            await runSerializedCommit(() async {
+              if (waitIfPaused != null) {
+                await waitIfPaused();
+              }
+              if (isCancelled?.call() == true) {
+                cancelledByUser = true;
+                stopped = true;
+                throw const DownloadCancelledException();
+              }
+              if (stopped) return;
+              completed++;
+              emitProgress(completed, total);
+            });
+            continue;
+          }
+        }
+
+        if (waitIfPaused != null) {
+          await waitIfPaused();
+        }
+        if (stopped) return;
+        if (isCancelled?.call() == true) {
+          cancelledByUser = true;
+          stopped = true;
+          throw const DownloadCancelledException();
+        }
+
+        final rawBytes = await _fetchBytes(target.remoteUri, headers);
+        if (stopped) return;
+        final encrypted = await encryptBytes(rawBytes);
+
+        await runSerializedCommit(() async {
+          if (waitIfPaused != null) {
+            await waitIfPaused();
+          }
+          if (stopped) return;
+          if (isCancelled?.call() == true) {
+            cancelledByUser = true;
+            stopped = true;
+            throw const DownloadCancelledException();
+          }
+          await outFile.writeAsBytes(encrypted, flush: true);
+          completed++;
+          emitProgress(completed, total);
+        });
       }
-      if (isCancelled?.call() == true) {
-        await _deletePartialDir(episodeDir);
-        throw const DownloadCancelledException();
-      }
-      final rawBytes = await _fetchBytes(target.remoteUri, headers);
-      if (waitIfPaused != null) {
-        await waitIfPaused();
-      }
-      if (isCancelled?.call() == true) {
-        await _deletePartialDir(episodeDir);
-        throw const DownloadCancelledException();
-      }
-      final encrypted = await encryptBytes(rawBytes);
-      final outFile = File(p.join(episodeDir.path, target.localFileName));
-      await outFile.writeAsBytes(encrypted, flush: true);
-      completed++;
-      emitProgress(completed, total);
+    }
+
+    final workerCount = segmentEntries.length < _maxConcurrentSegmentDownloads
+        ? segmentEntries.length
+        : _maxConcurrentSegmentDownloads;
+    await Future.wait(
+      List<Future<void>>.generate(
+        workerCount,
+        (_) => worker().catchError((Object err, StackTrace st) {
+          stopped = true;
+          if (err is DownloadCancelledException) {
+            cancelledByUser = true;
+          }
+          if (firstError == null) {
+            firstError = err;
+            firstStack = st;
+          }
+        }),
+      ),
+    );
+    await commitChain;
+
+    if (cancelledByUser || isCancelled?.call() == true) {
+      await _deletePartialDir(episodeDir);
+      throw const DownloadCancelledException();
+    }
+    if (firstError != null) {
+      Error.throwWithStackTrace(firstError!, firstStack ?? StackTrace.current);
     }
 
     final playlistFile = File(p.join(episodeDir.path, 'playlist.m3u8'));
@@ -637,7 +748,11 @@ class DesktopOfflineVault {
     request.response.statusCode = HttpStatus.ok;
     request.response.headers.set(
       HttpHeaders.contentTypeHeader,
-      fileName.startsWith('init_') ? 'video/mp4' : 'video/mp2t',
+      fileName.startsWith('key_')
+          ? 'application/octet-stream'
+          : fileName.startsWith('init_')
+              ? 'video/mp4'
+              : 'video/mp2t',
     );
     request.response.contentLength = decrypted.length;
     request.response.add(decrypted);

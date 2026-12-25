@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -17,6 +18,7 @@ import '../../../domain/models/review_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../../offline/desktop_offline_vault.dart';
+import '../../core/user_error_formatter.dart';
 
 class TitleDetailViewModel extends ChangeNotifier {
   TitleDetailViewModel({
@@ -225,6 +227,14 @@ class TitleDetailViewModel extends ChangeNotifier {
       final fetched = await _catalogRepository.fetchTitleDetail(slug);
       if (_disposed) return;
       detail = fetched;
+      if (!fetched.isUpcoming) {
+        final episodes = fetched.allEpisodes;
+        if (episodes.isNotEmpty) {
+          unawaited(
+            _catalogRepository.prewarmEpisode(episodeId: episodes.first.id),
+          );
+        }
+      }
 
       final localDownloads = await _offlineRepository.syncAndListDownloads();
       if (_disposed) return;
@@ -258,7 +268,7 @@ class TitleDetailViewModel extends ChangeNotifier {
       ]);
     } catch (e) {
       if (_disposed) return;
-      errorMessage = e.toString();
+      errorMessage = formatUserError(e);
     } finally {
       if (!_disposed) {
         isLoading = false;
@@ -316,7 +326,7 @@ class TitleDetailViewModel extends ChangeNotifier {
       reviewsResponse = fetchedReviews;
     } catch (e) {
       if (_disposed || epoch != _reviewsEpoch) return;
-      reviewsErrorMessage = e.toString();
+      reviewsErrorMessage = formatUserError(e);
     } finally {
       if (!_disposed && epoch == _reviewsEpoch) {
         isLoadingReviews = false;
@@ -358,7 +368,7 @@ class TitleDetailViewModel extends ChangeNotifier {
       reviewsResponse = fetched.copyWith(reviews: merged);
     } catch (e) {
       if (_disposed || epoch != _reviewsEpoch) return;
-      reviewActionErrorMessage = e.toString();
+      reviewActionErrorMessage = formatUserError(e);
     } finally {
       if (!_disposed && epoch == _reviewsEpoch) {
         isLoadingMoreReviews = false;
@@ -421,7 +431,7 @@ class TitleDetailViewModel extends ChangeNotifier {
       return true;
     } catch (e) {
       if (_disposed || epoch != _reviewsEpoch) return false;
-      final msg = e.toString();
+      final msg = formatUserError(e);
       reviewActionErrorMessage = msg;
       errorMessage = msg;
       return false;
@@ -469,7 +479,7 @@ class TitleDetailViewModel extends ChangeNotifier {
       return true;
     } catch (e) {
       if (_disposed || epoch != _reviewsEpoch) return false;
-      final msg = e.toString();
+      final msg = formatUserError(e);
       reviewActionErrorMessage = msg;
       errorMessage = msg;
       return false;
@@ -621,7 +631,7 @@ class TitleDetailViewModel extends ChangeNotifier {
     } on DownloadCancelledException {
       return null;
     } catch (e) {
-      return e.toString();
+      return formatUserError(e);
     } finally {
       downloadProgressByEpisode.remove(episode.id);
       if (!_disposed) {
@@ -719,7 +729,7 @@ class TitleDetailViewModel extends ChangeNotifier {
       }
       return null;
     } catch (e) {
-      return e.toString();
+      return formatUserError(e);
     } finally {
       if (!_disposed) {
         isUpdatingReminder = false;
@@ -748,7 +758,7 @@ class TitleDetailViewModel extends ChangeNotifier {
       latestRentalCheckout = res.toPayOsCheckout();
       return null;
     } catch (e) {
-      return e.toString();
+      return formatUserError(e);
     } finally {
       if (!_disposed) {
         isRentingTitle = false;
@@ -783,7 +793,7 @@ class TitleDetailViewModel extends ChangeNotifier {
       );
       return null;
     } catch (e) {
-      return e.toString();
+      return formatUserError(e);
     }
   }
 

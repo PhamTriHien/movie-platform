@@ -36,9 +36,20 @@ function loadOpenApiSpec() {
   return yaml.load(raw);
 }
 
+function clientIpKeyGenerator(req) {
+  if (Boolean(req.app?.get?.('trust proxy'))) {
+    const forwarded = req.get?.('x-forwarded-for');
+    if (typeof forwarded === 'string' && forwarded.trim()) {
+      return `ip:${forwarded.split(',')[0].trim()}`;
+    }
+  }
+  return `ip:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+}
+
 export function createApp() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', env.trustProxy);
   app.use(securityHeadersMiddleware);
 
   const authRateLimiter = createRateLimiter({
@@ -59,6 +70,22 @@ export function createApp() {
       req.method === 'HEAD' ||
       (req.baseUrl === '/v1/shorts' && req.path === '/prewarm') ||
       (req.originalUrl || '').startsWith('/v1/shorts/prewarm'),
+  });
+  const imageProxyLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 360,
+    keyPrefix: 'img-proxy',
+    keyGenerator: clientIpKeyGenerator,
+  });
+  const aiPostLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 15,
+    keyPrefix: 'ai-post',
+  });
+  const aiTtsLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 180,
+    keyPrefix: 'ai-tts',
   });
   const generalApiLimiter = createRateLimiter({
     windowMs: 60_000,
@@ -122,8 +149,13 @@ export function createApp() {
   app.use('/v1/health', healthRouter);
   app.use('/v1/auth', authRateLimiter, authRouter);
   app.use('/v1/devices', authRateLimiter, devicesRouter);
+  app.use('/v1/catalog/image-proxy', imageProxyLimiter);
   app.use('/v1/catalog', catalogRouter);
   app.use('/v1/search', searchRouter);
+  app.post('/v1/playback/subtitles/vietsub', aiPostLimiter);
+  app.post('/v1/playback/subtitles/auto-generate', aiPostLimiter);
+  app.post('/v1/playback/ai-dub/cues', aiPostLimiter);
+  app.get('/v1/playback/ai-dub/tts', aiTtsLimiter);
   app.use('/v1/playback', playbackRouter);
   app.use('/v1/billing', writeRateLimiter, billingRouter);
   app.use('/v1/coins', writeRateLimiter, coinsRouter);
@@ -133,7 +165,7 @@ export function createApp() {
   app.use('/v1/shorts', writeRateLimiter, shortsRouter);
   app.use('/v1/reports', writeRateLimiter, reportsRouter);
   app.use('/v1/notifications', notificationsRouter);
-  app.use('/v1/watch-party', watchPartyRouter);
+  app.use('/v1/watch-party', writeRateLimiter, watchPartyRouter);
   app.use('/v1/telemetry', telemetryRouter);
   app.use('/v1/ads', adsRouter);
 

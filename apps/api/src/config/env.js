@@ -18,6 +18,19 @@ function parseOrigins(raw) {
     .filter(Boolean);
 }
 
+function parseTrustProxy(raw, nodeEnv) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return nodeEnv === 'production' ? 1 : false;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'true') return true;
+  if (lower === 'false') return false;
+  if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10);
+  return trimmed;
+}
+
+const nodeEnv = (process.env.NODE_ENV || 'development').trim();
 const databaseUrl = (process.env.DATABASE_URL || '').trim();
 const configuredDataDir = (process.env.DATA_DIR || '').trim();
 const supabaseUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
@@ -57,7 +70,8 @@ const ttsWorkerIdleTimeoutMs = Number.isFinite(parsedTtsIdleTimeout)
   : 240000;
 
 export const env = {
-  nodeEnv: (process.env.NODE_ENV || 'development').trim(),
+  nodeEnv,
+  trustProxy: parseTrustProxy(process.env.TRUST_PROXY, nodeEnv),
   port: Number(process.env.PORT || 4000),
   corsOrigins: parseOrigins(process.env.CORS_ORIGINS),
   databaseUrl,

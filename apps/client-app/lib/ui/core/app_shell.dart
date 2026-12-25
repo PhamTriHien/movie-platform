@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/platform/platform_info.dart';
 import 'app_brand_logo.dart';
 import 'app_theme.dart';
 import 'tv_focus_utils.dart';
@@ -166,6 +167,7 @@ class _AppShellState extends State<AppShell> {
   Widget build(BuildContext context) {
     final selectedIndex = _selectedIndex();
     final isDesktop = MediaQuery.sizeOf(context).width >= 720;
+    final isTv = PlatformInfo.isAndroidTv;
     final bodyContent = _wrapDirectionalScope(
       node: _contentFocusScopeNode,
       escapeDirection:
@@ -179,50 +181,74 @@ class _AppShellState extends State<AppShell> {
             body: SafeArea(
               top: false,
               bottom: false,
-              child: Row(
-                children: [
-                  _wrapDirectionalScope(
-                    node: _navFocusScopeNode,
-                    escapeDirection: TraversalDirection.right,
-                    targetNode: _contentFocusScopeNode,
-                    child: NavigationRail(
-                      selectedIndex: selectedIndex,
-                      onDestinationSelected: (index) =>
-                          _onSelect(context, index),
-                      labelType: NavigationRailLabelType.all,
-                      leading: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        child: Tooltip(
-                          message: 'Trang chủ',
-                          child: TvFocusable(
-                            borderRadius: BorderRadius.circular(12),
-                            ensureVisible: false,
-                            scaleOnHover: 1.05,
-                            trackHover: true,
-                            semanticLabel: 'Trang chủ',
-                            onTap: () => _onSelect(context, 0),
-                            builder: (_, _, _) => const AppBrandLogo(
-                              size: 42,
-                              borderRadius: 12,
-                              showBorder: true,
+              child: Padding(
+                padding: isTv
+                    ? const EdgeInsets.symmetric(horizontal: 20, vertical: 12)
+                    : EdgeInsets.zero,
+                child: Row(
+                  children: [
+                    _wrapDirectionalScope(
+                      node: _navFocusScopeNode,
+                      escapeDirection: TraversalDirection.right,
+                      targetNode: _contentFocusScopeNode,
+                      child: NavigationRail(
+                        minWidth: isTv ? 96 : null,
+                        selectedIconTheme:
+                            isTv ? const IconThemeData(color: AppTheme.primary, size: 28) : null,
+                        unselectedIconTheme:
+                            isTv ? const IconThemeData(color: AppTheme.textSecondary, size: 26) : null,
+                        selectedLabelTextStyle: isTv
+                            ? const TextStyle(
+                                color: AppTheme.primary,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                              )
+                            : null,
+                        unselectedLabelTextStyle: isTv
+                            ? const TextStyle(
+                                color: AppTheme.textSecondary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                              )
+                            : null,
+                        selectedIndex: selectedIndex,
+                        onDestinationSelected: (index) =>
+                            _onSelect(context, index),
+                        labelType: NavigationRailLabelType.all,
+                        leading: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          child: Tooltip(
+                            message: 'Trang chủ',
+                            child: TvFocusable(
+                              borderRadius: BorderRadius.circular(12),
+                              ensureVisible: false,
+                              scaleOnHover: 1.05,
+                              trackHover: true,
+                              semanticLabel: 'Trang chủ',
+                              onTap: () => _onSelect(context, 0),
+                              builder: (_, _, _) => const AppBrandLogo(
+                                size: 42,
+                                borderRadius: 12,
+                                showBorder: true,
+                              ),
                             ),
                           ),
                         ),
+                        destinations: _destinations
+                            .map(
+                              (d) => NavigationRailDestination(
+                                icon: Icon(d.icon),
+                                selectedIcon: Icon(d.selectedIcon),
+                                label: Text(d.label),
+                              ),
+                            )
+                            .toList(growable: false),
                       ),
-                      destinations: _destinations
-                          .map(
-                            (d) => NavigationRailDestination(
-                              icon: Icon(d.icon),
-                              selectedIcon: Icon(d.selectedIcon),
-                              label: Text(d.label),
-                            ),
-                          )
-                          .toList(growable: false),
                     ),
-                  ),
-                  const VerticalDivider(width: 1),
-                  Expanded(child: bodyContent),
-                ],
+                    const VerticalDivider(width: 1),
+                    Expanded(child: bodyContent),
+                  ],
+                ),
               ),
             ),
           )

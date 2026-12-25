@@ -9,6 +9,7 @@ import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/billing_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../core/user_error_formatter.dart';
 
 class PlansViewModel extends ChangeNotifier {
   PlansViewModel({
@@ -134,7 +135,7 @@ class PlansViewModel extends ChangeNotifier {
       }
     } catch (e) {
       if (_disposed) return;
-      errorMessage = e.toString();
+      errorMessage = formatUserError(e);
     } finally {
       if (!_disposed) {
         isLoading = false;
@@ -179,7 +180,7 @@ class PlansViewModel extends ChangeNotifier {
     } catch (e) {
       voucherPreview = null;
       voucherPreviewPlanCode = null;
-      voucherErrorMessage = e.toString();
+      voucherErrorMessage = formatUserError(e);
     } finally {
       isValidatingVoucher = false;
       notifyListeners();
@@ -201,7 +202,7 @@ class PlansViewModel extends ChangeNotifier {
       subscription = await _billingRepository.cancelSubscription();
       return null;
     } catch (e) {
-      return e.toString();
+      return formatUserError(e);
     } finally {
       isCancelingSubscription = false;
       notifyListeners();
@@ -234,7 +235,7 @@ class PlansViewModel extends ChangeNotifier {
       }, () {});
       return true;
     } catch (e) {
-      referralErrorMessage = e.toString();
+      referralErrorMessage = formatUserError(e);
       return false;
     } finally {
       isRedeemingReferral = false;
@@ -279,7 +280,7 @@ class PlansViewModel extends ChangeNotifier {
       );
       return null;
     } catch (e) {
-      return e.toString();
+      return formatUserError(e);
     } finally {
       isCheckingOut = false;
       notifyListeners();
@@ -297,7 +298,7 @@ class PlansViewModel extends ChangeNotifier {
       } catch (_) {}
       return null;
     } catch (e) {
-      return e.toString();
+      return formatUserError(e);
     } finally {
       isCheckingOut = false;
       if (!_disposed) {
@@ -322,7 +323,7 @@ class PlansViewModel extends ChangeNotifier {
       }
       return null;
     } catch (e) {
-      return e.toString();
+      return formatUserError(e);
     } finally {
       isRestoringPurchases = false;
       if (!_disposed) {

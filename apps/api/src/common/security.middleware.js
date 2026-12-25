@@ -1,3 +1,5 @@
+import * as redis from '../cache/redis.js';
+
 const bucketsByLimiter = new Map();
 
 export function resetRateLimitersForTests() {
@@ -49,6 +51,28 @@ function defaultKeyGenerator(req) {
   return `ip:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
 }
 
+function sendRateLimitExceeded(res, retryAfterSec) {
+  res.setHeader('Retry-After', String(retryAfterSec));
+  return res.status(429).json({
+    statusCode: 429,
+    code: 'RATE_LIMITED',
+    message: 'Too many requests. Please slow down and try again shortly.',
+    error: 'Too Many Requests',
+  });
+}
+
+function applyRateLimitOutcome(res, next, { count, ttlMs, max }) {
+  const remaining = Math.max(0, max - count);
+  const retryAfterSec = Math.max(1, Math.ceil(ttlMs / 1000));
+  res.setHeader('RateLimit-Limit', String(max));
+  res.setHeader('RateLimit-Remaining', String(remaining));
+  res.setHeader('RateLimit-Reset', String(retryAfterSec));
+  if (count > max) {
+    return sendRateLimitExceeded(res, retryAfterSec);
+  }
+  return next();
+}
+
 export function createRateLimiter({
   windowMs = 60_000,
   max = 60,
@@ -59,11 +83,7 @@ export function createRateLimiter({
   const store = new Map();
   bucketsByLimiter.set(keyPrefix, store);
 
-  return function rateLimitMiddleware(req, res, next) {
-    if (typeof skip === 'function' && skip(req)) {
-      return next();
-    }
-
+  function applyLocalLimit(rawKey, res, next) {
     const now = Date.now();
     if (store.size > 5000) {
       for (const [k, entry] of store.entries()) {
@@ -73,7 +93,6 @@ export function createRateLimiter({
       }
     }
 
-    const rawKey = `${keyPrefix}:${keyGenerator(req)}`;
     let entry = store.get(rawKey);
     if (!entry || entry.resetAt <= now) {
       entry = { count: 0, resetAt: now + windowMs };
@@ -81,22 +100,39 @@ export function createRateLimiter({
     }
 
     entry.count += 1;
-    const remaining = Math.max(0, max - entry.count);
-    const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    return applyRateLimitOutcome(res, next, {
+      count: entry.count,
+      ttlMs: entry.resetAt - now,
+      max,
+    });
+  }
 
-    res.setHeader('RateLimit-Limit', String(max));
-    res.setHeader('RateLimit-Remaining', String(remaining));
-    res.setHeader('RateLimit-Reset', String(retryAfterSec));
-
-    if (entry.count > max) {
-      res.setHeader('Retry-After', String(retryAfterSec));
-      return res.status(429).json({
-        statusCode: 429,
-        message: 'Too many requests. Please slow down and try again shortly.',
-        error: 'Too Many Requests',
-      });
+  return function rateLimitMiddleware(req, res, next) {
+    if (typeof skip === 'function' && skip(req)) {
+      return next();
     }
 
-    return next();
+    const rawKey = `${keyPrefix}:${keyGenerator(req)}`;
+    if (redis.isConfigured()) {
+      redis
+        .incrementRateLimit({ key: `rl:${rawKey}`, windowMs })
+        .then((result) => {
+          if (!result) {
+            applyLocalLimit(rawKey, res, next);
+            return;
+          }
+          applyRateLimitOutcome(res, next, {
+            count: result.count,
+            ttlMs: result.ttlMs,
+            max,
+          });
+        })
+        .catch(() => {
+          applyLocalLimit(rawKey, res, next);
+        });
+      return undefined;
+    }
+
+    return applyLocalLimit(rawKey, res, next);
   };
 }

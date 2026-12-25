@@ -53,6 +53,8 @@ class ShortsViewModel extends ChangeNotifier {
       ValueNotifier<PlayerSnapshot>(const PlayerSnapshot());
   final ValueNotifier<String?> activeSubtitleNotifier =
       ValueNotifier<String?>(null);
+  final ValueNotifier<bool> playPauseFeedbackNotifier =
+      ValueNotifier<bool>(false);
 
   String activeTab = 'drama';
   List<ShortVideoItem> items = const [];
@@ -65,7 +67,9 @@ class ShortsViewModel extends ChangeNotifier {
   bool isMuted = false;
   bool isAutoplayMutedFallback = false;
   bool isUserPaused = false;
-  bool showPlayPauseFeedback = false;
+  bool get showPlayPauseFeedback => playPauseFeedbackNotifier.value;
+  set showPlayPauseFeedback(bool value) =>
+      playPauseFeedbackNotifier.value = value;
   bool isSavedCurrent = false;
   bool isTabActive = false;
   final Map<String, ShortEpisodesResponse> episodesCache =
@@ -931,16 +935,14 @@ class ShortsViewModel extends ChangeNotifier {
       unawaited(engine.play());
     }
     _triggerPlayPauseFeedback();
-    _safeNotify();
   }
 
   void _triggerPlayPauseFeedback() {
     _feedbackTimer?.cancel();
-    showPlayPauseFeedback = true;
+    playPauseFeedbackNotifier.value = true;
     _feedbackTimer = Timer(const Duration(milliseconds: 650), () {
       if (_disposed) return;
-      showPlayPauseFeedback = false;
-      _safeNotify();
+      playPauseFeedbackNotifier.value = false;
     });
   }
 
@@ -1511,6 +1513,7 @@ class ShortsViewModel extends ChangeNotifier {
 
     playbackSnapshotNotifier.dispose();
     activeSubtitleNotifier.dispose();
+    playPauseFeedbackNotifier.dispose();
     super.dispose();
   }
 }

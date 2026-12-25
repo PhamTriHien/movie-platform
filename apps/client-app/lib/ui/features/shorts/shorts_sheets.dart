@@ -4,6 +4,7 @@ import '../../../domain/models/review_models.dart';
 import '../../../domain/models/short_models.dart';
 import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
+import '../../core/skeleton_box.dart';
 import '../../core/tv_focus_utils.dart';
 import 'shorts_view_model.dart';
 
@@ -13,62 +14,13 @@ Future<void> showShortsEpisodesSheet({
   required ShortVideoItem item,
   required VoidCallback onOpenDetail,
 }) async {
-  final isWide = MediaQuery.sizeOf(context).width >= 720;
-  if (isWide) {
-    await showGeneralDialog<void>(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: 'Đóng danh sách tập',
-      barrierColor: Colors.black54,
-      transitionDuration: AppMotion.duration(context, AppMotion.emphasis),
-      pageBuilder: (dialogContext, _, _) => Align(
-        alignment: Alignment.centerRight,
-        child: Material(
-          color: AppTheme.surface,
-          child: SizedBox(
-            width: 400,
-            height: double.infinity,
-            child: _ShortsEpisodesSheetContent(
-              viewModel: viewModel,
-              item: item,
-              onOpenDetail: () {
-                Navigator.of(dialogContext).pop();
-                onOpenDetail();
-              },
-              onClose: () => Navigator.of(dialogContext).pop(),
-            ),
-          ),
-        ),
-      ),
-      transitionBuilder: (_, animation, _, child) {
-        if (AppMotion.isReduced(context)) return child;
-        final curved = CurvedAnimation(
-          parent: animation,
-          curve: AppMotion.drawer,
-          reverseCurve: Curves.easeInCubic,
-        );
-        return SlideTransition(
-          position: Tween<Offset>(
-            begin: const Offset(1, 0),
-            end: Offset.zero,
-          ).animate(curved),
-          child: FadeTransition(opacity: curved, child: child),
-        );
-      },
-    );
-    return;
-  }
-
-  await showModalBottomSheet<void>(
+  await showAppAdaptiveSheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: AppTheme.surface,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-    ),
-    builder: (sheetContext) => FractionallySizedBox(
-      heightFactor: 0.68,
-      child: _ShortsEpisodesSheetContent(
+    desktopWidth: 400,
+    barrierLabel: 'Đóng danh sách tập',
+    builder: (sheetContext) {
+      final isWide = MediaQuery.sizeOf(sheetContext).width >= 720;
+      final content = _ShortsEpisodesSheetContent(
         viewModel: viewModel,
         item: item,
         onOpenDetail: () {
@@ -76,8 +28,13 @@ Future<void> showShortsEpisodesSheet({
           onOpenDetail();
         },
         onClose: () => Navigator.of(sheetContext).pop(),
-      ),
-    ),
+      );
+      if (isWide) return content;
+      return SizedBox(
+        height: MediaQuery.sizeOf(sheetContext).height * 0.68,
+        child: content,
+      );
+    },
   );
 }
 
@@ -192,7 +149,7 @@ class _ShortsEpisodesSheetContentState
     ShortEpisodesResponse? data,
   ) {
     if (vm.isLoadingEpisodes && data == null) {
-      return const Center(child: CircularProgressIndicator());
+      return const _ShortsEpisodesSkeleton();
     }
     if (vm.episodesError != null && data == null) {
       return Center(
@@ -282,68 +239,28 @@ Future<void> showShortsCommentsSheet({
   required ShortsViewModel viewModel,
   required ShortVideoItem item,
 }) async {
-  final isWide = MediaQuery.sizeOf(context).width >= 720;
-  if (isWide) {
-    await showGeneralDialog<void>(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: 'Đóng bình luận',
-      barrierColor: Colors.black54,
-      transitionDuration: AppMotion.duration(context, AppMotion.emphasis),
-      pageBuilder: (dialogContext, _, _) => Align(
-        alignment: Alignment.centerRight,
-        child: Material(
-          color: AppTheme.surface,
-          child: SizedBox(
-            width: 420,
-            height: double.infinity,
-            child: _ShortsCommentsSheetContent(
-              viewModel: viewModel,
-              item: item,
-              onClose: () => Navigator.of(dialogContext).pop(),
-            ),
-          ),
-        ),
-      ),
-      transitionBuilder: (_, animation, _, child) {
-        if (AppMotion.isReduced(context)) return child;
-        final curved = CurvedAnimation(
-          parent: animation,
-          curve: AppMotion.drawer,
-          reverseCurve: Curves.easeInCubic,
-        );
-        return SlideTransition(
-          position: Tween<Offset>(
-            begin: const Offset(1, 0),
-            end: Offset.zero,
-          ).animate(curved),
-          child: FadeTransition(opacity: curved, child: child),
-        );
-      },
-    );
-    return;
-  }
-
-  await showModalBottomSheet<void>(
+  await showAppAdaptiveSheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: AppTheme.surface,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-    ),
-    builder: (sheetContext) => Padding(
-      padding: EdgeInsets.only(
-        bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
-      ),
-      child: FractionallySizedBox(
-        heightFactor: 0.72,
-        child: _ShortsCommentsSheetContent(
-          viewModel: viewModel,
-          item: item,
-          onClose: () => Navigator.of(sheetContext).pop(),
+    desktopWidth: 420,
+    barrierLabel: 'Đóng bình luận',
+    builder: (sheetContext) {
+      final isWide = MediaQuery.sizeOf(sheetContext).width >= 720;
+      final content = _ShortsCommentsSheetContent(
+        viewModel: viewModel,
+        item: item,
+        onClose: () => Navigator.of(sheetContext).pop(),
+      );
+      if (isWide) return content;
+      return Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
         ),
-      ),
-    ),
+        child: SizedBox(
+          height: MediaQuery.sizeOf(sheetContext).height * 0.72,
+          child: content,
+        ),
+      );
+    },
   );
 }
 
@@ -621,7 +538,7 @@ class _ShortsCommentsSheetContentState
 
   Widget _buildList() {
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const _ShortsCommentsSkeleton();
     }
     if (_error != null) {
       return Center(
@@ -744,6 +661,76 @@ class _ShortsCommentsSheetContentState
           ),
         );
       },
+    );
+  }
+}
+
+class _ShortsEpisodesSkeleton extends StatelessWidget {
+  const _ShortsEpisodesSkeleton();
+
+  @override
+  Widget build(BuildContext context) {
+    return SkeletonPulseScope(
+      child: GridView.builder(
+        padding: const EdgeInsets.all(16),
+        physics: const NeverScrollableScrollPhysics(),
+        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+          maxCrossAxisExtent: 86,
+          mainAxisSpacing: 10,
+          crossAxisSpacing: 10,
+          childAspectRatio: 1.45,
+        ),
+        itemCount: 12,
+        itemBuilder: (_, _) => const SkeletonBox(borderRadius: 10),
+      ),
+    );
+  }
+}
+
+class _ShortsCommentsSkeleton extends StatelessWidget {
+  const _ShortsCommentsSkeleton();
+
+  @override
+  Widget build(BuildContext context) {
+    return SkeletonPulseScope(
+      child: ListView.separated(
+        padding: const EdgeInsets.all(14),
+        physics: const NeverScrollableScrollPhysics(),
+        itemCount: 5,
+        separatorBuilder: (_, _) => const SizedBox(height: 10),
+        itemBuilder: (_, _) => Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: AppTheme.surfaceElevated,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppTheme.borderSubtle),
+          ),
+          child: const Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  SkeletonBox(width: 110, height: 12, borderRadius: 4),
+                  Spacer(),
+                  SkeletonBox(width: 56, height: 10, borderRadius: 4),
+                ],
+              ),
+              SizedBox(height: 8),
+              FractionallySizedBox(
+                widthFactor: 0.9,
+                alignment: Alignment.centerLeft,
+                child: SkeletonBox(height: 12, borderRadius: 4),
+              ),
+              SizedBox(height: 6),
+              FractionallySizedBox(
+                widthFactor: 0.55,
+                alignment: Alignment.centerLeft,
+                child: SkeletonBox(height: 12, borderRadius: 4),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

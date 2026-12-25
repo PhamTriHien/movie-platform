@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/user_activity_bus.dart';
@@ -134,14 +135,22 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _openFilterSheet() async {
-    await showModalBottomSheet<void>(
+    await showAppAdaptiveSheet<void>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: AppTheme.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-      ),
-      builder: (context) {
+      desktopWidth: 440,
+      builder: (sheetContext) {
+        final isDesktop = MediaQuery.sizeOf(sheetContext).width >= 720;
+        if (isDesktop) {
+          return _AdvancedFilterSheet(
+            scrollController: null,
+            viewModel: _viewModel,
+            yearOptions: _yearOptions,
+            onSelectHistoryTerm: (term) {
+              _controller.text = term;
+              _viewModel.selectHistoryQuery(term);
+            },
+          );
+        }
         return DraggableScrollableSheet(
           expand: false,
           initialChildSize: 0.78,
@@ -290,7 +299,7 @@ class _SearchScreenState extends State<SearchScreen> {
                                   controller: _controller,
                                   onChanged: _viewModel.onQueryChanged,
                                   onSubmitted: (_) {
-                                    _viewModel.search();
+                                    _viewModel.submitSearch();
                                     FocusScope.of(context).focusInDirection(
                                       TraversalDirection.down,
                                     );
@@ -515,6 +524,7 @@ class _SearchScreenState extends State<SearchScreen> {
                   stateChild = CustomScrollView(
                     key: const ValueKey('search-results'),
                     controller: _scrollController,
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(320),
                     slivers: [
                       SliverPadding(
                         padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -546,11 +556,14 @@ class _SearchScreenState extends State<SearchScreen> {
                                   title: item,
                                   width: double.infinity,
                                   aspectRatio: isLandscape ? 16 / 9 : 2 / 3,
-                                  onTap: () =>
-                                      context.push(buildTitleRoute(item.slug)),
+                                  onTap: () {
+                                    _viewModel.recordHistoryForCurrentQuery();
+                                    context.push(buildTitleRoute(item.slug));
+                                  },
                                 );
                               },
                               childCount: _viewModel.results.length,
+                              addAutomaticKeepAlives: false,
                             ),
                           );
                         }(),
@@ -594,7 +607,7 @@ class _AdvancedFilterSheet extends StatefulWidget {
     required this.onSelectHistoryTerm,
   });
 
-  final ScrollController scrollController;
+  final ScrollController? scrollController;
   final SearchViewModel viewModel;
   final List<int> yearOptions;
   final ValueChanged<String> onSelectHistoryTerm;
@@ -744,29 +757,22 @@ class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
             : widget.yearOptions;
 
         return ListView(
+          key: const ValueKey('search-filter-list'),
           controller: widget.scrollController,
           padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
           children: [
-            Center(
-              child: Container(
-                width: 36,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: AppTheme.borderSubtle,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
             Row(
               children: [
-                Text(
-                  'Bộ lọc nâng cao',
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
+                Expanded(
+                  child: Text(
+                    'Bộ lọc nâng cao',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                  ),
                 ),
-                const Spacer(),
                 if (viewModel.activeFilterCount > 0)
                   TextButton(
                     onPressed: viewModel.clearAllFilters,
@@ -1090,62 +1096,67 @@ class _FilterableChoiceChipsState<T> extends State<_FilterableChoiceChips<T>> {
       ],
     );
 
-    if (!canCollapse || !_expanded) {
-      return chipsWrap;
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: TvTextFieldEscape(
-            controller: _filterController,
-            builder: (context, focusNode) => TextField(
-              focusNode: focusNode,
-              controller: _filterController,
-              onChanged: (v) => setState(() => _filterQuery = v),
-              decoration: InputDecoration(
-                isDense: true,
-                prefixIcon: const Icon(Icons.search, size: 18),
-                hintText: widget.searchHint,
-                suffixIcon: _filterQuery.isNotEmpty
-                    ? IconButton(
-                        icon: const Icon(Icons.close, size: 16),
-                        onPressed: () {
-                          _filterController.clear();
-                          setState(() => _filterQuery = '');
-                        },
-                      )
-                    : null,
-              ),
-            ),
-          ),
-        ),
-        ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: widget.maxExpandedHeight),
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                chipsWrap,
-                if (visibleItems.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 10),
-                    child: Text(
-                      widget.emptyLabel,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        color: AppTheme.textSecondary,
-                      ),
+    final Widget content = (!canCollapse || !_expanded)
+        ? chipsWrap
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: TvTextFieldEscape(
+                  controller: _filterController,
+                  builder: (context, focusNode) => TextField(
+                    focusNode: focusNode,
+                    controller: _filterController,
+                    onChanged: (v) => setState(() => _filterQuery = v),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      prefixIcon: const Icon(Icons.search, size: 18),
+                      hintText: widget.searchHint,
+                      suffixIcon: _filterQuery.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(Icons.close, size: 16),
+                              onPressed: () {
+                                _filterController.clear();
+                                setState(() => _filterQuery = '');
+                              },
+                            )
+                          : null,
                     ),
                   ),
-              ],
-            ),
-          ),
-        ),
-      ],
+                ),
+              ),
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: widget.maxExpandedHeight),
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      chipsWrap,
+                      if (visibleItems.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 10),
+                          child: Text(
+                            widget.emptyLabel,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          );
+
+    return AnimatedSize(
+      duration: AppMotion.duration(context, AppMotion.medium),
+      curve: AppMotion.easeOut,
+      alignment: Alignment.topLeft,
+      child: content,
     );
   }
 }

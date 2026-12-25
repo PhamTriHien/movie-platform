@@ -8,6 +8,7 @@ import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
+import '../../core/user_error_formatter.dart';
 
 class ScheduleScreen extends StatefulWidget {
   const ScheduleScreen({
@@ -74,7 +75,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _errorMessage = e.toString());
+      setState(() => _errorMessage = formatUserError(e));
     } finally {
       if (mounted) {
         setState(() => _isLoading = false);
@@ -227,11 +228,10 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   Widget _buildBroadcastSchedule() {
     final days = _schedule?.days ?? const <ScheduleDayGroup>[];
     if (days.isEmpty) {
-      return const Center(
-        child: Text(
-          'Chưa có lịch phát sóng tuần này.',
-          style: TextStyle(color: AppTheme.textSecondary),
-        ),
+      return const _ScheduleEmptyState(
+        icon: Icons.event_busy_outlined,
+        title: 'Chưa có lịch phát sóng',
+        message: 'Chưa có lịch phát sóng tuần này.',
       );
     }
 
@@ -265,11 +265,10 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
         const Divider(height: 1),
         Expanded(
           child: activeDay.items.isEmpty
-              ? const Center(
-                  child: Text(
-                    'Chưa có tập mới trong ngày này.',
-                    style: TextStyle(color: AppTheme.textSecondary),
-                  ),
+              ? const _ScheduleEmptyState(
+                  icon: Icons.calendar_today_outlined,
+                  title: 'Không có tập mới',
+                  message: 'Chưa có tập mới trong ngày này.',
                 )
               : RefreshIndicator(
                   onRefresh: _load,
@@ -390,12 +389,11 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                 ? ListView(
                     physics: const AlwaysScrollableScrollPhysics(),
                     children: const [
-                      SizedBox(height: 96),
-                      Center(
-                        child: Text(
-                          'Chưa có phim sắp ra mắt phù hợp bộ lọc.',
-                          style: TextStyle(color: AppTheme.textSecondary),
-                        ),
+                      SizedBox(height: 64),
+                      _ScheduleEmptyState(
+                        icon: Icons.upcoming_outlined,
+                        title: 'Không có phim phù hợp',
+                        message: 'Chưa có phim sắp ra mắt phù hợp bộ lọc.',
                       ),
                     ],
                   )
@@ -450,6 +448,9 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                                         fontSize: 12,
                                         fontWeight: FontWeight.w600,
                                         color: AppTheme.textSecondary,
+                                        fontFeatures: [
+                                          FontFeature.tabularFigures(),
+                                        ],
                                       ),
                                     ),
                                   ),
@@ -493,6 +494,57 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _ScheduleEmptyState extends StatelessWidget {
+  const _ScheduleEmptyState({
+    required this.icon,
+    required this.title,
+    required this.message,
+  });
+
+  final IconData icon;
+  final String title;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 56,
+              height: 56,
+              decoration: BoxDecoration(
+                color: AppTheme.surfaceElevated,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: AppTheme.borderSubtle),
+              ),
+              child: Icon(icon, size: 28, color: AppTheme.primary),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.textPrimary,
+                  ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppTheme.textSecondary),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

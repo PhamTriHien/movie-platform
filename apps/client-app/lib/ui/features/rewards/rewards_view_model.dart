@@ -7,6 +7,7 @@ import '../../../data/repositories/coin_repository.dart';
 import '../../../domain/models/api_error.dart';
 import '../../../domain/models/coin_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../core/user_error_formatter.dart';
 
 class RewardsViewModel extends ChangeNotifier {
   RewardsViewModel({
@@ -98,7 +99,7 @@ class RewardsViewModel extends ChangeNotifier {
       redemptions = catalog.redemptions;
     } catch (e) {
       if (_disposed) return;
-      errorMessage = e.toString();
+      errorMessage = formatUserError(e);
     } finally {
       if (!_disposed) {
         isLoading = false;
@@ -144,7 +145,7 @@ class RewardsViewModel extends ChangeNotifier {
       return false;
     } catch (e) {
       if (_disposed) return false;
-      actionErrorMessage = e.toString();
+      actionErrorMessage = formatUserError(e);
       return false;
     } finally {
       if (!_disposed) {
@@ -174,7 +175,7 @@ class RewardsViewModel extends ChangeNotifier {
       actionErrorMessage = e.message;
     } catch (e) {
       if (_disposed) return;
-      actionErrorMessage = e.toString();
+      actionErrorMessage = formatUserError(e);
     } finally {
       if (!_disposed) {
         isStartingAd = false;
@@ -243,7 +244,7 @@ class RewardsViewModel extends ChangeNotifier {
       return false;
     } catch (e) {
       if (_disposed) return false;
-      actionErrorMessage = e.toString();
+      actionErrorMessage = formatUserError(e);
       return false;
     } finally {
       if (!_disposed) {
@@ -294,7 +295,7 @@ class RewardsViewModel extends ChangeNotifier {
       return null;
     } catch (e) {
       if (_disposed) return null;
-      actionErrorMessage = e.toString();
+      actionErrorMessage = formatUserError(e);
       return null;
     } finally {
       if (!_disposed) {

@@ -35,7 +35,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ASR_SCRIPT_PATH = path.resolve(__dirname, '../../../scripts/asr_transcribe.py');
 
 const ASR_CACHE_VERSION = 2;
+const ASR_CACHE_MAX_FILES = 500;
 const MAX_CONCURRENT_WORKERS = 2;
+const WORKER_RECLAIM_IDLE_MS = 20_000;
 const MAX_STORED_JOBS = 120;
 const IDLE_POLL_TIMEOUT_MS = 120 * 1000;
 const FIRST_WINDOW_SECONDS = 8;
@@ -185,6 +187,31 @@ async function translateWithRetry(texts, translationContext) {
   return { texts, succeeded: false, engine: 'unknown' };
 }
 
+async function pruneAsrDiskCache(cacheDir) {
+  try {
+    const entries = await fsp.readdir(cacheDir, { withFileTypes: true });
+    const jsonFiles = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) {
+        continue;
+      }
+      const fullPath = path.join(cacheDir, entry.name);
+      try {
+        const stat = await fsp.stat(fullPath);
+        jsonFiles.push({ fullPath, mtimeMs: stat.mtimeMs });
+      } catch {}
+    }
+    if (jsonFiles.length <= ASR_CACHE_MAX_FILES) {
+      return;
+    }
+    jsonFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const excess = jsonFiles.length - ASR_CACHE_MAX_FILES;
+    for (let i = 0; i < excess; i += 1) {
+      await fsp.unlink(jsonFiles[i].fullPath).catch(() => {});
+    }
+  } catch {}
+}
+
 async function writeAsrDiskCache(job) {
   if (
     !shouldUseAsrDiskCache() ||
@@ -200,7 +227,8 @@ async function writeAsrDiskCache(job) {
   }
   try {
     const filePath = getAsrCacheFilePath(job.episodeId, job.streamUrl);
-    await fsp.mkdir(path.dirname(filePath), { recursive: true });
+    const cacheDir = path.dirname(filePath);
+    await fsp.mkdir(cacheDir, { recursive: true });
     const tempPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`;
     const payload = {
       version: ASR_CACHE_VERSION,
@@ -216,6 +244,7 @@ async function writeAsrDiskCache(job) {
     };
     await fsp.writeFile(tempPath, JSON.stringify(payload), 'utf8');
     await fsp.rename(tempPath, filePath);
+    void pruneAsrDiskCache(cacheDir);
   } catch {
     // Non-fatal cache write failure
   }
@@ -354,11 +383,17 @@ function ensureWorkerSlot() {
   }
   running.sort((a, b) => a.lastPolledAtMs - b.lastPolledAtMs);
   const victim = running[0];
-  if (victim) {
+  if (victim && Date.now() - (victim.lastPolledAtMs || 0) >= WORKER_RECLAIM_IDLE_MS) {
     victim.cancelledByCapacity = true;
     markJobInterruptedStatus(victim, 'Tiến trình tạo phụ đề nhường tài nguyên cho yêu cầu mới hơn.');
     terminateJobProcess(victim);
+    return;
   }
+  throw new HttpError(
+    429,
+    'Hệ thống đang bận xử lý phụ đề AI khác, vui lòng thử lại sau ít phút.',
+    'Too Many Requests'
+  );
 }
 
 function normalizeAsrPlayableSources(resolvedEpisode, episodeId, streamPatch = null) {
@@ -1082,6 +1117,7 @@ export async function startAutoSubtitleJob({
   apiPublicUrl = env.apiPublicUrl || 'http://localhost:4000',
   titleSlug = null,
   context = null,
+  ownerKey = null,
 } = {}) {
   if (!episodeId || typeof episodeId !== 'string') {
     throw new HttpError(400, 'episodeId is required');
@@ -1167,6 +1203,7 @@ export async function startAutoSubtitleJob({
     const hydratedJob = {
       jobId,
       jobKey,
+      ownerKey: ownerKey || null,
       episodeId: episodeId.trim(),
       streamUrl: resolved.streamUrl,
       cacheId,
@@ -1231,6 +1268,7 @@ export async function startAutoSubtitleJob({
   const job = {
     jobId,
     jobKey,
+    ownerKey: ownerKey || null,
     episodeId: episodeId.trim(),
     streamUrl: resolved.streamUrl,
     cacheId,
@@ -1312,6 +1350,7 @@ export async function startProgressiveTranslationJob({
   apiPublicUrl = env.apiPublicUrl || 'http://localhost:4000',
   startSeconds = 0,
   sourceCacheKey = null,
+  ownerKey = null,
 } = {}) {
   if (!Array.isArray(cues) || cues.length === 0) {
     throw new HttpError(422, 'No valid subtitle cues found');
@@ -1413,6 +1452,7 @@ export async function startProgressiveTranslationJob({
   const job = {
     jobId,
     jobKey: resolvedJobKey,
+    ownerKey: ownerKey || null,
     episodeId: null,
     streamUrl: null,
     cacheId,
@@ -1547,11 +1587,14 @@ export async function getAutoSubtitleJobStatus(jobId, { sinceRevision = null } =
   return formatJobSnapshot(job, { sinceRevision });
 }
 
-export function cancelAutoSubtitleJob(jobId) {
+export function cancelAutoSubtitleJob(jobId, { ownerKey = null } = {}) {
   const cleanId = String(jobId || '').trim();
   const job = jobsById.get(cleanId);
   if (!job) {
     return { cancelled: false };
+  }
+  if (ownerKey && job.ownerKey && job.ownerKey !== ownerKey) {
+    throw new HttpError(403, 'Bạn không có quyền dừng tiến trình phụ đề này.', 'Forbidden');
   }
   if (job.status === 'processing' || job.status === 'ready') {
     job.cancelledByClient = true;

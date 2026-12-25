@@ -44,7 +44,7 @@ export async function runFlushWatchProgressJob() {
         const positionSeconds = Math.max(0, Number.parseInt(String(item.positionSeconds ?? 0), 10) || 0);
         const durationSeconds = Math.max(0, Number.parseInt(String(item.durationSeconds ?? 0), 10) || 0);
         const completed =
-          durationSeconds > 0 && positionSeconds >= Math.floor(durationSeconds * 0.9);
+          durationSeconds > 0 && positionSeconds >= Math.round(durationSeconds * 0.95);
 
         await client.query(
           `INSERT INTO movie.watch_progress (
@@ -56,7 +56,8 @@ export async function runFlushWatchProgressJob() {
              position_seconds = EXCLUDED.position_seconds,
              duration_seconds = GREATEST(movie.watch_progress.duration_seconds, EXCLUDED.duration_seconds),
              completed = movie.watch_progress.completed OR EXCLUDED.completed,
-             updated_at = GREATEST(movie.watch_progress.updated_at, EXCLUDED.updated_at)`,
+             updated_at = EXCLUDED.updated_at
+           WHERE movie.watch_progress.updated_at <= EXCLUDED.updated_at`,
           [
             item.userId,
             item.episodeId,

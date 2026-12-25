@@ -291,12 +291,19 @@ class _FakeWindowControl implements WindowControlPort {
   }
 
   @override
+  Future<void> setKeepScreenOn(bool enabled) async {}
+
+  @override
   Future<void> setScreenBrightness(double brightness) async {
     brightnessCalls.add(brightness);
   }
 }
 
 class _FakeAuthSession extends ChangeNotifier implements AuthSessionPort {
+  _FakeAuthSession({this.token});
+
+  final String? token;
+
   @override
   String get apiBaseUrl => 'http://localhost:4000';
 
@@ -319,7 +326,7 @@ class _FakeAuthSession extends ChangeNotifier implements AuthSessionPort {
   String getPlatformName() => 'windows';
 
   @override
-  Future<String?> getValidAccessToken() async => null;
+  Future<String?> getValidAccessToken() async => token;
 
   @override
   Future<void> initialize() async {}
@@ -629,7 +636,8 @@ void main() {
 
       await vm.switchServer('src-tm');
       expect(vm.selectedSourceId, 'src-tm');
-      expect(sessionRequests.last['sourceId'], 'src-tm');
+      expect(vm.activeSession?.activeSourceId, 'src-tm');
+      expect(sessionRequests.length, 1);
       expect(
         fakeEngine.loadedSources.last.initialPosition,
         const Duration(seconds: 425),
@@ -2264,6 +2272,135 @@ void main() {
       expect(fakeEngine.pauseCalls, 1);
       expect(fakeEngine.volumeCalls, [0.0]);
       expect(fakeDubEngine.stopCalls, 1);
+    });
+
+    test('strips Authorization header on third-party CDN stream and auto-failovers on PlayerStatus.error',
+        () async {
+      final fakeDubEngine = _FakeAiDubbingEngine();
+      http.Response jsonResponse(Object body, [int status = 200]) {
+        return http.Response.bytes(
+          utf8.encode(jsonEncode(body)),
+          status,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
+      final tokenAuth = _FakeAuthSession(token: 'secret-jwt-token');
+      final mockClient = MockClient((request) async {
+        final path = request.url.path;
+        if (path.startsWith('/v1/catalog/titles/')) {
+          return jsonResponse({
+            'id': 'title-sec',
+            'slug': 'sec-film',
+            'type': 'series',
+            'title': 'Phim Kiểm Tra Bảo Mật',
+            'genres': [],
+            'episodes': [
+              {
+                'id': 'ep-1',
+                'slug': 'tap-1',
+                'episodeNumber': 1,
+                'title': 'Tập 1',
+                'durationSeconds': 600,
+                'isFreePreview': true,
+                'drmProtected': false,
+              },
+            ],
+          });
+        }
+        if (path == '/v1/playback/session' && request.method == 'POST') {
+          return jsonResponse({
+            'sessionId': 'sess-sec',
+            'episodeId': 'ep-1',
+            'streamType': 'hls',
+            'manifestUrl': 'https://cdn.third-party.example/ep1/index.m3u8',
+            'directManifestUrl':
+                'https://cdn.third-party.example/ep1/index.m3u8',
+            'maxResolution': '1080p',
+            'resumePositionSeconds': 0,
+            'subtitles': [],
+            'expiresAt': '2030-01-01T00:00:00.000Z',
+            'activeSourceId': 'src-cdn',
+            'sources': [
+              {
+                'id': 'src-cdn',
+                'label': 'Server 1',
+                'serverName': 'Server 1',
+                'streamType': 'hls',
+                'manifestUrl': 'https://cdn.third-party.example/ep1/index.m3u8',
+                'directManifestUrl':
+                    'https://cdn.third-party.example/ep1/index.m3u8',
+                'isDefault': true,
+              },
+              {
+                'id': 'src-api',
+                'label': 'Server 2',
+                'serverName': 'Server 2',
+                'streamType': 'hls',
+                'manifestUrl':
+                    'http://localhost:4000/v1/playback/hls-proxy?token=abc',
+                'directManifestUrl':
+                    'http://localhost:4000/v1/playback/hls-proxy?token=abc',
+                'isDefault': false,
+              },
+            ],
+          });
+        }
+        if (path.startsWith('/v1/playback/session/') &&
+            request.method == 'DELETE') {
+          return jsonResponse({'ok': true});
+        }
+        return jsonResponse({'message': 'Not found'}, 404);
+      });
+
+      final apiClient = ApiClient(
+        baseUrl: 'http://localhost:4000',
+        httpClient: mockClient,
+      );
+      final vm = WatchViewModel(
+        slug: 'sec-film',
+        catalogRepository: CatalogRepository(apiClient: apiClient),
+        playbackRepository: PlaybackRepository(
+          apiClient: apiClient,
+          authSession: tokenAuth,
+        ),
+        offlineRepository: OfflineRepository(
+          apiClient: apiClient,
+          authSession: tokenAuth,
+          localDb: LocalOfflineDb(
+            databaseFactoryOverride: databaseFactoryFfi,
+            databasePathOverride: inMemoryDatabasePath,
+          ),
+          desktopVault: DesktopOfflineVault(),
+          androidBridge: AndroidMedia3OfflineBridge(),
+        ),
+        authSession: tokenAuth,
+        windowControl: fakeWindow,
+        playerEngine: fakeEngine,
+        aiDubbingEngine: fakeDubEngine,
+      );
+      await vm.initialize();
+
+      expect(fakeEngine.loadedSources.length, 1);
+      expect(
+        fakeEngine.loadedSources.first.headers.containsKey('Authorization'),
+        isFalse,
+      );
+
+      fakeEngine.emitSnapshot(
+        fakeEngine.currentSnapshot.copyWith(
+          status: PlayerStatus.error,
+          errorMessage: 'Stream failed',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(vm.selectedSourceId, 'src-api');
+      expect(fakeEngine.loadedSources.length, 2);
+      expect(
+        fakeEngine.loadedSources.last.headers['Authorization'],
+        'Bearer secret-jwt-token',
+      );
+      vm.dispose();
     });
   });
 }

@@ -15,6 +15,8 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private var deepLinkChannel: MethodChannel? = null
+    private var windowControlsChannel: MethodChannel? = null
+    private var isPlaybackActive: Boolean = false
     private var initialDeepLink: String? = null
 
     private fun extractDeepLink(intent: Intent?): String? {
@@ -55,8 +57,8 @@ class MainActivity : FlutterActivity() {
             ),
         )
 
-        MethodChannel(messenger, "com.movieplatform/window_controls")
-            .setMethodCallHandler { call, result ->
+        windowControlsChannel = MethodChannel(messenger, "com.movieplatform/window_controls").apply {
+            setMethodCallHandler { call, result ->
                 when (call.method) {
                     "enterPictureInPicture" -> {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -87,6 +89,18 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(null)
                     }
+                    "setKeepScreenOn" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        isPlaybackActive = enabled
+                        runOnUiThread {
+                            if (enabled) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        }
+                        result.success(null)
+                    }
                     "isAndroidTv" -> {
                         val uiModeManager =
                             getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
@@ -100,6 +114,35 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        windowControlsChannel?.invokeMethod(
+            "onPictureInPictureModeChanged",
+            isInPictureInPictureMode,
+        )
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (isPlaybackActive &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) &&
+            !isInPictureInPictureMode
+        ) {
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (_: IllegalStateException) {
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

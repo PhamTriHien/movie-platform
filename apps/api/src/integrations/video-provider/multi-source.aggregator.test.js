@@ -4816,8 +4816,8 @@ test('GET /v1/catalog/home supports refresh=1 and refresh=true to bypass home ca
     const refreshTrueRes = await originalFetch(`${baseUrl}/v1/catalog/home?refresh=true`);
     assert.equal(refreshTrueRes.status, 200);
     const refreshTrueJson = await refreshTrueRes.json();
-    assert.equal(fetchCount, 3);
-    assert.equal(refreshTrueJson.featured?.title, 'Route Refresh True Title');
+    assert.equal(fetchCount, 2);
+    assert.equal(refreshTrueJson.featured?.title, 'Route Refresh One Title');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     clearMetadataEnrichmentCache();

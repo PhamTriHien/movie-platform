@@ -101,10 +101,62 @@ class SkeletonBox extends StatefulWidget {
   State<SkeletonBox> createState() => _SkeletonBoxState();
 }
 
-class _SkeletonBoxState extends State<SkeletonBox>
-    with SingleTickerProviderStateMixin {
+class _SkeletonShimmerPainter extends CustomPainter {
+  _SkeletonShimmerPainter({
+    required this.radius,
+    required this.pulse,
+  }) : super(repaint: pulse);
+
   static const Color _shimmerHighlight = Color(0xFF28314A);
 
+  final double radius;
+  final Animation<double>? pulse;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final rect = Offset.zero & size;
+    final rrect = RRect.fromRectAndRadius(rect, Radius.circular(radius));
+
+    final activePulse = pulse;
+    final fillPaint = Paint();
+    if (activePulse == null) {
+      fillPaint.color = AppTheme.surfaceElevated;
+    } else {
+      final slide = -1.5 + 3.0 * activePulse.value;
+      fillPaint.shader = LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        stops: const [0.15, 0.5, 0.85],
+        colors: const [
+          AppTheme.surfaceElevated,
+          _shimmerHighlight,
+          AppTheme.surfaceElevated,
+        ],
+        transform: _ShimmerSlideTransform(slide),
+      ).createShader(rect);
+    }
+    canvas.drawRRect(rrect, fillPaint);
+
+    final borderRect = rect.deflate(0.5);
+    final borderRRect = RRect.fromRectAndRadius(
+      borderRect,
+      Radius.circular((radius - 0.5).clamp(0.0, double.infinity)),
+    );
+    final borderPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0
+      ..color = AppTheme.borderSubtle;
+    canvas.drawRRect(borderRRect, borderPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _SkeletonShimmerPainter oldDelegate) =>
+      oldDelegate.radius != radius || oldDelegate.pulse != pulse;
+}
+
+class _SkeletonBoxState extends State<SkeletonBox>
+    with SingleTickerProviderStateMixin {
   AnimationController? _ownController;
   Animation<double>? _sharedPulse;
 
@@ -143,50 +195,15 @@ class _SkeletonBoxState extends State<SkeletonBox>
 
   @override
   Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(widget.borderRadius);
-    final border = Border.all(color: AppTheme.borderSubtle);
-
-    if (MediaQuery.disableAnimationsOf(context)) {
-      return SizedBox(
-        width: widget.width,
-        height: widget.height,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: AppTheme.surfaceElevated,
-            borderRadius: radius,
-            border: border,
-          ),
-        ),
-      );
-    }
-
-    final pulse = _sharedPulse ?? _ownController!;
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final pulse = disableAnimations ? null : (_sharedPulse ?? _ownController);
     return SizedBox(
       width: widget.width,
       height: widget.height,
-      child: RepaintBoundary(
-        child: AnimatedBuilder(
-          animation: pulse,
-          builder: (context, _) {
-            final slide = -1.5 + 3.0 * pulse.value;
-            return DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: radius,
-                border: border,
-                gradient: LinearGradient(
-                  begin: Alignment.centerLeft,
-                  end: Alignment.centerRight,
-                  stops: const [0.15, 0.5, 0.85],
-                  colors: const [
-                    AppTheme.surfaceElevated,
-                    _shimmerHighlight,
-                    AppTheme.surfaceElevated,
-                  ],
-                  transform: _ShimmerSlideTransform(slide),
-                ),
-              ),
-            );
-          },
+      child: CustomPaint(
+        painter: _SkeletonShimmerPainter(
+          radius: widget.borderRadius,
+          pulse: pulse,
         ),
       ),
     );

@@ -6,7 +6,9 @@ import '../../../domain/models/commercial_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
+import '../../core/skeleton_box.dart';
 import '../../core/tv_focus_utils.dart';
+import '../../core/user_error_formatter.dart';
 
 class SupportScreen extends StatefulWidget {
   const SupportScreen({
@@ -109,7 +111,7 @@ class _SupportScreenState extends State<SupportScreen> {
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Gửi thất bại: $e')),
+        SnackBar(content: Text('Gửi thất bại: ${formatUserError(e)}')),
       );
     } finally {
       if (mounted) {
@@ -288,11 +290,29 @@ class _SupportScreenState extends State<SupportScreen> {
                         ),
                         AppStateSwitcher(
                           child: _isLoadingReports && _myReports.isEmpty
-                              ? const Padding(
+                              ? const SkeletonPulseScope(
                                   key: ValueKey('support-loading'),
-                                  padding: EdgeInsets.all(12),
-                                  child: Center(
-                                    child: CircularProgressIndicator(),
+                                  child: Padding(
+                                    padding: EdgeInsets.symmetric(vertical: 8),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        SkeletonBox(
+                                          height: 56,
+                                          borderRadius: 10,
+                                        ),
+                                        SizedBox(height: 10),
+                                        SkeletonBox(
+                                          height: 56,
+                                          borderRadius: 10,
+                                        ),
+                                        SizedBox(height: 10),
+                                        SkeletonBox(
+                                          height: 56,
+                                          borderRadius: 10,
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                 )
                               : _myReports.isEmpty

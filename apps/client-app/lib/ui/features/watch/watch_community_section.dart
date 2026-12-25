@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../../domain/models/review_models.dart';
 import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
+import '../../core/skeleton_box.dart';
 import '../../core/tv_focus_utils.dart';
 import 'watch_view_model.dart';
 
@@ -526,10 +527,7 @@ class _WatchCommunitySectionState extends State<WatchCommunitySection> {
         ),
         const SizedBox(height: 14),
         if (vm.isLoadingEpisodeComments && response == null)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 20),
-            child: Center(child: CircularProgressIndicator()),
-          )
+          const _CommunityListSkeleton()
         else if (vm.episodeCommentsErrorMessage != null && response == null)
           _InlineRetryBox(
             message: 'Không thể tải bình luận lúc này.',
@@ -774,10 +772,7 @@ class _WatchCommunitySectionState extends State<WatchCommunitySection> {
         ),
         const SizedBox(height: 14),
         if (vm.isLoadingReviews && response == null)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 20),
-            child: Center(child: CircularProgressIndicator()),
-          )
+          const _CommunityListSkeleton()
         else if (vm.reviewsErrorMessage != null && response == null)
           _InlineRetryBox(
             message: 'Không thể tải đánh giá phim lúc này.',
@@ -860,6 +855,59 @@ class _CommunityTabBar extends StatelessWidget {
   }
 }
 
+class _CommunityListSkeleton extends StatelessWidget {
+  const _CommunityListSkeleton();
+
+  @override
+  Widget build(BuildContext context) {
+    return SkeletonPulseScope(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Column(
+          children: [
+            for (var i = 0; i < 3; i++)
+              Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppTheme.surfaceElevated,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppTheme.borderSubtle),
+                ),
+                child: const Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        SkeletonBox(width: 28, height: 28, borderRadius: 99),
+                        SizedBox(width: 8),
+                        SkeletonBox(width: 112, height: 12, borderRadius: 4),
+                        Spacer(),
+                        SkeletonBox(width: 56, height: 10, borderRadius: 4),
+                      ],
+                    ),
+                    SizedBox(height: 10),
+                    FractionallySizedBox(
+                      widthFactor: 0.92,
+                      alignment: Alignment.centerLeft,
+                      child: SkeletonBox(height: 12, borderRadius: 4),
+                    ),
+                    SizedBox(height: 6),
+                    FractionallySizedBox(
+                      widthFactor: 0.6,
+                      alignment: Alignment.centerLeft,
+                      child: SkeletonBox(height: 12, borderRadius: 4),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _TabPill extends StatelessWidget {
   const _TabPill({
     required this.label,
@@ -873,29 +921,37 @@ class _TabPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final duration = AppMotion.duration(context, AppMotion.fast);
     return Material(
-      color: selected ? AppTheme.navIndicator : AppTheme.surfaceElevated,
+      color: Colors.transparent,
       borderRadius: BorderRadius.circular(10),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
         onTap: onTap,
-        child: Container(
+        child: AnimatedContainer(
+          duration: duration,
+          curve: AppMotion.easeOut,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           decoration: BoxDecoration(
+            color: selected ? AppTheme.navIndicator : AppTheme.surfaceElevated,
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
               color: selected ? AppTheme.primary : AppTheme.borderSubtle,
             ),
           ),
           alignment: Alignment.center,
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+          child: AnimatedDefaultTextStyle(
+            duration: duration,
+            curve: AppMotion.easeOut,
             style: TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w700,
               color: selected ? AppTheme.primary : AppTheme.textSecondary,
+            ),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
             ),
           ),
         ),

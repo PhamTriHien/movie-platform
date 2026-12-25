@@ -18,6 +18,7 @@ import 'package:movie_client_app/data/repositories/review_repository.dart';
 import 'package:movie_client_app/data/services/api_client.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
 import 'package:movie_client_app/data/services/secure_key_value_store.dart';
+import 'package:movie_client_app/domain/models/app_settings.dart';
 import 'package:movie_client_app/domain/models/auth_models.dart';
 import 'package:movie_client_app/domain/models/short_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
@@ -35,6 +36,7 @@ import 'package:movie_client_app/ui/core/proxied_image_url.dart';
 import 'package:movie_client_app/ui/core/skeleton_box.dart';
 import 'package:movie_client_app/ui/core/title_card.dart';
 import 'package:movie_client_app/ui/core/tv_focus_utils.dart';
+import 'package:movie_client_app/ui/core/user_error_formatter.dart';
 import 'package:movie_client_app/ui/features/home/home_screen.dart';
 import 'package:movie_client_app/ui/features/home/home_view_model.dart';
 import 'package:movie_client_app/ui/features/schedule/schedule_screen.dart';
@@ -1613,24 +1615,37 @@ void main() {
           await tester.pump(const Duration(milliseconds: 60));
 
           if (!disableAnimations) {
-            expect(
-              find.descendant(
-                of: find.byType(FocusSafeBranchContainer),
-                matching: find.byType(Opacity),
-              ),
-              findsWidgets,
-            );
+            final fades = tester
+                .widgetList<FadeTransition>(
+                  find.descendant(
+                    of: find.byType(FocusSafeBranchContainer),
+                    matching: find.byType(FadeTransition),
+                  ),
+                )
+                .toList();
+            expect(fades.any((f) => f.opacity.value < 1.0), isTrue);
           } else {
-            expect(
-              find.descendant(
-                of: find.byType(FocusSafeBranchContainer),
-                matching: find.byType(Opacity),
-              ),
-              findsNothing,
-            );
+            final fades = tester
+                .widgetList<FadeTransition>(
+                  find.descendant(
+                    of: find.byType(FocusSafeBranchContainer),
+                    matching: find.byType(FadeTransition),
+                  ),
+                )
+                .toList();
+            expect(fades.every((f) => f.opacity.value == 1.0), isTrue);
           }
 
           await tester.pumpAndSettle();
+          final settledFades = tester
+              .widgetList<FadeTransition>(
+                find.descendant(
+                  of: find.byType(FocusSafeBranchContainer),
+                  matching: find.byType(FadeTransition),
+                ),
+              )
+              .toList();
+          expect(settledFades.every((f) => f.opacity.value == 1.0), isTrue);
           expect(
             find.descendant(
               of: find.byType(FocusSafeBranchContainer),
@@ -1819,6 +1834,122 @@ void main() {
         expect(find.byIcon(Icons.favorite_rounded), findsOneWidget);
         expect(find.byIcon(Icons.bookmark_rounded), findsOneWidget);
         await tester.pumpAndSettle();
+      },
+    );
+
+    test('formatUserError translates technical errors into friendly Vietnamese',
+        () {
+      expect(
+        formatUserError(
+          const ApiException(
+            statusCode: 429,
+            message: 'Concurrent stream limit (1) reached',
+            details: {'code': 'CONCURRENT_STREAM_LIMIT'},
+          ),
+        ),
+        contains('thiết bị'),
+      );
+      expect(
+        formatUserError(
+          const ApiException(statusCode: 401, message: 'Unauthorized'),
+        ),
+        contains('đăng nhập'),
+      );
+      expect(
+        formatUserError(
+          const ApiException(statusCode: 408, message: 'Timeout'),
+        ),
+        contains('thời gian'),
+      );
+      expect(
+        formatUserError(const SocketException('Connection refused')),
+        isNot(contains('SocketException')),
+      );
+      expect(
+        formatUserError(Exception('libmpv demux error failed to open')),
+        isNot(contains('libmpv')),
+      );
+    });
+
+    test('AppSettings round-trips extended playback preferences cleanly', () {
+      const settings = AppSettings(
+        preferredServerLanguage: 'thuyet-minh',
+        defaultQuality: '1080p',
+        autoPlayNext: false,
+        playbackSpeed: 1.5,
+        volume: 0.72,
+        isMuted: true,
+        fitMode: 'cover',
+        preferredAudioLanguage: 'vi',
+        subtitlesEnabled: false,
+        preferredSubtitleLanguage: 'en',
+        subtitleDelayMs: -450,
+        aiDubVoice: 'tram_am',
+      );
+      final json = settings.toJson();
+      final decoded = AppSettings.fromJson(json);
+      expect(decoded.playbackSpeed, 1.5);
+      expect(decoded.volume, 0.72);
+      expect(decoded.isMuted, isTrue);
+      expect(decoded.fitMode, 'cover');
+      expect(decoded.preferredAudioLanguage, 'vi');
+      expect(decoded.subtitlesEnabled, isFalse);
+      expect(decoded.preferredSubtitleLanguage, 'en');
+      expect(decoded.subtitleDelayMs, -450);
+      expect(decoded.aiDubVoice, 'tram_am');
+
+      final legacy = AppSettings.fromJson(const {
+        'preferredServerLanguage': 'vietsub',
+        'defaultQuality': 'auto',
+      });
+      expect(legacy.playbackSpeed, 1.0);
+      expect(legacy.volume, 1.0);
+      expect(legacy.isMuted, isFalse);
+      expect(legacy.fitMode, 'contain');
+      expect(legacy.subtitlesEnabled, isTrue);
+      expect(legacy.subtitleDelayMs, 0);
+    });
+
+    testWidgets(
+      'TitleCard keeps FadeInNetworkImage Element mounted across first hover',
+      (tester) async {
+        const sample = TitleSummary(
+          id: 't-remount',
+          slug: 'remount-check',
+          type: TitleType.movie,
+          title: 'Kiểm Tra Remount',
+          posterUrl: 'https://cdn.example.com/poster-remount.jpg',
+          genres: [],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: Scaffold(
+              body: Center(
+                child: TitleCard(
+                  title: sample,
+                  width: 148,
+                  onTap: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final elementBefore =
+            tester.element(find.byType(FadeInNetworkImage));
+        final gesture =
+            await tester.createGesture(kind: PointerDeviceKind.mouse);
+        addTearDown(gesture.removePointer);
+        await gesture.addPointer(location: Offset.zero);
+        await tester.pump();
+        await gesture.moveTo(tester.getCenter(find.byType(TitleCard)));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        final elementAfter = tester.element(find.byType(FadeInNetworkImage));
+        expect(identical(elementAfter, elementBefore), isTrue);
       },
     );
   });

@@ -22,6 +22,7 @@ class CatalogRepository {
   });
 
   static const _homeCacheSettingKey = 'cached_home_catalog_v5';
+  static const Duration _homeMemoryCacheTtl = Duration(seconds: 30);
 
   final ApiClient _apiClient;
   final LocalOfflineDb? _localDb;
@@ -30,6 +31,13 @@ class CatalogRepository {
   final UserSyncRepository? userSyncRepository;
   final UserActivityBus? activityBus;
   HomeCatalogResponse? _memoryHomeCache;
+  DateTime? _memoryHomeCacheFetchedAt;
+
+  bool get _isMemoryHomeCacheFresh {
+    final fetchedAt = _memoryHomeCacheFetchedAt;
+    if (_memoryHomeCache == null || fetchedAt == null) return false;
+    return DateTime.now().difference(fetchedAt) < _homeMemoryCacheTtl;
+  }
 
   bool get _isSignedIn => _authSession?.isSignedIn ?? false;
 
@@ -81,7 +89,21 @@ class CatalogRepository {
     } catch (_) {}
   }
 
+  Future<HomeCatalogResponse> getCachedOrFetchHome() async {
+    if (_isMemoryHomeCacheFresh) {
+      return _memoryHomeCache!;
+    }
+    final cached = await readCachedHome();
+    if (cached != null) {
+      return cached;
+    }
+    return fetchHome();
+  }
+
   Future<HomeCatalogResponse> fetchHome({bool forceRefresh = false}) async {
+    if (!forceRefresh && _isMemoryHomeCacheFresh) {
+      return _memoryHomeCache!;
+    }
     final json = await _apiClient.getJson(
       forceRefresh ? '/v1/catalog/home?refresh=1' : '/v1/catalog/home',
       authenticated: false,
@@ -89,8 +111,28 @@ class CatalogRepository {
     final rawMap = json as Map<String, dynamic>;
     final parsed = HomeCatalogResponse.fromJson(rawMap);
     _memoryHomeCache = parsed;
+    _memoryHomeCacheFetchedAt = DateTime.now();
     unawaited(_persistCachedHome(rawMap));
     return parsed;
+  }
+
+  Future<void> prewarmEpisode({
+    required String episodeId,
+    String? sourceId,
+  }) async {
+    final normalized = episodeId.trim();
+    if (normalized.isEmpty) return;
+    try {
+      await _apiClient.postJson(
+        '/v1/playback/prewarm',
+        body: {
+          'episodeId': normalized,
+          if (sourceId != null && sourceId.trim().isNotEmpty)
+            'sourceId': sourceId.trim(),
+        },
+        authenticated: _isSignedIn,
+      );
+    } catch (_) {}
   }
 
   Future<PagedTitlesResponse> listTitles({

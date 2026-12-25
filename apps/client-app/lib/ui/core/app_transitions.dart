@@ -19,10 +19,9 @@ class _SecondaryDepthRecede extends StatelessWidget {
       child: child,
       builder: (context, innerChild) {
         final raw = secondaryAnimation.value;
-        if (raw <= 0.001) {
-          return innerChild!;
-        }
-        final t = AppMotion.easeOut.transform(raw.clamp(0.0, 1.0));
+        final t = raw <= 0.001
+            ? 0.0
+            : AppMotion.easeOut.transform(raw.clamp(0.0, 1.0));
         return Stack(
           fit: StackFit.passthrough,
           children: [
@@ -33,7 +32,9 @@ class _SecondaryDepthRecede extends StatelessWidget {
             Positioned.fill(
               child: IgnorePointer(
                 child: ColoredBox(
-                  color: Colors.black.withValues(alpha: 0.24 * t),
+                  color: t == 0.0
+                      ? Colors.transparent
+                      : Colors.black.withValues(alpha: 0.24 * t),
                 ),
               ),
             ),

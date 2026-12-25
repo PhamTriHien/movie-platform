@@ -10,3 +10,5 @@ Future<void> detectAndroidTvEnvironment() async {}
 
 Future<bool> ensureLocalApiServerRunning({required String apiBaseUrl}) async =>
     false;
+
+void shutdownOwnedLocalApiServer() {}

@@ -13,6 +13,7 @@ import {
 import {
   createPlaybackSession,
   getLiveEpisodeSubtitles,
+  prewarmEpisodePlayback,
   proxyHlsRequest,
   proxyWidevineLicenseRequest,
   releasePlaybackSession,
@@ -112,9 +113,21 @@ playbackRouter.post('/session', optionalAuth, async (req, res) => {
     accessToken: req.accessToken ?? null,
     titleSlug: body.titleSlug ?? null,
     context: body.context ?? null,
+    preferredLanguage: body.preferredLanguage ?? null,
     apiPublicUrl: resolveRequestPublicUrl(req),
   });
   res.json(payload);
+});
+
+playbackRouter.post('/prewarm', optionalAuth, async (req, res) => {
+  const body = req.body || {};
+  const result = await prewarmEpisodePlayback({
+    episodeId: body.episodeId,
+    sourceId: body.sourceId ?? null,
+    titleSlug: body.titleSlug ?? null,
+    preferredLanguage: body.preferredLanguage ?? null,
+  });
+  res.status(202).json(result);
 });
 
 playbackRouter.post('/heartbeat', optionalAuth, async (req, res) => {
@@ -308,6 +321,7 @@ playbackRouter.post('/subtitles/auto-generate', optionalAuth, async (req, res) =
     apiPublicUrl: resolveRequestPublicUrl(req),
     titleSlug: body.titleSlug ?? null,
     context: body.context ?? null,
+    ownerKey: req.user?.id || req.ip || 'anonymous',
   });
   return res.json(result);
 });
@@ -320,7 +334,8 @@ playbackRouter.get('/subtitles/auto-generate/:jobId', async (req, res) => {
 });
 
 playbackRouter.delete('/subtitles/auto-generate/:jobId', optionalAuth, async (req, res) => {
-  const result = cancelAutoSubtitleJob(req.params.jobId);
+  const ownerKey = req.user?.id || req.ip || 'anonymous';
+  const result = cancelAutoSubtitleJob(req.params.jobId, { ownerKey });
   return res.json(result);
 });
 

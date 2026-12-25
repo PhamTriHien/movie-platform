@@ -137,6 +137,15 @@ test('createPlaybackSession signs dedicated tokens for multi-server sources and 
     assert.equal(selectedSession.activeSourceId, secondSource.id);
     assert.equal(selectedSession.directManifestUrl, selectedSession.manifestUrl);
     assert.notEqual(selectedSession.directManifestUrl, 'https://cdn.example.com/lt/master.m3u8');
+
+    const preferredSession = await createPlaybackSession({
+      user: null,
+      episodeId,
+      deviceFingerprint: 'device-1234',
+      platform: 'web',
+      preferredLanguage: 'long-tieng',
+    });
+    assert.equal(preferredSession.activeSourceId, secondSource.id);
   } finally {
     globalThis.fetch = originalFetch;
     env.hasDatabaseUrl = originalHasDb;
@@ -660,8 +669,8 @@ test('proxyRemoteImage resizes and converts images to WebP via sharp with varian
     assert.equal(fetchCount, 1);
 
     const resizedMeta = await sharp(resized.buffer).metadata();
-    assert.equal(resizedMeta.width, 296);
-    assert.equal(resizedMeta.height, 444);
+    assert.equal(resizedMeta.width, 320);
+    assert.equal(resizedMeta.height, 480);
     assert.equal(resizedMeta.format, 'webp');
     assert.ok(resized.buffer.length < rawPng.length);
 
@@ -678,8 +687,8 @@ test('proxyRemoteImage resizes and converts images to WebP via sharp with varian
     const singleDimResized = await proxyRemoteImage(targetUrl, { width: 400 });
     assert.equal(singleDimResized.contentType, 'image/webp');
     const singleDimMeta = await sharp(singleDimResized.buffer).metadata();
-    assert.equal(singleDimMeta.width, 400);
-    assert.equal(singleDimMeta.height, 225);
+    assert.equal(singleDimMeta.width, 480);
+    assert.equal(singleDimMeta.height, 270);
     assert.equal(singleDimMeta.format, 'webp');
     assert.equal(fetchCount, 1);
 

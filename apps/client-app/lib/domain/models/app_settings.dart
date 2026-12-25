@@ -6,6 +6,15 @@ class AppSettings {
     this.subtitleFontSize = 22.0,
     this.subtitleColorHex = 0xFFFFFFFF,
     this.subtitleBgOpacity = 0.65,
+    this.playbackSpeed = 1.0,
+    this.volume = 1.0,
+    this.isMuted = false,
+    this.fitMode = 'contain',
+    this.preferredAudioLanguage,
+    this.subtitlesEnabled = true,
+    this.preferredSubtitleLanguage,
+    this.subtitleDelayMs = 0,
+    this.aiDubVoice,
   });
 
   static const List<String> allowedServerLanguages = [
@@ -21,12 +30,32 @@ class AppSettings {
     '480p',
   ];
 
+  static const List<String> allowedFitModes = [
+    'contain',
+    'cover',
+    'fill',
+  ];
+
   final String preferredServerLanguage;
   final String defaultQuality;
   final bool autoPlayNext;
   final double subtitleFontSize;
   final int subtitleColorHex;
   final double subtitleBgOpacity;
+  final double playbackSpeed;
+  final double volume;
+  final bool isMuted;
+  final String fitMode;
+  final String? preferredAudioLanguage;
+  final bool subtitlesEnabled;
+  final String? preferredSubtitleLanguage;
+  final int subtitleDelayMs;
+  final String? aiDubVoice;
+
+  static String? _normalizeOptionalString(Object? raw) {
+    final value = raw?.toString().trim();
+    return (value != null && value.isNotEmpty) ? value : null;
+  }
 
   AppSettings copyWith({
     String? preferredServerLanguage,
@@ -35,6 +64,15 @@ class AppSettings {
     double? subtitleFontSize,
     int? subtitleColorHex,
     double? subtitleBgOpacity,
+    double? playbackSpeed,
+    double? volume,
+    bool? isMuted,
+    String? fitMode,
+    String? preferredAudioLanguage,
+    bool? subtitlesEnabled,
+    String? preferredSubtitleLanguage,
+    int? subtitleDelayMs,
+    String? aiDubVoice,
   }) {
     return AppSettings(
       preferredServerLanguage:
@@ -44,6 +82,18 @@ class AppSettings {
       subtitleFontSize: subtitleFontSize ?? this.subtitleFontSize,
       subtitleColorHex: subtitleColorHex ?? this.subtitleColorHex,
       subtitleBgOpacity: subtitleBgOpacity ?? this.subtitleBgOpacity,
+      playbackSpeed: (playbackSpeed ?? this.playbackSpeed).clamp(0.5, 2.0),
+      volume: (volume ?? this.volume).clamp(0.0, 1.0),
+      isMuted: isMuted ?? this.isMuted,
+      fitMode: allowedFitModes.contains(fitMode) ? fitMode! : this.fitMode,
+      preferredAudioLanguage:
+          preferredAudioLanguage ?? this.preferredAudioLanguage,
+      subtitlesEnabled: subtitlesEnabled ?? this.subtitlesEnabled,
+      preferredSubtitleLanguage:
+          preferredSubtitleLanguage ?? this.preferredSubtitleLanguage,
+      subtitleDelayMs:
+          (subtitleDelayMs ?? this.subtitleDelayMs).clamp(-10000, 10000),
+      aiDubVoice: aiDubVoice ?? this.aiDubVoice,
     );
   }
 
@@ -54,14 +104,32 @@ class AppSettings {
         'subtitleFontSize': subtitleFontSize,
         'subtitleColorHex': subtitleColorHex,
         'subtitleBgOpacity': subtitleBgOpacity,
+        'playbackSpeed': playbackSpeed,
+        'volume': volume,
+        'isMuted': isMuted,
+        'fitMode': fitMode,
+        if (preferredAudioLanguage != null &&
+            preferredAudioLanguage!.isNotEmpty)
+          'preferredAudioLanguage': preferredAudioLanguage,
+        'subtitlesEnabled': subtitlesEnabled,
+        if (preferredSubtitleLanguage != null &&
+            preferredSubtitleLanguage!.isNotEmpty)
+          'preferredSubtitleLanguage': preferredSubtitleLanguage,
+        'subtitleDelayMs': subtitleDelayMs,
+        if (aiDubVoice != null && aiDubVoice!.isNotEmpty)
+          'aiDubVoice': aiDubVoice,
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
     final rawLang = json['preferredServerLanguage']?.toString();
     final rawQuality = json['defaultQuality']?.toString();
+    final rawFitMode = json['fitMode']?.toString();
     final rawFontSize = (json['subtitleFontSize'] as num?)?.toDouble() ?? 22.0;
     final rawOpacity = (json['subtitleBgOpacity'] as num?)?.toDouble() ?? 0.65;
     final rawColor = (json['subtitleColorHex'] as num?)?.toInt() ?? 0xFFFFFFFF;
+    final rawSpeed = (json['playbackSpeed'] as num?)?.toDouble();
+    final rawVolume = (json['volume'] as num?)?.toDouble();
+    final rawDelayMs = (json['subtitleDelayMs'] as num?)?.toInt() ?? 0;
 
     return AppSettings(
       preferredServerLanguage: allowedServerLanguages.contains(rawLang)
@@ -73,6 +141,20 @@ class AppSettings {
       subtitleFontSize: rawFontSize.clamp(12.0, 40.0),
       subtitleColorHex: rawColor,
       subtitleBgOpacity: rawOpacity.clamp(0.0, 1.0),
+      playbackSpeed:
+          rawSpeed != null && rawSpeed.isFinite ? rawSpeed.clamp(0.5, 2.0) : 1.0,
+      volume: rawVolume != null && rawVolume.isFinite
+          ? rawVolume.clamp(0.0, 1.0)
+          : 1.0,
+      isMuted: (json['isMuted'] as bool?) ?? false,
+      fitMode: allowedFitModes.contains(rawFitMode) ? rawFitMode! : 'contain',
+      preferredAudioLanguage:
+          _normalizeOptionalString(json['preferredAudioLanguage']),
+      subtitlesEnabled: (json['subtitlesEnabled'] as bool?) ?? true,
+      preferredSubtitleLanguage:
+          _normalizeOptionalString(json['preferredSubtitleLanguage']),
+      subtitleDelayMs: rawDelayMs.clamp(-10000, 10000),
+      aiDubVoice: _normalizeOptionalString(json['aiDubVoice']),
     );
   }
 }

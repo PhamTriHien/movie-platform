@@ -87,6 +87,7 @@ class PlaybackRepository {
     String episodeId, {
     String? sourceId,
     String? titleSlug,
+    String? preferredLanguage,
   }) async {
     final fingerprint = await _authSession.getOrCreateDeviceFingerprint();
     final request = CreatePlaybackSessionRequest(
@@ -98,14 +99,39 @@ class PlaybackRepository {
       profileId: _activeProfileId,
       titleSlug: titleSlug,
     );
+    final body = request.toJson();
+    final normalizedLang = preferredLanguage?.trim();
+    if (normalizedLang != null && normalizedLang.isNotEmpty) {
+      body['preferredLanguage'] = normalizedLang;
+    }
 
     final json = await _apiClient.postJson(
       '/v1/playback/session',
-      body: request.toJson(),
+      body: body,
     );
     return _resolveSessionSubtitles(
       PlaybackSession.fromJson(json as Map<String, dynamic>),
     );
+  }
+
+  Future<void> prewarmEpisode({
+    required String episodeId,
+    String? sourceId,
+  }) async {
+    final trimmedEpisodeId = episodeId.trim();
+    if (trimmedEpisodeId.isEmpty) return;
+    final trimmedSourceId = sourceId?.trim();
+    try {
+      await _apiClient.postJson(
+        '/v1/playback/prewarm',
+        body: {
+          'episodeId': trimmedEpisodeId,
+          if (trimmedSourceId != null && trimmedSourceId.isNotEmpty)
+            'sourceId': trimmedSourceId,
+        },
+        timeout: const Duration(seconds: 8),
+      );
+    } catch (_) {}
   }
 
   Future<PlaybackHeartbeatResponse> sendHeartbeat({

@@ -6,6 +6,8 @@ const { Pool } = pg;
 let pool = null;
 
 function buildSslConfig(connectionString) {
+  const rejectEnv = String(process.env.DATABASE_SSL_REJECT_UNAUTHORIZED || '').trim().toLowerCase();
+  const rejectUnauthorized = rejectEnv === 'true';
   try {
     const url = new URL(connectionString);
     const sslMode = url.searchParams.get('sslmode');
@@ -16,9 +18,9 @@ function buildSslConfig(connectionString) {
     if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
       return false;
     }
-    return { rejectUnauthorized: false };
+    return { rejectUnauthorized };
   } catch {
-    return env.nodeEnv === 'production' ? { rejectUnauthorized: false } : false;
+    return env.nodeEnv === 'production' ? { rejectUnauthorized } : false;
   }
 }
 

@@ -407,9 +407,14 @@ function ensureNeuralTtsWorker() {
     });
   }
 
+  let stderrBuffer = '';
+  const maxStderrChars = 2048;
   if (proc.stderr) {
     proc.stderr.resume();
-    proc.stderr.on('data', () => {});
+    proc.stderr.on('data', (chunk) => {
+      if (stderrBuffer.length >= maxStderrChars) return;
+      stderrBuffer += String(chunk || '').slice(0, maxStderrChars - stderrBuffer.length);
+    });
   }
 
   proc.on('error', (err) => {
@@ -417,6 +422,8 @@ function ensureNeuralTtsWorker() {
       clearNeuralWorkerIdleTimer();
       neuralWorkerProc = null;
     }
+    const detail = stderrBuffer.trim();
+    console.error('[ai-dub-worker] error:', err?.message || 'unknown', detail ? `| ${detail}` : '');
     rejectAllPendingNeural(err?.message || 'Neural TTS worker error');
   });
 
@@ -424,6 +431,10 @@ function ensureNeuralTtsWorker() {
     if (neuralWorkerProc === proc) {
       clearNeuralWorkerIdleTimer();
       neuralWorkerProc = null;
+    }
+    if (!proc.killed && code !== 0 && code !== null) {
+      const detail = stderrBuffer.trim();
+      console.error(`[ai-dub-worker] exited (${code})`, detail ? `| ${detail}` : '');
     }
     rejectAllPendingNeural(`Neural TTS worker exited (${code ?? 'unknown'})`);
   });

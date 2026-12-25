@@ -3228,3 +3228,492 @@ paths:
       responses:
         "200":
           description: Guest wallet merged into user account
+  /v1/auth/oauth/sessions:
+    post:
+      summary: Create an OAuth browser relay session for desktop/mobile sign-in
+      responses:
+        "201":
+          description: Relay session created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessionId, pollToken, callbackUrl, expiresAt]
+                properties:
+                  sessionId:
+                    type: string
+                  pollToken:
+                    type: string
+                  callbackUrl:
+                    type: string
+                  expiresAt:
+                    type: string
+                    format: date-time
+  /v1/auth/oauth/callback/{sessionId}:
+    get:
+      summary: OAuth provider redirect callback endpoint for relay sessions
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: code
+          in: query
+          schema:
+            type: string
+        - name: error
+          in: query
+          schema:
+            type: string
+        - name: error_description
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Callback HTML page confirming sign-in
+        "400":
+          description: OAuth error callback page
+        "410":
+          description: Relay session expired
+  /v1/auth/oauth/sessions/{sessionId}:
+    get:
+      summary: Poll or long-poll status of an OAuth relay session
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: x-oauth-relay-token
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: wait
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1"]
+      responses:
+        "200":
+          description: Relay session status and authorization code when completed
+    delete:
+      summary: Cancel an active OAuth relay session
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: x-oauth-relay-token
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Relay session cancelled
+  /v1/auth/oauth/sessions/{sessionId}/open-browser:
+    post:
+      summary: Open system browser on loopback host for an OAuth relay session
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: x-oauth-relay-token
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [authorizeUrl]
+              properties:
+                authorizeUrl:
+                  type: string
+      responses:
+        "200":
+          description: Browser launch outcome
+  /v1/shorts/feed:
+    get:
+      summary: Get paginated vertical short dramas or clips feed
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: tab
+          in: query
+          schema:
+            type: string
+            enum: [drama, clips]
+            default: drama
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 12
+        - name: platform
+          in: query
+          schema:
+            type: string
+            default: web
+        - name: refresh
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
+      responses:
+        "200":
+          description: Short video feed items with pagination
+  /v1/shorts/prewarm:
+    post:
+      summary: Prewarm HLS/MP4 manifests and initial segments for upcoming shorts
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                shortIds:
+                  type: array
+                  items:
+                    type: string
+                platform:
+                  type: string
+                  default: web
+      responses:
+        "202":
+          description: Prewarm scheduled
+  /v1/shorts/{shortId}/stream:
+    get:
+      summary: Resolve signed playback URL for a short item
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: shortId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: platform
+          in: query
+          schema:
+            type: string
+            default: web
+      responses:
+        "200":
+          description: Resolved short stream payload
+  /v1/shorts/{shortId}/episodes:
+    get:
+      summary: List all episodes belonging to a short drama
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: shortId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: platform
+          in: query
+          schema:
+            type: string
+            default: web
+      responses:
+        "200":
+          description: Short drama episodes list
+  /v1/shorts/{shortId}/like:
+    post:
+      summary: Toggle like status for a short item
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: shortId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated like state
+  /v1/playback/prewarm:
+    post:
+      summary: Prewarm HLS manifest and initial segment or MP4 prefix for an episode
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [episodeId]
+              properties:
+                episodeId:
+                  type: string
+                sourceId:
+                  type: [string, "null"]
+                titleSlug:
+                  type: [string, "null"]
+                preferredLanguage:
+                  type: [string, "null"]
+      responses:
+        "202":
+          description: Episode prewarm outcome
+  /v1/playback/embed-frame:
+    get:
+      summary: Render sandboxed HTML iframe wrapper for a signed embed playback token
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: HTML embed player page
+        "400":
+          description: Missing token
+        "401":
+          description: Invalid or expired embed token
+  /v1/playback/subtitles/vtt:
+    get:
+      summary: Serve a signed remote or AI-translated WebVTT subtitle track
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: WebVTT subtitle payload
+  /v1/playback/subtitles/cached/{cacheId}.vtt:
+    get:
+      summary: Serve a cached custom or ASR-generated WebVTT track by UUID
+      parameters:
+        - name: cacheId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: rev
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: WebVTT subtitle payload
+  /v1/playback/subtitles/episode/{episodeId}:
+    get:
+      summary: Discover available subtitle tracks for an episode
+      parameters:
+        - name: episodeId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: titleSlug
+          in: query
+          schema:
+            type: string
+        - name: context
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Subtitle tracks list
+  /v1/playback/subtitles/vietsub:
+    post:
+      summary: Import a custom subtitle URL or text and optionally translate to Vietnamese
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url:
+                  type: string
+                content:
+                  type: string
+                label:
+                  type: string
+                translateToVi:
+                  type: boolean
+                  default: true
+                progressive:
+                  type: boolean
+                  default: false
+                titleSlug:
+                  type: [string, "null"]
+                context:
+                  type: object
+                startSeconds:
+                  type: number
+      responses:
+        "200":
+          description: Created Vietsub track or progressive translation job
+  /v1/playback/subtitles/auto-generate:
+    post:
+      summary: Start or reuse a progressive ASR Vietnamese subtitle generation job
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [episodeId]
+              properties:
+                episodeId:
+                  type: string
+                sourceId:
+                  type: [string, "null"]
+                startSeconds:
+                  type: number
+                titleSlug:
+                  type: [string, "null"]
+                context:
+                  type: object
+      responses:
+        "200":
+          description: ASR job snapshot
+        "429":
+          description: ASR worker capacity busy
+  /v1/playback/subtitles/auto-generate/{jobId}:
+    get:
+      summary: Poll status and incremental cues of an ASR subtitle job
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: sinceRevision
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: ASR job status snapshot
+        "404":
+          description: Job not found
+    delete:
+      summary: Cancel an active ASR subtitle job owned by the caller
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cancellation outcome
+        "403":
+          description: Not job owner
+  /v1/playback/ai-dub/tts:
+    get:
+      summary: Synthesize Vietnamese speech audio for AI dubbing
+      parameters:
+        - name: text
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: lang
+          in: query
+          schema:
+            type: string
+            default: vi
+        - name: voice
+          in: query
+          schema:
+            type: string
+            default: female
+        - name: rate
+          in: query
+          schema:
+            type: number
+            default: 1.0
+        - name: maxDuration
+          in: query
+          schema:
+            type: number
+        - name: priority
+          in: query
+          schema:
+            type: string
+            enum: [prefetch, normal]
+      responses:
+        "200":
+          description: Audio stream (WAV/MP3) with TTS rate metadata headers
+  /v1/playback/ai-dub/cues:
+    post:
+      summary: Load and optionally translate subtitle cues for AI dubbing playback
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vttUrl:
+                  type: string
+                vttText:
+                  type: string
+                translateToVi:
+                  type: boolean
+                context:
+                  type: object
+                progressive:
+                  type: boolean
+                startSeconds:
+                  type: number
+      responses:
+        "200":
+          description: AI dubbing cues payload

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
+import { env } from '../../config/env.js';
 import {
   appendWatchPartyChat,
   formatRoomSnapshot,
@@ -26,8 +27,19 @@ function broadcastRoom(room, payload, excludeClientId = null) {
   }
 }
 
+function isAllowedWsOrigin(rawOrigin) {
+  if (!rawOrigin || env.corsOrigins.includes('*')) {
+    return true;
+  }
+  const normalized = String(rawOrigin).trim().replace(/\/+$/, '');
+  if (!normalized) {
+    return true;
+  }
+  return env.corsOrigins.some((origin) => origin.trim().replace(/\/+$/, '') === normalized);
+}
+
 export function attachWatchPartyWebSocketServer(httpServer) {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
   const upgradeHandler = (request, socket, head) => {
     let url;
@@ -39,6 +51,12 @@ export function attachWatchPartyWebSocketServer(httpServer) {
     }
 
     if (url.pathname !== '/v1/watch-party/ws') {
+      return;
+    }
+
+    if (!isAllowedWsOrigin(request.headers.origin)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
       return;
     }
 

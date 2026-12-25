@@ -16,6 +16,7 @@ import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/auth_models.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../core/user_error_formatter.dart';
 
 class AccountViewModel extends ChangeNotifier {
   AccountViewModel({
@@ -95,12 +96,7 @@ class AccountViewModel extends ChangeNotifier {
   String? currentFingerprint;
   int? coinBalance;
 
-  String _formatError(Object error) {
-    if (error is DomainApiException) {
-      return error.message;
-    }
-    return error.toString();
-  }
+  String _formatError(Object error) => formatUserError(error);
 
   void setInitialError(String? message) {
     if (message == null || message.trim().isEmpty) return;

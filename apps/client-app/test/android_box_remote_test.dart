@@ -134,6 +134,9 @@ class _RemoteTestWindowControl implements WindowControlPort {
   Future<void> setFullscreen(bool enabled) async {}
 
   @override
+  Future<void> setKeepScreenOn(bool enabled) async {}
+
+  @override
   Future<void> setScreenBrightness(double brightness) async {}
 }
 

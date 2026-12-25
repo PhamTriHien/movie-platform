@@ -11,6 +11,7 @@ import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../core/user_error_formatter.dart';
 
 class HomeViewModel extends ChangeNotifier {
   HomeViewModel({
@@ -103,6 +104,8 @@ class HomeViewModel extends ChangeNotifier {
 
   final ValueNotifier<int> headerStateVersion = ValueNotifier<int>(0);
   final ValueNotifier<int> latestSectionVersion = ValueNotifier<int>(0);
+  final ValueNotifier<int> watchlistVersion = ValueNotifier<int>(0);
+  final ValueNotifier<int> continueWatchingVersion = ValueNotifier<int>(0);
 
   void _notifyHeaderState() {
     if (_disposed) return;
@@ -112,6 +115,16 @@ class HomeViewModel extends ChangeNotifier {
   void _notifyLatestSection() {
     if (_disposed) return;
     latestSectionVersion.value++;
+  }
+
+  void _notifyWatchlist() {
+    if (_disposed) return;
+    watchlistVersion.value++;
+  }
+
+  void _notifyContinueWatching() {
+    if (_disposed) return;
+    continueWatchingVersion.value++;
   }
 
   void _onAuthChanged() {
@@ -322,13 +335,17 @@ class HomeViewModel extends ChangeNotifier {
     }
 
     try {
+      final shouldCheckHomeLatest = selectedLatestCategory == 'latest';
       final homeFuture = _catalogRepository.fetchHome(
         forceRefresh: forceRefresh,
       );
-      final latestFuture = _loadLatestTitles(
-        notifyLoading: false,
-        notifyOnComplete: false,
-      );
+      Future<void>? latestFuture;
+      if (!shouldCheckHomeLatest) {
+        latestFuture = _loadLatestTitles(
+          notifyLoading: false,
+          notifyOnComplete: false,
+        );
+      }
 
       final homeData = await homeFuture;
       if (_disposed || requestEpoch != _loadEpoch) return;
@@ -338,8 +355,29 @@ class HomeViewModel extends ChangeNotifier {
       _rebuildDerivedCatalog();
       notifyListeners();
 
+      if (shouldCheckHomeLatest) {
+        final homeLatestRail = homeData.rails
+            .where((rail) => rail.key == 'latest' && rail.items.isNotEmpty)
+            .firstOrNull;
+        if (homeLatestRail != null) {
+          latestTitles = isKidsMode
+              ? homeLatestRail.items
+                  .where(isKidsSafeTitle)
+                  .toList(growable: false)
+              : homeLatestRail.items;
+          isLoadingLatest = false;
+          latestErrorMessage = null;
+          _notifyLatestSection();
+        } else {
+          latestFuture = _loadLatestTitles(
+            notifyLoading: false,
+            notifyOnComplete: false,
+          );
+        }
+      }
+
       await Future.wait([
-        latestFuture,
+        ?latestFuture,
         _loadUserActivity(),
         _syncRemindersQuietly(),
         refreshUnreadNotifications(notify: false),
@@ -351,7 +389,7 @@ class HomeViewModel extends ChangeNotifier {
     } catch (e) {
       if (_disposed || requestEpoch != _loadEpoch) return;
       if (catalog == null) {
-        errorMessage = e.toString();
+        errorMessage = formatUserError(e);
       }
     } finally {
       if (!_disposed && requestEpoch == _loadEpoch) {
@@ -381,7 +419,7 @@ class HomeViewModel extends ChangeNotifier {
       watchlistIds = watchlist.map((item) => item.id).toSet();
     }
     if (!_disposed) {
-      notifyListeners();
+      _notifyWatchlist();
     }
   }
 
@@ -437,7 +475,7 @@ class HomeViewModel extends ChangeNotifier {
         .where((item) => item.episodeId != episodeId)
         .toList(growable: false);
     if (!_disposed) {
-      notifyListeners();
+      _notifyContinueWatching();
     }
   }
 
@@ -472,7 +510,7 @@ class HomeViewModel extends ChangeNotifier {
           : response.items;
     } catch (e) {
       if (_disposed || requestEpoch != _latestRequestEpoch) return;
-      latestErrorMessage = e.toString();
+      latestErrorMessage = formatUserError(e);
     } finally {
       if (!_disposed && requestEpoch == _latestRequestEpoch) {
         isLoadingLatest = false;
@@ -577,6 +615,8 @@ class HomeViewModel extends ChangeNotifier {
     activityBus?.removeListener(_onActivityBusChanged);
     headerStateVersion.dispose();
     latestSectionVersion.dispose();
+    watchlistVersion.dispose();
+    continueWatchingVersion.dispose();
     super.dispose();
   }
 }

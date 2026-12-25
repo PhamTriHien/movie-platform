@@ -9,6 +9,7 @@ import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../core/user_error_formatter.dart';
 
 class SearchViewModel extends ChangeNotifier {
   SearchViewModel({
@@ -220,7 +221,7 @@ class SearchViewModel extends ChangeNotifier {
   Future<void> loadInitialFilters() async {
     final epoch = ++_filtersEpoch;
     try {
-      final homeFuture = _catalogRepository.fetchHome();
+      final homeFuture = _catalogRepository.getCachedOrFetchHome();
       final historyFuture = _catalogRepository.getSearchHistory();
       final home = await homeFuture;
       final history = await historyFuture;
@@ -309,10 +310,19 @@ class SearchViewModel extends ChangeNotifier {
     search();
   }
 
+  Future<void> submitSearch() => search(recordHistory: true);
+
+  void recordHistoryForCurrentQuery() {
+    final trimmed = query.trim();
+    if (trimmed.isNotEmpty) {
+      unawaited(_recordSearchHistoryNonBlocking(trimmed));
+    }
+  }
+
   Future<void> selectHistoryQuery(String value) async {
     query = value;
     _debounce?.cancel();
-    await search();
+    await search(recordHistory: true);
   }
 
   Future<void> removeHistoryQuery(String value) async {
@@ -368,7 +378,7 @@ class SearchViewModel extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> search() async {
+  Future<void> search({bool recordHistory = false}) async {
     _debounce?.cancel();
     _loadMoreErrorCooldownUntil = null;
     final epoch = ++_searchEpoch;
@@ -379,7 +389,7 @@ class SearchViewModel extends ChangeNotifier {
     notifyListeners();
 
     final trimmedQuery = query.trim();
-    if (trimmedQuery.isNotEmpty) {
+    if (recordHistory && trimmedQuery.isNotEmpty) {
       unawaited(_recordSearchHistoryNonBlocking(trimmedQuery));
     }
 
@@ -396,7 +406,7 @@ class SearchViewModel extends ChangeNotifier {
           response.items.isNotEmpty && _serverLoadedCount < response.total;
     } catch (e) {
       if (_disposed || epoch != _searchEpoch) return;
-      errorMessage = e.toString();
+      errorMessage = formatUserError(e);
     } finally {
       if (!_disposed && epoch == _searchEpoch) {
         isLoading = false;
@@ -431,7 +441,7 @@ class SearchViewModel extends ChangeNotifier {
       if (_disposed || epoch != _searchEpoch) return;
       _loadMoreErrorCooldownUntil =
           DateTime.now().add(_loadMoreErrorCooldown);
-      errorMessage = e.toString();
+      errorMessage = formatUserError(e);
     } finally {
       if (!_disposed && epoch == _searchEpoch) {
         isLoadingMore = false;

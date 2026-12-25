@@ -18,6 +18,7 @@ import '../../core/fade_in_network_image.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
+import '../../core/tv_focus_utils.dart';
 import 'library_view_model.dart';
 
 class LibraryScreen extends StatefulWidget {
@@ -235,7 +236,6 @@ class _LibraryScreenState extends State<LibraryScreen>
                     url: imageUrl,
                     fit: BoxFit.cover,
                     cacheWidth: kIsWeb ? null : 240,
-                    cacheHeight: kIsWeb ? null : 140,
                     filterQuality: FilterQuality.low,
                     errorBuilder: (_, _, _) => const ColoredBox(
                       color: AppTheme.surfaceElevated,
@@ -244,7 +244,6 @@ class _LibraryScreenState extends State<LibraryScreen>
                 : FramedBackdropImage(
                     url: imageUrl,
                     cacheWidth: kIsWeb ? null : 240,
-                    cacheHeight: kIsWeb ? null : 140,
                     filterQuality: FilterQuality.low,
                     errorBuilder: (_, _, _) => const ColoredBox(
                       color: AppTheme.surfaceElevated,
@@ -301,7 +300,10 @@ class _LibraryScreenState extends State<LibraryScreen>
               final item = items[index];
               return Card(
                 clipBehavior: Clip.antiAlias,
-                child: InkWell(
+                child: TvFocusable(
+                  borderRadius: BorderRadius.circular(12),
+                  ensureVisibleAlignment: 0.35,
+                  semanticLabel: item.displayTitle,
                   onTap: () async {
                     await context.push(
                       buildWatchRoute(
@@ -311,7 +313,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                     );
                     if (mounted) _viewModel.load();
                   },
-                  child: Column(
+                  builder: (_, _, _) => Column(
                     children: [
                       Padding(
                         padding: const EdgeInsets.all(12),
@@ -340,6 +342,9 @@ class _LibraryScreenState extends State<LibraryScreen>
                                     style: const TextStyle(
                                       color: AppTheme.textSecondary,
                                       fontSize: 13,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
                                     ),
                                   ),
                                 ],
@@ -393,7 +398,10 @@ class _LibraryScreenState extends State<LibraryScreen>
               final item = items[index];
               return Card(
                 clipBehavior: Clip.antiAlias,
-                child: InkWell(
+                child: TvFocusable(
+                  borderRadius: BorderRadius.circular(12),
+                  ensureVisibleAlignment: 0.35,
+                  semanticLabel: item.displayTitle,
                   onTap: () async {
                     await context.push(
                       buildWatchRoute(
@@ -403,7 +411,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                     );
                     if (mounted) _viewModel.load();
                   },
-                  child: Column(
+                  builder: (_, _, _) => Column(
                     children: [
                       Padding(
                         padding: const EdgeInsets.all(12),
@@ -461,6 +469,9 @@ class _LibraryScreenState extends State<LibraryScreen>
                                     style: const TextStyle(
                                       color: AppTheme.textSecondary,
                                       fontSize: 13,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
                                     ),
                                   ),
                                 ],
@@ -625,6 +636,7 @@ class _LibraryScreenState extends State<LibraryScreen>
               style: const TextStyle(
                 color: AppTheme.textSecondary,
                 fontWeight: FontWeight.w600,
+                fontFeatures: [FontFeature.tabularFigures()],
               ),
             ),
           ],
@@ -676,6 +688,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                             style: const TextStyle(
                               fontSize: 12,
                               color: AppTheme.textSecondary,
+                              fontFeatures: [FontFeature.tabularFigures()],
                             ),
                           ),
                         ],
@@ -751,7 +764,6 @@ class _LibraryScreenState extends State<LibraryScreen>
                       url: posterUrl,
                       fit: BoxFit.cover,
                       cacheWidth: kIsWeb ? null : 160,
-                      cacheHeight: kIsWeb ? null : 240,
                       filterQuality: FilterQuality.low,
                       gaplessPlayback: true,
                       errorBuilder: (_, _, _) => const Icon(

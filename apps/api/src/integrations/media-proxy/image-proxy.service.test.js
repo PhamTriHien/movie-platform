@@ -57,7 +57,7 @@ test('split caches isolate resized WebP variants from raw eviction and emit ETag
   try {
     const hotUrl = 'https://images.example.com/hot.png';
     const resized = await proxyRemoteImage(hotUrl, { width: 120 });
-    const variantKey = `${hotUrl}|w=120|h=0|fit=inside|q=82`;
+    const variantKey = `${hotUrl}|w=160|h=0|fit=inside|q=82`;
 
     assert.equal(resized.contentType, 'image/webp');
     assert.equal(resized.cacheControl, 'public, max-age=604800, immutable');

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -19,6 +20,7 @@ import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/fade_in_network_image.dart';
 import '../../core/proxied_image_url.dart';
+import '../../core/skeleton_box.dart';
 import '../../core/tv_focus_utils.dart';
 import 'shorts_action_rail.dart';
 import 'shorts_sheets.dart';
@@ -53,7 +55,7 @@ class ShortsScreen extends StatefulWidget {
 }
 
 class _ShortsScreenState extends State<ShortsScreen>
-    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+    with WidgetsBindingObserver {
   static const int _maxPrecachedPosters = 60;
 
   late final ShortsViewModel _viewModel;
@@ -66,11 +68,15 @@ class _ShortsScreenState extends State<ShortsScreen>
   int _lastPrecacheIndex = -1;
   int _lastPrecacheItemCount = -1;
 
-  late final AnimationController _heartAnimController;
-  Offset? _doubleTapPosition;
+  final ValueNotifier<List<_HeartBurst>> _heartsNotifier =
+      ValueNotifier<List<_HeartBurst>>(const []);
+  final math.Random _heartRandom = math.Random();
+  int _nextHeartId = 0;
   bool _synopsisExpanded = false;
   int _lastExpandedItemIndex = -1;
-  DateTime? _lastWheelScrollAt;
+  double _wheelDeltaAccum = 0.0;
+  DateTime? _lastWheelEventAt;
+  DateTime? _lastWheelPageChangeAt;
   bool _isLifecycleActive = true;
   bool _sheetOpen = false;
 
@@ -79,10 +85,6 @@ class _ShortsScreenState extends State<ShortsScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _pageController = PageController();
-    _heartAnimController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 580),
-    );
     if (widget.viewModelOverride != null) {
       _viewModel = widget.viewModelOverride!;
       _ownsViewModel = false;
@@ -150,7 +152,7 @@ class _ShortsScreenState extends State<ShortsScreen>
     _stageFocusNode.dispose();
     _railFirstFocusNode.dispose();
     _railScopeNode.dispose();
-    _heartAnimController.dispose();
+    _heartsNotifier.dispose();
     if (_ownsViewModel) {
       _viewModel.dispose();
     }
@@ -172,19 +174,26 @@ class _ShortsScreenState extends State<ShortsScreen>
   void _handlePointerSignal(PointerSignalEvent event) {
     if (event is! PointerScrollEvent || _sheetOpen) return;
     final dy = event.scrollDelta.dy;
-    if (dy.abs() < 12) return;
+    if (dy == 0) return;
     final now = DateTime.now();
-    if (_lastWheelScrollAt != null &&
-        now.difference(_lastWheelScrollAt!) <
-            const Duration(milliseconds: 280)) {
+    if (_lastWheelEventAt != null &&
+        now.difference(_lastWheelEventAt!) >
+            const Duration(milliseconds: 160)) {
+      _wheelDeltaAccum = 0.0;
+    }
+    _lastWheelEventAt = now;
+    if (_lastWheelPageChangeAt != null &&
+        now.difference(_lastWheelPageChangeAt!) <
+            const Duration(milliseconds: 420)) {
+      _wheelDeltaAccum = 0.0;
       return;
     }
-    _lastWheelScrollAt = now;
-    if (dy > 0) {
-      _goToPage(_viewModel.currentIndex + 1);
-    } else {
-      _goToPage(_viewModel.currentIndex - 1);
-    }
+    _wheelDeltaAccum += dy;
+    if (_wheelDeltaAccum.abs() < 36.0) return;
+    final direction = _wheelDeltaAccum > 0 ? 1 : -1;
+    _wheelDeltaAccum = 0.0;
+    _lastWheelPageChangeAt = now;
+    _goToPage(_viewModel.currentIndex + direction);
   }
 
   KeyEventResult _handleStageKeyEvent(FocusNode node, KeyEvent event) {
@@ -311,9 +320,26 @@ class _ShortsScreenState extends State<ShortsScreen>
   }
 
   void _handleDoubleTap(TapDownDetails details) {
-    _doubleTapPosition = details.localPosition;
-    _heartAnimController.forward(from: 0.0);
+    final burst = _HeartBurst(
+      id: ++_nextHeartId,
+      position: details.localPosition,
+      tilt: (_heartRandom.nextDouble() * 0.52) - 0.26,
+      driftX: (_heartRandom.nextDouble() * 34.0) - 17.0,
+    );
+    final current = _heartsNotifier.value;
+    final trimmed = current.length >= 8
+        ? current.sublist(current.length - 7)
+        : current;
+    _heartsNotifier.value = [...trimmed, burst];
     unawaited(_handleToggleLike(onlyLike: true));
+  }
+
+  void _removeHeartBurst(int id) {
+    if (!mounted) return;
+    final current = _heartsNotifier.value;
+    if (current.isEmpty) return;
+    _heartsNotifier.value =
+        current.where((item) => item.id != id).toList(growable: false);
   }
 
   String _resolvePosterUrl(String rawUrl, {int? maxWidth}) {
@@ -355,7 +381,11 @@ class _ShortsScreenState extends State<ShortsScreen>
         }
         unawaited(
           precacheImage(
-            NetworkImage(url),
+            ResizeImage.resizeIfNeeded(
+              kIsWeb ? null : 720,
+              null,
+              NetworkImage(url),
+            ),
             context,
             onError: (_, _) {},
           ),
@@ -388,33 +418,45 @@ class _ShortsScreenState extends State<ShortsScreen>
                   children: [
                     if (isWide && (vm.currentItem?.displayPosterUrl.isNotEmpty ?? false))
                       Positioned.fill(
-                        child: Opacity(
-                          opacity: 0.16,
-                          child: AnimatedSwitcher(
-                            duration: AppMotion.duration(
-                              context,
-                              const Duration(milliseconds: 280),
-                            ),
-                            switchInCurve: AppMotion.easeOut,
-                            switchOutCurve: Curves.easeOut,
-                            layoutBuilder: (currentChild, previousChildren) =>
-                                Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                ...previousChildren,
-                                ?currentChild,
-                              ],
-                            ),
-                            child: FadeInNetworkImage(
-                              key: ValueKey(vm.currentItem!.displayPosterUrl),
-                              url: _resolvePosterUrl(
-                                vm.currentItem!.displayPosterUrl,
-                                maxWidth: 480,
+                        child: RepaintBoundary(
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              AnimatedSwitcher(
+                                duration: AppMotion.duration(
+                                  context,
+                                  const Duration(milliseconds: 280),
+                                ),
+                                switchInCurve: AppMotion.easeOut,
+                                switchOutCurve: Curves.easeOut,
+                                layoutBuilder:
+                                    (currentChild, previousChildren) => Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    ...previousChildren,
+                                    ?currentChild,
+                                  ],
+                                ),
+                                child: FadeInNetworkImage(
+                                  key: ValueKey(
+                                    vm.currentItem!.displayPosterUrl,
+                                  ),
+                                  url: _resolvePosterUrl(
+                                    vm.currentItem!.displayPosterUrl,
+                                    maxWidth: 480,
+                                  ),
+                                  fit: BoxFit.cover,
+                                  cacheWidth: kIsWeb ? null : 480,
+                                  errorBuilder: (_, _, _) => const ColoredBox(
+                                    color: AppTheme.background,
+                                  ),
+                                ),
                               ),
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, _, _) =>
-                                  const ColoredBox(color: AppTheme.background),
-                            ),
+                              ColoredBox(
+                                color:
+                                    AppTheme.background.withValues(alpha: 0.84),
+                              ),
+                            ],
                           ),
                         ),
                       ),
@@ -455,9 +497,9 @@ class _ShortsScreenState extends State<ShortsScreen>
     bool isWide,
   ) {
     if (vm.isLoading && vm.items.isEmpty) {
-      return Center(
+      return _ShortsFeedSkeleton(
         key: ValueKey('shorts-loading-${vm.activeTab}'),
-        child: const CircularProgressIndicator(color: AppTheme.primary),
+        isWide: isWide,
       );
     }
 
@@ -599,7 +641,9 @@ class _ShortsScreenState extends State<ShortsScreen>
             left: 0,
             right: 0,
             bottom: 0,
-            child: _ShortsProgressBar(viewModel: vm),
+            child: RepaintBoundary(
+              child: _ShortsProgressBar(viewModel: vm),
+            ),
           ),
       ],
     );
@@ -684,7 +728,9 @@ class _ShortsScreenState extends State<ShortsScreen>
                       left: 0,
                       right: 0,
                       bottom: 0,
-                      child: _ShortsProgressBar(viewModel: vm),
+                      child: RepaintBoundary(
+                        child: _ShortsProgressBar(viewModel: vm),
+                      ),
                     ),
                 ],
               ),
@@ -727,15 +773,18 @@ class _ShortsScreenState extends State<ShortsScreen>
               FadeInNetworkImage(
                 url: posterUrl,
                 fit: mediaFit,
+                cacheWidth: kIsWeb ? null : 720,
                 errorBuilder: (_, _, _) =>
                     const ColoredBox(color: AppTheme.surfaceElevated),
               ),
             if (pageEngine != null && pageSlotId != null)
               IgnorePointer(
                 ignoring: !isActivePage,
-                child: pageEngine.buildVideoView(
-                  key: ValueKey<String>('shorts-slot-$pageSlotId'),
-                  fit: mediaFit,
+                child: RepaintBoundary(
+                  child: pageEngine.buildVideoView(
+                    key: ValueKey<String>('shorts-slot-$pageSlotId'),
+                    fit: mediaFit,
+                  ),
                 ),
               ),
             if (isActivePage)
@@ -783,44 +832,51 @@ class _ShortsScreenState extends State<ShortsScreen>
                 },
               ),
             if (isActivePage)
-              AnimatedSwitcher(
-                duration: AppMotion.duration(
-                  context,
-                  const Duration(milliseconds: 170),
-                ),
-                switchInCurve: AppMotion.easeOut,
-                switchOutCurve: Curves.easeOut,
-                transitionBuilder: (child, animation) {
-                  if (AppMotion.isReduced(context)) return child;
-                  return FadeTransition(
-                    opacity: animation,
-                    child: ScaleTransition(
-                      scale: Tween<double>(begin: 0.85, end: 1.0)
-                          .animate(animation),
-                      child: child,
+              ValueListenableBuilder<bool>(
+                valueListenable: vm.playPauseFeedbackNotifier,
+                builder: (context, showFeedback, _) {
+                  return AnimatedSwitcher(
+                    duration: AppMotion.duration(
+                      context,
+                      const Duration(milliseconds: 170),
                     ),
+                    switchInCurve: AppMotion.easeOut,
+                    switchOutCurve: Curves.easeOut,
+                    transitionBuilder: (child, animation) {
+                      if (AppMotion.isReduced(context)) return child;
+                      return FadeTransition(
+                        opacity: animation,
+                        child: ScaleTransition(
+                          scale: Tween<double>(begin: 0.85, end: 1.0)
+                              .animate(animation),
+                          child: child,
+                        ),
+                      );
+                    },
+                    child: showFeedback
+                        ? Center(
+                            key: ValueKey(
+                              'pp-${vm.isUserPaused ? 'pause' : 'play'}',
+                            ),
+                            child: Container(
+                              width: 68,
+                              height: 68,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: Colors.black.withValues(alpha: 0.56),
+                              ),
+                              child: Icon(
+                                vm.isUserPaused
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                size: 38,
+                                color: Colors.white,
+                              ),
+                            ),
+                          )
+                        : const SizedBox.shrink(key: ValueKey('pp-off')),
                   );
                 },
-                child: vm.showPlayPauseFeedback
-                    ? Center(
-                        key: ValueKey('pp-${vm.isUserPaused ? 'pause' : 'play'}'),
-                        child: Container(
-                          width: 68,
-                          height: 68,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: Colors.black.withValues(alpha: 0.56),
-                          ),
-                          child: Icon(
-                            vm.isUserPaused
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded,
-                            size: 38,
-                            color: Colors.white,
-                          ),
-                        ),
-                      )
-                    : const SizedBox.shrink(key: ValueKey('pp-off')),
               ),
             if (isActivePage &&
                 (vm.isAutoplayMutedFallback || (vm.isMuted && vm.aiAutoplayBlocked)))
@@ -868,35 +924,13 @@ class _ShortsScreenState extends State<ShortsScreen>
                 ),
               ),
             if (isActivePage)
-              AnimatedBuilder(
-                animation: _heartAnimController,
-                builder: (context, _) {
-                  final t = _heartAnimController.value;
-                  if (t <= 0 || t >= 1 || _doubleTapPosition == null) {
-                    return const SizedBox.shrink();
-                  }
-                  final scale = t < 0.35
-                      ? 0.6 + (t / 0.35) * 0.65
-                      : 1.25 - ((t - 0.35) / 0.65) * 0.15;
-                  final opacity = t < 0.7 ? 1.0 : (1.0 - (t - 0.7) / 0.3);
-                  return Positioned(
-                    left: _doubleTapPosition!.dx - 44,
-                    top: _doubleTapPosition!.dy - 44,
-                    child: IgnorePointer(
-                      child: Opacity(
-                        opacity: opacity.clamp(0.0, 1.0),
-                        child: Transform.scale(
-                          scale: scale,
-                          child: const Icon(
-                            Icons.favorite_rounded,
-                            size: 88,
-                            color: Color(0xFFEF4444),
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
+              Positioned.fill(
+                child: RepaintBoundary(
+                  child: _HeartBurstLayer(
+                    heartsListenable: _heartsNotifier,
+                    onHeartFinished: _removeHeartBurst,
+                  ),
+                ),
               ),
           ],
         ),
@@ -1118,24 +1152,52 @@ class _TopShortsBar extends StatelessWidget {
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
         Container(
+          width: 224,
+          height: 38,
           padding: const EdgeInsets.all(4),
           decoration: BoxDecoration(
             color: Colors.black.withValues(alpha: 0.56),
             borderRadius: BorderRadius.circular(999),
             border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
+          child: Stack(
             children: [
-              _TabPill(
-                label: 'Phim ngắn',
-                selected: activeTab == 'drama',
-                onTap: () => onSelectTab('drama'),
+              Positioned.fill(
+                child: AnimatedAlign(
+                  duration: AppMotion.duration(context, AppMotion.medium),
+                  curve: AppMotion.easeOut,
+                  alignment: activeTab == 'drama'
+                      ? Alignment.centerLeft
+                      : Alignment.centerRight,
+                  child: FractionallySizedBox(
+                    widthFactor: 0.5,
+                    heightFactor: 1.0,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: AppTheme.primary,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
+                  ),
+                ),
               ),
-              _TabPill(
-                label: 'Clip & Phim',
-                selected: activeTab == 'clips',
-                onTap: () => onSelectTab('clips'),
+              Row(
+                children: [
+                  Expanded(
+                    child: _TabPill(
+                      label: 'Phim ngắn',
+                      selected: activeTab == 'drama',
+                      onTap: () => onSelectTab('drama'),
+                    ),
+                  ),
+                  Expanded(
+                    child: _TabPill(
+                      label: 'Clip & Phim',
+                      selected: activeTab == 'clips',
+                      onTap: () => onSelectTab('clips'),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
@@ -1157,19 +1219,7 @@ class _TopShortsBar extends StatelessWidget {
               border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
             ),
             alignment: Alignment.center,
-            child: AnimatedRotation(
-              turns: isLoading ? 1.0 : 0.0,
-              duration: AppMotion.duration(
-                context,
-                const Duration(milliseconds: 420),
-              ),
-              curve: AppMotion.easeOut,
-              child: const Icon(
-                Icons.refresh_rounded,
-                size: 18,
-                color: Colors.white,
-              ),
-            ),
+            child: _SpinningRefreshIcon(spinning: isLoading),
           ),
         ),
       ],
@@ -1194,14 +1244,7 @@ class _TabPill extends StatelessWidget {
       borderRadius: BorderRadius.circular(999),
       ensureVisible: false,
       onTap: onTap,
-      builder: (_, _, _) => AnimatedContainer(
-        duration: AppMotion.duration(context, const Duration(milliseconds: 200)),
-        curve: AppMotion.easeOut,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-        decoration: BoxDecoration(
-          color: selected ? AppTheme.primary : Colors.transparent,
-          borderRadius: BorderRadius.circular(999),
-        ),
+      builder: (_, _, _) => Center(
         child: AnimatedDefaultTextStyle(
           duration: AppMotion.duration(
             context,
@@ -1213,67 +1256,464 @@ class _TabPill extends StatelessWidget {
             fontWeight: FontWeight.w700,
             color: selected ? AppTheme.onPrimary : Colors.white,
           ),
-          child: Text(label),
+          child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
         ),
       ),
     );
   }
 }
 
-class _ShortsProgressBar extends StatelessWidget {
+class _SpinningRefreshIcon extends StatefulWidget {
+  const _SpinningRefreshIcon({required this.spinning});
+
+  final bool spinning;
+
+  @override
+  State<_SpinningRefreshIcon> createState() => _SpinningRefreshIconState();
+}
+
+class _SpinningRefreshIconState extends State<_SpinningRefreshIcon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 780),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncAnimation();
+  }
+
+  @override
+  void didUpdateWidget(covariant _SpinningRefreshIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.spinning != widget.spinning) {
+      _syncAnimation();
+    }
+  }
+
+  void _syncAnimation() {
+    if (widget.spinning && !AppMotion.isReduced(context)) {
+      if (!_controller.isAnimating) {
+        _controller.repeat();
+      }
+    } else {
+      _controller.stop();
+      _controller.value = 0.0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RotationTransition(
+      turns: _controller,
+      child: const Icon(
+        Icons.refresh_rounded,
+        size: 18,
+        color: Colors.white,
+      ),
+    );
+  }
+}
+
+class _HeartBurst {
+  const _HeartBurst({
+    required this.id,
+    required this.position,
+    required this.tilt,
+    required this.driftX,
+  });
+
+  final int id;
+  final Offset position;
+  final double tilt;
+  final double driftX;
+}
+
+class _HeartBurstLayer extends StatelessWidget {
+  const _HeartBurstLayer({
+    required this.heartsListenable,
+    required this.onHeartFinished,
+  });
+
+  final ValueListenable<List<_HeartBurst>> heartsListenable;
+  final ValueChanged<int> onHeartFinished;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: ValueListenableBuilder<List<_HeartBurst>>(
+        valueListenable: heartsListenable,
+        builder: (context, hearts, _) {
+          if (hearts.isEmpty) return const SizedBox.shrink();
+          return Stack(
+            clipBehavior: Clip.none,
+            children: [
+              for (final heart in hearts)
+                _HeartBurstItem(
+                  key: ValueKey<int>(heart.id),
+                  heart: heart,
+                  onFinished: () => onHeartFinished(heart.id),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _HeartBurstItem extends StatefulWidget {
+  const _HeartBurstItem({
+    super.key,
+    required this.heart,
+    required this.onFinished,
+  });
+
+  final _HeartBurst heart;
+  final VoidCallback onFinished;
+
+  @override
+  State<_HeartBurstItem> createState() => _HeartBurstItemState();
+}
+
+class _HeartBurstItemState extends State<_HeartBurstItem>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 680),
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.completed) {
+          widget.onFinished();
+        }
+      });
+    _controller.forward();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduced = AppMotion.isReduced(context);
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (context, _) {
+        final t = _controller.value;
+        final scale = reduced
+            ? 1.0
+            : (t < 0.28
+                ? 0.55 + (t / 0.28) * 0.72
+                : 1.27 - ((t - 0.28) / 0.72) * 0.17);
+        final alpha = t < 0.65 ? 1.0 : (1.0 - (t - 0.65) / 0.35);
+        final dy = reduced ? 0.0 : -72.0 * Curves.easeOut.transform(t);
+        final dx = reduced ? 0.0 : widget.heart.driftX * t;
+        return Positioned(
+          left: widget.heart.position.dx - 44 + dx,
+          top: widget.heart.position.dy - 44 + dy,
+          child: Transform.rotate(
+            angle: widget.heart.tilt,
+            child: Transform.scale(
+              scale: scale,
+              child: Icon(
+                Icons.favorite_rounded,
+                size: 88,
+                color: const Color(0xFFEF4444).withValues(
+                  alpha: alpha.clamp(0.0, 1.0),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _ShortsFeedSkeleton extends StatelessWidget {
+  const _ShortsFeedSkeleton({super.key, required this.isWide});
+
+  final bool isWide;
+
+  @override
+  Widget build(BuildContext context) {
+    final skeletonContent = Stack(
+      fit: StackFit.expand,
+      children: [
+        const SkeletonBox(borderRadius: 0),
+        const Positioned(
+          right: 12,
+          bottom: 34,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SkeletonBox(width: 44, height: 44, borderRadius: 99),
+              SizedBox(height: 18),
+              SkeletonBox(width: 44, height: 44, borderRadius: 99),
+              SizedBox(height: 18),
+              SkeletonBox(width: 44, height: 44, borderRadius: 99),
+              SizedBox(height: 18),
+              SkeletonBox(width: 44, height: 44, borderRadius: 99),
+            ],
+          ),
+        ),
+        const Positioned(
+          left: 16,
+          right: 84,
+          bottom: 24,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SkeletonBox(width: 180, height: 18, borderRadius: 6),
+              SizedBox(height: 10),
+              SkeletonBox(width: 240, height: 12, borderRadius: 4),
+              SizedBox(height: 6),
+              SkeletonBox(width: 140, height: 12, borderRadius: 4),
+            ],
+          ),
+        ),
+      ],
+    );
+
+    return SkeletonPulseScope(
+      child: isWide
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 56, bottom: 20),
+                child: AspectRatio(
+                  aspectRatio: 9 / 16,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(18),
+                    child: skeletonContent,
+                  ),
+                ),
+              ),
+            )
+          : skeletonContent,
+    );
+  }
+}
+
+class _ShortsProgressBar extends StatefulWidget {
   const _ShortsProgressBar({required this.viewModel});
 
   final ShortsViewModel viewModel;
 
   @override
+  State<_ShortsProgressBar> createState() => _ShortsProgressBarState();
+}
+
+class _ShortsProgressBarState extends State<_ShortsProgressBar> {
+  bool _isScrubbing = false;
+  double? _dragFraction;
+
+  double _fractionForDx(double dx, double width) {
+    if (width <= 0) return 0.0;
+    return (dx / width).clamp(0.0, 1.0);
+  }
+
+  String _formatDuration(int totalSeconds) {
+    final safe = totalSeconds < 0 ? 0 : totalSeconds;
+    final h = safe ~/ 3600;
+    final m = (safe % 3600) ~/ 60;
+    final s = safe % 60;
+    final mm = m.toString().padLeft(2, '0');
+    final ss = s.toString().padLeft(2, '0');
+    return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
+  }
+
+  @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<PlayerSnapshot>(
-      valueListenable: viewModel.playbackSnapshotNotifier,
+      valueListenable: widget.viewModel.playbackSnapshotNotifier,
       builder: (context, snapshot, _) {
         final totalMs = snapshot.duration.inMilliseconds;
         final posMs = snapshot.position.inMilliseconds;
-        final ratio = totalMs > 0 ? (posMs / totalMs).clamp(0.0, 1.0) : 0.0;
+        final currentRatio = totalMs > 0 ? (posMs / totalMs).clamp(0.0, 1.0) : 0.0;
+        final ratio =
+            _isScrubbing ? (_dragFraction ?? currentRatio) : currentRatio;
         final bufferedRatio = totalMs > 0
             ? (snapshot.bufferedPosition.inMilliseconds / totalMs)
                 .clamp(0.0, 1.0)
             : 0.0;
+        final previewSeconds =
+            totalMs > 0 ? ((totalMs * ratio) / 1000).round() : 0;
 
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapDown: (details) {
-            final box = context.findRenderObject() as RenderBox?;
-            if (box == null || box.size.width <= 0) return;
-            unawaited(
-              viewModel.seekToFraction(details.localPosition.dx / box.size.width),
-            );
-          },
-          child: SizedBox(
-            height: 14,
-            child: Align(
-              alignment: Alignment.bottomCenter,
-              child: Container(
-                height: 3,
-                color: Colors.white.withValues(alpha: 0.2),
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            final thumbX = (ratio * width).clamp(0.0, width);
+            final labelCenterX =
+                thumbX.clamp(44.0, math.max(44.0, width - 44.0));
+
+            return GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: totalMs > 0
+                  ? (details) {
+                      unawaited(
+                        widget.viewModel.seekToFraction(
+                          _fractionForDx(details.localPosition.dx, width),
+                        ),
+                      );
+                    }
+                  : null,
+              onHorizontalDragStart: totalMs > 0
+                  ? (details) {
+                      setState(() {
+                        _isScrubbing = true;
+                        _dragFraction = _fractionForDx(
+                          details.localPosition.dx,
+                          width,
+                        );
+                      });
+                    }
+                  : null,
+              onHorizontalDragUpdate: totalMs > 0
+                  ? (details) {
+                      setState(() {
+                        _dragFraction = _fractionForDx(
+                          details.localPosition.dx,
+                          width,
+                        );
+                      });
+                    }
+                  : null,
+              onHorizontalDragEnd: totalMs > 0
+                  ? (_) {
+                      final target = _dragFraction;
+                      setState(() {
+                        _isScrubbing = false;
+                        _dragFraction = null;
+                      });
+                      if (target != null) {
+                        unawaited(widget.viewModel.seekToFraction(target));
+                      }
+                    }
+                  : null,
+              onHorizontalDragCancel: () {
+                setState(() {
+                  _isScrubbing = false;
+                  _dragFraction = null;
+                });
+              },
+              child: SizedBox(
+                height: 22,
                 child: Stack(
-                  fit: StackFit.expand,
+                  clipBehavior: Clip.none,
+                  alignment: Alignment.bottomCenter,
                   children: [
-                    FractionallySizedBox(
-                      alignment: Alignment.centerLeft,
-                      widthFactor: bufferedRatio,
-                      child: ColoredBox(
-                        color: Colors.white.withValues(alpha: 0.35),
+                    if (_isScrubbing && totalMs > 0)
+                      Positioned(
+                        left: labelCenterX - 44,
+                        bottom: 22,
+                        width: 88,
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xE60B0D14),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: Colors.white24),
+                            ),
+                            child: Text(
+                              '${_formatDuration(previewSeconds)} / ${_formatDuration(snapshot.duration.inSeconds)}',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    AnimatedContainer(
+                      duration: AppMotion.duration(
+                        context,
+                        const Duration(milliseconds: 120),
+                      ),
+                      height: _isScrubbing ? 6.0 : 3.0,
+                      width: width,
+                      color: Colors.white.withValues(alpha: 0.2),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          FractionallySizedBox(
+                            alignment: Alignment.centerLeft,
+                            widthFactor: bufferedRatio,
+                            child: ColoredBox(
+                              color: Colors.white.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          FractionallySizedBox(
+                            alignment: Alignment.centerLeft,
+                            widthFactor: ratio,
+                            child: const ColoredBox(color: AppTheme.primary),
+                          ),
+                        ],
                       ),
                     ),
-                    FractionallySizedBox(
-                      alignment: Alignment.centerLeft,
-                      widthFactor: ratio,
-                      child: const ColoredBox(color: AppTheme.primary),
-                    ),
+                    if (totalMs > 0)
+                      Positioned(
+                        left: (thumbX - 6).clamp(
+                          0.0,
+                          math.max(0.0, width - 12.0),
+                        ),
+                        bottom: _isScrubbing ? -3.0 : -4.5,
+                        child: IgnorePointer(
+                          child: AnimatedScale(
+                            scale: _isScrubbing ? 1.0 : 0.0,
+                            duration: AppMotion.duration(
+                              context,
+                              const Duration(milliseconds: 120),
+                            ),
+                            child: Container(
+                              width: 12,
+                              height: 12,
+                              decoration: const BoxDecoration(
+                                color: AppTheme.primary,
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black54,
+                                    blurRadius: 4,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     );

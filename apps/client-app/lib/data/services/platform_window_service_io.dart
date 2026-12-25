@@ -39,7 +39,7 @@ class PlatformWindowService implements WindowControlPort {
 
   @override
   Future<bool> enterPictureInPicture() async {
-    if (!Platform.isAndroid) return false;
+    if (!Platform.isAndroid && !Platform.isWindows) return false;
     try {
       final entered = await _channel.invokeMethod<bool>(
         'enterPictureInPicture',
@@ -63,6 +63,20 @@ class PlatformWindowService implements WindowControlPort {
       // Ignore if native handler is unavailable.
     } on PlatformException {
       // Ignore native brightness update failures.
+    }
+  }
+
+  @override
+  Future<void> setKeepScreenOn(bool enabled) async {
+    if (!Platform.isAndroid && !Platform.isWindows) return;
+    try {
+      await _channel.invokeMethod<void>('setKeepScreenOn', {
+        'enabled': enabled,
+      });
+    } on MissingPluginException {
+      // Ignore if native handler is unavailable.
+    } on PlatformException {
+      // Ignore native keep-awake failures.
     }
   }
 }

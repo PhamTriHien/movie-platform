@@ -5,8 +5,51 @@ import { query } from '../../database/db.js';
 import { isSupabaseRestEnabled, supabaseRestRequest, supabaseRpc } from '../../database/supabase-rest.js';
 import { getLocalProfileOverride } from './auth.service.js';
 
+const USER_PROFILE_CACHE_TTL_MS = 60_000;
+const USER_PROFILE_CACHE_MAX_ENTRIES = 2000;
+const userProfileCache = new Map();
+
 let cachedJwksUrl = '';
 let cachedJwks = null;
+
+function getCachedUserProfile(userId) {
+  if (!userId) return null;
+  const entry = userProfileCache.get(userId);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    userProfileCache.delete(userId);
+    return null;
+  }
+  userProfileCache.delete(userId);
+  userProfileCache.set(userId, entry);
+  return entry;
+}
+
+function setCachedUserProfile(userId, profile) {
+  if (!userId || !profile) return;
+  if (userProfileCache.has(userId)) {
+    userProfileCache.delete(userId);
+  } else if (userProfileCache.size >= USER_PROFILE_CACHE_MAX_ENTRIES) {
+    const oldestKey = userProfileCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      userProfileCache.delete(oldestKey);
+    }
+  }
+  userProfileCache.set(userId, {
+    displayName: profile.displayName ?? null,
+    avatarUrl: profile.avatarUrl ?? null,
+    role: profile.role ?? 'viewer',
+    expiresAt: Date.now() + USER_PROFILE_CACHE_TTL_MS,
+  });
+}
+
+export function invalidateUserProfileCache(userId) {
+  if (!userId) {
+    userProfileCache.clear();
+    return;
+  }
+  userProfileCache.delete(userId);
+}
 
 function getJwks() {
   const supabaseUrl = requireSupabaseUrl();
@@ -63,6 +106,17 @@ export async function verifyAndLoadUser(token) {
   const appMeta = payload.app_metadata && typeof payload.app_metadata === 'object' ? payload.app_metadata : {};
   const jwtRole = appMeta.role === 'admin' ? 'admin' : 'viewer';
 
+  const cachedProfile = getCachedUserProfile(userId);
+  if (cachedProfile) {
+    return {
+      id: userId,
+      email,
+      displayName: cachedProfile.displayName,
+      avatarUrl: cachedProfile.avatarUrl,
+      role: cachedProfile.role,
+    };
+  }
+
   if (!env.hasDatabaseUrl) {
     if (isSupabaseRestEnabled()) {
       const existingRows = await supabaseRestRequest('profiles', {
@@ -85,23 +139,23 @@ export async function verifyAndLoadUser(token) {
           { accessToken: token }
         );
       }
-      return {
-        id: userId,
-        email,
+      const resolved = {
         displayName: profile?.display_name ?? displayName,
         avatarUrl: profile?.avatar_url ?? avatarUrl,
         role: profile?.role ?? jwtRole,
       };
+      setCachedUserProfile(userId, resolved);
+      return { id: userId, email, ...resolved };
     }
 
     const override = await getLocalProfileOverride(userId);
-    return {
-      id: userId,
-      email,
+    const resolved = {
       displayName: override ? override.displayName : displayName,
       avatarUrl: override ? override.avatarUrl : avatarUrl,
       role: override?.role ?? jwtRole,
     };
+    setCachedUserProfile(userId, resolved);
+    return { id: userId, email, ...resolved };
   }
 
   await query(
@@ -119,13 +173,13 @@ export async function verifyAndLoadUser(token) {
   );
 
   const profile = profileResult.rows[0];
-  return {
-    id: userId,
-    email,
+  const resolved = {
     displayName: profile?.display_name ?? displayName,
     avatarUrl: profile?.avatar_url ?? avatarUrl,
     role: profile?.role ?? 'viewer',
   };
+  setCachedUserProfile(userId, resolved);
+  return { id: userId, email, ...resolved };
 }
 
 export async function requireAuth(req, _res, next) {

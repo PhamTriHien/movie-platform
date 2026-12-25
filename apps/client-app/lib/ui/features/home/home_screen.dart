@@ -226,6 +226,8 @@ class _HomeScreenState extends State<HomeScreen> {
                             child: _HeroCarousel(
                               items: heroItems,
                               isVisible: _heroVisible,
+                              scrollController: _scrollController,
+                              watchlistVersion: _viewModel.watchlistVersion,
                               isSaved: _viewModel.isInWatchlist,
                               onToggleSave: _viewModel.toggleWatchlist,
                               onPlayNow: (title) async {
@@ -245,29 +247,36 @@ class _HomeScreenState extends State<HomeScreen> {
                         )
                       else
                         const SliverToBoxAdapter(child: SizedBox(height: 76)),
-                      if (_viewModel.continueWatching.isNotEmpty)
-                        SliverToBoxAdapter(
-                          child: RepaintBoundary(
-                            child: _ContinueWatchingSection(
-                              items: _viewModel.continueWatching,
-                              onTapItem: (item) async {
-                                await context.push(
-                                  buildWatchRoute(
-                                    item.titleSlug,
-                                    episodeId: item.episodeId,
-                                  ),
-                                );
-                                if (mounted) {
-                                  _viewModel.refreshContinueWatching();
-                                }
-                              },
-                              onDismissItem: (item) =>
-                                  _viewModel.dismissContinueWatching(
-                                item.episodeId,
-                              ),
-                            ),
+                      SliverToBoxAdapter(
+                        child: RepaintBoundary(
+                          child: ValueListenableBuilder<int>(
+                            valueListenable: _viewModel.continueWatchingVersion,
+                            builder: (context, _, _) {
+                              if (_viewModel.continueWatching.isEmpty) {
+                                return const SizedBox.shrink();
+                              }
+                              return _ContinueWatchingSection(
+                                items: _viewModel.continueWatching,
+                                onTapItem: (item) async {
+                                  await context.push(
+                                    buildWatchRoute(
+                                      item.titleSlug,
+                                      episodeId: item.episodeId,
+                                    ),
+                                  );
+                                  if (mounted) {
+                                    _viewModel.refreshContinueWatching();
+                                  }
+                                },
+                                onDismissItem: (item) =>
+                                    _viewModel.dismissContinueWatching(
+                                  item.episodeId,
+                                ),
+                              );
+                            },
                           ),
                         ),
+                      ),
                       if (_viewModel.recommendedTitles.isNotEmpty)
                         SliverToBoxAdapter(
                           child: RepaintBoundary(
@@ -345,7 +354,10 @@ class _HomeScreenState extends State<HomeScreen> {
                                     rail.items.isNotEmpty &&
                                     rail.items
                                         .every((t) => t.isLandscapePoster));
-                            return isLandscape ? 260.0 : 340.0;
+                            final textExtra = _portraitTextScaleExtra(context);
+                            return isLandscape
+                                ? (260.0 + textExtra)
+                                : (358.0 + textExtra);
                           },
                           addAutomaticKeepAlives: false,
                           addRepaintBoundaries: false,
@@ -609,6 +621,9 @@ class _FloatingHomeHeader extends StatelessWidget {
                               fontSize: compact ? 11 : 12.5,
                               fontWeight: FontWeight.w700,
                               color: AppTheme.primary,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                             ),
                           ),
                         ],
@@ -843,6 +858,50 @@ class _HomeLoadingSkeleton extends StatelessWidget {
   }
 }
 
+double _portraitTextScaleExtra(BuildContext context) {
+  final scaled = MediaQuery.textScalerOf(context).scale(14.0);
+  return math.max(0.0, scaled - 14.0);
+}
+
+class _RailScrollState {
+  final ScrollController controller = ScrollController();
+  final ValueNotifier<bool> canScrollPrev = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> canScrollNext = ValueNotifier<bool>(false);
+
+  void attach() {
+    controller.addListener(update);
+    WidgetsBinding.instance.addPostFrameCallback((_) => update());
+  }
+
+  void update() {
+    if (!controller.hasClients) return;
+    final pos = controller.position;
+    if (!pos.hasContentDimensions) return;
+    final prev = pos.pixels > 1.0;
+    final next = pos.pixels < pos.maxScrollExtent - 1.0;
+    if (canScrollPrev.value != prev) canScrollPrev.value = prev;
+    if (canScrollNext.value != next) canScrollNext.value = next;
+  }
+
+  void scrollBy(double delta) {
+    if (!controller.hasClients) return;
+    final pos = controller.position;
+    final target = (controller.offset + delta).clamp(0.0, pos.maxScrollExtent);
+    controller.animateTo(
+      target,
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  void dispose() {
+    controller.removeListener(update);
+    controller.dispose();
+    canScrollPrev.dispose();
+    canScrollNext.dispose();
+  }
+}
+
 double _resolveHeroHeight(double width) {
   if (width >= 1000) return 440.0;
   if (width >= 720) return 360.0;
@@ -859,6 +918,8 @@ class _HeroCarousel extends StatefulWidget {
   const _HeroCarousel({
     required this.items,
     required this.isVisible,
+    required this.scrollController,
+    required this.watchlistVersion,
     required this.isSaved,
     required this.onToggleSave,
     required this.onPlayNow,
@@ -867,6 +928,8 @@ class _HeroCarousel extends StatefulWidget {
 
   final List<TitleSummary> items;
   final ValueListenable<bool> isVisible;
+  final ScrollController scrollController;
+  final ValueListenable<int> watchlistVersion;
   final bool Function(String titleId) isSaved;
   final ValueChanged<TitleSummary> onToggleSave;
   final ValueChanged<TitleSummary> onPlayNow;
@@ -877,16 +940,29 @@ class _HeroCarousel extends StatefulWidget {
 }
 
 class _HeroCarouselState extends State<_HeroCarousel> {
-  final PageController _pageController = PageController();
+  static const Duration _autoSlideDuration = Duration(seconds: 7);
+
+  late final PageController _pageController;
   final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
+  final ValueNotifier<int> _currentIndexNotifier = ValueNotifier<int>(0);
   Timer? _autoTimer;
-  int _currentIndex = 0;
+  int _currentVirtualPage = 0;
   bool _hasFocus = false;
   bool _tickerEnabled = true;
+  bool _initialPrecacheScheduled = false;
+
+  int _realIndex(int virtualPage) {
+    final len = widget.items.length;
+    if (len == 0) return 0;
+    return ((virtualPage % len) + len) % len;
+  }
 
   @override
   void initState() {
     super.initState();
+    _currentVirtualPage =
+        widget.items.length > 1 ? widget.items.length * 1000 : 0;
+    _pageController = PageController(initialPage: _currentVirtualPage);
     widget.isVisible.addListener(_syncAutoTimer);
   }
 
@@ -895,6 +971,12 @@ class _HeroCarouselState extends State<_HeroCarousel> {
     super.didChangeDependencies();
     _tickerEnabled = TickerMode.valuesOf(context).enabled;
     _syncAutoTimer();
+    if (!_initialPrecacheScheduled && widget.items.length > 1) {
+      _initialPrecacheScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _precacheNextSlide(_currentIndexNotifier.value);
+      });
+    }
   }
 
   @override
@@ -905,14 +987,23 @@ class _HeroCarouselState extends State<_HeroCarousel> {
       widget.isVisible.addListener(_syncAutoTimer);
       _syncAutoTimer();
     }
-    if (_currentIndex >= widget.items.length) {
-      _currentIndex = 0;
+    if (widget.items.isNotEmpty &&
+        _currentIndexNotifier.value >= widget.items.length) {
+      _currentIndexNotifier.value = 0;
     }
   }
 
+  bool get _canAutoAdvance =>
+      mounted &&
+      _tickerEnabled &&
+      widget.isVisible.value &&
+      !_hovered.value &&
+      !_hasFocus &&
+      widget.items.length > 1;
+
   void _syncAutoTimer() {
     if (!mounted) return;
-    if (_tickerEnabled && widget.isVisible.value) {
+    if (_tickerEnabled && widget.isVisible.value && widget.items.length > 1) {
       if (_autoTimer == null || !_autoTimer!.isActive) {
         _startAutoTimer();
       }
@@ -924,40 +1015,66 @@ class _HeroCarouselState extends State<_HeroCarousel> {
 
   void _startAutoTimer() {
     _autoTimer?.cancel();
-    _autoTimer = Timer.periodic(const Duration(seconds: 7), (_) {
-      if (!mounted ||
-          !_tickerEnabled ||
-          !widget.isVisible.value ||
-          _hovered.value ||
-          _hasFocus ||
-          widget.items.length <= 1) {
-        return;
-      }
-      if (!_pageController.hasClients) return;
-      final next = (_currentIndex + 1) % widget.items.length;
-      _pageController.animateToPage(
-        next,
-        duration: const Duration(milliseconds: 450),
-        curve: Curves.easeOutCubic,
-      );
+    _autoTimer = Timer.periodic(_autoSlideDuration, (_) {
+      if (!_canAutoAdvance || !_pageController.hasClients) return;
+      _stepPage(1);
     });
   }
 
-  void _goToPage(int index) {
-    if (!_pageController.hasClients || widget.items.isEmpty) return;
-    final wrapped =
-        ((index % widget.items.length) + widget.items.length) % widget.items.length;
+  void _stepPage(int delta) {
+    if (!_pageController.hasClients || widget.items.length <= 1) return;
+    final currentPage = _pageController.page?.round() ?? _currentVirtualPage;
     _pageController.animateToPage(
-      wrapped,
-      duration: const Duration(milliseconds: 350),
+      currentPage + delta,
+      duration: AppMotion.duration(context, const Duration(milliseconds: 420)),
       curve: Curves.easeOutCubic,
     );
+  }
+
+  void _goToPage(int targetRealIndex) {
+    if (!_pageController.hasClients || widget.items.length <= 1) return;
+    final len = widget.items.length;
+    final currentPage = _pageController.page?.round() ?? _currentVirtualPage;
+    final currentReal = _realIndex(currentPage);
+    final normalizedTarget = _realIndex(targetRealIndex);
+    var delta = normalizedTarget - currentReal;
+    if (delta > len ~/ 2) delta -= len;
+    if (delta < -(len ~/ 2)) delta += len;
+    if (delta == 0) return;
+    _pageController.animateToPage(
+      currentPage + delta,
+      duration: AppMotion.duration(context, const Duration(milliseconds: 360)),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  void _precacheNextSlide(int currentReal) {
+    if (!mounted || widget.items.length <= 1) return;
+    final nextIdx = (currentReal + 1) % widget.items.length;
+    final nextTitle = widget.items[nextIdx];
+    final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0);
+    final width = MediaQuery.sizeOf(context).width;
+    final safeWidth = width.isFinite && width > 0 ? width : 1280.0;
+    final webMaxWidth = kIsWeb
+        ? _bucketHeroWidth(math.max(safeWidth * dpr, 1280.0).round())
+        : null;
+    final nextUrl = resolveDisplayImageUrl(
+      nextTitle.backdropUrl ?? nextTitle.posterUrl,
+      maxWidth: webMaxWidth,
+      fit: kIsWeb ? 'inside' : null,
+    );
+    if (nextUrl == null || nextUrl.isEmpty) return;
+    final ImageProvider provider = kIsWeb
+        ? NetworkImage(nextUrl)
+        : ResizeImage.resizeIfNeeded(1280, null, NetworkImage(nextUrl));
+    unawaited(precacheImage(provider, context, onError: (_, _) {}));
   }
 
   @override
   void dispose() {
     widget.isVisible.removeListener(_syncAutoTimer);
     _autoTimer?.cancel();
+    _currentIndexNotifier.dispose();
     _hovered.dispose();
     _pageController.dispose();
     super.dispose();
@@ -968,149 +1085,162 @@ class _HeroCarouselState extends State<_HeroCarousel> {
     final width = MediaQuery.sizeOf(context).width;
     final heroHeight = _resolveHeroHeight(width);
     final showArrows = width >= 720 && widget.items.length > 1;
+    final canLoop = widget.items.length > 1;
 
     return Focus(
       canRequestFocus: false,
       skipTraversal: true,
-      onFocusChange: (focused) => _hasFocus = focused,
+      onFocusChange: (focused) {
+        _hasFocus = focused;
+        _syncAutoTimer();
+      },
       child: MouseRegion(
-        onEnter: (_) => _hovered.value = true,
-        onExit: (_) => _hovered.value = false,
+        onEnter: (_) {
+          _hovered.value = true;
+          _syncAutoTimer();
+        },
+        onExit: (_) {
+          _hovered.value = false;
+          _syncAutoTimer();
+        },
         child: SizedBox(
           height: heroHeight,
           width: double.infinity,
           child: Stack(
-          children: [
-            PageView.builder(
-              controller: _pageController,
-              itemCount: widget.items.length,
-              onPageChanged: (index) {
-                setState(() => _currentIndex = index);
-              },
-              itemBuilder: (context, index) {
-                final title = widget.items[index];
-                return _HeroSlide(
-                  title: title,
-                  isSaved: widget.isSaved(title.id),
-                  onToggleSave: () => widget.onToggleSave(title),
-                  onPlayNow: () => widget.onPlayNow(title),
-                  onOpenDetail: () => widget.onOpenDetail(title),
-                );
-              },
-            ),
-            if (showArrows) ...[
-              Positioned(
-                left: 12,
-                top: 0,
-                bottom: 0,
-                child: Center(
-                  child: ValueListenableBuilder<bool>(
-                    valueListenable: _hovered,
-                    builder: (context, isHovered, _) =>
-                        TweenAnimationBuilder<double>(
-                      tween: Tween<double>(end: isHovered ? 1.0 : 0.0),
-                      duration: const Duration(milliseconds: 180),
-                      builder: (context, t, _) {
-                        return IconButton.filledTonal(
-                          tooltip: 'Trước',
-                          onPressed: () => _goToPage(_currentIndex - 1),
-                          style: IconButton.styleFrom(
-                            backgroundColor: Color.lerp(
-                              Colors.black.withValues(alpha: 0.22),
-                              Colors.black.withValues(alpha: 0.62),
-                              t,
-                            ),
-                            foregroundColor: Color.lerp(
-                              AppTheme.textPrimary.withValues(alpha: 0.55),
-                              AppTheme.textPrimary,
-                              t,
-                            ),
-                          ),
-                          icon: const Icon(Icons.chevron_left),
-                        );
-                      },
-                    ),
-                  ),
-                ),
+            children: [
+              PageView.builder(
+                controller: _pageController,
+                itemCount: canLoop ? null : widget.items.length,
+                onPageChanged: (virtualIndex) {
+                  _currentVirtualPage = virtualIndex;
+                  final real = _realIndex(virtualIndex);
+                  _currentIndexNotifier.value = real;
+                  _precacheNextSlide(real);
+                },
+                itemBuilder: (context, index) {
+                  final title = widget.items[_realIndex(index)];
+                  return _HeroSlide(
+                    title: title,
+                    scrollController: widget.scrollController,
+                    watchlistVersion: widget.watchlistVersion,
+                    isSaved: () => widget.isSaved(title.id),
+                    onToggleSave: () => widget.onToggleSave(title),
+                    onPlayNow: () => widget.onPlayNow(title),
+                    onOpenDetail: () => widget.onOpenDetail(title),
+                  );
+                },
               ),
-              Positioned(
-                right: 12,
-                top: 0,
-                bottom: 0,
-                child: Center(
-                  child: ValueListenableBuilder<bool>(
-                    valueListenable: _hovered,
-                    builder: (context, isHovered, _) =>
-                        TweenAnimationBuilder<double>(
-                      tween: Tween<double>(end: isHovered ? 1.0 : 0.0),
-                      duration: const Duration(milliseconds: 180),
-                      builder: (context, t, _) {
-                        return IconButton.filledTonal(
-                          tooltip: 'Tiếp',
-                          onPressed: () => _goToPage(_currentIndex + 1),
-                          style: IconButton.styleFrom(
-                            backgroundColor: Color.lerp(
-                              Colors.black.withValues(alpha: 0.22),
-                              Colors.black.withValues(alpha: 0.62),
-                              t,
-                            ),
-                            foregroundColor: Color.lerp(
-                              AppTheme.textPrimary.withValues(alpha: 0.55),
-                              AppTheme.textPrimary,
-                              t,
+              if (showArrows) ...[
+                Positioned(
+                  left: 12,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: _hovered,
+                      builder: (context, isHovered, _) => AnimatedOpacity(
+                        opacity: isHovered ? 1.0 : 0.45,
+                        duration: AppMotion.duration(context, AppMotion.fast),
+                        curve: AppMotion.easeOut,
+                        child: AnimatedContainer(
+                          duration: AppMotion.duration(context, AppMotion.fast),
+                          curve: AppMotion.easeOut,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: Colors.black.withValues(
+                              alpha: isHovered ? 0.62 : 0.24,
                             ),
                           ),
-                          icon: const Icon(Icons.chevron_right),
-                        );
-                      },
-                    ),
-                  ),
-                ),
-              ),
-            ],
-            if (widget.items.length > 1)
-              Positioned(
-                right: width >= 720 ? 28 : 16,
-                bottom: 20,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (var i = 0; i < widget.items.length; i++)
-                      TvFocusable(
-                        borderRadius: BorderRadius.circular(999),
-                        focusBorderWidth: 2.0,
-                        ensureVisible: false,
-                        trackHover: false,
-                        semanticLabel: 'Slide ${i + 1}',
-                        onTap: () => _goToPage(i),
-                        builder: (_, _, _) => Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 6,
-                          ),
-                          child: AnimatedContainer(
-                            duration: AppMotion.duration(
-                              context,
-                              AppMotion.medium,
-                            ),
-                            curve: AppMotion.easeOut,
-                            width: i == _currentIndex ? 22 : 8,
-                            height: 6,
-                            decoration: BoxDecoration(
-                              color: i == _currentIndex
-                                  ? AppTheme.primary
-                                  : Colors.white.withValues(alpha: 0.35),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
+                          child: IconButton(
+                            tooltip: 'Trước',
+                            onPressed: () => _stepPage(-1),
+                            color: AppTheme.textPrimary,
+                            icon: const Icon(Icons.chevron_left),
                           ),
                         ),
                       ),
-                  ],
+                    ),
+                  ),
                 ),
-              ),
-          ],
+                Positioned(
+                  right: 12,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: _hovered,
+                      builder: (context, isHovered, _) => AnimatedOpacity(
+                        opacity: isHovered ? 1.0 : 0.45,
+                        duration: AppMotion.duration(context, AppMotion.fast),
+                        curve: AppMotion.easeOut,
+                        child: AnimatedContainer(
+                          duration: AppMotion.duration(context, AppMotion.fast),
+                          curve: AppMotion.easeOut,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: Colors.black.withValues(
+                              alpha: isHovered ? 0.62 : 0.24,
+                            ),
+                          ),
+                          child: IconButton(
+                            tooltip: 'Tiếp',
+                            onPressed: () => _stepPage(1),
+                            color: AppTheme.textPrimary,
+                            icon: const Icon(Icons.chevron_right),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              if (widget.items.length > 1)
+                Positioned(
+                  right: width >= 720 ? 28 : 16,
+                  bottom: 20,
+                  child: ValueListenableBuilder<int>(
+                    valueListenable: _currentIndexNotifier,
+                    builder: (context, currentIndex, _) => Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (var i = 0; i < widget.items.length; i++)
+                          TvFocusable(
+                            borderRadius: BorderRadius.circular(999),
+                            focusBorderWidth: 2.0,
+                            ensureVisible: false,
+                            trackHover: false,
+                            semanticLabel: 'Slide ${i + 1}',
+                            onTap: () => _goToPage(i),
+                            builder: (_, _, _) => Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 6,
+                              ),
+                              child: AnimatedContainer(
+                                duration: AppMotion.duration(
+                                  context,
+                                  AppMotion.medium,
+                                ),
+                                curve: AppMotion.easeOut,
+                                width: i == currentIndex ? 26 : 8,
+                                height: 6,
+                                clipBehavior: Clip.antiAlias,
+                                decoration: BoxDecoration(
+                                  color: i == currentIndex
+                                      ? AppTheme.primary
+                                      : Colors.white.withValues(alpha: 0.32),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
-      ),
       ),
     );
   }
@@ -1119,6 +1249,8 @@ class _HeroCarouselState extends State<_HeroCarousel> {
 class _HeroSlide extends StatelessWidget {
   const _HeroSlide({
     required this.title,
+    required this.scrollController,
+    required this.watchlistVersion,
     required this.isSaved,
     required this.onToggleSave,
     required this.onPlayNow,
@@ -1126,7 +1258,9 @@ class _HeroSlide extends StatelessWidget {
   });
 
   final TitleSummary title;
-  final bool isSaved;
+  final ScrollController scrollController;
+  final ValueListenable<int> watchlistVersion;
+  final bool Function() isSaved;
   final VoidCallback onToggleSave;
   final VoidCallback onPlayNow;
   final VoidCallback onOpenDetail;
@@ -1170,11 +1304,9 @@ class _HeroSlide extends StatelessWidget {
       ...title.genres.take(2).map((g) => g.name),
     ];
 
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        if (imageUrl != null)
-          FadeInNetworkImage(
+    final reducedMotion = AppMotion.isReduced(context);
+    final Widget backdrop = imageUrl != null
+        ? FadeInNetworkImage(
             url: imageUrl,
             fit: BoxFit.cover,
             cacheWidth: cacheWidth,
@@ -1182,8 +1314,30 @@ class _HeroSlide extends StatelessWidget {
             errorBuilder: (_, _, _) =>
                 const ColoredBox(color: AppTheme.surfaceElevated),
           )
-        else
-          const ColoredBox(color: AppTheme.surfaceElevated),
+        : const ColoredBox(color: AppTheme.surfaceElevated);
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ClipRect(
+          child: RepaintBoundary(
+            child: reducedMotion
+                ? backdrop
+                : AnimatedBuilder(
+                    animation: scrollController,
+                    child: backdrop,
+                    builder: (_, child) {
+                      final offset = scrollController.hasClients
+                          ? scrollController.offset.clamp(0.0, heroHeight)
+                          : 0.0;
+                      return Transform.translate(
+                        offset: Offset(0, offset * 0.18),
+                        child: child,
+                      );
+                    },
+                  ),
+          ),
+        ),
         Positioned.fill(
           child: DecoratedBox(
             decoration: BoxDecoration(
@@ -1275,13 +1429,19 @@ class _HeroSlide extends StatelessWidget {
                         icon: const Icon(Icons.info_outline),
                         label: const Text('Chi tiết'),
                       ),
-                      OutlinedButton.icon(
-                        onPressed: onToggleSave,
-                        icon: Icon(
-                          isSaved ? Icons.bookmark : Icons.bookmark_border,
-                          color: isSaved ? AppTheme.primary : null,
-                        ),
-                        label: Text(isSaved ? 'Đã lưu' : 'Lưu'),
+                      ValueListenableBuilder<int>(
+                        valueListenable: watchlistVersion,
+                        builder: (context, _, _) {
+                          final saved = isSaved();
+                          return OutlinedButton.icon(
+                            onPressed: onToggleSave,
+                            icon: Icon(
+                              saved ? Icons.bookmark : Icons.bookmark_border,
+                              color: saved ? AppTheme.primary : null,
+                            ),
+                            label: Text(saved ? 'Đã lưu' : 'Lưu'),
+                          );
+                        },
                       ),
                     ],
                   ),
@@ -1316,6 +1476,7 @@ class _HeroMetaPill extends StatelessWidget {
             fontSize: 12,
             fontWeight: FontWeight.w600,
             color: AppTheme.textPrimary,
+            fontFeatures: [FontFeature.tabularFigures()],
           ),
         ),
       ),
@@ -1377,24 +1538,28 @@ class _ContinueWatchingSection extends StatefulWidget {
 }
 
 class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
-  final ScrollController _scrollController = ScrollController();
+  final _RailScrollState _railScroll = _RailScrollState();
+
+  @override
+  void initState() {
+    super.initState();
+    _railScroll.attach();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ContinueWatchingSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.items.length != widget.items.length) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _railScroll.update();
+      });
+    }
+  }
 
   @override
   void dispose() {
-    _scrollController.dispose();
+    _railScroll.dispose();
     super.dispose();
-  }
-
-  void _scrollBy(double delta) {
-    if (!_scrollController.hasClients) return;
-    final position = _scrollController.position;
-    final target = (_scrollController.offset + delta)
-        .clamp(0.0, position.maxScrollExtent);
-    _scrollController.animateTo(
-      target,
-      duration: const Duration(milliseconds: 280),
-      curve: Curves.easeOutCubic,
-    );
   }
 
   @override
@@ -1412,13 +1577,15 @@ class _ContinueWatchingSectionState extends State<_ContinueWatchingSection> {
         _RailHeader(
           title: 'Tiếp tục xem',
           showChevrons: isWide,
-          onPrevious: () => _scrollBy(-440),
-          onNext: () => _scrollBy(440),
+          canScrollPrevListenable: _railScroll.canScrollPrev,
+          canScrollNextListenable: _railScroll.canScrollNext,
+          onPrevious: () => _railScroll.scrollBy(-440),
+          onNext: () => _railScroll.scrollBy(440),
         ),
         SizedBox(
           height: 204,
           child: ListView.builder(
-            controller: _scrollController,
+            controller: _railScroll.controller,
             padding: const EdgeInsets.symmetric(horizontal: 16),
             scrollDirection: Axis.horizontal,
             itemExtent: 252,
@@ -1724,66 +1891,76 @@ class _CollapsibleChipSectionState<T> extends State<_CollapsibleChipSection<T>> 
           onNext: () {},
           onSeeAll: widget.onSeeAll,
         ),
-        if (canCollapse && _expanded) ...[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 360),
-              child: TvTextFieldEscape(
-                controller: _filterController,
-                builder: (context, focusNode) => TextField(
-                  focusNode: focusNode,
-                  controller: _filterController,
-                  onChanged: (v) => setState(() => _filterQuery = v),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    prefixIcon: const Icon(Icons.search, size: 18),
-                    hintText: widget.searchHint,
-                    suffixIcon: _filterQuery.isNotEmpty
-                        ? IconButton(
-                            icon: const Icon(Icons.close, size: 16),
-                            onPressed: () {
-                              _filterController.clear();
-                              setState(() => _filterQuery = '');
-                            },
-                          )
-                        : null,
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: widget.maxExpandedHeight),
-              child: SingleChildScrollView(
-                child: Column(
+        AnimatedSize(
+          duration: AppMotion.duration(context, AppMotion.medium),
+          curve: AppMotion.easeOut,
+          alignment: Alignment.topLeft,
+          child: (canCollapse && _expanded)
+              ? Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    chipsWrap,
-                    if (visibleItems.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 10),
-                        child: Text(
-                          widget.emptyLabel,
-                          style: const TextStyle(
-                            fontSize: 13,
-                            color: AppTheme.textSecondary,
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 360),
+                        child: TvTextFieldEscape(
+                          controller: _filterController,
+                          builder: (context, focusNode) => TextField(
+                            focusNode: focusNode,
+                            controller: _filterController,
+                            onChanged: (v) => setState(() => _filterQuery = v),
+                            decoration: InputDecoration(
+                              isDense: true,
+                              prefixIcon: const Icon(Icons.search, size: 18),
+                              hintText: widget.searchHint,
+                              suffixIcon: _filterQuery.isNotEmpty
+                                  ? IconButton(
+                                      icon: const Icon(Icons.close, size: 16),
+                                      onPressed: () {
+                                        _filterController.clear();
+                                        setState(() => _filterQuery = '');
+                                      },
+                                    )
+                                  : null,
+                            ),
                           ),
                         ),
                       ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: ConstrainedBox(
+                        constraints:
+                            BoxConstraints(maxHeight: widget.maxExpandedHeight),
+                        child: SingleChildScrollView(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              chipsWrap,
+                              if (visibleItems.isEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 10),
+                                  child: Text(
+                                    widget.emptyLabel,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      color: AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
                   ],
+                )
+              : Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: chipsWrap,
                 ),
-              ),
-            ),
-          ),
-        ] else
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: chipsWrap,
-          ),
+        ),
       ],
     );
   }
@@ -1816,34 +1993,35 @@ class _LatestHighlightSection extends StatefulWidget {
 }
 
 class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
-  final ScrollController _scrollController = ScrollController();
+  final _RailScrollState _railScroll = _RailScrollState();
+
+  @override
+  void initState() {
+    super.initState();
+    _railScroll.attach();
+  }
 
   @override
   void didUpdateWidget(covariant _LatestHighlightSection oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.selectedCategory != widget.selectedCategory) {
-      if (_scrollController.hasClients && _scrollController.offset != 0) {
-        _scrollController.jumpTo(0);
+      if (_railScroll.controller.hasClients &&
+          _railScroll.controller.offset != 0) {
+        _railScroll.controller.jumpTo(0);
       }
+    }
+    if (oldWidget.items.length != widget.items.length ||
+        oldWidget.isLoading != widget.isLoading) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _railScroll.update();
+      });
     }
   }
 
   @override
   void dispose() {
-    _scrollController.dispose();
+    _railScroll.dispose();
     super.dispose();
-  }
-
-  void _scrollBy(double delta) {
-    if (!_scrollController.hasClients) return;
-    final position = _scrollController.position;
-    final target = (_scrollController.offset + delta)
-        .clamp(0.0, position.maxScrollExtent);
-    _scrollController.animateTo(
-      target,
-      duration: const Duration(milliseconds: 280),
-      curve: Curves.easeOutCubic,
-    );
   }
 
   String _resolveHeaderTitle() {
@@ -1870,11 +2048,12 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
     final isLandscapeLoaded = isLandscapeLoading ||
         (widget.items.isNotEmpty &&
             widget.items.every((t) => t.isLandscapePoster));
+    final textExtra = _portraitTextScaleExtra(context);
     final Widget latestContent;
     if (widget.isLoading) {
       latestContent = SizedBox(
         key: const ValueKey('latest-loading'),
-        height: isLandscapeLoading ? 204 : 284,
+        height: (isLandscapeLoading ? 204.0 : 302.0) + textExtra,
         child: SkeletonPulseScope(
           child: ListView.builder(
             padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -1940,9 +2119,9 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
         key: ValueKey(
           'latest-items-${widget.selectedCategory}',
         ),
-        height: isLandscapeLoaded ? 204 : 284,
+        height: (isLandscapeLoaded ? 204.0 : 302.0) + textExtra,
         child: ListView.builder(
-          controller: _scrollController,
+          controller: _railScroll.controller,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           scrollDirection: Axis.horizontal,
           itemExtent: isLandscapeLoaded ? 252 : 160,
@@ -1972,9 +2151,11 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
         _RailHeader(
           title: _resolveHeaderTitle(),
           showChevrons: isWide && !widget.isLoading && widget.items.isNotEmpty,
+          canScrollPrevListenable: _railScroll.canScrollPrev,
+          canScrollNextListenable: _railScroll.canScrollNext,
           onSeeAll: widget.onSeeAll,
-          onPrevious: () => _scrollBy(-480),
-          onNext: () => _scrollBy(480),
+          onPrevious: () => _railScroll.scrollBy(-480),
+          onNext: () => _railScroll.scrollBy(480),
         ),
         SizedBox(
           height: 40,
@@ -1994,9 +2175,14 @@ class _LatestHighlightSectionState extends State<_LatestHighlightSection> {
           ),
         ),
         const SizedBox(height: 12),
-        AppStateSwitcher(
-          slideOffsetY: 0.0,
-          child: latestContent,
+        AnimatedSize(
+          duration: AppMotion.duration(context, AppMotion.medium),
+          curve: AppMotion.easeOut,
+          alignment: Alignment.topCenter,
+          child: AppStateSwitcher(
+            slideOffsetY: 0.0,
+            child: latestContent,
+          ),
         ),
       ],
     );
@@ -2025,24 +2211,28 @@ class _TitleListRailSection extends StatefulWidget {
 }
 
 class _TitleListRailSectionState extends State<_TitleListRailSection> {
-  final ScrollController _scrollController = ScrollController();
+  final _RailScrollState _railScroll = _RailScrollState();
+
+  @override
+  void initState() {
+    super.initState();
+    _railScroll.attach();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TitleListRailSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.items.length != widget.items.length) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _railScroll.update();
+      });
+    }
+  }
 
   @override
   void dispose() {
-    _scrollController.dispose();
+    _railScroll.dispose();
     super.dispose();
-  }
-
-  void _scrollBy(double delta) {
-    if (!_scrollController.hasClients) return;
-    final position = _scrollController.position;
-    final target = (_scrollController.offset + delta)
-        .clamp(0.0, position.maxScrollExtent);
-    _scrollController.animateTo(
-      target,
-      duration: const Duration(milliseconds: 280),
-      curve: Curves.easeOutCubic,
-    );
   }
 
   @override
@@ -2051,7 +2241,8 @@ class _TitleListRailSectionState extends State<_TitleListRailSection> {
     final isWide = MediaQuery.sizeOf(context).width >= 720;
     final cardWidth = widget.isLandscape ? 240.0 : 148.0;
     final cardAspect = widget.isLandscape ? 16 / 9 : 2 / 3;
-    final listHeight = widget.isLandscape ? 204.0 : 284.0;
+    final listHeight =
+        (widget.isLandscape ? 204.0 : 302.0) + _portraitTextScaleExtra(context);
     final itemExtent = widget.isLandscape ? 252.0 : 160.0;
 
     return Column(
@@ -2060,15 +2251,17 @@ class _TitleListRailSectionState extends State<_TitleListRailSection> {
         _RailHeader(
           title: widget.title,
           showChevrons: isWide,
+          canScrollPrevListenable: _railScroll.canScrollPrev,
+          canScrollNextListenable: _railScroll.canScrollNext,
           onSeeAll: widget.onSeeAll,
           seeAllLabel: widget.seeAllLabel,
-          onPrevious: () => _scrollBy(-480),
-          onNext: () => _scrollBy(480),
+          onPrevious: () => _railScroll.scrollBy(-480),
+          onNext: () => _railScroll.scrollBy(480),
         ),
         SizedBox(
           height: listHeight,
           child: ListView.builder(
-            controller: _scrollController,
+            controller: _railScroll.controller,
             padding: const EdgeInsets.symmetric(horizontal: 16),
             scrollDirection: Axis.horizontal,
             itemExtent: itemExtent,
@@ -2101,6 +2294,8 @@ class _RailHeader extends StatelessWidget {
     required this.showChevrons,
     required this.onPrevious,
     required this.onNext,
+    this.canScrollPrevListenable,
+    this.canScrollNextListenable,
     this.onSeeAll,
     this.seeAllLabel = 'Xem tất cả',
   });
@@ -2109,8 +2304,43 @@ class _RailHeader extends StatelessWidget {
   final bool showChevrons;
   final VoidCallback onPrevious;
   final VoidCallback onNext;
+  final ValueListenable<bool>? canScrollPrevListenable;
+  final ValueListenable<bool>? canScrollNextListenable;
   final VoidCallback? onSeeAll;
   final String seeAllLabel;
+
+  Widget _buildChevronButton({
+    required BuildContext context,
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback onPressed,
+    required ButtonStyle style,
+    required ValueListenable<bool>? enabledListenable,
+  }) {
+    if (enabledListenable == null) {
+      return IconButton.outlined(
+        tooltip: tooltip,
+        onPressed: onPressed,
+        visualDensity: VisualDensity.compact,
+        style: style,
+        icon: Icon(icon, size: 20),
+      );
+    }
+    return ValueListenableBuilder<bool>(
+      valueListenable: enabledListenable,
+      builder: (context, enabled, _) => AnimatedOpacity(
+        opacity: enabled ? 1.0 : 0.35,
+        duration: AppMotion.duration(context, AppMotion.fast),
+        child: IconButton.outlined(
+          tooltip: tooltip,
+          onPressed: enabled ? onPressed : null,
+          visualDensity: VisualDensity.compact,
+          style: style,
+          icon: Icon(icon, size: 20),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2119,6 +2349,7 @@ class _RailHeader extends StatelessWidget {
       minimumSize: const Size(36, 36),
       padding: EdgeInsets.zero,
       foregroundColor: AppTheme.textPrimary,
+      disabledForegroundColor: AppTheme.textSecondary,
     ).copyWith(
       side: WidgetStateProperty.resolveWith<BorderSide?>((states) {
         if (states.contains(WidgetState.focused)) {
@@ -2170,20 +2401,22 @@ class _RailHeader extends StatelessWidget {
               const SizedBox(width: 4),
             ],
             if (showChevrons) ...[
-              IconButton.outlined(
+              _buildChevronButton(
+                context: context,
                 tooltip: 'Cuộn sang trái',
+                icon: Icons.chevron_left,
                 onPressed: onPrevious,
-                visualDensity: VisualDensity.compact,
                 style: railArrowStyle,
-                icon: const Icon(Icons.chevron_left, size: 20),
+                enabledListenable: canScrollPrevListenable,
               ),
               const SizedBox(width: 6),
-              IconButton.outlined(
+              _buildChevronButton(
+                context: context,
                 tooltip: 'Cuộn sang phải',
+                icon: Icons.chevron_right,
                 onPressed: onNext,
-                visualDensity: VisualDensity.compact,
                 style: railArrowStyle,
-                icon: const Icon(Icons.chevron_right, size: 20),
+                enabledListenable: canScrollNextListenable,
               ),
             ],
           ],

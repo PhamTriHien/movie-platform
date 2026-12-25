@@ -526,6 +526,9 @@ class _FocusSafeBranchContainerState extends State<FocusSafeBranchContainer>
     duration: const Duration(milliseconds: 190),
     value: 1.0,
   )..addStatusListener(_handleStatus);
+  late final Animation<double> _fadeAnimation = _controller.drive(
+    CurveTween(curve: AppMotion.easeOut),
+  );
 
   int? _previousIndex;
   int _direction = 1;
@@ -574,18 +577,36 @@ class _FocusSafeBranchContainerState extends State<FocusSafeBranchContainer>
 
   @override
   Widget build(BuildContext context) {
-    final isDesktop = MediaQuery.sizeOf(context).width >= 720;
+    final size = MediaQuery.sizeOf(context);
+    final isDesktop = size.width >= 720;
     final isAnimating = _controller.isAnimating && !_reduceMotion;
+    final width = size.width.clamp(1.0, double.infinity);
+    final height = size.height.clamp(1.0, double.infinity);
+    final enterOffset = isDesktop
+        ? Offset(0, _direction * 10.0 / height)
+        : Offset(_direction * 10.0 / width, 0);
+    final leaveOffset = isDesktop
+        ? Offset(0, -_direction * 6.0 / height)
+        : Offset(-_direction * 6.0 / width, 0);
+
+    final orderedIndices = <int>[
+      for (var i = 0; i < widget.children.length; i++)
+        if (i != widget.currentIndex) i,
+      if (widget.currentIndex >= 0 &&
+          widget.currentIndex < widget.children.length)
+        widget.currentIndex,
+    ];
 
     return Stack(
       fit: StackFit.expand,
       children: [
-        for (var i = 0; i < widget.children.length; i++)
+        for (final i in orderedIndices)
           _buildBranchSlot(
             index: i,
             child: widget.children[i],
-            isDesktop: isDesktop,
             isAnimating: isAnimating,
+            enterOffset: enterOffset,
+            leaveOffset: leaveOffset,
           ),
       ],
     );
@@ -594,35 +615,35 @@ class _FocusSafeBranchContainerState extends State<FocusSafeBranchContainer>
   Widget _buildBranchSlot({
     required int index,
     required Widget child,
-    required bool isDesktop,
     required bool isAnimating,
+    required Offset enterOffset,
+    required Offset leaveOffset,
   }) {
     final isCurrent = index == widget.currentIndex;
     final isLeaving = index == _previousIndex && isAnimating;
     final isVisible = isCurrent || isLeaving;
 
-    final wrapped = isAnimating && isVisible
-        ? AnimatedBuilder(
-            animation: _controller,
-            child: child,
-            builder: (context, innerChild) {
-              final t = AppMotion.easeOut.transform(_controller.value);
-              final opacity = isCurrent ? t : (1.0 - t).clamp(0.0, 1.0);
-              final shift = isCurrent
-                  ? _direction * 10.0 * (1.0 - t)
-                  : -_direction * 10.0 * t;
-              return Opacity(
-                opacity: opacity,
-                child: Transform.translate(
-                  offset: isDesktop ? Offset(0, shift) : Offset(shift, 0),
-                  child: innerChild,
-                ),
-              );
-            },
+    final Animation<double> fadeAnimation = isAnimating && isCurrent
+        ? _fadeAnimation
+        : const AlwaysStoppedAnimation<double>(1.0);
+    final Animation<Offset> slideAnimation = isAnimating && isCurrent
+        ? _controller.drive(
+            Tween<Offset>(
+              begin: enterOffset,
+              end: Offset.zero,
+            ).chain(CurveTween(curve: AppMotion.easeOut)),
           )
-        : child;
+        : isLeaving
+            ? _controller.drive(
+                Tween<Offset>(
+                  begin: Offset.zero,
+                  end: leaveOffset,
+                ).chain(CurveTween(curve: AppMotion.easeOut)),
+              )
+            : const AlwaysStoppedAnimation<Offset>(Offset.zero);
 
     return Offstage(
+      key: ValueKey<int>(index),
       offstage: !isVisible,
       child: TickerMode(
         enabled: isCurrent,
@@ -630,7 +651,16 @@ class _FocusSafeBranchContainerState extends State<FocusSafeBranchContainer>
           excluding: !isCurrent,
           child: IgnorePointer(
             ignoring: !isCurrent,
-            child: wrapped,
+            child: FadeTransition(
+              opacity: fadeAnimation,
+              child: SlideTransition(
+                position: slideAnimation,
+                child: ColoredBox(
+                  color: AppTheme.background,
+                  child: child,
+                ),
+              ),
+            ),
           ),
         ),
       ),

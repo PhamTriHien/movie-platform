@@ -34,6 +34,7 @@ import '../../core/inline_embed_player.dart';
 import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/tv_focus_utils.dart';
+import '../../core/user_error_formatter.dart';
 import '../../core/vi_text_matcher.dart';
 import 'watch_community_section.dart';
 import 'watch_view_model.dart';
@@ -114,7 +115,8 @@ class WatchScreen extends StatefulWidget {
 class _WatchScreenState extends State<WatchScreen> {
   late WatchViewModel _viewModel;
   _WatchOverlayPanel _activePanel = _WatchOverlayPanel.none;
-  IconData? _centerFlashIcon;
+  final ValueNotifier<IconData?> _centerFlashIconNotifier =
+      ValueNotifier<IconData?>(null);
   Timer? _centerFlashTimer;
   Offset? _doubleTapPosition;
   bool _allowImmediatePop = false;
@@ -194,6 +196,7 @@ class _WatchScreenState extends State<WatchScreen> {
   @override
   void dispose() {
     _centerFlashTimer?.cancel();
+    _centerFlashIconNotifier.dispose();
     _playerFocusNode.dispose();
     _panelFocusScopeNode.dispose();
     _scrubberFocusNode.dispose();
@@ -377,10 +380,10 @@ class _WatchScreenState extends State<WatchScreen> {
   void _showCenterFlash(IconData icon) {
     if (!mounted) return;
     _centerFlashTimer?.cancel();
-    setState(() => _centerFlashIcon = icon);
+    _centerFlashIconNotifier.value = icon;
     _centerFlashTimer = Timer(const Duration(milliseconds: 450), () {
       if (!mounted) return;
-      setState(() => _centerFlashIcon = null);
+      _centerFlashIconNotifier.value = null;
     });
   }
 
@@ -1277,7 +1280,6 @@ class _WatchScreenState extends State<WatchScreen> {
   Widget _buildAiDubPanelContent() {
     final dubEnabled = _viewModel.isAiDubbingEnabled;
     final dubState = _viewModel.aiDubState;
-    final activeText = _viewModel.aiDubActiveCueText;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1351,26 +1353,34 @@ class _WatchScreenState extends State<WatchScreen> {
                   label: const Text('Bấm để bật âm thanh lồng tiếng'),
                 ),
               ],
-              if (activeText != null && activeText.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: AppTheme.surfaceElevated,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: AppTheme.primary.withValues(alpha: 0.45),
-                    ),
-                  ),
-                  child: Text(
-                    activeText,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      color: AppTheme.textPrimary,
-                    ),
-                  ),
+              RepaintBoundary(
+                child: ValueListenableBuilder<String?>(
+                  valueListenable: _viewModel.aiDubActiveCueNotifier,
+                  builder: (context, activeText, _) {
+                    if (activeText == null || activeText.isEmpty) {
+                      return const SizedBox.shrink();
+                    }
+                    return Container(
+                      margin: const EdgeInsets.only(top: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: AppTheme.surfaceElevated,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: AppTheme.primary.withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Text(
+                        activeText,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                    );
+                  },
                 ),
-              ],
+              ),
               if (_viewModel.aiDubError != null) ...[
                 const SizedBox(height: 10),
                 Container(
@@ -1842,28 +1852,36 @@ class _WatchScreenState extends State<WatchScreen> {
           onOpenEpisodes: () => _togglePanel(_WatchOverlayPanel.episodes),
         ),
       if (_viewModel.activeAdSlot != null)
-        _PreRollAdOverlay(
-          slot: _viewModel.activeAdSlot!,
-          secondsRemaining: _viewModel.adSecondsRemaining,
-          canSkip: _viewModel.canSkipAd,
-          skipRemainingSeconds: math.max(
-            0,
-            _viewModel.activeAdSlot!.skipAfterSeconds -
-                _viewModel.adElapsedSeconds,
+        RepaintBoundary(
+          child: ValueListenableBuilder<int>(
+            valueListenable: _viewModel.adSecondsRemainingNotifier,
+            builder: (context, secondsRemaining, _) {
+              final slot = _viewModel.activeAdSlot;
+              if (slot == null) return const SizedBox.shrink();
+              return _PreRollAdOverlay(
+                slot: slot,
+                secondsRemaining: secondsRemaining,
+                canSkip: _viewModel.canSkipAd,
+                skipRemainingSeconds: math.max(
+                  0,
+                  slot.skipAfterSeconds - _viewModel.adElapsedSeconds,
+                ),
+                onSkip: _viewModel.skipAd,
+                onTapAd: () async {
+                  final url = _viewModel.recordAdClick();
+                  if (url != null && url.isNotEmpty) {
+                    final uri = Uri.tryParse(url);
+                    if (uri != null) {
+                      await launchUrl(
+                        uri,
+                        mode: LaunchMode.externalApplication,
+                      );
+                    }
+                  }
+                },
+              );
+            },
           ),
-          onSkip: _viewModel.skipAd,
-          onTapAd: () async {
-            final url = _viewModel.recordAdClick();
-            if (url != null && url.isNotEmpty) {
-              final uri = Uri.tryParse(url);
-              if (uri != null) {
-                await launchUrl(
-                  uri,
-                  mode: LaunchMode.externalApplication,
-                );
-              }
-            }
-          },
         ),
     ];
   }
@@ -2038,218 +2056,402 @@ class _WatchScreenState extends State<WatchScreen> {
                       child: const SizedBox.expand(),
                     ),
                   ),
-                if (isTouch &&
-                    showHud &&
-                    capabilities.supportsNativeControls &&
-                    !_viewModel.isLoading &&
-                    !snapshot.isBuffering &&
-                    _viewModel.errorMessage == null &&
-                    _viewModel.lockedEpisodeDetails == null &&
-                    snapshot.status != PlayerStatus.error &&
-                    !_viewModel.isAutoNextCountdownActive)
-                  Center(
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _GlassCircleButton(
-                          tooltip: 'Tua lại 10 giây',
-                          icon: Icons.replay_10,
-                          size: 26,
-                          padding: 12,
-                          onPressed: () => _viewModel.seekBySeconds(-10),
+                Center(
+                  child: AnimatedSwitcher(
+                    duration: AppMotion.duration(context, AppMotion.fast),
+                    switchInCurve: AppMotion.easeOut,
+                    switchOutCurve: Curves.easeOut,
+                    transitionBuilder: (child, animation) {
+                      if (AppMotion.isReduced(context)) return child;
+                      return FadeTransition(
+                        opacity: animation,
+                        child: ScaleTransition(
+                          scale: Tween<double>(begin: 0.9, end: 1.0)
+                              .animate(animation),
+                          child: child,
                         ),
-                        const SizedBox(width: 24),
-                        _GlassCircleButton(
-                          tooltip: snapshot.isPlaying ? 'Tạm dừng' : 'Phát',
-                          icon: snapshot.isPlaying
-                              ? Icons.pause_rounded
-                              : Icons.play_arrow_rounded,
-                          iconColor: AppTheme.primary,
-                          size: 34,
-                          padding: 14,
-                          onPressed: _viewModel.togglePlayPause,
-                        ),
-                        const SizedBox(width: 24),
-                        _GlassCircleButton(
-                          tooltip: 'Tua tới 10 giây',
-                          icon: Icons.forward_10,
-                          size: 26,
-                          padding: 12,
-                          onPressed: () => _viewModel.seekBySeconds(10),
-                        ),
-                      ],
-                    ),
-                  ),
-                if (_centerFlashIcon != null)
-                  Center(
-                    child: IgnorePointer(
-                      child: Container(
-                        width: 68,
-                        height: 68,
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.62),
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.2),
-                          ),
-                        ),
-                        child: Icon(
-                          _centerFlashIcon,
-                          size: 36,
-                          color: AppTheme.primary,
-                        ),
-                      ),
-                    ),
-                  ),
-                if (_viewModel.seekFeedbackLabel != null)
-                  Align(
-                    alignment: _viewModel.seekFeedbackIsForward
-                        ? const Alignment(0.55, 0)
-                        : const Alignment(-0.55, 0),
-                    child: IgnorePointer(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.72),
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(color: AppTheme.borderSubtle),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 8,
-                          ),
-                          child: Row(
+                      );
+                    },
+                    child: (isTouch &&
+                            showHud &&
+                            capabilities.supportsNativeControls &&
+                            !_viewModel.isLoading &&
+                            !snapshot.isBuffering &&
+                            _viewModel.errorMessage == null &&
+                            _viewModel.lockedEpisodeDetails == null &&
+                            snapshot.status != PlayerStatus.error &&
+                            !_viewModel.isAutoNextCountdownActive)
+                        ? Row(
+                            key: const ValueKey('touch-center-controls'),
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(
-                                _viewModel.seekFeedbackIsForward
-                                    ? Icons.forward_10
-                                    : Icons.replay_10,
-                                color: AppTheme.primary,
-                                size: 20,
+                              _GlassCircleButton(
+                                tooltip: 'Tua lại 10 giây',
+                                icon: Icons.replay_10,
+                                size: 26,
+                                padding: 12,
+                                onPressed: () => _viewModel.seekBySeconds(-10),
                               ),
-                              const SizedBox(width: 6),
-                              Text(
-                                _viewModel.seekFeedbackLabel!,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  color: AppTheme.textPrimary,
-                                ),
+                              const SizedBox(width: 24),
+                              _GlassCircleButton(
+                                tooltip: snapshot.isPlaying ? 'Tạm dừng' : 'Phát',
+                                icon: snapshot.isPlaying
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                iconColor: AppTheme.primary,
+                                size: 34,
+                                padding: 14,
+                                onPressed: _viewModel.togglePlayPause,
                               ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                if (_viewModel.gestureFeedbackLabel != null)
-                  Center(
-                    child: IgnorePointer(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.78),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: AppTheme.borderSubtle),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 10,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                _viewModel.gestureFeedbackKind ==
-                                        GestureFeedbackKind.brightness
-                                    ? Icons.brightness_6_outlined
-                                    : Icons.volume_up,
-                                color: AppTheme.primary,
-                                size: 20,
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                _viewModel.gestureFeedbackLabel!,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  color: AppTheme.textPrimary,
-                                ),
+                              const SizedBox(width: 24),
+                              _GlassCircleButton(
+                                tooltip: 'Tua tới 10 giây',
+                                icon: Icons.forward_10,
+                                size: 26,
+                                padding: 12,
+                                onPressed: () => _viewModel.seekBySeconds(10),
                               ),
                             ],
+                          )
+                        : const SizedBox.shrink(
+                            key: ValueKey('touch-center-hidden'),
                           ),
+                  ),
+                ),
+                Center(
+                  child: IgnorePointer(
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<IconData?>(
+                        valueListenable: _centerFlashIconNotifier,
+                        builder: (context, flashIcon, _) {
+                          return AnimatedSwitcher(
+                            duration:
+                                AppMotion.duration(context, AppMotion.fast),
+                            switchInCurve: AppMotion.easeOut,
+                            switchOutCurve: Curves.easeOut,
+                            transitionBuilder: (child, animation) {
+                              if (AppMotion.isReduced(context)) return child;
+                              return FadeTransition(
+                                opacity: animation,
+                                child: ScaleTransition(
+                                  scale: Tween<double>(begin: 0.82, end: 1.0)
+                                      .animate(animation),
+                                  child: child,
+                                ),
+                              );
+                            },
+                            child: flashIcon != null
+                                ? Container(
+                                    key: ValueKey(flashIcon),
+                                    width: 68,
+                                    height: 68,
+                                    decoration: BoxDecoration(
+                                      color:
+                                          Colors.black.withValues(alpha: 0.62),
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color:
+                                            Colors.white.withValues(alpha: 0.2),
+                                      ),
+                                    ),
+                                    child: Icon(
+                                      flashIcon,
+                                      size: 36,
+                                      color: AppTheme.primary,
+                                    ),
+                                  )
+                                : const SizedBox.shrink(
+                                    key: ValueKey('flash-off'),
+                                  ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+                Align(
+                  alignment: _viewModel.seekFeedbackIsForward
+                      ? const Alignment(0.55, 0)
+                      : const Alignment(-0.55, 0),
+                  child: IgnorePointer(
+                    child: AnimatedSwitcher(
+                      duration: AppMotion.duration(context, AppMotion.fast),
+                      switchInCurve: AppMotion.easeOut,
+                      switchOutCurve: Curves.easeOut,
+                      transitionBuilder: (child, animation) {
+                        if (AppMotion.isReduced(context)) return child;
+                        return FadeTransition(
+                          opacity: animation,
+                          child: ScaleTransition(
+                            scale: Tween<double>(begin: 0.88, end: 1.0)
+                                .animate(animation),
+                            child: child,
+                          ),
+                        );
+                      },
+                      child: _viewModel.seekFeedbackLabel != null
+                          ? DecoratedBox(
+                              key: ValueKey(_viewModel.seekFeedbackLabel),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.72),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(color: AppTheme.borderSubtle),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 8,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      _viewModel.seekFeedbackIsForward
+                                          ? Icons.forward_10
+                                          : Icons.replay_10,
+                                      color: AppTheme.primary,
+                                      size: 20,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      _viewModel.seekFeedbackLabel!,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                        color: AppTheme.textPrimary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          : const SizedBox.shrink(key: ValueKey('seek-off')),
+                    ),
+                  ),
+                ),
+                Center(
+                  child: IgnorePointer(
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<String?>(
+                        valueListenable: _viewModel.gestureFeedbackNotifier,
+                        builder: (context, label, _) {
+                          return AnimatedSwitcher(
+                            duration:
+                                AppMotion.duration(context, AppMotion.fast),
+                            switchInCurve: AppMotion.easeOut,
+                            switchOutCurve: Curves.easeOut,
+                            transitionBuilder: (child, animation) {
+                              if (AppMotion.isReduced(context)) return child;
+                              return FadeTransition(
+                                opacity: animation,
+                                child: ScaleTransition(
+                                  scale: Tween<double>(begin: 0.9, end: 1.0)
+                                      .animate(animation),
+                                  child: child,
+                                ),
+                              );
+                            },
+                            child: label != null
+                                ? DecoratedBox(
+                                    key: ValueKey(
+                                      'gesture-${_viewModel.gestureFeedbackKind?.name}',
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color:
+                                          Colors.black.withValues(alpha: 0.78),
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(
+                                        color: AppTheme.borderSubtle,
+                                      ),
+                                    ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 16,
+                                        vertical: 10,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            _viewModel.gestureFeedbackKind ==
+                                                    GestureFeedbackKind
+                                                        .brightness
+                                                ? Icons.brightness_6_outlined
+                                                : Icons.volume_up,
+                                            color: AppTheme.primary,
+                                            size: 20,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            label,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w700,
+                                              color: AppTheme.textPrimary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  )
+                                : const SizedBox.shrink(
+                                    key: ValueKey('gesture-off'),
+                                  ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  top: 68,
+                  left: 16,
+                  right: 16,
+                  child: IgnorePointer(
+                    child: Center(
+                      child: RepaintBoundary(
+                        child: ValueListenableBuilder<String?>(
+                          valueListenable: _viewModel.playerNoticeNotifier,
+                          builder: (context, notice, _) {
+                            return AnimatedSwitcher(
+                              duration:
+                                  AppMotion.duration(context, AppMotion.fast),
+                              switchInCurve: AppMotion.easeOut,
+                              switchOutCurve: Curves.easeOut,
+                              child: notice != null
+                                  ? Container(
+                                      key: ValueKey(notice),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 8,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black
+                                            .withValues(alpha: 0.78),
+                                        borderRadius:
+                                            BorderRadius.circular(999),
+                                        border: Border.all(
+                                          color: AppTheme.primary
+                                              .withValues(alpha: 0.65),
+                                        ),
+                                      ),
+                                      child: Text(
+                                        notice,
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppTheme.textPrimary,
+                                        ),
+                                      ),
+                                    )
+                                  : const SizedBox.shrink(
+                                      key: ValueKey('notice-off'),
+                                    ),
+                            );
+                          },
                         ),
                       ),
                     ),
                   ),
-                if (_viewModel.isAutoNextCountdownActive &&
-                    _viewModel.nextEpisode != null)
-                  Positioned(
-                    right: 18,
-                    bottom: 96,
-                    child: Card(
-                      color: AppTheme.surface.withValues(alpha: 0.94),
-                      child: Padding(
-                        padding: const EdgeInsets.all(14),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              'Tập tiếp theo sau ${_viewModel.autoNextCountdownSeconds}s',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
-                                color: AppTheme.primary,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              'Tập ${_viewModel.nextEpisode!.episodeNumber}: ${_viewModel.nextEpisode!.title}',
-                              style: const TextStyle(
-                                fontSize: 13,
-                                color: AppTheme.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 10),
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                FilledButton.tonal(
-                                  onPressed: _viewModel.playNextNow,
-                                  child: const Text('Phát ngay'),
-                                ),
-                                const SizedBox(width: 8),
-                                OutlinedButton(
-                                  onPressed: _viewModel.cancelAutoNext,
-                                  child: const Text('Hủy'),
-                                ),
-                              ],
-                            ),
-                          ],
+                ),
+                Positioned(
+                  right: 18,
+                  bottom: 96,
+                  child: AnimatedSwitcher(
+                    duration: AppMotion.duration(context, AppMotion.fast),
+                    switchInCurve: AppMotion.easeOut,
+                    switchOutCurve: Curves.easeOut,
+                    transitionBuilder: (child, animation) {
+                      if (AppMotion.isReduced(context)) return child;
+                      return FadeTransition(
+                        opacity: animation,
+                        child: SlideTransition(
+                          position: Tween<Offset>(
+                            begin: const Offset(0, 0.14),
+                            end: Offset.zero,
+                          ).animate(animation),
+                          child: child,
                         ),
-                      ),
-                    ),
+                      );
+                    },
+                    child: (_viewModel.isAutoNextCountdownActive &&
+                            _viewModel.nextEpisode != null)
+                        ? RepaintBoundary(
+                            key: const ValueKey('auto-next-card'),
+                            child: Card(
+                              color: AppTheme.surface.withValues(alpha: 0.94),
+                              child: Padding(
+                                padding: const EdgeInsets.all(14),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    ValueListenableBuilder<int?>(
+                                      valueListenable:
+                                          _viewModel.autoNextCountdownNotifier,
+                                      builder: (context, seconds, _) => Text(
+                                        'Tập tiếp theo sau ${seconds ?? 0}s',
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w700,
+                                          color: AppTheme.primary,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      'Tập ${_viewModel.nextEpisode!.episodeNumber}: ${_viewModel.nextEpisode!.title}',
+                                      style: const TextStyle(
+                                        fontSize: 13,
+                                        color: AppTheme.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        FilledButton.tonal(
+                                          onPressed: _viewModel.playNextNow,
+                                          child: const Text('Phát ngay'),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        OutlinedButton(
+                                          onPressed: _viewModel.cancelAutoNext,
+                                          child: const Text('Hủy'),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          )
+                        : (_viewModel.isInIntroWindow &&
+                                !_viewModel.isAutoNextCountdownActive)
+                            ? FilledButton.tonalIcon(
+                                key: const ValueKey('skip-intro-btn'),
+                                onPressed: _viewModel.skipIntro,
+                                icon: const Icon(
+                                  Icons.fast_forward_rounded,
+                                  size: 18,
+                                ),
+                                label: const Text('Bỏ qua giới thiệu'),
+                              )
+                            : _viewModel.isInOutroWindow
+                                ? FilledButton.tonalIcon(
+                                    key: const ValueKey('skip-outro-btn'),
+                                    onPressed: _viewModel.playNextNow,
+                                    icon: const Icon(
+                                      Icons.skip_next_rounded,
+                                      size: 18,
+                                    ),
+                                    label: const Text(
+                                      'Bỏ qua phần kết · Tập tiếp',
+                                    ),
+                                  )
+                                : const SizedBox.shrink(
+                                    key: ValueKey('skip-cta-none'),
+                                  ),
                   ),
-                if (_viewModel.isInIntroWindow &&
-                    !_viewModel.isAutoNextCountdownActive)
-                  Positioned(
-                    right: 18,
-                    bottom: 96,
-                    child: FilledButton.tonalIcon(
-                      onPressed: _viewModel.skipIntro,
-                      icon: const Icon(Icons.fast_forward_rounded, size: 18),
-                      label: const Text('Bỏ qua giới thiệu'),
-                    ),
-                  )
-                else if (_viewModel.isInOutroWindow)
-                  Positioned(
-                    right: 18,
-                    bottom: 96,
-                    child: FilledButton.tonalIcon(
-                      onPressed: _viewModel.playNextNow,
-                      icon: const Icon(Icons.skip_next_rounded, size: 18),
-                      label: const Text('Bỏ qua phần kết · Tập tiếp'),
-                    ),
-                  ),
+                ),
                 Positioned(
                   top: 0,
                   left: 0,
@@ -2268,7 +2470,8 @@ class _WatchScreenState extends State<WatchScreen> {
                         child: _TopCinemaBar(
                           title: _primaryTitle(),
                           subtitle: _secondarySubtitle(),
-                          sleepTimerRemaining: _viewModel.sleepTimerRemaining,
+                          sleepTimerRemainingListenable:
+                              _viewModel.sleepTimerRemainingNotifier,
                           isDesktop: !isTouch && !PlatformInfo.isWeb,
                           isWeb: PlatformInfo.isWeb,
                           isTouch: isTouch,
@@ -3081,15 +3284,21 @@ class _WatchScreenState extends State<WatchScreen> {
           ],
           if (synopsis.isNotEmpty) ...[
             const SizedBox(height: 14),
-            Text(
-              synopsis,
-              maxLines: _synopsisExpanded ? null : 3,
-              overflow:
-                  _synopsisExpanded ? TextOverflow.visible : TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 13.5,
-                height: 1.5,
-                color: AppTheme.textSecondary,
+            AnimatedSize(
+              duration: AppMotion.duration(context, AppMotion.medium),
+              curve: AppMotion.easeOut,
+              alignment: Alignment.topLeft,
+              child: Text(
+                synopsis,
+                maxLines: _synopsisExpanded ? null : 3,
+                overflow: _synopsisExpanded
+                    ? TextOverflow.visible
+                    : TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  height: 1.5,
+                  color: AppTheme.textSecondary,
+                ),
               ),
             ),
             if (canExpandSynopsis)
@@ -4289,7 +4498,7 @@ class _TopCinemaBar extends StatelessWidget {
   const _TopCinemaBar({
     required this.title,
     this.subtitle,
-    required this.sleepTimerRemaining,
+    required this.sleepTimerRemainingListenable,
     required this.isDesktop,
     required this.isWeb,
     required this.isTouch,
@@ -4303,7 +4512,7 @@ class _TopCinemaBar extends StatelessWidget {
 
   final String title;
   final String? subtitle;
-  final Duration? sleepTimerRemaining;
+  final ValueListenable<Duration?> sleepTimerRemainingListenable;
   final bool isDesktop;
   final bool isWeb;
   final bool isTouch;
@@ -4376,40 +4585,48 @@ class _TopCinemaBar extends StatelessWidget {
                   ],
                 ),
               ),
-              if (sleepTimerRemaining != null) ...[
-                const SizedBox(width: 8),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.55),
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: AppTheme.primary.withValues(alpha: 0.7),
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.bedtime_outlined,
-                        size: 13,
-                        color: AppTheme.primary,
+              RepaintBoundary(
+                child: ValueListenableBuilder<Duration?>(
+                  valueListenable: sleepTimerRemainingListenable,
+                  builder: (context, remaining, _) {
+                    if (remaining == null) return const SizedBox.shrink();
+                    return Container(
+                      margin: const EdgeInsets.only(left: 8),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
                       ),
-                      const SizedBox(width: 4),
-                      Text(
-                        formatDurationShort(sleepTimerRemaining!.inSeconds),
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: AppTheme.primary,
-                          fontFeatures: [FontFeature.tabularFigures()],
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.55),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: AppTheme.primary.withValues(alpha: 0.7),
                         ),
                       ),
-                    ],
-                  ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.bedtime_outlined,
+                            size: 13,
+                            color: AppTheme.primary,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            formatDurationShort(remaining.inSeconds),
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.primary,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
                 ),
-              ],
+              ),
               const SizedBox(width: 8),
               if (isDesktop && !isWeb)
                 _GlassCircleButton(
@@ -4466,18 +4683,28 @@ class _GlassCircleButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return Tooltip(
       message: tooltip,
-      child: Material(
-        color: Colors.black.withValues(alpha: 0.44),
-        shape: CircleBorder(
-          side: BorderSide(color: Colors.white.withValues(alpha: 0.14)),
-        ),
-        child: InkWell(
-          customBorder: const CircleBorder(),
-          onTap: onPressed,
-          child: Padding(
-            padding: EdgeInsets.all(padding),
-            child: Icon(icon, size: size, color: iconColor),
+      child: TvFocusable(
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(999),
+        ensureVisible: false,
+        semanticLabel: tooltip,
+        builder: (_, isFocused, isHovered) => AnimatedContainer(
+          duration: AppMotion.duration(context, AppMotion.fast),
+          curve: AppMotion.easeOut,
+          padding: EdgeInsets.all(padding),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: Colors.black.withValues(
+              alpha: isFocused || isHovered ? 0.68 : 0.44,
+            ),
+            border: Border.all(
+              color: isFocused
+                  ? AppTheme.primary
+                  : Colors.white.withValues(alpha: 0.14),
+              width: isFocused ? 2.0 : 1.0,
+            ),
           ),
+          child: Icon(icon, size: size, color: iconColor),
         ),
       ),
     );
@@ -4707,9 +4934,6 @@ class _CinemaScrubberState extends State<_CinemaScrubber> {
           final previewSeconds = totalMs > 0 && previewFraction != null
               ? ((totalMs * previewFraction) / 1000).round()
               : null;
-          final previewX = previewFraction != null
-              ? (previewFraction * width).clamp(24.0, math.max(24.0, width - 24.0))
-              : 0.0;
 
           return MouseRegion(
             cursor: totalMs > 0
@@ -4783,32 +5007,45 @@ class _CinemaScrubberState extends State<_CinemaScrubber> {
                   clipBehavior: Clip.none,
                   alignment: Alignment.centerLeft,
                   children: [
-                    if (previewSeconds != null && isExpanded)
+                    if (previewSeconds != null &&
+                        previewFraction != null &&
+                        isExpanded)
                       Positioned(
-                        left: previewX - 24,
+                        left: 0,
+                        right: 0,
                         bottom: 24,
-                        child: IgnorePointer(
-                          child: Container(
-                            width: 48,
-                            padding: const EdgeInsets.symmetric(vertical: 3),
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: const Color(0xE60B0D14),
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(
-                                color: _isFocused
-                                    ? AppTheme.primary
-                                    : Colors.white24,
-                                width: _isFocused ? 1.5 : 1.0,
-                              ),
-                            ),
-                            child: Text(
-                              formatDurationShort(previewSeconds),
-                              style: const TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                color: AppTheme.textPrimary,
-                                fontFeatures: [FontFeature.tabularFigures()],
+                        child: Align(
+                          alignment: Alignment(previewFraction * 2 - 1, 0),
+                          child: IgnorePointer(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minWidth: 52),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xE60B0D14),
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(
+                                    color: _isFocused
+                                        ? AppTheme.primary
+                                        : Colors.white24,
+                                    width: _isFocused ? 1.5 : 1.0,
+                                  ),
+                                ),
+                                child: Text(
+                                  formatDurationShort(previewSeconds),
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppTheme.textPrimary,
+                                    fontFeatures: [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -5464,7 +5701,7 @@ class _ExternalSubtitleImportDialogState
       if (!mounted) return;
       setState(() {
         _isSubmitting = false;
-        _validationError = e.toString();
+        _validationError = formatUserError(e);
       });
     }
   }

@@ -63,12 +63,14 @@ class TitleCard extends StatefulWidget {
     required this.onTap,
     this.width = 148,
     this.aspectRatio = 2 / 3,
+    this.heroTag,
   });
 
   final TitleSummary title;
   final VoidCallback onTap;
   final double width;
   final double aspectRatio;
+  final String? heroTag;
 
   @override
   State<TitleCard> createState() => _TitleCardState();
@@ -76,7 +78,6 @@ class TitleCard extends StatefulWidget {
 
 class _TitleCardState extends State<TitleCard> {
   final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
-  bool _hasEverHovered = false;
 
   @override
   void dispose() {
@@ -304,7 +305,8 @@ class _TitleCardState extends State<TitleCard> {
       double resolvedWidth, {
       required bool isFocused,
     }) {
-      return AspectRatio(
+      final reduced = AppMotion.isReduced(context);
+      final posterFrame = AspectRatio(
         aspectRatio: widget.aspectRatio,
         child: Stack(
           fit: StackFit.expand,
@@ -317,9 +319,6 @@ class _TitleCardState extends State<TitleCard> {
                   ValueListenableBuilder<bool>(
                     valueListenable: _hovered,
                     builder: (context, isHovered, imageChild) {
-                      if (!_hasEverHovered && !isFocused) {
-                        return imageChild!;
-                      }
                       return AnimatedScale(
                         scale: (isFocused || isHovered) ? 1.045 : 1.0,
                         duration: AppMotion.duration(context, AppMotion.medium),
@@ -359,12 +358,6 @@ class _TitleCardState extends State<TitleCard> {
                           ]
                         : null,
                   );
-                  if (!_hasEverHovered && !isFocused) {
-                    return IgnorePointer(
-                      child: DecoratedBox(decoration: decoration),
-                    );
-                  }
-                  final reduced = AppMotion.isReduced(context);
                   return IgnorePointer(
                     child: AnimatedContainer(
                       duration: AppMotion.duration(context, AppMotion.fast),
@@ -416,15 +409,17 @@ class _TitleCardState extends State<TitleCard> {
           ],
         ),
       );
+      final heroTag = widget.heroTag;
+      if (heroTag != null && !reduced) {
+        return Hero(tag: heroTag, child: posterFrame);
+      }
+      return posterFrame;
     }
 
     return SizedBox(
       width: widget.width,
       child: MouseRegion(
-        onEnter: (_) {
-          _hasEverHovered = true;
-          _hovered.value = true;
-        },
+        onEnter: (_) => _hovered.value = true,
         onExit: (_) => _hovered.value = false,
         child: TvFocusable(
           borderRadius: BorderRadius.circular(10),

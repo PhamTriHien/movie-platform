@@ -51,6 +51,8 @@ import {
   getCachedPlaylist,
   getCachedSegment,
   getOrFetchPlaylist,
+  prewarmHlsStream,
+  prewarmMp4Stream,
   setCachedPlaylist,
   setCachedSegment,
   waitForInFlightSegment,
@@ -89,7 +91,11 @@ export function buildPlaybackCapabilities({
 
 const LEASE_TTL_SECONDS = 120;
 const MAX_LIVE_LEASES = 2000;
+const SUBTITLE_STARTUP_WAIT_MS = 250;
+const PREWARM_COOLDOWN_MS = 15_000;
+const MAX_PREWARM_COOLDOWN_ENTRIES = 500;
 const VALID_PLATFORMS = new Set(['android', 'windows', 'macos', 'linux', 'web']);
+const prewarmCooldownByEpisode = new Map();
 const RESOLUTION_ORDER = {
   '480p': 1,
   '720p': 2,
@@ -270,35 +276,45 @@ async function acquirePlaybackLease({
   });
 
   if (redis.isConfigured()) {
-    const result = await redis.acquireLease({
-      userId,
-      sessionId,
-      maxConcurrentStreams,
-      ttlSeconds: LEASE_TTL_SECONDS,
-      sessionPayload: {
-        sessionId,
+    try {
+      const result = await redis.acquireLease({
         userId,
         deviceId,
-        episodeId,
-        titleId,
-        profileId,
-        titleSlug,
-        episodeSlug,
-        title,
-        episodeTitle,
-        posterUrl,
-        durationSeconds,
-        expiresAt,
-      },
-    });
-    if (result && !result.acquired) {
-      throw new HttpError(
-        429,
-        `Concurrent stream limit (${maxConcurrentStreams}) reached`,
-        'Too Many Requests'
-      );
+        sessionId,
+        maxConcurrentStreams,
+        ttlSeconds: LEASE_TTL_SECONDS,
+        sessionPayload: {
+          sessionId,
+          userId,
+          deviceId,
+          episodeId,
+          titleId,
+          profileId,
+          titleSlug,
+          episodeSlug,
+          title,
+          episodeTitle,
+          posterUrl,
+          durationSeconds,
+          expiresAt,
+        },
+      });
+      if (result) {
+        if (!result.acquired) {
+          throw new HttpError(
+            429,
+            `Concurrent stream limit (${maxConcurrentStreams}) reached`,
+            'Too Many Requests',
+            { code: 'CONCURRENT_STREAM_LIMIT', maxConcurrentStreams }
+          );
+        }
+        return { sessionId, expiresAt };
+      }
+    } catch (err) {
+      if (err instanceof HttpError) {
+        throw err;
+      }
     }
-    return { sessionId, expiresAt };
   }
 
   await withTransaction(async (client) => {
@@ -323,7 +339,8 @@ async function acquirePlaybackLease({
       throw new HttpError(
         429,
         `Concurrent stream limit (${maxConcurrentStreams}) reached`,
-        'Too Many Requests'
+        'Too Many Requests',
+        { code: 'CONCURRENT_STREAM_LIMIT', maxConcurrentStreams }
       );
     }
 
@@ -483,6 +500,29 @@ export function normalizeLivePlaybackSources(resolvedEpisode, episodeId, streamP
   throw new HttpError(404, 'No playable media source available for this episode');
 }
 
+function selectSourceByLanguage(sources, preferredLanguage) {
+  if (!Array.isArray(sources) || sources.length === 0) return null;
+  const pref = typeof preferredLanguage === 'string' ? preferredLanguage.trim().toLowerCase() : '';
+  if (!pref) return null;
+  const matchers = [];
+  if (pref === 'vi' || pref === 'vietsub' || pref === 'sub') {
+    matchers.push((text) => text.includes('vietsub') || text.includes('phụ đề'));
+  } else if (pref === 'lt' || pref === 'dub' || pref === 'long-tieng') {
+    matchers.push((text) => text.includes('lồng tiếng') || text.includes('dub'));
+  } else if (pref === 'tm' || pref === 'thuyet-minh') {
+    matchers.push((text) => text.includes('thuyết minh'));
+  } else {
+    matchers.push((text) => text.includes(pref));
+  }
+  for (const matcher of matchers) {
+    const match = sources.find((src) =>
+      matcher(`${src?.label || ''} ${src?.serverName || ''}`.toLowerCase())
+    );
+    if (match) return match;
+  }
+  return null;
+}
+
 async function createLivePlaybackSession({
   user,
   episodeId,
@@ -493,6 +533,7 @@ async function createLivePlaybackSession({
   accessToken = null,
   titleSlug = null,
   context = null,
+  preferredLanguage = null,
   apiPublicUrl = env.apiPublicUrl,
 }) {
   const resolvedApiPublicUrl = apiPublicUrl || env.apiPublicUrl;
@@ -518,45 +559,7 @@ async function createLivePlaybackSession({
   let planCode = 'free';
   let planName = 'Miễn phí';
   let planMaxResolution = FREE_MAX_RESOLUTION;
-
-  if (user?.id) {
-    const revoked = await isDeviceRevoked({
-      userId: user.id,
-      deviceFingerprint,
-      accessToken,
-    }).catch(() => false);
-    if (revoked) {
-      throw new HttpError(403, 'Device has been revoked', 'Forbidden');
-    }
-
-    try {
-      const subStatus = await getUserSubscriptionStatus(user.id, { accessToken });
-      if (subStatus?.active && subStatus?.plan?.code && subStatus.plan.code !== 'free') {
-        hasPaidSub = true;
-        planCode = subStatus.plan.code;
-        planName = subStatus.plan.name || 'Premium';
-        maxConcurrentStreams = Math.max(1, subStatus.plan.maxConcurrentStreams ?? 1);
-        planMaxResolution = subStatus.plan.maxResolution || '1080p';
-      } else if (subStatus?.plan) {
-        planName = subStatus.plan.name || 'Miễn phí';
-      }
-    } catch {
-      maxConcurrentStreams = 1;
-    }
-
-    const rentalSlug =
-      resolvedEpisode.titleSlug || (typeof titleSlug === 'string' ? titleSlug.trim() : '');
-    if (!hasPaidSub && rentalSlug) {
-      hasRental = await hasActiveTitleRental(
-        user.id,
-        canonicalTitleSlug(rentalSlug) || rentalSlug,
-        { accessToken }
-      ).catch(() => false);
-      if (hasRental) {
-        planMaxResolution = resolvedEpisode.maxResolution || '1080p';
-      }
-    }
-  }
+  let savedProgress = null;
 
   const epNum = resolvedEpisode.episodeNumber ?? 1;
   const effectiveSlug =
@@ -569,27 +572,76 @@ async function createLivePlaybackSession({
       : isMovie || epNum <= FREE_EPISODE_LIMIT;
 
   let unlockedByCoins = false;
-  if (!isFreePreview && !hasPaidSub && !hasRental) {
+
+  if (user?.id) {
+    const canonicalRentalSlug = effectiveSlug ? canonicalTitleSlug(effectiveSlug) || effectiveSlug : '';
+    const [revoked, subStatus, rentalActive, coinUnlocked, progressRecord] = await Promise.all([
+      isDeviceRevoked({ userId: user.id, deviceFingerprint, accessToken }).catch(() => false),
+      getUserSubscriptionStatus(user.id, { accessToken }).catch(() => null),
+      canonicalRentalSlug
+        ? hasActiveTitleRental(user.id, canonicalRentalSlug, { accessToken }).catch(() => false)
+        : Promise.resolve(false),
+      !isFreePreview
+        ? hasUnlockedEpisode({
+            userId: user.id,
+            deviceFingerprint,
+            episodeId,
+            titleSlug: effectiveSlug,
+            episodeNumber: epNum,
+            accessToken,
+          })
+        : Promise.resolve(false),
+      getWatchProgressByEpisode({
+        userId: user.id,
+        profileId,
+        episodeId,
+        accessToken,
+      }).catch(() => null),
+    ]);
+
+    if (revoked) {
+      throw new HttpError(403, 'Device has been revoked', 'Forbidden');
+    }
+
+    if (subStatus?.active && subStatus?.plan?.code && subStatus.plan.code !== 'free') {
+      hasPaidSub = true;
+      planCode = subStatus.plan.code;
+      planName = subStatus.plan.name || 'Premium';
+      maxConcurrentStreams = Math.max(1, subStatus.plan.maxConcurrentStreams ?? 1);
+      planMaxResolution = subStatus.plan.maxResolution || '1080p';
+    } else if (subStatus?.plan) {
+      planName = subStatus.plan.name || 'Miễn phí';
+    }
+
+    if (!hasPaidSub && rentalActive) {
+      hasRental = true;
+      planMaxResolution = resolvedEpisode.maxResolution || '1080p';
+    }
+
+    unlockedByCoins = Boolean(coinUnlocked);
+    savedProgress = progressRecord;
+  } else if (!isFreePreview) {
     unlockedByCoins = await hasUnlockedEpisode({
-      userId: user?.id ?? null,
+      userId: null,
       deviceFingerprint,
       episodeId,
       titleSlug: effectiveSlug,
       episodeNumber: epNum,
       accessToken,
     });
-    if (!unlockedByCoins) {
-      const currentBalance = await getWalletBalance({
-        userId: user?.id ?? null,
-        deviceFingerprint,
-        accessToken,
-      }).catch(() => 0);
-      throw buildEpisodeLockedError({
-        episodeId,
-        episodeNumber: epNum,
-        currentBalance,
-      });
-    }
+  }
+
+  if (!isFreePreview && !hasPaidSub && !hasRental && !unlockedByCoins) {
+    const currentBalance = await getWalletBalance({
+      userId: user?.id ?? null,
+      deviceFingerprint,
+      accessToken,
+    }).catch(() => 0);
+    throw buildEpisodeLockedError({
+      episodeId,
+      episodeNumber: epNum,
+      currentBalance,
+    });
   }
 
   const normalizedDeviceFp =
@@ -597,11 +649,7 @@ async function createLivePlaybackSession({
 
   if (user?.id) {
     if (normalizedDeviceFp) {
-      for (const [existingSessionId, lease] of liveLeases.entries()) {
-        if (lease.userId === user.id && lease.deviceFingerprint === normalizedDeviceFp) {
-          liveLeases.delete(existingSessionId);
-        }
-      }
+      releaseLiveLeasesForDevice(user.id, normalizedDeviceFp);
     }
     let activeForUser = 0;
     for (const lease of liveLeases.values()) {
@@ -613,7 +661,8 @@ async function createLivePlaybackSession({
       throw new HttpError(
         429,
         `Concurrent stream limit (${maxConcurrentStreams}) reached`,
-        'Too Many Requests'
+        'Too Many Requests',
+        { code: 'CONCURRENT_STREAM_LIMIT', maxConcurrentStreams }
       );
     }
   }
@@ -725,16 +774,12 @@ async function createLivePlaybackSession({
   const sanitizedSources = sanitizePlaybackSources(sources);
   const cleanSourceId = typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null;
   const activeSource =
-    (cleanSourceId && sanitizedSources.find((src) => src.id === cleanSourceId)) || sanitizedSources[0];
+    (cleanSourceId && sanitizedSources.find((src) => src.id === cleanSourceId)) ||
+    selectSourceByLanguage(sanitizedSources, preferredLanguage) ||
+    sanitizedSources[0];
 
   let resumePositionSeconds = 0;
-  if (user?.id) {
-    const savedProgress = await getWatchProgressByEpisode({
-      userId: user.id,
-      profileId,
-      episodeId,
-      accessToken,
-    }).catch(() => null);
+  if (savedProgress) {
     const pos = Number(savedProgress?.positionSeconds ?? 0);
     const dur = Number(savedProgress?.durationSeconds ?? 0);
     const completed = Boolean(savedProgress?.completed);
@@ -744,17 +789,20 @@ async function createLivePlaybackSession({
 
   const isEmbedSession = activeSource.streamType === 'embed';
   let subTimer = null;
-  const subtitles = isEmbedSession
+  const subtitlePromise = isEmbedSession
+    ? null
+    : resolveSubtitlesForEpisode({
+        episode: resolvedEpisode,
+        titleMeta,
+        context,
+        apiPublicUrl: resolvedApiPublicUrl,
+      }).catch(() => []);
+  const subtitles = !subtitlePromise
     ? []
     : await Promise.race([
-        resolveSubtitlesForEpisode({
-          episode: resolvedEpisode,
-          titleMeta,
-          context,
-          apiPublicUrl: resolvedApiPublicUrl,
-        }).catch(() => []),
+        subtitlePromise,
         new Promise((resolve) => {
-          subTimer = setTimeout(() => resolve([]), 4000);
+          subTimer = setTimeout(() => resolve([]), SUBTITLE_STARTUP_WAIT_MS);
           subTimer.unref?.();
         }),
       ]).finally(() => {
@@ -806,6 +854,7 @@ export async function createPlaybackSession({
   accessToken = null,
   titleSlug = null,
   context = null,
+  preferredLanguage = null,
   apiPublicUrl = env.apiPublicUrl,
 }) {
   if (!episodeId || typeof episodeId !== 'string') {
@@ -832,6 +881,7 @@ export async function createPlaybackSession({
       accessToken,
       titleSlug,
       context,
+      preferredLanguage,
       apiPublicUrl: resolvedApiPublicUrl,
     });
   }
@@ -1169,39 +1219,48 @@ export async function renewPlaybackSession({
   let resolvedTitleId = null;
   let leaseMeta = dbLeaseMetadata.get(sessionId) || null;
 
+  let handledByRedis = false;
   if (redis.isConfigured()) {
-    const cachedSession = await redis.getJson(redis.sessionLeaseKey(sessionId));
-    if (!cachedSession) {
-      throw new HttpError(404, 'Playback session not found or expired');
-    }
-    assertLeaseOwnership(cachedSession.userId, user);
-    resolvedUserId = resolvedUserId || cachedSession.userId;
-    resolvedEpisodeId = cachedSession.episodeId;
-    resolvedTitleId = cachedSession.titleId;
-    leaseMeta = cachedSession;
+    try {
+      const cachedSession = await redis.getJson(redis.sessionLeaseKey(sessionId));
+      if (!cachedSession) {
+        throw new HttpError(404, 'Playback session not found or expired');
+      }
+      assertLeaseOwnership(cachedSession.userId, user);
+      resolvedUserId = resolvedUserId || cachedSession.userId;
+      resolvedEpisodeId = cachedSession.episodeId;
+      resolvedTitleId = cachedSession.titleId;
+      leaseMeta = cachedSession;
 
-    const renewed = await redis.renewLease({
-      userId: cachedSession.userId,
-      sessionId,
-      ttlSeconds: LEASE_TTL_SECONDS,
-    });
-    if (!renewed) {
-      throw new HttpError(404, 'Playback session not found or expired');
-    }
-
-    if (resolvedUserId && resolvedEpisodeId && positionSeconds !== undefined) {
-      const dur = Number.isInteger(durationSeconds) && durationSeconds >= 0 ? durationSeconds : 0;
-      const pos = Number.isInteger(positionSeconds) && positionSeconds >= 0 ? positionSeconds : 0;
-      await redis.hsetJson('watch_progress:pending', `${resolvedUserId}:${resolvedEpisodeId}`, {
-        userId: resolvedUserId,
-        episodeId: resolvedEpisodeId,
-        titleId: resolvedTitleId,
-        positionSeconds: pos,
-        durationSeconds: dur,
-        updatedAt: new Date().toISOString(),
+      const renewed = await redis.renewLease({
+        userId: cachedSession.userId,
+        sessionId,
+        ttlSeconds: LEASE_TTL_SECONDS,
       });
+      if (!renewed) {
+        throw new HttpError(404, 'Playback session not found or expired');
+      }
+
+      if (resolvedUserId && resolvedEpisodeId && positionSeconds !== undefined) {
+        const dur = Number.isInteger(durationSeconds) && durationSeconds >= 0 ? durationSeconds : 0;
+        const pos = Number.isInteger(positionSeconds) && positionSeconds >= 0 ? positionSeconds : 0;
+        await redis.hsetJson('watch_progress:pending', `${resolvedUserId}:${resolvedEpisodeId}`, {
+          userId: resolvedUserId,
+          episodeId: resolvedEpisodeId,
+          titleId: resolvedTitleId,
+          positionSeconds: pos,
+          durationSeconds: dur,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      handledByRedis = true;
+    } catch (err) {
+      if (err instanceof HttpError) {
+        throw err;
+      }
     }
-  } else {
+  }
+  if (!handledByRedis) {
     const checkResult = await query(
       `SELECT user_id, episode_id
        FROM movie.playback_leases
@@ -1296,17 +1355,27 @@ export async function releasePlaybackSession({ user, sessionId }) {
   dbLeaseMetadata.delete(sessionId);
 
   if (redis.isConfigured()) {
-    const cachedSession = await redis.getJson(redis.sessionLeaseKey(sessionId));
-    if (cachedSession) {
-      assertLeaseOwnership(cachedSession.userId, user);
+    try {
+      const cachedSession = await redis.getJson(redis.sessionLeaseKey(sessionId));
+      if (cachedSession) {
+        assertLeaseOwnership(cachedSession.userId, user);
+      }
+      const targetUserId = cachedSession?.userId || user?.id;
+      if (targetUserId) {
+        await redis.releaseLease({
+          userId: targetUserId,
+          sessionId,
+          deviceId: cachedSession?.deviceId || '',
+        });
+      } else {
+        await redis.del(redis.sessionLeaseKey(sessionId));
+      }
+      return { released: true };
+    } catch (err) {
+      if (err instanceof HttpError) {
+        throw err;
+      }
     }
-    const targetUserId = cachedSession?.userId || user?.id;
-    if (targetUserId) {
-      await redis.releaseLease({ userId: targetUserId, sessionId });
-    } else {
-      await redis.del(redis.sessionLeaseKey(sessionId));
-    }
-    return { released: true };
   }
 
   const check = await query(
@@ -1376,47 +1445,45 @@ export async function proxyHlsRequest({
     };
   };
 
-  if (isShortProxy) {
-    if (!cleanRange) {
-      const cachedPlaylist = getCachedPlaylist(claims.url, claimHeaders);
-      if (cachedPlaylist) {
-        return rewritePlaylist(cachedPlaylist.manifestText, cachedPlaylist.finalUrl);
-      }
-      if (claims.url.toLowerCase().split('?')[0].endsWith('.m3u8')) {
-        const playlistEntry = await getOrFetchPlaylist({
-          url: claims.url,
-          headers: claimHeaders,
-          signal,
-        });
-        return rewritePlaylist(playlistEntry.manifestText, playlistEntry.finalUrl);
-      }
+  if (!cleanRange) {
+    const cachedPlaylist = getCachedPlaylist(claims.url, claimHeaders);
+    if (cachedPlaylist) {
+      return rewritePlaylist(cachedPlaylist.manifestText, cachedPlaylist.finalUrl);
     }
+    if (isShortProxy && claims.url.toLowerCase().split('?')[0].endsWith('.m3u8')) {
+      const playlistEntry = await getOrFetchPlaylist({
+        url: claims.url,
+        headers: claimHeaders,
+        signal,
+      });
+      return rewritePlaylist(playlistEntry.manifestText, playlistEntry.finalUrl);
+    }
+  }
 
-    let cachedSegment = getCachedSegment(claims.url, claimHeaders, cleanRange);
-    if (!cachedSegment) {
-      const inFlight = waitForInFlightSegment(claims.url, claimHeaders, cleanRange, signal);
-      if (inFlight) {
-        try {
-          cachedSegment = await inFlight;
-        } catch (err) {
-          if (signal?.aborted) {
-            throw err;
-          }
+  let cachedSegment = getCachedSegment(claims.url, claimHeaders, cleanRange);
+  if (!cachedSegment) {
+    const inFlight = waitForInFlightSegment(claims.url, claimHeaders, cleanRange, signal);
+    if (inFlight) {
+      try {
+        cachedSegment = await inFlight;
+      } catch (err) {
+        if (signal?.aborted) {
+          throw err;
         }
       }
     }
-    if (cachedSegment) {
-      return {
-        status: cachedSegment.status,
-        isPlaylist: false,
-        contentType: cachedSegment.contentType,
-        contentLength: String(cachedSegment.body.byteLength),
-        cacheControl: SHORT_SEGMENT_CACHE_CONTROL,
-        contentRange: cachedSegment.contentRange,
-        acceptRanges: cachedSegment.acceptRanges,
-        body: cachedSegment.body,
-      };
-    }
+  }
+  if (cachedSegment) {
+    return {
+      status: cachedSegment.status,
+      isPlaylist: false,
+      contentType: cachedSegment.contentType,
+      contentLength: String(cachedSegment.body.byteLength),
+      cacheControl: isShortProxy ? SHORT_SEGMENT_CACHE_CONTROL : 'private, max-age=30',
+      contentRange: cachedSegment.contentRange,
+      acceptRanges: cachedSegment.acceptRanges,
+      body: cachedSegment.body,
+    };
   }
 
   const upstreamHeaders = {
@@ -1588,6 +1655,100 @@ export async function proxyHlsRequest({
     contentRange,
     acceptRanges,
     body,
+  };
+}
+
+export function releaseLiveLeasesForDevice(userId, deviceFingerprint) {
+  const normalizedFp = typeof deviceFingerprint === 'string' ? deviceFingerprint.trim() : '';
+  if (!userId || !normalizedFp) {
+    return 0;
+  }
+  let removed = 0;
+  for (const [sessionId, lease] of liveLeases.entries()) {
+    if (lease.userId === userId && lease.deviceFingerprint === normalizedFp) {
+      liveLeases.delete(sessionId);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+export async function prewarmEpisodePlayback({
+  episodeId,
+  sourceId = null,
+  titleSlug = null,
+  preferredLanguage = null,
+  maxResolution = '1080p',
+} = {}) {
+  const cleanId = typeof episodeId === 'string' ? episodeId.trim() : '';
+  if (!cleanId) {
+    throw new HttpError(400, 'episodeId is required');
+  }
+
+  const nowMs = Date.now();
+  const lastAt = prewarmCooldownByEpisode.get(cleanId) || 0;
+  if (nowMs - lastAt < PREWARM_COOLDOWN_MS) {
+    return { warmed: false, throttled: true, episodeId: cleanId };
+  }
+  if (prewarmCooldownByEpisode.size >= MAX_PREWARM_COOLDOWN_ENTRIES) {
+    const oldestKey = prewarmCooldownByEpisode.keys().next().value;
+    if (oldestKey !== undefined) {
+      prewarmCooldownByEpisode.delete(oldestKey);
+    }
+  }
+  prewarmCooldownByEpisode.set(cleanId, nowMs);
+
+  const liveEpisode = await resolveAnyLiveEpisodeByIdAsync(cleanId, { titleSlug }).catch(() => null);
+  if (!liveEpisode) {
+    return { warmed: false, episodeId: cleanId };
+  }
+
+  let resolvedEpisode = liveEpisode;
+  let streamPatch = null;
+  if (typeof liveEpisode.resolveLiveStream === 'function') {
+    streamPatch = await liveEpisode.resolveLiveStream().catch(() => null);
+    resolvedEpisode = {
+      ...liveEpisode,
+      ...(streamPatch && typeof streamPatch === 'object' ? streamPatch : {}),
+    };
+  }
+
+  let rawSources = [];
+  try {
+    rawSources = normalizeLivePlaybackSources(resolvedEpisode, cleanId, streamPatch);
+  } catch {
+    return { warmed: false, episodeId: cleanId };
+  }
+  const cleanSourceId = typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null;
+  const selected =
+    (cleanSourceId && rawSources.find((src) => src.id === cleanSourceId)) ||
+    selectSourceByLanguage(rawSources, preferredLanguage) ||
+    rawSources.find((src) => src.streamType !== 'embed') ||
+    null;
+  if (!selected || selected.streamType === 'embed' || !selected.manifestUrl) {
+    return { warmed: false, episodeId: cleanId };
+  }
+
+  const headers = resolvedEpisode.headers || {};
+  if (selected.streamType === 'mp4') {
+    const mp4Outcome = await prewarmMp4Stream({
+      url: selected.manifestUrl,
+      headers,
+    }).catch(() => ({ warmed: false, bytes: 0 }));
+    return { warmed: Boolean(mp4Outcome.warmed), episodeId: cleanId, streamType: 'mp4' };
+  }
+
+  const hlsOutcome = await prewarmHlsStream({
+    url: selected.manifestUrl,
+    headers,
+    maxResolutionHeight: parseResolutionHeight(maxResolution) || 1080,
+    segmentsToWarm: 1,
+  }).catch(() => ({ masterHit: false, childWarmed: false, segmentsWarmed: 0 }));
+  return {
+    warmed: Boolean(hlsOutcome.masterHit || hlsOutcome.childWarmed || hlsOutcome.segmentsWarmed > 0),
+    episodeId: cleanId,
+    streamType: 'hls',
+    segmentsWarmed: hlsOutcome.segmentsWarmed,
   };
 }
 

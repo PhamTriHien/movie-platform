@@ -12,7 +12,10 @@ import {
   getLocalProfileOverride,
   updateUserProfile,
 } from './auth.service.js';
-import { verifyAndLoadUser } from './supabase-auth.middleware.js';
+import {
+  invalidateUserProfileCache,
+  verifyAndLoadUser,
+} from './supabase-auth.middleware.js';
 import {
   isDeviceRevoked,
   listUserDevices,
@@ -349,6 +352,7 @@ test('updateUserProfile calls rpc_upsert_own_profile and verifyAndLoadUser prior
       return new Response('{}', { status: 404 });
     };
 
+    invalidateUserProfileCache('user-meta-1');
     const loadedExisting = await verifyAndLoadUser(jwtWithDisplayName);
     assert.equal(loadedExisting.displayName, 'DB Saved Name');
     assert.equal(loadedExisting.avatarUrl, 'https://cdn.example.com/db.png');

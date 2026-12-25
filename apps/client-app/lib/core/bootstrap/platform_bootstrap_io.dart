@@ -8,7 +8,17 @@ import '../platform/platform_info.dart';
 
 Future<bool>? _inFlightLocalApiBootstrap;
 DateTime? _lastLocalApiBootstrapFailure;
+int? _spawnedLocalApiPid;
 const Duration _localApiFailureCooldown = Duration(seconds: 5);
+
+void shutdownOwnedLocalApiServer() {
+  final pid = _spawnedLocalApiPid;
+  _spawnedLocalApiPid = null;
+  if (pid == null) return;
+  try {
+    Process.killPid(pid);
+  } catch (_) {}
+}
 
 void initializePlatformBindings() {
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
@@ -188,7 +198,7 @@ Future<bool> _bootstrapLocalApi(Uri healthUri, int port) async {
   }
 
   try {
-    await Process.start(
+    final process = await Process.start(
       _resolveNodeBinary(),
       const ['src/server.js'],
       workingDirectory: apiDir,
@@ -197,6 +207,7 @@ Future<bool> _bootstrapLocalApi(Uri healthUri, int port) async {
       includeParentEnvironment: true,
       environment: {'PORT': '$port'},
     );
+    _spawnedLocalApiPid = process.pid;
   } catch (_) {
     return false;
   }
