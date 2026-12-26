@@ -59,9 +59,12 @@ BLOCKED_HOSTNAMES = {
     'metadata.goog',
 }
 ATTR_RE = re.compile(r'([A-Z0-9-]+)=("([^"]*)"|[^,\s]*)')
+_HEADER_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
+_HEADER_KEY_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 SAFE_HOST_CACHE_TTL_SEC = 60.0
 _SAFE_HOST_CACHE = {}
 _SAFE_HOST_CACHE_LOCK = threading.Lock()
+MAX_SEGMENT_FETCH_BYTES = 16 * 1024 * 1024
 
 TS_SYNC_BYTE = 0x47
 TS_PACKET_SIZE = 188
@@ -77,9 +80,17 @@ def sanitize_headers(raw_headers):
     for k, v in raw_headers.items():
         if not isinstance(k, str) or not isinstance(v, str):
             continue
-        if k.lower() in FORBIDDEN_HEADERS:
+        if _HEADER_CTRL_RE.search(k):
             continue
-        clean[k] = v
+        clean_k = k.strip()
+        if not clean_k or not _HEADER_KEY_RE.match(clean_k):
+            continue
+        if clean_k.lower() in FORBIDDEN_HEADERS:
+            continue
+        clean_v = _HEADER_CTRL_RE.sub('', v).strip()
+        if not clean_v:
+            continue
+        clean[clean_k] = clean_v
     return clean
 
 
@@ -193,8 +204,20 @@ else:
     )
 
 
-def safe_fetch_bytes(raw_url, headers, timeout_sec=15.0, retries=3, byterange=None):
+def _is_retryable_http_status(status_code):
+    return status_code == 429 or (500 <= status_code < 600)
+
+
+def safe_fetch_bytes(
+    raw_url,
+    headers,
+    timeout_sec=15.0,
+    retries=3,
+    byterange=None,
+    max_bytes=MAX_SEGMENT_FETCH_BYTES,
+):
     validated = assert_safe_url(raw_url)
+    byte_limit = max(1, int(max_bytes))
     req_headers = dict(headers)
     if byterange is not None:
         start_b, end_b = byterange
@@ -212,47 +235,141 @@ def safe_fetch_bytes(raw_url, headers, timeout_sec=15.0, retries=3, byterange=No
                         headers=req_headers,
                         redirect=False,
                         timeout=timeout_sec,
+                        preload_content=False,
                     )
-                    if resp.status in _REDIRECT_STATUSES:
-                        location = resp.headers.get('Location')
-                        if not location:
-                            break
-                        if hop >= 4:
+                    try:
+                        if resp.status in _REDIRECT_STATUSES:
+                            location = resp.headers.get('Location')
+                            if not location or hop >= 4:
+                                raise urllib.error.HTTPError(
+                                    current_url,
+                                    resp.status,
+                                    'Too many redirects' if hop >= 4 else 'Invalid redirect',
+                                    resp.headers,
+                                    None,
+                                )
+                            abs_url = urllib.parse.urljoin(current_url, location)
+                            current_url = assert_safe_url(abs_url)
+                            continue
+                        if resp.status >= 400:
                             raise urllib.error.HTTPError(
                                 current_url,
                                 resp.status,
-                                'Too many redirects',
+                                resp.reason or 'HTTP Error',
                                 resp.headers,
                                 None,
                             )
-                        abs_url = urllib.parse.urljoin(current_url, location)
-                        current_url = assert_safe_url(abs_url)
-                        continue
-                    if resp.status >= 400:
-                        raise urllib.error.HTTPError(
-                            current_url,
-                            resp.status,
-                            resp.reason or 'HTTP Error',
-                            resp.headers,
-                            None,
-                        )
-                    return resp.data, current_url
-                raise urllib.error.HTTPError(
-                    current_url,
-                    resp.status,
-                    resp.reason or 'Invalid redirect',
-                    resp.headers,
-                    None,
-                )
+                        chunks = []
+                        total = 0
+                        for chunk in resp.stream(65536):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > byte_limit:
+                                raise ValueError(
+                                    f'Response exceeds max_bytes limit ({byte_limit} bytes)'
+                                )
+                            chunks.append(chunk)
+                        return b''.join(chunks), current_url
+                    finally:
+                        resp.close()
+                        resp.release_conn()
+                raise ValueError('Too many redirects')
 
             req = urllib.request.Request(validated, headers=req_headers)
             with _OPENER.open(req, timeout=timeout_sec) as resp:
-                return resp.read(), resp.geturl()
+                data = resp.read(byte_limit + 1)
+                if len(data) > byte_limit:
+                    raise ValueError(f'Response exceeds max_bytes limit ({byte_limit} bytes)')
+                return data, resp.geturl()
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if not _is_retryable_http_status(exc.code) or attempt >= retries - 1:
+                raise
+            time.sleep(0.35 * (attempt + 1))
         except _FETCH_RETRY_ERRORS as exc:
             last_exc = exc
             if attempt < retries - 1:
                 time.sleep(0.35 * (attempt + 1))
     raise last_exc
+
+
+def _safe_probe_request(validated_url, method, req_headers, timeout_sec, url_validator=assert_safe_url):
+    if _HTTP_POOL is not None:
+        current_url = validated_url
+        for hop in range(5):
+            resp = _HTTP_POOL.request(
+                method,
+                current_url,
+                headers=req_headers,
+                redirect=False,
+                timeout=timeout_sec,
+                preload_content=False,
+            )
+            try:
+                if resp.status in _REDIRECT_STATUSES:
+                    location = resp.headers.get('Location')
+                    if not location or hop >= 4:
+                        raise urllib.error.HTTPError(
+                            current_url,
+                            resp.status,
+                            'Too many redirects' if hop >= 4 else 'Invalid redirect',
+                            resp.headers,
+                            None,
+                        )
+                    abs_url = urllib.parse.urljoin(current_url, location)
+                    current_url = url_validator(abs_url)
+                    continue
+                return resp.status, current_url
+            finally:
+                resp.close()
+                resp.release_conn()
+        raise ValueError('Too many redirects')
+
+    class _HopRedirectHandler(urllib.request.HTTPRedirectHandler):
+        max_repeats = 4
+        max_redirections = 4
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            abs_url = urllib.parse.urljoin(req.full_url, newurl)
+            url_validator(abs_url)
+            return super().redirect_request(req, fp, code, msg, headers, abs_url)
+
+    opener = urllib.request.build_opener(
+        _HopRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_SSL_CTX),
+    )
+    req = urllib.request.Request(validated_url, headers=req_headers, method=method)
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            final_url = url_validator(resp.geturl())
+            return getattr(resp, 'status', 200), final_url
+    except urllib.error.HTTPError as exc:
+        final_url = url_validator(exc.geturl() or validated_url)
+        return exc.code, final_url
+
+
+def resolve_safe_stream_url(raw_url, headers, timeout_sec=12.0, url_validator=assert_safe_url):
+    validated = url_validator(raw_url)
+    if not isinstance(validated, str) or not validated.lower().startswith(('http://', 'https://')):
+        return validated
+
+    req_headers = sanitize_headers(headers)
+    try:
+        status, final_url = _safe_probe_request(
+            validated, 'HEAD', dict(req_headers), timeout_sec, url_validator=url_validator
+        )
+        if status not in (400, 403, 405, 501):
+            return final_url
+    except _FETCH_RETRY_ERRORS:
+        pass
+
+    range_headers = dict(req_headers)
+    range_headers['Range'] = 'bytes=0-0'
+    _, final_url = _safe_probe_request(
+        validated, 'GET', range_headers, timeout_sec, url_validator=url_validator
+    )
+    return final_url
 
 
 def safe_fetch_text(raw_url, headers, timeout_sec=15.0):

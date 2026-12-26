@@ -41,6 +41,22 @@ void configurePlatformImageCache({
   }
 }
 
+bool isWebOAuthCallbackUri(Uri? uri) {
+  if (uri == null) return false;
+  final cleanWebPath = uri.path.replaceFirst(RegExp(r'/+$'), '');
+  if (cleanWebPath == '/plans' || cleanWebPath == '/goi-cuoc') {
+    return false;
+  }
+  if (cleanWebPath == '/auth/callback') return true;
+  if (cleanWebPath.isEmpty &&
+      (uri.queryParameters.containsKey('code') ||
+          uri.queryParameters.containsKey('error') ||
+          uri.fragment.contains('error='))) {
+    return true;
+  }
+  return uri.fragment.contains('access_token=');
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   initializePlatformBindings();
@@ -53,7 +69,13 @@ Future<void> main() async {
   final deps = AppDependencies.create();
   await Future.wait([
     deps.authRepository.initialize(),
-    deps.profileRepository.load(),
+    deps.profileRepository.load().then((_) async {
+      try {
+        await deps.catalogRepository.readCachedHome(
+          isKids: deps.profileRepository.activeProfile.isKids,
+        );
+      } catch (_) {}
+    }),
     deps.settingsRepository.load(),
   ]);
   unawaited(
@@ -64,16 +86,7 @@ Future<void> main() async {
   var handledWebAuthCallback = false;
   if (PlatformInfo.isWeb) {
     final currentUri = PlatformInfo.webCurrentUri;
-    final cleanWebPath = currentUri?.path.replaceFirst(RegExp(r'/+$'), '') ?? '';
-    final isPayOsPlansReturn =
-        cleanWebPath == '/plans' || cleanWebPath == '/goi-cuoc';
-    if (currentUri != null &&
-        !isPayOsPlansReturn &&
-        (currentUri.path == '/auth/callback' ||
-            currentUri.queryParameters.containsKey('code') ||
-            currentUri.queryParameters.containsKey('error') ||
-            currentUri.fragment.contains('access_token=') ||
-            currentUri.fragment.contains('error='))) {
+    if (currentUri != null && isWebOAuthCallbackUri(currentUri)) {
       handledWebAuthCallback = true;
       try {
         await deps.authRepository.completeOAuthCallback(currentUri);
@@ -271,12 +284,24 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
   }
 
   Future<void> _handleDeepLink(Uri uri) async {
-    if (uri.scheme.toLowerCase() != 'movieplatform') return;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'movieplatform' &&
+        scheme != 'web+movieplatform' &&
+        scheme != 'http' &&
+        scheme != 'https') {
+      return;
+    }
 
+    final isCustomScheme =
+        scheme == 'movieplatform' || scheme == 'web+movieplatform';
+    final cleanPath = uri.path.length > 1
+        ? uri.path.replaceFirst(RegExp(r'/+$'), '')
+        : uri.path;
     final isAuthCallback =
-        (uri.host.toLowerCase() == 'auth' &&
+        (isCustomScheme &&
+            uri.host.toLowerCase() == 'auth' &&
             uri.pathSegments.contains('callback')) ||
-            uri.path == '/auth/callback';
+        cleanPath == '/auth/callback';
 
     if (isAuthCallback) {
       try {
@@ -421,9 +446,11 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
         autofocus: true,
         child: Material(
           color: colors.background.withValues(alpha: 0.98),
-        child: SafeArea(
-          child: Center(
-            child: SingleChildScrollView(
+          child: SafeArea(
+            child: TvOverscanGuard(
+              backgroundColor: Colors.transparent,
+              child: Center(
+                child: SingleChildScrollView(
               padding: const EdgeInsets.all(24),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 640),
@@ -677,6 +704,7 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
                           ],
                         ],
                       ),
+                ),
               ),
             ),
           ),
@@ -710,14 +738,22 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
       scrollBehavior: const AppScrollBehavior(),
       shortcuts: <ShortcutActivator, Intent>{
         ...WidgetsApp.defaultShortcuts,
-        const SingleActivator(LogicalKeyboardKey.select):
-            const ActivateIntent(),
-        const SingleActivator(LogicalKeyboardKey.gameButtonA):
-            const ActivateIntent(),
-        const SingleActivator(LogicalKeyboardKey.goBack):
-            const DismissIntent(),
-        const SingleActivator(LogicalKeyboardKey.browserBack):
-            const DismissIntent(),
+        const SingleActivator(
+          LogicalKeyboardKey.select,
+          includeRepeats: false,
+        ): const ActivateIntent(),
+        const SingleActivator(
+          LogicalKeyboardKey.gameButtonA,
+          includeRepeats: false,
+        ): const ActivateIntent(),
+        const SingleActivator(
+          LogicalKeyboardKey.goBack,
+          includeRepeats: false,
+        ): const DismissIntent(),
+        const SingleActivator(
+          LogicalKeyboardKey.browserBack,
+          includeRepeats: false,
+        ): const DismissIntent(),
       },
       theme: _cachedTheme,
       routerConfig: _router,

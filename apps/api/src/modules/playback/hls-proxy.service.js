@@ -509,6 +509,7 @@ export async function proxyHlsRequest({
     });
   };
   if (!response.ok) {
+    response.body?.cancel?.().catch(() => {});
     throw new HttpError(502, `Upstream HLS origin returned HTTP ${response.status}`, 'Bad Gateway');
   }
 
@@ -582,7 +583,10 @@ export async function proxyHlsRequest({
               stream: tsStream,
             };
           }
-          const bodyBuf = Buffer.from(await new Response(tsStream).arrayBuffer());
+          const bodyBuf = await readBufferWithLimit(
+            new Response(tsStream),
+            MAX_SINGLE_SEGMENT_BYTES
+          );
           return {
             status,
             isPlaylist: false,
@@ -615,7 +619,10 @@ export async function proxyHlsRequest({
             stream: passStream,
           };
         }
-        const bodyBuf = Buffer.from(await new Response(passStream).arrayBuffer());
+        const bodyBuf = await readBufferWithLimit(
+          new Response(passStream),
+          MAX_SINGLE_SEGMENT_BYTES
+        );
         return {
           status,
           isPlaylist: false,
@@ -629,7 +636,7 @@ export async function proxyHlsRequest({
       }
       buf = peeked.body;
     } else {
-      buf = Buffer.from(await response.arrayBuffer());
+      buf = await readBufferWithLimit(response, MAX_SINGLE_SEGMENT_BYTES);
     }
 
     const textCandidate = buf.toString('utf8');
@@ -758,7 +765,7 @@ export async function proxyHlsRequest({
     };
   }
 
-  const rawBody = Buffer.from(await response.arrayBuffer());
+  const rawBody = await readBufferWithLimit(response, MAX_SINGLE_SEGMENT_BYTES);
   const status = response.status === 206 ? 206 : 200;
   if (isBinaryDisguisedCandidate) {
     const tsOffset = findDisguisedMpegTsOffset(rawBody);

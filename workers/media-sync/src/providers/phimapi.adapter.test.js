@@ -33,6 +33,7 @@ test('normalizePhimApiDetail deduplicates multi-server episodes into unified epi
       thumb_url: 'uploads/movies/hanh-trinh-thumb.webp',
       time: '45 phút/tập',
       quality: 'FHD',
+      episode_current: 'Tập 02',
       year: 2026,
       category: {
         0: { id: 'g1', name: 'Hành Động', slug: 'hanh-dong' },
@@ -95,6 +96,7 @@ test('normalizePhimApiDetail deduplicates multi-server episodes into unified epi
   assert.equal(normalized.countryCode, 'nhat-ban');
   assert.equal(normalized.posterUrl, 'https://phimimg.com/uploads/movies/hanh-trinh-poster.webp');
   assert.equal(normalized.backdropUrl, 'https://phimimg.com/uploads/movies/hanh-trinh-thumb.webp');
+  assert.equal(normalized.seoMeta.episodeCurrent, 'Tập 02');
   assert.deepEqual(normalized.genres, [
     { slug: 'hanh-dong', name: 'Hành Động' },
     { slug: 'phieu-luu', name: 'Phiêu Lưu' },

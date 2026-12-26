@@ -1,9 +1,11 @@
 import 'dart:convert';
+import 'dart:io' show File;
 
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 
+import '../../domain/models/app_settings.dart';
 import '../../domain/models/offline_models.dart';
 import '../../domain/models/playback_models.dart';
 import '../../domain/models/sync_models.dart';
@@ -85,7 +87,7 @@ class LocalOfflineDb implements LocalOfflineStore {
     return factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 10,
+        version: 11,
         singleInstance: !isInMemory,
         onConfigure: isInMemory
             ? null
@@ -125,7 +127,7 @@ class LocalOfflineDb implements LocalOfflineStore {
           await _createV5ProfilesTable(db);
           await _createV6TombstonesTable(db);
           await _createV7CollectionsTable(db);
-          await _migrateToV10(db);
+          await _createV11MomentsAndShortsTables(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) {
@@ -156,6 +158,9 @@ class LocalOfflineDb implements LocalOfflineStore {
           }
           if (oldVersion < 10) {
             await _migrateToV10(db);
+          }
+          if (oldVersion < 11) {
+            await _migrateToV11(db);
           }
         },
       ),
@@ -501,6 +506,119 @@ class LocalOfflineDb implements LocalOfflineStore {
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_shorts_watch_history_watched_at '
       'ON $_shortsWatchHistoryTable(watched_at DESC)',
+    );
+  }
+
+  Future<void> _createV11MomentsAndShortsTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $_timestampMomentsTable (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL DEFAULT 'default',
+        episode_id TEXT NOT NULL,
+        title_slug TEXT NOT NULL,
+        title_name TEXT NOT NULL,
+        episode_title TEXT,
+        position_seconds INTEGER NOT NULL,
+        note TEXT,
+        thumbnail_path TEXT,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_timestamp_moments_episode_id '
+      'ON $_timestampMomentsTable(episode_id)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_timestamp_moments_profile_title '
+      'ON $_timestampMomentsTable(profile_id, title_slug, created_at DESC)',
+    );
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $_shortsWatchHistoryTable (
+        profile_id TEXT NOT NULL DEFAULT 'default',
+        short_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        poster_url TEXT,
+        position_seconds INTEGER NOT NULL DEFAULT 0,
+        duration_seconds INTEGER NOT NULL DEFAULT 0,
+        watched_at TEXT NOT NULL,
+        PRIMARY KEY (profile_id, short_id)
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_shorts_watch_history_watched_at '
+      'ON $_shortsWatchHistoryTable(watched_at DESC)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_shorts_watch_history_profile_watched '
+      'ON $_shortsWatchHistoryTable(profile_id, watched_at DESC)',
+    );
+  }
+
+  Future<void> _migrateToV11(Database db) async {
+    final momentCols = await _getTableColumns(db, _timestampMomentsTable);
+    if (momentCols.isEmpty) {
+      await _createV11MomentsAndShortsTables(db);
+      return;
+    }
+    if (!momentCols.contains('profile_id')) {
+      await db.execute(
+        "ALTER TABLE $_timestampMomentsTable ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
+      );
+    }
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_timestamp_moments_profile_title '
+      'ON $_timestampMomentsTable(profile_id, title_slug, created_at DESC)',
+    );
+
+    final shortCols = await _getTableColumns(db, _shortsWatchHistoryTable);
+    if (shortCols.isEmpty) {
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS $_shortsWatchHistoryTable (
+          profile_id TEXT NOT NULL DEFAULT 'default',
+          short_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          poster_url TEXT,
+          position_seconds INTEGER NOT NULL DEFAULT 0,
+          duration_seconds INTEGER NOT NULL DEFAULT 0,
+          watched_at TEXT NOT NULL,
+          PRIMARY KEY (profile_id, short_id)
+        )
+      ''');
+    } else if (!shortCols.contains('profile_id')) {
+      await db.execute('''
+        CREATE TABLE ${_shortsWatchHistoryTable}_v11 (
+          profile_id TEXT NOT NULL DEFAULT 'default',
+          short_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          poster_url TEXT,
+          position_seconds INTEGER NOT NULL DEFAULT 0,
+          duration_seconds INTEGER NOT NULL DEFAULT 0,
+          watched_at TEXT NOT NULL,
+          PRIMARY KEY (profile_id, short_id)
+        )
+      ''');
+      await db.execute('''
+        INSERT OR IGNORE INTO ${_shortsWatchHistoryTable}_v11 (
+          profile_id, short_id, title, poster_url,
+          position_seconds, duration_seconds, watched_at
+        )
+        SELECT
+          'default', short_id, title, poster_url,
+          position_seconds, duration_seconds, watched_at
+        FROM $_shortsWatchHistoryTable
+      ''');
+      await db.execute('DROP TABLE $_shortsWatchHistoryTable');
+      await db.execute(
+        'ALTER TABLE ${_shortsWatchHistoryTable}_v11 RENAME TO $_shortsWatchHistoryTable',
+      );
+    }
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_shorts_watch_history_watched_at '
+      'ON $_shortsWatchHistoryTable(watched_at DESC)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_shorts_watch_history_profile_watched '
+      'ON $_shortsWatchHistoryTable(profile_id, watched_at DESC)',
     );
   }
 
@@ -1535,6 +1653,11 @@ class LocalOfflineDb implements LocalOfflineStore {
         where: 'profile_id = ?',
         whereArgs: [profileId],
       );
+      await txn.delete(
+        _shortsWatchHistoryTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
       await _removeDirtyEntitiesExecutor(
         txn,
         entityType: SyncTombstone.typeWatchProgress,
@@ -1598,6 +1721,8 @@ class LocalOfflineDb implements LocalOfflineStore {
       await txn.delete(_watchlistTable);
       await txn.delete(_searchHistoryTable);
       await txn.delete(_collectionsTable);
+      await txn.delete(_timestampMomentsTable);
+      await txn.delete(_shortsWatchHistoryTable);
       await txn.delete(_profilesTable);
       await txn.delete(_syncTombstonesTable);
       await txn.delete(
@@ -2360,6 +2485,16 @@ class LocalOfflineDb implements LocalOfflineStore {
         whereArgs: [profileId],
       );
       await txn.delete(
+        _timestampMomentsTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      await txn.delete(
+        _shortsWatchHistoryTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      await txn.delete(
         _settingsTable,
         where: 'key = ?',
         whereArgs: [_watchHistoryPausedKey(profileId)],
@@ -2520,13 +2655,40 @@ class LocalOfflineDb implements LocalOfflineStore {
       };
     }).toList(growable: false);
 
+    final momentRows = await db.query(
+      _timestampMomentsTable,
+      orderBy: 'created_at DESC',
+    );
+    final timestampMoments = momentRows.map((row) {
+      final moment = TimestampMoment.fromMap(row);
+      final map = moment.toJson()..remove('thumbnailPath');
+      map['profileId'] =
+          row['profile_id']?.toString() ?? ViewerProfile.defaultProfileId;
+      return map;
+    }).toList(growable: false);
+
+    final shortRows = await db.query(
+      _shortsWatchHistoryTable,
+      orderBy: 'watched_at DESC',
+    );
+    final shortsWatchHistory = shortRows.map((row) {
+      final entry = ShortWatchHistoryEntry.fromMap(row);
+      return <String, dynamic>{
+        ...entry.toJson(),
+        'profileId':
+            row['profile_id']?.toString() ?? ViewerProfile.defaultProfileId,
+      };
+    }).toList(growable: false);
+
     return <String, dynamic>{
-      'version': 1,
+      'version': 2,
       'exportedAt': DateTime.now().toUtc().toIso8601String(),
       'settings': settingsMap,
       'watchlist': watchlist,
       'collections': collections,
       'watchHistory': watchHistory,
+      'timestampMoments': timestampMoments,
+      'shortsWatchHistory': shortsWatchHistory,
     };
   }
 
@@ -2538,7 +2700,7 @@ class LocalOfflineDb implements LocalOfflineStore {
         : (rawVersion is num && rawVersion == rawVersion.toInt()
             ? rawVersion.toInt()
             : null);
-    if (version != 1) {
+    if (version != 1 && version != 2) {
       throw const FormatException(
         'Phiên bản bản sao lưu không hợp lệ hoặc không được hỗ trợ.',
       );
@@ -2561,6 +2723,14 @@ class LocalOfflineDb implements LocalOfflineStore {
     final rawWatchHistory = payload['watchHistory'];
     if (rawWatchHistory != null && rawWatchHistory is! List) {
       throw const FormatException('Dữ liệu lịch sử xem không hợp lệ.');
+    }
+    final rawTimestampMoments = payload['timestampMoments'];
+    if (rawTimestampMoments != null && rawTimestampMoments is! List) {
+      throw const FormatException('Dữ liệu khoảnh khắc đã lưu không hợp lệ.');
+    }
+    final rawShortsWatchHistory = payload['shortsWatchHistory'];
+    if (rawShortsWatchHistory != null && rawShortsWatchHistory is! List) {
+      throw const FormatException('Dữ liệu lịch sử Shorts không hợp lệ.');
     }
 
     final db = await _getDb();
@@ -2590,9 +2760,10 @@ class LocalOfflineDb implements LocalOfflineStore {
           }
         }
         mergedSettings.addAll(incomingSettings);
+        final sanitizedSettings = AppSettings.fromJson(mergedSettings).toJson();
         await txn.insert(
           _settingsTable,
-          {'key': 'app_settings_v1', 'value': jsonEncode(mergedSettings)},
+          {'key': 'app_settings_v1', 'value': jsonEncode(sanitizedSettings)},
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
         await txn.insert(
@@ -2855,9 +3026,126 @@ class LocalOfflineDb implements LocalOfflineStore {
           importedCount += 1;
         }
       }
+
+      if (rawTimestampMoments is List) {
+        for (final entry in rawTimestampMoments) {
+          if (entry is! Map) continue;
+          final map = Map<String, dynamic>.from(entry);
+          map.remove('thumbnailPath');
+          map.remove('thumbnail_path');
+          final profileId = _normalizeProfileId(
+            (map['profileId'] ?? map['profile_id'])?.toString(),
+          );
+          final incoming = TimestampMoment.fromJson(map);
+          if (incoming.id.isEmpty || incoming.episodeId.isEmpty) continue;
+          String? preservedThumb;
+          final existingRows = await txn.query(
+            _timestampMomentsTable,
+            columns: ['profile_id', 'created_at', 'thumbnail_path'],
+            where: 'id = ?',
+            whereArgs: [incoming.id],
+            limit: 1,
+          );
+          if (existingRows.isNotEmpty) {
+            final existingRow = existingRows.first;
+            final existingCreated = DateTime.tryParse(
+              existingRow['created_at']?.toString() ?? '',
+            )?.toUtc();
+            if (existingCreated != null &&
+                existingCreated.isAfter(incoming.createdAt.toUtc())) {
+              continue;
+            }
+            if (existingRow['profile_id']?.toString() == profileId) {
+              final existingThumb =
+                  existingRow['thumbnail_path']?.toString().trim();
+              if (existingThumb != null && existingThumb.isNotEmpty) {
+                preservedThumb = existingThumb;
+              }
+            }
+          }
+          await txn.insert(
+            _timestampMomentsTable,
+            {
+              ...incoming.toMap(),
+              'profile_id': profileId,
+              'thumbnail_path': preservedThumb,
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+          importedCount += 1;
+        }
+      }
+
+      if (rawShortsWatchHistory is List) {
+        final affectedProfiles = <String>{};
+        for (final entry in rawShortsWatchHistory) {
+          if (entry is! Map) continue;
+          final map = Map<String, dynamic>.from(entry);
+          final profileId = _normalizeProfileId(
+            (map['profileId'] ?? map['profile_id'])?.toString(),
+          );
+          final incoming = ShortWatchHistoryEntry.fromJson(map);
+          if (incoming.shortId.isEmpty) continue;
+          final existingRows = await txn.query(
+            _shortsWatchHistoryTable,
+            columns: ['watched_at'],
+            where: 'profile_id = ? AND short_id = ?',
+            whereArgs: [profileId, incoming.shortId],
+            limit: 1,
+          );
+          if (existingRows.isNotEmpty) {
+            final existingWatched = DateTime.tryParse(
+              existingRows.first['watched_at']?.toString() ?? '',
+            )?.toUtc();
+            if (existingWatched != null &&
+                existingWatched.isAfter(incoming.watchedAt.toUtc())) {
+              continue;
+            }
+          }
+          await txn.insert(
+            _shortsWatchHistoryTable,
+            {
+              ...incoming.toMap(),
+              'profile_id': profileId,
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+          affectedProfiles.add(profileId);
+          importedCount += 1;
+        }
+        for (final profileId in affectedProfiles) {
+          await _pruneShortWatchHistoryExecutor(txn, profileId);
+        }
+      }
     });
 
     return importedCount;
+  }
+
+  String _normalizeProfileId(String? profileId) {
+    final trimmed = profileId?.trim();
+    return (trimmed != null && trimmed.isNotEmpty)
+        ? trimmed
+        : ViewerProfile.defaultProfileId;
+  }
+
+  Future<void> _pruneShortWatchHistoryExecutor(
+    DatabaseExecutor executor,
+    String profileId,
+  ) async {
+    await executor.rawDelete(
+      '''
+      DELETE FROM $_shortsWatchHistoryTable
+      WHERE profile_id = ?
+        AND short_id NOT IN (
+          SELECT short_id FROM $_shortsWatchHistoryTable
+          WHERE profile_id = ?
+          ORDER BY watched_at DESC, short_id DESC
+          LIMIT ?
+        )
+      ''',
+      [profileId, profileId, LocalOfflineStore.maxShortWatchHistoryPerProfile],
+    );
   }
 
   @override
@@ -2865,13 +3153,15 @@ class LocalOfflineDb implements LocalOfflineStore {
     String? episodeId,
     String? titleSlug,
     int limit = 100,
+    String profileId = ViewerProfile.defaultProfileId,
   }) async {
     if (limit <= 0) return const [];
     final db = await _getDb();
+    final resolvedProfileId = _normalizeProfileId(profileId);
     final cleanEpisodeId = episodeId?.trim();
     final cleanTitleSlug = titleSlug?.trim();
-    final whereParts = <String>[];
-    final whereArgs = <Object?>[];
+    final whereParts = <String>['profile_id = ?'];
+    final whereArgs = <Object?>[resolvedProfileId];
     if (cleanEpisodeId != null && cleanEpisodeId.isNotEmpty) {
       whereParts.add('episode_id = ?');
       whereArgs.add(cleanEpisodeId);
@@ -2885,8 +3175,8 @@ class LocalOfflineDb implements LocalOfflineStore {
         : 'created_at DESC';
     final rows = await db.query(
       _timestampMomentsTable,
-      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
-      whereArgs: whereArgs.isEmpty ? null : whereArgs,
+      where: whereParts.join(' AND '),
+      whereArgs: whereArgs,
       orderBy: orderBy,
       limit: limit,
     );
@@ -2894,36 +3184,112 @@ class LocalOfflineDb implements LocalOfflineStore {
   }
 
   @override
-  Future<void> upsertTimestampMoment(TimestampMoment moment) async {
+  Future<void> upsertTimestampMoment(
+    TimestampMoment moment, {
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
     if (moment.id.trim().isEmpty || moment.episodeId.trim().isEmpty) return;
     final db = await _getDb();
+    final resolvedProfileId = _normalizeProfileId(profileId);
     await db.insert(
       _timestampMomentsTable,
-      moment.toMap(),
+      {
+        ...moment.toMap(),
+        'profile_id': resolvedProfileId,
+      },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
 
   @override
-  Future<void> deleteTimestampMoment(String id) async {
+  Future<void> deleteTimestampMoment(
+    String id, {
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
     final cleanId = id.trim();
     if (cleanId.isEmpty) return;
     final db = await _getDb();
+    final resolvedProfileId = _normalizeProfileId(profileId);
     await db.delete(
       _timestampMomentsTable,
-      where: 'id = ?',
-      whereArgs: [cleanId],
+      where: 'id = ? AND profile_id = ?',
+      whereArgs: [cleanId, resolvedProfileId],
     );
+  }
+
+  @override
+  Future<String?> getTimestampMomentThumbnailPath(
+    String id, {
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
+    final cleanId = id.trim();
+    if (cleanId.isEmpty) return null;
+    final db = await _getDb();
+    final resolvedProfileId = _normalizeProfileId(profileId);
+    final rows = await db.query(
+      _timestampMomentsTable,
+      columns: ['thumbnail_path'],
+      where: 'id = ? AND profile_id = ?',
+      whereArgs: [cleanId, resolvedProfileId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final raw = rows.first['thumbnail_path']?.toString().trim();
+    return (raw != null && raw.isNotEmpty) ? raw : null;
+  }
+
+  @override
+  Future<List<String>> listMomentThumbnailPaths({
+    String? profileId,
+  }) async {
+    final db = await _getDb();
+    final cleanProfile = profileId?.trim();
+    final rows = await db.query(
+      _timestampMomentsTable,
+      columns: ['thumbnail_path'],
+      where: (cleanProfile != null && cleanProfile.isNotEmpty)
+          ? 'profile_id = ? AND thumbnail_path IS NOT NULL'
+          : 'thumbnail_path IS NOT NULL',
+      whereArgs: (cleanProfile != null && cleanProfile.isNotEmpty)
+          ? [cleanProfile]
+          : null,
+    );
+    final paths = <String>{};
+    for (final row in rows) {
+      final raw = row['thumbnail_path']?.toString().trim();
+      if (raw != null && raw.isNotEmpty) {
+        paths.add(raw);
+      }
+    }
+    return paths.toList(growable: false);
+  }
+
+  @override
+  Future<void> deleteMomentThumbnailFiles(Iterable<String> paths) async {
+    for (final raw in paths) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) continue;
+      try {
+        final file = File(trimmed);
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {}
+    }
   }
 
   @override
   Future<List<ShortWatchHistoryEntry>> listShortWatchHistory({
     int limit = 60,
+    String profileId = ViewerProfile.defaultProfileId,
   }) async {
     if (limit <= 0) return const [];
     final db = await _getDb();
+    final resolvedProfileId = _normalizeProfileId(profileId);
     final rows = await db.query(
       _shortsWatchHistoryTable,
+      where: 'profile_id = ?',
+      whereArgs: [resolvedProfileId],
       orderBy: 'watched_at DESC',
       limit: limit,
     );
@@ -2931,20 +3297,37 @@ class LocalOfflineDb implements LocalOfflineStore {
   }
 
   @override
-  Future<void> upsertShortWatchHistory(ShortWatchHistoryEntry entry) async {
+  Future<void> upsertShortWatchHistory(
+    ShortWatchHistoryEntry entry, {
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
     if (entry.shortId.trim().isEmpty) return;
     final db = await _getDb();
-    await db.insert(
-      _shortsWatchHistoryTable,
-      entry.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    final resolvedProfileId = _normalizeProfileId(profileId);
+    await db.transaction((txn) async {
+      await txn.insert(
+        _shortsWatchHistoryTable,
+        {
+          ...entry.toMap(),
+          'profile_id': resolvedProfileId,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await _pruneShortWatchHistoryExecutor(txn, resolvedProfileId);
+    });
   }
 
   @override
-  Future<void> clearShortWatchHistory() async {
+  Future<void> clearShortWatchHistory({
+    String profileId = ViewerProfile.defaultProfileId,
+  }) async {
     final db = await _getDb();
-    await db.delete(_shortsWatchHistoryTable);
+    final resolvedProfileId = _normalizeProfileId(profileId);
+    await db.delete(
+      _shortsWatchHistoryTable,
+      where: 'profile_id = ?',
+      whereArgs: [resolvedProfileId],
+    );
   }
 
   @override

@@ -16,6 +16,7 @@ import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../core/user_error_formatter.dart';
 import '../../core/vi_text_matcher.dart';
+import '../watch/watch_moment_storage.dart';
 
 class LibraryViewModel extends ChangeNotifier {
   LibraryViewModel({
@@ -126,10 +127,14 @@ class LibraryViewModel extends ChangeNotifier {
   final Set<String> _cancellingDownloadIds = <String>{};
   final Map<String, ContinueWatchingItem> _pendingDismissContinue =
       <String, ContinueWatchingItem>{};
+  final Map<String, TimestampMoment> _pendingDeleteMoments =
+      <String, TimestampMoment>{};
   bool _disposed = false;
   int _loadEpoch = 0;
   DateTime? _lastLoadStartedAt;
   DateTime? _lastLoadCompletedAt;
+
+  String? get _activeProfileId => profileRepository?.activeProfileId;
 
   ValueListenable<Map<String, ActiveDownloadTask>> get activeDownloads =>
       _offlineRepository.activeDownloads;
@@ -207,6 +212,24 @@ class LibraryViewModel extends ChangeNotifier {
         .toList(growable: false);
   }
 
+  List<TimestampMoment> get filteredSavedMoments {
+    final query = historySearchQuery.trim();
+    if (query.isEmpty) return savedMoments;
+    return savedMoments
+        .where(
+          (moment) => matchesViQuery(
+            query,
+            [
+              moment.titleName,
+              moment.titleSlug,
+              moment.episodeLabel ?? '',
+              moment.note ?? '',
+            ],
+          ),
+        )
+        .toList(growable: false);
+  }
+
   int get expiredDownloadsCount => downloads
       .where(
         (d) =>
@@ -268,6 +291,7 @@ class LibraryViewModel extends ChangeNotifier {
       final rawMoments = results[8] as List<TimestampMoment>;
 
       final pendingHidden = _pendingDismissContinue.keys.toSet();
+      final pendingDeletedMoments = _pendingDeleteMoments.keys.toSet();
       if (isKidsMode) {
         final unsafeSlugs = <String>{
           for (final title in rawWatchlist)
@@ -288,7 +312,11 @@ class LibraryViewModel extends ChangeNotifier {
             .where((item) => !unsafeSlugs.contains(item.titleSlug))
             .toList(growable: false);
         savedMoments = rawMoments
-            .where((moment) => !unsafeSlugs.contains(moment.titleSlug))
+            .where(
+              (moment) =>
+                  !unsafeSlugs.contains(moment.titleSlug) &&
+                  !pendingDeletedMoments.contains(moment.id),
+            )
             .toList(growable: false);
       } else {
         continueWatching = pendingHidden.isEmpty
@@ -299,7 +327,11 @@ class LibraryViewModel extends ChangeNotifier {
         watchHistory = rawHistory;
         watchlist = rawWatchlist;
         downloads = rawDownloads;
-        savedMoments = rawMoments;
+        savedMoments = pendingDeletedMoments.isEmpty
+            ? rawMoments
+            : rawMoments
+                .where((moment) => !pendingDeletedMoments.contains(moment.id))
+                .toList(growable: false);
       }
       totalStorageBytes = results[4] as int;
       collections = results[5] as List<UserCollection>;
@@ -337,16 +369,74 @@ class LibraryViewModel extends ChangeNotifier {
     final playback = playbackRepository;
     if (playback == null) return const <TimestampMoment>[];
     try {
-      return await playback.listTimestampMoments();
+      return await playback.listTimestampMoments(
+        profileId: _activeProfileId,
+      );
     } catch (_) {
       return const <TimestampMoment>[];
+    }
+  }
+
+  Future<void> _deleteMomentAndThumbnail(String cleanId) async {
+    final playback = playbackRepository;
+    if (playback == null) return;
+    final profileId = _activeProfileId;
+    String? thumbPath;
+    try {
+      thumbPath = await playback.getTimestampMomentThumbnailPath(
+        cleanId,
+        profileId: profileId,
+      );
+    } catch (_) {}
+    await playback.deleteTimestampMoment(
+      cleanId,
+      profileId: profileId,
+    );
+    if (thumbPath != null && thumbPath.isNotEmpty) {
+      unawaited(deleteMomentSnapshotFile(thumbPath));
+    }
+  }
+
+  void stageDeleteTimestampMoment(TimestampMoment moment) {
+    final cleanId = moment.id.trim();
+    if (cleanId.isEmpty) return;
+    _pendingDeleteMoments[cleanId] = moment;
+    savedMoments = savedMoments
+        .where((item) => item.id != cleanId)
+        .toList(growable: false);
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void undoDeleteTimestampMoment(String id) {
+    final restored = _pendingDeleteMoments.remove(id.trim());
+    if (restored == null) return;
+    final merged = [
+      restored,
+      ...savedMoments.where((item) => item.id != restored.id),
+    ]..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    savedMoments = merged;
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> commitDeleteTimestampMoment(String id) async {
+    final cleanId = id.trim();
+    final removed = _pendingDeleteMoments.remove(cleanId);
+    if (removed == null) return;
+    await _deleteMomentAndThumbnail(cleanId);
+    if (!_disposed) {
+      notifyListeners();
     }
   }
 
   Future<void> deleteTimestampMoment(String id) async {
     final cleanId = id.trim();
     if (cleanId.isEmpty) return;
-    await playbackRepository?.deleteTimestampMoment(cleanId);
+    _pendingDeleteMoments.remove(cleanId);
+    await _deleteMomentAndThumbnail(cleanId);
     savedMoments = savedMoments
         .where((moment) => moment.id != cleanId)
         .toList(growable: false);
@@ -686,11 +776,20 @@ class LibraryViewModel extends ChangeNotifier {
   }
 
   void flushPendingDismissals() {
-    if (_pendingDismissContinue.isEmpty) return;
-    final pendingIds = _pendingDismissContinue.keys.toList(growable: false);
-    _pendingDismissContinue.clear();
-    for (final episodeId in pendingIds) {
-      unawaited(_catalogRepository.removeLocalContinueWatching(episodeId));
+    if (_pendingDismissContinue.isNotEmpty) {
+      final pendingIds = _pendingDismissContinue.keys.toList(growable: false);
+      _pendingDismissContinue.clear();
+      for (final episodeId in pendingIds) {
+        unawaited(_catalogRepository.removeLocalContinueWatching(episodeId));
+      }
+    }
+    if (_pendingDeleteMoments.isNotEmpty) {
+      final pendingMomentIds =
+          _pendingDeleteMoments.keys.toList(growable: false);
+      _pendingDeleteMoments.clear();
+      for (final momentId in pendingMomentIds) {
+        unawaited(_deleteMomentAndThumbnail(momentId));
+      }
     }
   }
 

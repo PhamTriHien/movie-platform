@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Movie Platform API
-  version: 1.0.31
+  version: 1.0.32
   description: Cross-platform streaming backend supporting SEO catalog, Widevine DRM proxy, PayOS billing, realtime presence/handoff, trickplay previews, and offline downloads.
 servers:
   - url: http://localhost:4000
@@ -1173,8 +1173,10 @@ components:
           type: [string, "null"]
     PushDeliveryStatus:
       type: object
-      required: [configured, provider, hasPrivateKey]
+      required: [enabled, configured, provider, hasPrivateKey]
       properties:
+        enabled:
+          type: boolean
         configured:
           type: boolean
         provider:
@@ -1297,8 +1299,11 @@ components:
           type: [string, "null"]
     DeviceRemoteCommandResponse:
       type: object
-      required: [deviceId, command, delivered]
+      required: [commandId, deviceId, command, delivered]
       properties:
+        commandId:
+          type: string
+          format: uuid
         deviceId:
           type: string
         command:
@@ -4235,6 +4240,20 @@ paths:
                 properties:
                   deleted:
                     type: boolean
+  /v1/notifications/push-config:
+    get:
+      summary: Get public Web Push VAPID delivery configuration status
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      responses:
+        "200":
+          description: Web Push VAPID delivery status and public key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PushDeliveryStatus"
   /v1/notifications/push-subscription:
     post:
       summary: Register or update a Web Push subscription for the authenticated user
@@ -4265,8 +4284,16 @@ paths:
       security:
         - BearerAuth: []
         - CookieAuth: []
+      parameters:
+        - name: endpoint
+          in: query
+          required: false
+          description: Optional Web Push endpoint URL when not supplied in the JSON request body
+          schema:
+            type: string
+            format: uri
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
@@ -5235,6 +5262,12 @@ paths:
           in: query
           schema:
             type: string
+        - name: shift
+          in: query
+          required: false
+          description: Optional subtitle timing shift in milliseconds
+          schema:
+            type: number
       responses:
         "200":
           description: Downloadable SRT or WebVTT subtitle file

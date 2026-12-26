@@ -330,7 +330,7 @@ test('skip-markers validates bounds, auth requirements, and falls back gracefull
       episodeNumber: 3,
       introStartSeconds: 10,
       introEndSeconds: 90,
-      outroStartSeconds: 1250,
+      outroStartSeconds: 1255,
     });
     await submitSkipMarkers({
       user: { id: 'pg-u2', role: 'viewer' },
@@ -338,7 +338,7 @@ test('skip-markers validates bounds, auth requirements, and falls back gracefull
       episodeNumber: 3,
       introStartSeconds: 20,
       introEndSeconds: 100,
-      outroStartSeconds: 1270,
+      outroStartSeconds: 1265,
     });
     const pgConsensus = await getSkipMarkers({ titleSlug: 'pg-native-show', episodeNumber: 3 });
     assert.deepEqual(pgConsensus, {
@@ -815,6 +815,253 @@ test('v1.0.31 Skip Markers Postgres FOR UPDATE quorum (>=2 agreeing within +-10s
     dns.lookup = origLookup;
     env.dataDir = origDataDir;
     env.hasDatabaseUrl = origHasDb;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.32 Skip Markers: SAVEPOINT prevents 25P02 on 42703 fallback, per-field quorum gates outro/recap independently, LIMIT 2 stops series-fallback shadowing, and AniSkip auto-fallback wires into live playback', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skip-markers-v1032-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+  const origFetch = globalThis.fetch;
+  const origLookup = dns.lookup;
+  const origPhimBase = env.phimApiBaseUrl;
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = true;
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  clearAutoSkipCache();
+
+  try {
+    const pgTable = new Map();
+    let inSavepointScope = false;
+    let txPoisoned = false;
+    let savepointRollbackCount = 0;
+    let sawLimit2 = false;
+
+    _setSkipMarkersDbQueryForTests(async (sql, params = []) => {
+      const trimmed = sql.trim();
+      if (trimmed.startsWith('SAVEPOINT ')) {
+        if (txPoisoned) {
+          const err = new Error('current transaction is aborted, commands ignored until end of transaction block');
+          err.code = '25P02';
+          throw err;
+        }
+        inSavepointScope = true;
+        return { rows: [] };
+      }
+      if (trimmed.startsWith('ROLLBACK TO SAVEPOINT ')) {
+        txPoisoned = false;
+        savepointRollbackCount += 1;
+        return { rows: [] };
+      }
+      if (trimmed.startsWith('RELEASE SAVEPOINT ')) {
+        if (txPoisoned) {
+          const err = new Error('current transaction is aborted');
+          err.code = '25P02';
+          throw err;
+        }
+        inSavepointScope = false;
+        return { rows: [] };
+      }
+      if (txPoisoned) {
+        const err = new Error('current transaction is aborted, commands ignored until end of transaction block');
+        err.code = '25P02';
+        throw err;
+      }
+      if (sql.includes('vote_count') || sql.includes('confidence_score')) {
+        if (inSavepointScope || sql.includes('FOR UPDATE') || sql.includes('INSERT INTO')) {
+          txPoisoned = true;
+        }
+        const err = new Error('column "vote_count" does not exist');
+        err.code = '42703';
+        throw err;
+      }
+      if (sql.includes('INSERT INTO movie.episode_skip_markers')) {
+        const [slug, epNum, iStart, iEnd, oStart, submissionsJson, isAdminOverride, rStart, rEnd] = params;
+        pgTable.set(`${slug}::${epNum}`, {
+          title_slug: slug,
+          episode_number: epNum,
+          intro_start_seconds: iStart,
+          intro_end_seconds: iEnd,
+          outro_start_seconds: oStart,
+          recap_start_seconds: rStart ?? null,
+          recap_end_seconds: rEnd ?? null,
+          submissions: JSON.parse(submissionsJson),
+          is_admin_override: isAdminOverride,
+          updated_at: new Date().toISOString(),
+        });
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes('episode_number IN ($2, 0)')) {
+        if (sql.includes('LIMIT 2')) {
+          sawLimit2 = true;
+        }
+        const [slug, epNum] = params;
+        const rows = [];
+        const exact = pgTable.get(`${slug}::${epNum}`);
+        const series = pgTable.get(`${slug}::0`);
+        if (exact) rows.push(exact);
+        if (series) rows.push(series);
+        return { rows };
+      }
+      const [slug, epNum] = params;
+      const row = pgTable.get(`${slug}::${epNum ?? 0}`);
+      return { rows: row ? [row] : [] };
+    });
+
+    await submitSkipMarkers({
+      user: { id: 'admin-1', role: 'admin' },
+      titleSlug: 'savepoint-anime',
+      applyToSeries: true,
+      introStartSeconds: 10,
+      introEndSeconds: 95,
+      outroStartSeconds: 1320,
+    });
+    assert.ok(savepointRollbackCount >= 1, 'Expected ROLLBACK TO SAVEPOINT after 42703');
+    assert.equal(txPoisoned, false);
+
+    await submitSkipMarkers({
+      user: { id: 'viewer-1', role: 'viewer' },
+      titleSlug: 'savepoint-anime',
+      episodeNumber: 4,
+      introStartSeconds: 20,
+      introEndSeconds: 100,
+    });
+    const ep4Fetched = await getSkipMarkers({ titleSlug: 'savepoint-anime', episodeNumber: 4 });
+    assert.equal(sawLimit2, true);
+    assert.deepEqual(ep4Fetched, {
+      introStartSeconds: 10,
+      introEndSeconds: 95,
+      outroStartSeconds: 1320,
+      source: 'admin',
+    });
+
+    await submitSkipMarkers({
+      user: { id: 'u1', role: 'viewer' },
+      titleSlug: 'per-field-quorum',
+      episodeNumber: 2,
+      introStartSeconds: 12,
+      introEndSeconds: 92,
+      recapStartSeconds: 0,
+      recapEndSeconds: 30,
+      outroStartSeconds: 1300,
+    });
+    await submitSkipMarkers({
+      user: { id: 'u2', role: 'viewer' },
+      titleSlug: 'per-field-quorum',
+      episodeNumber: 2,
+      introStartSeconds: 14,
+      introEndSeconds: 94,
+    });
+    const introOnly = await getSkipMarkers({ titleSlug: 'per-field-quorum', episodeNumber: 2 });
+    assert.deepEqual(introOnly, {
+      introStartSeconds: 13,
+      introEndSeconds: 93,
+      outroStartSeconds: null,
+      source: 'community',
+    });
+
+    await submitSkipMarkers({
+      user: { id: 'u2', role: 'viewer' },
+      titleSlug: 'per-field-quorum',
+      episodeNumber: 2,
+      outroStartSeconds: 1304,
+    });
+    const introAndOutro = await getSkipMarkers({ titleSlug: 'per-field-quorum', episodeNumber: 2 });
+    assert.deepEqual(introAndOutro, {
+      introStartSeconds: 13,
+      introEndSeconds: 93,
+      outroStartSeconds: 1302,
+      source: 'community',
+    });
+
+    _setSkipMarkersDbQueryForTests(null);
+    env.hasDatabaseUrl = false;
+    env.phimApiBaseUrl = 'https://phimapi.aniskip-live.test';
+    clearPhimApiCache();
+    clearAggregatorCache();
+
+    let bodyCancelledOn503 = false;
+    globalThis.fetch = async (url) => {
+      const strUrl = String(url);
+      if (strUrl.startsWith('https://api.aniskip.com/v2/skip-times/999/1')) {
+        return {
+          ok: false,
+          status: 503,
+          headers: new Headers(),
+          body: {
+            cancel: async () => {
+              bodyCancelledOn503 = true;
+            },
+          },
+        };
+      }
+      if (strUrl.startsWith('https://api.aniskip.com/v2/skip-times/5114/1')) {
+        return jsonResponse({
+          found: true,
+          results: [
+            { skipType: 'op', interval: { startTime: 30, endTime: 120 } },
+            { skipType: 'ed', interval: { startTime: 1330, endTime: 1420 } },
+          ],
+        });
+      }
+      if (strUrl === 'https://phimapi.aniskip-live.test/phim/fmab-live') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            name: 'Fullmetal Alchemist',
+            origin_name: 'FMAB',
+            slug: 'fmab-live',
+            type: 'series',
+            year: 2009,
+            poster_url: 'https://img.test/fmab.jpg',
+            thumb_url: 'https://img.test/fmab.jpg',
+            category: [{ name: 'Anime', slug: 'anime' }],
+            country: [{ name: 'Nhật Bản', slug: 'nhat-ban' }],
+          },
+          episodes: [
+            {
+              server_name: 'Vietsub #1',
+              server_data: [
+                { name: '1', slug: '1', link_m3u8: 'https://cdn.example/fmab-ep1.m3u8' },
+              ],
+            },
+          ],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const transientErrRes = await detectAutoSkipMarkers({ malId: 999, episodeNumber: 1, durationSeconds: 1420 });
+    assert.equal(transientErrRes, null);
+    assert.equal(bodyCancelledOn503, true);
+
+    const detail = await getLiveTitleBySlug('fmab-live');
+    const session = await createPlaybackSession({
+      user: null,
+      episodeId: detail.episodes[0].id,
+      titleSlug: 'fmab-live',
+      deviceFingerprint: 'device-aniskip-live-1',
+      platform: 'web',
+      context: { malId: 5114 },
+    });
+    assert.deepEqual(session.skipMarkers, {
+      introStartSeconds: 30,
+      introEndSeconds: 120,
+      outroStartSeconds: 1330,
+      source: 'aniskip',
+    });
+  } finally {
+    clearAutoSkipCache();
+    clearPhimApiCache();
+    clearAggregatorCache();
+    _setSkipMarkersDbQueryForTests(null);
+    globalThis.fetch = origFetch;
+    dns.lookup = origLookup;
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    env.phimApiBaseUrl = origPhimBase;
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

@@ -23,7 +23,7 @@ function resolveSearchPathSchemas() {
   return parsed.length > 0 ? parsed : DEFAULT_SEARCH_PATH_SCHEMAS;
 }
 
-function supportsStartupSearchPathOption(connectionString) {
+export function supportsStartupSearchPathOption(connectionString) {
   try {
     const url = new URL(connectionString);
     if (url.searchParams.has('options')) {
@@ -90,17 +90,16 @@ function getPool() {
       statement_timeout: STATEMENT_TIMEOUT_MS,
       query_timeout: QUERY_TIMEOUT_MS,
     };
-    if (supportsStartupSearchPathOption(connectionString)) {
+    const useStartupSearchPath = supportsStartupSearchPathOption(connectionString);
+    if (useStartupSearchPath) {
       poolConfig.options = `-c search_path=${searchPathCsv}`;
+    } else {
+      poolConfig.onConnect = async (client) => {
+        await client.query(searchPathSql);
+      };
     }
 
     pool = new Pool(poolConfig);
-
-    pool.on('connect', (client) => {
-      client.query(searchPathSql).catch((err) => {
-        logger.error('db_search_path_error', { error: err?.message || String(err) });
-      });
-    });
 
     pool.on('error', (err) => {
       logger.error('db_pool_error', { error: err?.message || String(err) });

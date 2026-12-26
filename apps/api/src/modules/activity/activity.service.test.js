@@ -1209,3 +1209,78 @@ test('activity.service syncs UserCollections CRUD, LWW + tombstones, watchHistor
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('updateUserAppSettings and syncUserBootstrap preserve explicit null clears without resurrecting stale cloud values', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'activity-settings-null-'));
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalRest = env.supabaseRestEnabled;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+
+  try {
+    const userId = 'user-null-settings-1';
+
+    await updateUserAppSettings({
+      userId,
+      settings: {
+        language: 'vi',
+        quietHoursStartHour: 22,
+        quietHoursEndHour: 7,
+      },
+      updatedAt: '2026-12-20T10:00:00.000Z',
+    });
+
+    // Clearing quiet hours explicitly with null keeps them null in storage
+    const cleared = await updateUserAppSettings({
+      userId,
+      settings: {
+        quietHoursStartHour: null,
+        quietHoursEndHour: null,
+      },
+      updatedAt: '2026-12-20T11:00:00.000Z',
+    });
+    assert.equal(cleared.settings.language, 'vi');
+    assert.equal(cleared.settings.quietHoursStartHour, null);
+    assert.equal(cleared.settings.quietHoursEndHour, null);
+
+    // Older device still carrying stale 22..7 syncs later -> cloud null wins and does not resurrect
+    const olderSync = await syncUserBootstrap({
+      userId,
+      settings: {
+        quietHoursStartHour: 22,
+        quietHoursEndHour: 7,
+        preferredQuality: '1080p',
+      },
+      settingsUpdatedAt: '2026-12-20T09:00:00.000Z',
+    });
+    assert.equal(olderSync.settings.quietHoursStartHour, null);
+    assert.equal(olderSync.settings.quietHoursEndHour, null);
+    assert.equal(olderSync.settings.preferredQuality, '1080p');
+
+    // Re-enabling then clearing via syncUserBootstrap with newer timestamp clears cloud values
+    await updateUserAppSettings({
+      userId,
+      settings: { quietHoursStartHour: 23, quietHoursEndHour: 6 },
+      updatedAt: '2026-12-20T12:00:00.000Z',
+    });
+    const newerClearSync = await syncUserBootstrap({
+      userId,
+      settings: { quietHoursStartHour: null, quietHoursEndHour: null },
+      settingsUpdatedAt: '2026-12-20T13:00:00.000Z',
+    });
+    assert.equal(newerClearSync.settings.quietHoursStartHour, null);
+    assert.equal(newerClearSync.settings.quietHoursEndHour, null);
+
+    const stored = await getUserAppSettings({ userId });
+    assert.equal(stored.settings.quietHoursStartHour, null);
+    assert.equal(stored.settings.quietHoursEndHour, null);
+  } finally {
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalRest;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -46,6 +46,7 @@ class FlutterWindow : public Win32Window {
   void ShowTrayContextMenu();
   void InitializeTaskbar();
   void ShutdownTaskbar();
+  void RefreshTaskbarIcons();
   void UpdateTaskbarButtons();
   void UpdateTaskbarProgress(uint64_t position_ms, uint64_t duration_ms,
                              bool is_playing);
@@ -58,12 +59,11 @@ class FlutterWindow : public Win32Window {
   void UpdateSmtcPlaybackState(bool is_playing);
   bool UpdateSmtcTimeline(const flutter::EncodableValue* arguments);
   void QueueSmtcArtworkDownload(const std::string& artwork_url);
-  void HandleSmtcArtworkDownloaded(uint32_t generation);
-  void ApplySmtcThumbnailFromFile(const std::wstring& file_path,
-                                  const std::string& fallback_url,
-                                  uint32_t generation);
   void ApplySmtcThumbnailFromUri(const std::string& url);
   void HandleSmtcThumbnailReady(uint32_t generation);
+  bool EnsureChildProcessJob();
+  void CloseChildProcessJob();
+  bool AttachChildProcessToJob(DWORD pid);
   void RestoreWindowState();
   void SaveWindowState();
 
@@ -76,6 +76,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<SmtcState> smtc_;
   std::unique_ptr<TaskbarState> taskbar_;
   std::unique_ptr<TrayState> tray_;
+  HANDLE child_process_job_ = nullptr;
   std::string initial_deep_link_;
   UINT taskbar_button_created_msg_ = 0;
   UINT taskbar_recreated_msg_ = 0;

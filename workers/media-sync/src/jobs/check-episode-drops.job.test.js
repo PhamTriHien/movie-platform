@@ -4,9 +4,12 @@ import test from 'node:test';
 import { config } from '../config.js';
 import { closePool } from '../db.js';
 import {
+  fetchUpstreamEpisodeCurrent,
   isNewerEpisodeDrop,
+  isSeriesFinished,
   normalizeEpisodeNumber,
   runCheckEpisodeDropsJob,
+  stripProviderSlugPrefix,
 } from './check-episode-drops.job.js';
 
 function buildPgMessage(typeChar, payloadBuf) {
@@ -246,14 +249,16 @@ test('runCheckEpisodeDropsJob groups reminders by title_slug (1 lookup per serie
           'title_slug',
           'title_name',
           'reminder_type',
+          'release_date',
           'last_known_episode',
+          'is_completed',
           'notified_at',
         ],
         rows: [
-          ['rem-1', 'user-1', null, 'series-alpha', 'Series Alpha', 'new_episode', 'Tập 11', null],
-          ['rem-2', 'user-2', null, 'series-alpha', 'Series Alpha', 'new_episode', 'Tập 11', null],
-          ['rem-3', 'user-3', null, 'series-alpha', 'Series Alpha', 'new_episode', 'Tập 12', '2026-12-25T00:00:00Z'],
-          ['rem-4', 'user-1', null, 'series-beta', 'Series Beta', 'new_episode', 'Tập 5', null],
+          ['rem-1', 'user-1', null, 'series-alpha', 'Series Alpha', 'new_episode', null, 'Tập 11', 'f', null],
+          ['rem-2', 'user-2', null, 'series-alpha', 'Series Alpha', 'new_episode', null, 'Tập 11', 'f', null],
+          ['rem-3', 'user-3', null, 'series-alpha', 'Series Alpha', 'new_episode', null, 'Tập 12', 'f', '2026-12-25T00:00:00Z'],
+          ['rem-4', 'user-1', null, 'series-beta', 'Series Beta', 'new_episode', null, 'Tập 5', 'f', null],
         ],
         tag: 'SELECT 4',
       };
@@ -270,10 +275,14 @@ test('runCheckEpisodeDropsJob groups reminders by title_slug (1 lookup per serie
     }
     if (sql.includes('INSERT INTO movie.user_notifications')) {
       insertedNotifications.push(params);
-      return 'INSERT 0 1';
+      return {
+        columns: ['id', 'user_id', 'device_fingerprint', 'category', 'title', 'body', 'action_url', 'is_read', 'created_at'],
+        rows: [['notif-' + insertedNotifications.length, params[0], params[1], 'episode_update', params[2], params[3], params[4], 'f', '2026-12-26T00:00:00Z']],
+        tag: 'INSERT 0 1',
+      };
     }
     if (sql.includes('UPDATE movie.title_reminders')) {
-      updatedReminders.push(params);
+      updatedReminders.push({ sql, params });
       return 'UPDATE 1';
     }
     return 'SELECT 0';
@@ -316,10 +325,13 @@ test('runCheckEpisodeDropsJob groups reminders by title_slug (1 lookup per serie
     assert.match(insertedNotifications[2][2], /Tập 6/);
     assert.equal(insertedNotifications[2][4], '/phim/series-beta');
 
-    assert.equal(updatedReminders.length, 3);
-    assert.deepEqual(updatedReminders[0], ['rem-1', 'Tập 12']);
-    assert.deepEqual(updatedReminders[1], ['rem-2', 'Tập 12']);
-    assert.deepEqual(updatedReminders[2], ['rem-4', 'Tập 6']);
+    const notifyUpdates = updatedReminders.filter((u) => u.sql.includes('notified_at = now()'));
+    const touchUpdates = updatedReminders.filter((u) => u.sql.includes('WHERE id = ANY($1)'));
+    assert.equal(notifyUpdates.length, 3);
+    assert.deepEqual(notifyUpdates[0].params, ['rem-1', 'Tập 12', 'false']);
+    assert.deepEqual(notifyUpdates[1].params, ['rem-2', 'Tập 12', 'false']);
+    assert.deepEqual(notifyUpdates[2].params, ['rem-4', 'Tập 6', 'false']);
+    assert.equal(touchUpdates.length, 1);
   } finally {
     await closePool();
     config.databaseUrl = originalDbUrl;
@@ -349,6 +361,148 @@ test('runCheckEpisodeDropsJob handles missing title_reminders table (42P01) grac
       updatedReminders: 0,
       skipped: false,
     });
+  } finally {
+    await closePool();
+    config.databaseUrl = originalDbUrl;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('check-episode-drops strips provider prefixes, handles upcoming_premiere release_date + wording, marks completed series, and publishes SSE Redis notifications', async () => {
+  assert.equal(stripProviderSlugPrefix('nc:dao-hai-tac'), 'dao-hai-tac');
+  assert.equal(stripProviderSlugPrefix('op:one-piece'), 'one-piece');
+  assert.equal(stripProviderSlugPrefix('vs:naruto'), 'naruto');
+  assert.equal(stripProviderSlugPrefix('nc-hanh-trinh'), 'hanh-trinh');
+  assert.equal(isSeriesFinished('Hoàn tất (14/14)'), true);
+  assert.equal(isSeriesFinished('Tập 14/14'), true);
+  assert.equal(isSeriesFinished('Tập 12/14'), false);
+
+  const originalFetch = globalThis.fetch;
+  const originalPhimApi = config.phimApiBaseUrl;
+  const originalNguonc = config.nguoncBaseUrl;
+  const originalDbUrl = config.databaseUrl;
+  const fetchedUrls = [];
+  let cancelledBadBody = false;
+
+  config.phimApiBaseUrl = 'https://phimapi.test';
+  config.nguoncBaseUrl = 'https://nguonc.test';
+  globalThis.fetch = async (url) => {
+    fetchedUrls.push(String(url));
+    if (String(url).includes('nguonc.test/api/film/my-series')) {
+      return {
+        ok: false,
+        status: 500,
+        body: { cancel: async () => { cancelledBadBody = true; } },
+      };
+    }
+    if (String(url).includes('phimapi.test/phim/my-series')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          movie: { name: 'My Series', episode_current: 'Hoàn tất (12/12)', status: 'completed' },
+        }),
+      };
+    }
+    return { ok: false, status: 404, body: { cancel: async () => {} } };
+  };
+
+  try {
+    const upstream = await fetchUpstreamEpisodeCurrent('nc:my-series');
+    assert.equal(upstream.episodeCurrent, 'Hoàn tất (12/12)');
+    assert.equal(upstream.status, 'completed');
+    assert.equal(cancelledBadBody, true);
+    assert.deepEqual(fetchedUrls, [
+      'https://nguonc.test/api/film/my-series',
+      'https://phimapi.test/phim/my-series',
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    config.phimApiBaseUrl = originalPhimApi;
+    config.nguoncBaseUrl = originalNguonc;
+  }
+
+  const insertedNotifs = [];
+  const updatedRows = [];
+  const publishedSse = [];
+  const { server, port } = await startMockPgServer((sql, params) => {
+    if (sql.includes('SET search_path')) return 'SET';
+    if (sql.includes('FROM movie.title_reminders')) {
+      return {
+        columns: [
+          'id',
+          'user_id',
+          'device_fingerprint',
+          'title_slug',
+          'title_name',
+          'reminder_type',
+          'release_date',
+          'last_known_episode',
+          'is_completed',
+          'notified_at',
+        ],
+        rows: [
+          ['rem-future', 'user-a', null, 'future-film', 'Future Film', 'upcoming_premiere', '2099-01-01', null, 'f', null],
+          ['rem-due', 'user-b', null, 'due-film', 'Due Film', 'upcoming_premiere', '2026-01-01', null, 'f', null],
+          ['rem-final', 'user-c', null, 'nc:final-series', 'Final Series', 'new_episode', null, 'Tập 11', 'f', null],
+        ],
+        tag: 'SELECT 3',
+      };
+    }
+    if (sql.includes('FROM movie.titles t')) {
+      return { columns: ['slug', 'type', 'title', 'episode_current', 'max_episode_number'], rows: [], tag: 'SELECT 0' };
+    }
+    if (sql.includes('INSERT INTO movie.user_notifications')) {
+      insertedNotifs.push(params);
+      return {
+        columns: ['id', 'user_id', 'device_fingerprint', 'category', 'title', 'body', 'action_url', 'is_read', 'created_at'],
+        rows: [['n-' + insertedNotifs.length, params[0], params[1], 'episode_update', params[2], params[3], params[4], 'f', '2026-12-26T00:00:00Z']],
+        tag: 'INSERT 0 1',
+      };
+    }
+    if (sql.includes('UPDATE movie.title_reminders')) {
+      updatedRows.push({ sql, params });
+      return 'UPDATE 1';
+    }
+    return 'SELECT 0';
+  });
+
+  await closePool();
+  config.databaseUrl = `postgres://test:test@127.0.0.1:${port}/test?sslmode=disable`;
+
+  try {
+    const summary = await runCheckEpisodeDropsJob({
+      fetchTitleDetail: async (slug) => {
+        if (slug === 'future-film') return { episodeCurrent: 'Full', titleName: 'Future Film' };
+        if (slug === 'due-film') return { episodeCurrent: 'Full', titleName: 'Due Film' };
+        if (slug === 'nc:final-series') {
+          return { episodeCurrent: 'Hoàn tất (12/12)', titleName: 'Final Series', status: 'completed' };
+        }
+        return null;
+      },
+      redisClient: {
+        publish: async (channel, raw) => {
+          publishedSse.push({ channel, msg: JSON.parse(raw) });
+        },
+      },
+    });
+
+    assert.equal(summary.notificationsCreated, 2);
+    assert.equal(insertedNotifs.length, 2);
+    assert.equal(insertedNotifs[0][0], 'user-b');
+    assert.match(insertedNotifs[0][2], /^Phim đã khởi chiếu: Due Film/);
+    assert.equal(insertedNotifs[1][0], 'user-c');
+    assert.match(insertedNotifs[1][2], /^Tập mới: Final Series \(Hoàn tất \(12\/12\)\)/);
+
+    const completedUpdates = updatedRows.filter((u) => u.sql.includes('is_completed = $3'));
+    assert.equal(completedUpdates.length, 2);
+    assert.equal(completedUpdates[0].params[2], 'true');
+    assert.equal(completedUpdates[1].params[2], 'true');
+
+    assert.equal(publishedSse.length, 2);
+    assert.equal(publishedSse[0].channel, 'sse:user:user-b');
+    assert.equal(publishedSse[0].msg.eventType, 'notification');
+    assert.equal(publishedSse[1].channel, 'sse:user:user-c');
   } finally {
     await closePool();
     config.databaseUrl = originalDbUrl;

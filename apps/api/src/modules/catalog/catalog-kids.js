@@ -32,7 +32,7 @@ export const BLOCKED_KIDS_GENRE_SLUGS = new Set([
 ]);
 
 export const BLOCKED_KIDS_TEXT_RE =
-  /(?:\b(?:18\+|adult|erotic|porn|xxx|nsfw|gore|slasher)\b|phim\s*18\+|người\s+lớn)/i;
+  /(?:\b(?:adult|erotic|porn|xxx|nsfw|gore|slasher)\b|(?:^|[^0-9a-zA-Z])18\+|phim\s*18\+|người\s+lớn|nguoi\s+lon)/i;
 
 export const KIDS_ALLOW_NO_GENRE_RE =
   /(?:\b(?:hoat[-\s]*hinh|anime|animation|gia[-\s]*dinh|family|thieu[-\s]*nhi|tre[-\s]*em|kids|cartoon|children|pixar|disney|doraemon|pokemon)\b)/i;
@@ -132,6 +132,7 @@ export function buildPostgresKidsSafeSqlCondition(alias = 't') {
   return `(
     upper(coalesce(${a}.age_rating, '')) NOT IN ('16+', 'T16', 'C16', '18+', 'T18', 'C18', 'NC-17', 'R', 'TV-MA', 'TV-14')
     AND coalesce(${a}.age_rating, '') !~* '^(?:16|18|t16|c16|t18|c18|nc-17|r|tv-ma|tv-14)(?:\\y|\\+|$)'
+    AND coalesce(${a}.title, '') || ' ' || coalesce(${a}.original_title, '') || ' ' || coalesce(${a}.synopsis, '') !~* '(?:\\y(?:adult|erotic|porn|xxx|nsfw|gore|slasher)\\y|(?:^|[^0-9a-zA-Z])18\\+|phim\\s*18\\+|người\\s+lớn|nguoi\\s+lon)'
     AND NOT EXISTS (
       SELECT 1
       FROM movie.title_genres tg_kb
@@ -148,7 +149,7 @@ export function buildPostgresKidsSafeSqlCondition(alias = 't') {
         FROM movie.title_genres tg_kh
         WHERE tg_kh.title_id = ${a}.id
       )
-      OR coalesce(${a}.title, '') || ' ' || coalesce(${a}.original_title, '') || ' ' || coalesce(${a}.slug, '') ~* '(hoat[-\\s]*hinh|hoạt\\s+hình|anime|animation|gia[-\\s]*dinh|gia\\s+đình|family|thieu[-\\s]*nhi|thiếu\\s+nhi|tre[-\\s]*em|trẻ\\s+em|kids|cartoon|children)'
+      OR coalesce(${a}.title, '') || ' ' || coalesce(${a}.original_title, '') || ' ' || coalesce(${a}.slug, '') ~* '(hoat[-\\s]*hinh|hoạt\\s+hình|anime|animation|gia[-\\s]*dinh|gia\\s+đình|family|thieu[-\\s]*nhi|thiếu\\s+nhi|tre[-\\s]*em|trẻ\\s+em|kids|cartoon|children|pixar|disney|doraemon|pokemon)'
     )
   )`;
 }

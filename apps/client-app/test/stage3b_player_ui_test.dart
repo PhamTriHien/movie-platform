@@ -285,8 +285,12 @@ class _TestWindowControl implements WindowControlPort {
     String? episodeTitle,
     int? seasonNumber,
     int? episodeNumber,
+    String posterAspectRatio = '16:9',
   }) async =>
       false;
+
+  @override
+  Future<bool> attachChildProcessToJob(int pid) async => false;
 
   @override
   Future<bool> removeWatchNextProgram(String internalProviderId) async => false;

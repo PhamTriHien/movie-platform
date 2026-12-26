@@ -9,6 +9,7 @@ import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
 import { closePool } from '../../database/db.js';
 import {
+  cancelUserSubscription,
   clearBillingPlansCacheForTests,
   consumeVoucherUsage,
   createAdminVoucher,
@@ -20,6 +21,7 @@ import {
   getPayosOrderStatus,
   getTitleRentalStatus,
   getUserSubscriptionStatus,
+  grantSubscriptionDays,
   hasActiveTitleRental,
   listActivePlans,
   listAdminVouchers,
@@ -588,6 +590,306 @@ test('v1.0.31 Billing split modules (vouchers, rentals, referrals) maintain faca
     env.hasDatabaseUrl = origHasDb;
     env.supabaseRestEnabled = origSupabaseRest;
     Object.assign(env.payos, origPayos);
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.32 billing fixes: canceled-but-paid retention, grantSubscriptionDays no downgrade, REST cancel & accessToken, referral conflict/ordering, and 5-digit orderCode', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billing-v1032-'));
+  const orig = {
+    dataDir: env.dataDir,
+    hasDb: env.hasDatabaseUrl,
+    dbUrl: env.databaseUrl,
+    rest: env.supabaseRestEnabled,
+    url: env.supabaseUrl,
+    key: env.supabasePublishableKey,
+    fetch: globalThis.fetch,
+    payos: { ...env.payos },
+  };
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.supabaseUrl = 'https://billing-v1032.supabase.test';
+  env.supabasePublishableKey = 'sb_publishable_test';
+  env.payos.clientId = 'cid';
+  env.payos.apiKey = 'akey';
+  env.payos.checksumKey = 'ckey-32-bytes-secret';
+  clearBillingPlansCacheForTests();
+
+  const planFixture = [
+    {
+      id: 'p-free',
+      code: 'free',
+      name: 'Miễn phí',
+      price_vnd: 0,
+      billing_cycle_days: 0,
+      max_concurrent_streams: 1,
+      max_resolution: '720p',
+      allow_offline_download: false,
+      max_offline_downloads: 0,
+    },
+    {
+      id: 'p-std',
+      code: 'standard_monthly',
+      name: 'Tiêu chuẩn',
+      price_vnd: 49000,
+      billing_cycle_days: 30,
+      max_concurrent_streams: 2,
+      max_resolution: '1080p',
+      allow_offline_download: true,
+      max_offline_downloads: 5,
+    },
+    {
+      id: 'p-prem',
+      code: 'premium_monthly',
+      name: 'Cao cấp',
+      price_vnd: 99000,
+      billing_cycle_days: 30,
+      max_concurrent_streams: 4,
+      max_resolution: '2160p',
+      allow_offline_download: true,
+      max_offline_downloads: 20,
+    },
+  ];
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/rest/v1/plans')) {
+      return jsonResponse(planFixture);
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    // 1. generateOrderCode produces 5-digit suffix within safe integer bounds
+    const orderCode = vouchersMod.generateOrderCode();
+    assert.equal(Number.isSafeInteger(orderCode), true);
+    assert.ok(String(orderCode).length >= 15);
+
+    // 2. grantSubscriptionDays preserves higher-tier plan and extends canceled-but-paid subscriptions
+    const userId = 'u-tier-preserve';
+    const initial = await grantSubscriptionDays({
+      userId,
+      planCode: 'premium_monthly',
+      days: 10,
+      reason: 'vip_grant',
+    });
+    assert.equal(initial.planCode, 'premium_monthly');
+
+    const downgradedAttempt = await grantSubscriptionDays({
+      userId,
+      planCode: 'standard_monthly',
+      days: 5,
+      reason: 'coin_reward',
+    });
+    assert.equal(downgradedAttempt.planCode, 'premium_monthly');
+    assert.ok(Date.parse(downgradedAttempt.currentPeriodEnd) > Date.parse(initial.currentPeriodEnd));
+
+    // Cancel auto-renew -> still active until currentPeriodEnd, and grantSubscriptionDays extends it
+    const canceledStatus = await cancelUserSubscription(userId);
+    assert.equal(canceledStatus.active, true);
+    assert.equal(canceledStatus.status, 'canceled');
+    assert.equal(canceledStatus.plan.code, 'premium_monthly');
+
+    const extendedCanceled = await grantSubscriptionDays({
+      userId,
+      planCode: 'standard_monthly',
+      days: 3,
+      reason: 'bonus',
+    });
+    assert.equal(extendedCanceled.planCode, 'premium_monthly');
+    assert.ok(
+      Date.parse(extendedCanceled.currentPeriodEnd) > Date.parse(downgradedAttempt.currentPeriodEnd)
+    );
+
+    // 3. cancelUserSubscription works cleanly in supabase_rest mode & validateVoucher receives accessToken
+    env.supabaseRestEnabled = true;
+    clearBillingPlansCacheForTests();
+    let restCancelPatched = false;
+    let restSubStatus = 'active';
+    const voucherAuthHeaders = [];
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      if (href.includes('/rest/v1/plans')) {
+        return jsonResponse(planFixture);
+      }
+      if (href.includes('/rest/v1/user_subscriptions') && init.method === 'GET') {
+        return jsonResponse([
+          {
+            id: 'sub-rest-1',
+            user_id: 'u-rest-1',
+            plan_id: 'p-prem',
+            provider: 'payos',
+            status: restSubStatus,
+            current_period_end: new Date(Date.now() + 10 * 86400_000).toISOString(),
+          },
+        ]);
+      }
+      if (href.includes('/rest/v1/user_subscriptions') && init.method === 'PATCH') {
+        restCancelPatched = true;
+        restSubStatus = 'canceled';
+        const body = JSON.parse(init.body);
+        assert.equal(body.status, 'canceled');
+        assert.equal(init.headers.Authorization, 'Bearer rest-user-jwt');
+        return jsonResponse([
+          {
+            id: 'sub-rest-1',
+            status: 'canceled',
+            current_period_end: new Date(Date.now() + 10 * 86400_000).toISOString(),
+          },
+        ]);
+      }
+      if (href.includes('/rest/v1/user_notifications')) {
+        return jsonResponse([{ id: 'n-1', category: 'billing', title: 'ok', body: 'ok', created_at: new Date().toISOString() }]);
+      }
+      if (href.includes('/rest/v1/rpc/rpc_billing_validate_voucher')) {
+        voucherAuthHeaders.push(init.headers.Authorization);
+        return jsonResponse({
+          valid: true,
+          code: 'REST10',
+          discountType: 'fixed',
+          discountValue: 10000,
+          discountVnd: 10000,
+          finalAmountVnd: 39000,
+        });
+      }
+      if (href.includes('payos.vn/v2/payment-requests')) {
+        const reqBody = JSON.parse(init.body);
+        return jsonResponse({
+          code: '00',
+          data: {
+            orderCode: reqBody.orderCode,
+            amount: reqBody.amount,
+            checkoutUrl: 'https://payos.test/c',
+            qrCode: 'qr',
+            paymentLinkId: 'plink',
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const restCancelRes = await cancelUserSubscription('u-rest-1', { accessToken: 'rest-user-jwt' });
+    assert.equal(restCancelPatched, true);
+    assert.equal(restCancelRes.status, 'canceled');
+    assert.equal(restCancelRes.active, true);
+
+    await createPayosCheckout({
+      userId: 'u-rest-1',
+      planCode: 'standard_monthly',
+      voucherCode: 'REST10',
+      accessToken: 'jwt-checkout-sub',
+    });
+    await createTitleRentalCheckout({
+      userId: 'u-rest-1',
+      slug: 'movie-rent-rest',
+      voucherCode: 'REST10',
+      accessToken: 'jwt-checkout-rental',
+    });
+    assert.deepEqual(voucherAuthHeaders, ['Bearer jwt-checkout-sub', 'Bearer jwt-checkout-rental']);
+
+    // 4. Postgres path: referral ON CONFLICT + sorted lock order + standard_monthly plan + zero pg DeprecationWarning
+    env.supabaseRestEnabled = false;
+    const pgSql = [];
+    const deprecationWarnings = [];
+    const onWarning = (w) => {
+      if (w?.name === 'DeprecationWarning') deprecationWarnings.push(w.message);
+    };
+    process.on('warning', onWarning);
+
+    const { server, port } = await startMockExtendedPgServer((sql) => {
+      pgSql.push(sql);
+      if (sql.includes('FROM movie.referral_codes') && sql.includes('WHERE owner_user_id')) {
+        if (pgSql.some((s) => s.includes('ON CONFLICT (owner_user_id) DO NOTHING'))) {
+          return {
+            columns: ['code', 'reward_days', 'uses_count', 'created_at'],
+            rows: [['CINECONFL1', '7', '0', '2026-12-26T00:00:00Z']],
+            tag: 'SELECT 1',
+          };
+        }
+        return { columns: ['code', 'reward_days', 'uses_count', 'created_at'], rows: [], tag: 'SELECT 0' };
+      }
+      if (sql.includes('INSERT INTO movie.referral_codes') && sql.includes('ON CONFLICT (owner_user_id) DO NOTHING')) {
+        return { columns: ['code', 'reward_days', 'uses_count', 'created_at'], rows: [], tag: 'INSERT 0 0' };
+      }
+      if (sql.includes('FROM movie.referral_codes') && sql.includes('FOR UPDATE')) {
+        return {
+          columns: ['code', 'owner_user_id', 'reward_days'],
+          rows: [['CINECONFL1', 'aaaa-owner', '7']],
+          tag: 'SELECT 1',
+        };
+      }
+      if (sql.includes('FROM movie.referral_redemptions')) {
+        return { columns: ['id'], rows: [], tag: 'SELECT 0' };
+      }
+      if (sql.includes("CASE WHEN code = 'standard_monthly' THEN 0")) {
+        return { columns: ['id'], rows: [['p-std-uuid']], tag: 'SELECT 1' };
+      }
+      if (sql.includes('FROM movie.plans') && sql.includes('price_vnd DESC')) {
+        return {
+          columns: ['id', 'code', 'price_vnd'],
+          rows: [['p-std-uuid', 'standard_monthly', '49000']],
+          tag: 'SELECT 1',
+        };
+      }
+      if (sql.includes('JOIN movie.plans p ON p.id = s.plan_id') && sql.includes('FOR UPDATE OF s')) {
+        return {
+          columns: ['id', 'plan_id', 'current_period_end', 'plan_code', 'plan_price_vnd'],
+          rows: [['sub-prem-1', 'p-prem-uuid', '2027-01-15T00:00:00Z', 'premium_monthly', '99000']],
+          tag: 'SELECT 1',
+        };
+      }
+      if (sql.includes('UPDATE movie.user_subscriptions') && sql.includes('RETURNING current_period_end')) {
+        return {
+          columns: ['current_period_end'],
+          rows: [['2027-01-20T00:00:00Z']],
+          tag: 'UPDATE 1',
+        };
+      }
+      if (sql.includes('FROM movie.user_subscriptions') && sql.includes('FOR UPDATE')) {
+        return { columns: ['id', 'current_period_end'], rows: [], tag: 'SELECT 0' };
+      }
+      return { tag: 'OK' };
+    });
+
+    try {
+      await closePool();
+      env.databaseUrl = `postgres://test:test@127.0.0.1:${port}/test?sslmode=disable&options=`;
+      env.hasDatabaseUrl = true;
+
+      const refSummary = await getOrCreateReferralSummary('aaaa-owner');
+      assert.equal(refSummary.code, 'CINECONFL1');
+      assert.ok(pgSql.some((s) => s.includes('SET search_path TO movie, extensions, public')));
+      assert.ok(pgSql.some((s) => s.includes('ON CONFLICT (owner_user_id) DO NOTHING')));
+
+      const redeemed = await redeemReferralCode({ userId: 'zzzz-referred', code: 'CINECONFL1' });
+      assert.equal(redeemed.redeemed, true);
+      assert.ok(pgSql.some((s) => s.includes("CASE WHEN code = 'standard_monthly' THEN 0")));
+      assert.ok(pgSql.some((s) => s.includes("status IN ('active', 'grace_period', 'canceled')")));
+
+      const pgGrant = await grantSubscriptionDays({
+        userId: 'aaaa-owner',
+        planCode: 'standard_monthly',
+        days: 5,
+        reason: 'coin_reward',
+      });
+      assert.equal(pgGrant.planCode, 'premium_monthly');
+      assert.equal(deprecationWarnings.length, 0);
+    } finally {
+      process.off('warning', onWarning);
+      await closePool();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    clearBillingPlansCacheForTests();
+    globalThis.fetch = orig.fetch;
+    env.dataDir = orig.dataDir;
+    env.hasDatabaseUrl = orig.hasDb;
+    env.databaseUrl = orig.dbUrl;
+    env.supabaseRestEnabled = orig.rest;
+    env.supabaseUrl = orig.url;
+    env.supabasePublishableKey = orig.key;
+    Object.assign(env.payos, orig.payos);
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

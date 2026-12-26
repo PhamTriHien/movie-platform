@@ -74,6 +74,7 @@ class AppDependencies {
       onLocalConnectionRefused: (baseUrl) =>
           ensureLocalApiServerRunning(apiBaseUrl: baseUrl),
     );
+    authRepository.attachApiClient(apiClient);
     final localOfflineDb = LocalOfflineDb();
     final profileRepository = ProfileRepository(
       localDb: localOfflineDb,
@@ -116,6 +117,9 @@ class AppDependencies {
       settingsRepository: settingsRepository,
       coinRepository: coinRepository,
       activityBus: activityBus,
+    );
+    settingsRepository.attachOnBackupImported(
+      () => userSyncRepository.syncNow(forceResync: true),
     );
     final realtimeEventsService = RealtimeEventsService(
       authSession: authRepository,

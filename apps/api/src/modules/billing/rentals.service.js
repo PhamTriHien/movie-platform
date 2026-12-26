@@ -201,6 +201,7 @@ export async function createTitleRentalCheckout({
   voucherCode = null,
   returnUrl,
   cancelUrl,
+  accessToken = null,
 }) {
   const cleanSlug = typeof slug === 'string' ? slug.trim() : '';
   if (!cleanSlug) {
@@ -214,6 +215,7 @@ export async function createTitleRentalCheckout({
       titleSlug: cleanSlug,
       baseAmountVnd: DEFAULT_RENTAL_PRICE_VND,
       voucherCode,
+      accessToken,
     });
     finalAmountVnd = Math.max(1000, appliedVoucher.finalAmountVnd);
   }

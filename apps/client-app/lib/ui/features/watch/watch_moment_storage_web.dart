@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 
+bool get supportsMomentSnapshotStorage => false;
+
 Future<String?> saveMomentSnapshotBytes(
   String momentId,
   Uint8List bytes,

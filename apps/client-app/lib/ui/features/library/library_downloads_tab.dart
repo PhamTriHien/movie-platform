@@ -542,23 +542,39 @@ extension _LibraryDownloadsTab on _LibraryScreenState {
             constraints: const BoxConstraints(maxWidth: 960),
             child: RefreshIndicator(
               onRefresh: () => _viewModel.load(force: true),
-              child: ListView(
-                padding: const EdgeInsets.all(16),
-                children: [
-                  _buildDownloadsSummaryCard(playableCount),
-                  if (hasPendingQueue) ...[
-                    const SizedBox(height: 14),
-                    _buildPendingQueueBanner(),
-                  ],
-                  if (activeTasks.isNotEmpty) ...[
-                    const SizedBox(height: 18),
-                    ..._buildActiveDownloadsSection(context, activeTasks),
-                  ],
-                  if (visibleRecords.isNotEmpty) ...[
-                    const SizedBox(height: 16),
-                    for (final record in visibleRecords)
-                      _buildDownloadRecordCard(record),
-                  ],
+              child: CustomScrollView(
+                slivers: [
+                  SliverPadding(
+                    padding: const EdgeInsets.all(16),
+                    sliver: SliverToBoxAdapter(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _buildDownloadsSummaryCard(playableCount),
+                          if (hasPendingQueue) ...[
+                            const SizedBox(height: 14),
+                            _buildPendingQueueBanner(),
+                          ],
+                          if (activeTasks.isNotEmpty) ...[
+                            const SizedBox(height: 18),
+                            ..._buildActiveDownloadsSection(
+                              context,
+                              activeTasks,
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (visibleRecords.isNotEmpty)
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                      sliver: SliverList.builder(
+                        itemCount: visibleRecords.length,
+                        itemBuilder: (context, index) =>
+                            _buildDownloadRecordCard(visibleRecords[index]),
+                      ),
+                    ),
                 ],
               ),
             ),

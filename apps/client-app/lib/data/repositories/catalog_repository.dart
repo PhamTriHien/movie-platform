@@ -10,6 +10,7 @@ import '../../domain/models/viewer_profile.dart';
 import '../../domain/ports/auth_session_port.dart';
 import '../services/api_client.dart';
 import '../services/local_offline_db.dart';
+import 'settings_repository.dart';
 import 'user_sync_repository.dart';
 
 class SearchSuggestionsResponse {
@@ -697,10 +698,45 @@ class CatalogRepository {
   }
 
   Future<void> setWatchHistoryPaused(bool paused) async {
-    await _localDb?.setWatchHistoryPaused(
-      paused,
-      profileId: _activeProfileId,
-    );
+    final localDb = _localDb;
+    final profileId = _activeProfileId;
+    if (localDb != null) {
+      await localDb.setWatchHistoryPaused(
+        paused,
+        profileId: profileId,
+      );
+      await localDb.setSetting(
+        SettingsRepository.settingsUpdatedAtKey,
+        DateTime.now().toUtc().toIso8601String(),
+      );
+    }
+    if (_isSignedIn) {
+      final pausedByProfile = <String, bool>{profileId: paused};
+      if (localDb != null) {
+        try {
+          final profiles = await localDb.listViewerProfiles();
+          for (final profile in profiles) {
+            if (profile.id == profileId) continue;
+            pausedByProfile[profile.id] =
+                await localDb.isWatchHistoryPaused(profileId: profile.id);
+          }
+        } catch (_) {}
+      }
+      unawaited(_syncRemoteWatchHistoryPaused(pausedByProfile));
+    }
+  }
+
+  Future<void> _syncRemoteWatchHistoryPaused(
+    Map<String, bool> watchHistoryPausedByProfile,
+  ) async {
+    try {
+      await _apiClient.putJson(
+        '/v1/activity/settings',
+        body: {
+          'watchHistoryPausedByProfile': watchHistoryPausedByProfile,
+        },
+      );
+    } catch (_) {}
   }
 
   Future<void> clearAllWatchHistory() async {

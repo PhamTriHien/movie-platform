@@ -1,14 +1,18 @@
 package com.movieplatform.movie_client_app
 
 import android.app.ForegroundServiceStartNotAllowedException
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
+import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.FlagSet
@@ -30,6 +34,9 @@ class Media3PlaybackService : MediaSessionService() {
     companion object {
         private const val SESSION_ID = "movie_platform_playback_session"
         private const val SESSION_ACTIVITY_REQUEST_CODE = 4201
+        private const val FALLBACK_CHANNEL_ID = "movie_platform_playback_fallback"
+        private const val FALLBACK_CHANNEL_NAME = "Phát video"
+        private const val FALLBACK_NOTIFICATION_ID = 4202
 
         private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -377,7 +384,12 @@ class Media3PlaybackService : MediaSessionService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        activePlayer?.let { bindPlayer(it) }
+        val player = activePlayer
+        if (player == null) {
+            promoteMinimalForegroundAndStop(startId)
+            return START_NOT_STICKY
+        }
+        bindPlayer(player)
         return super.onStartCommand(intent, flags, startId)
     }
 
@@ -451,6 +463,50 @@ class Media3PlaybackService : MediaSessionService() {
 
     private fun notifyMetadataChanged() {
         forwardingPlayer?.notifyMetadataAndCommandsChanged()
+    }
+
+    private fun ensureFallbackNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        if (manager.getNotificationChannel(FALLBACK_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            FALLBACK_CHANNEL_ID,
+            FALLBACK_CHANNEL_NAME,
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun promoteMinimalForegroundAndStop(startId: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ensureFallbackNotificationChannel()
+            val notification = NotificationCompat.Builder(this, FALLBACK_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification_movie)
+                .setContentTitle("Rạp Phim Trực Tuyến")
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setSilent(true)
+                .build()
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        FALLBACK_NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                    )
+                } else {
+                    startForeground(FALLBACK_NOTIFICATION_ID, notification)
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+            }
+        }
+        stopSelf(startId)
     }
 
     private fun stopPlaybackAndNotification() {

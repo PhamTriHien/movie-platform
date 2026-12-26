@@ -307,7 +307,57 @@ export async function getUserSubscriptionStatus(userId, { accessToken = null } =
   };
 }
 
-export async function cancelUserSubscription(userId) {
+export async function cancelUserSubscription(userId, { accessToken = null } = {}) {
+  if (isSupabaseRestEnabled() && accessToken) {
+    const nowIso = new Date().toISOString();
+    const rows = await supabaseRestRequest('user_subscriptions', {
+      method: 'GET',
+      query: {
+        user_id: `eq.${userId}`,
+        status: 'in.(active,grace_period)',
+        current_period_end: `gt.${nowIso}`,
+        order: 'current_period_end.desc',
+        limit: '1',
+      },
+      accessToken,
+    });
+    const target = Array.isArray(rows) ? rows[0] : rows;
+    if (!target?.id) {
+      throw new HttpError(404, 'No active subscription to cancel');
+    }
+    const patched = await supabaseRestRequest('user_subscriptions', {
+      method: 'PATCH',
+      query: {
+        id: `eq.${target.id}`,
+        user_id: `eq.${userId}`,
+      },
+      body: {
+        status: 'canceled',
+        canceled_at: nowIso,
+        updated_at: nowIso,
+      },
+      accessToken,
+      prefer: 'return=representation',
+    });
+    const updatedRow = Array.isArray(patched) ? patched[0] : patched;
+    if (!updatedRow) {
+      throw new HttpError(404, 'No active subscription to cancel');
+    }
+    const periodEndDate = String(updatedRow.current_period_end ?? target.current_period_end ?? '').slice(0, 10);
+    await createNotification({
+      userId,
+      category: 'billing',
+      title: 'Đã hủy gia hạn gói',
+      body: periodEndDate
+        ? `Gói thành viên đã tắt tự động gia hạn và vẫn sử dụng đến hết ${periodEndDate}.`
+        : 'Tự động gia hạn đã được tắt. Quyền lợi của bạn vẫn còn hiệu lực đến hết chu kỳ hiện tại.',
+      actionUrl: '/goi-cuoc',
+      accessToken,
+    }).catch(() => {});
+
+    return getUserSubscriptionStatus(userId, { accessToken });
+  }
+
   if (!env.hasDatabaseUrl) {
     let canceledSub = null;
     await billingLocalStore.mutate((state) => {
@@ -376,6 +426,7 @@ export async function createPayosCheckout({
   voucherCode = null,
   returnUrl,
   cancelUrl,
+  accessToken = null,
 }) {
   if (!planCode || typeof planCode !== 'string') {
     throw new HttpError(400, 'planCode is required');
@@ -417,6 +468,7 @@ export async function createPayosCheckout({
       planCode: plan.code,
       baseAmountVnd: plan.priceVnd,
       voucherCode,
+      accessToken,
     });
     finalAmountVnd = Math.max(1000, appliedVoucher.finalAmountVnd);
   }
@@ -594,7 +646,7 @@ export async function processPayosWebhook(payload) {
         const existingSub = state.subscriptions.find(
           (s) =>
             s.userId === tx.userId &&
-            (s.status === 'active' || s.status === 'grace_period') &&
+            (s.status === 'active' || s.status === 'grace_period' || s.status === 'canceled') &&
             Date.parse(s.currentPeriodEnd || 0) > now.getTime()
         );
         const baseStart = existingSub ? new Date(existingSub.currentPeriodEnd) : now;
@@ -603,6 +655,7 @@ export async function processPayosWebhook(payload) {
           existingSub.planCode = tx.planCode;
           existingSub.provider = 'payos';
           existingSub.status = 'active';
+          existingSub.canceledAt = null;
           existingSub.currentPeriodEnd = periodEnd;
         } else {
           state.subscriptions.push({
@@ -719,7 +772,7 @@ export async function processPayosWebhook(payload) {
         `SELECT id, current_period_end
          FROM movie.user_subscriptions
          WHERE user_id = $1
-           AND status IN ('active', 'grace_period')
+           AND status IN ('active', 'grace_period', 'canceled')
            AND current_period_end > now()
          ORDER BY current_period_end DESC
          LIMIT 1
@@ -743,6 +796,7 @@ export async function processPayosWebhook(payload) {
                provider = 'payos',
                provider_subscription_id = $3,
                status = 'active',
+               canceled_at = NULL,
                current_period_end = $4
            WHERE id = $1
            RETURNING id`,
@@ -1130,6 +1184,27 @@ export async function getBillingAdminCounts() {
   };
 }
 
+function resolveLocalPlanRank(code, plansByCode) {
+  const matched = plansByCode.get(code);
+  if (matched && Number.isFinite(Number(matched.priceVnd))) {
+    return Number(matched.priceVnd);
+  }
+  const normalized = String(code || '').trim().toLowerCase();
+  if (!normalized || normalized === 'free') return 0;
+  let score = 10_000;
+  if (normalized.includes('premium') || normalized.includes('vip') || normalized.includes('ultra')) {
+    score = 100_000;
+  } else if (normalized.includes('standard')) {
+    score = 50_000;
+  } else if (normalized.includes('basic')) {
+    score = 25_000;
+  }
+  if (normalized.includes('year') || normalized.includes('annual')) {
+    score += 5_000;
+  }
+  return score;
+}
+
 export async function grantSubscriptionDays({
   userId,
   planCode = 'premium_monthly',
@@ -1142,19 +1217,25 @@ export async function grantSubscriptionDays({
   const safeDays = Math.max(1, Math.min(365, Number.parseInt(String(days), 10) || 1));
 
   if (!env.hasDatabaseUrl) {
+    const activePlans = await listActivePlans().catch(() => []);
+    const plansByCode = new Map(activePlans.map((p) => [p.code, p]));
     const updatedSub = await billingLocalStore.mutate((state) => {
       if (!Array.isArray(state.subscriptions)) state.subscriptions = [];
       const now = new Date();
       const existing = state.subscriptions.find(
         (s) =>
           s.userId === userId &&
-          (s.status === 'active' || s.status === 'grace_period') &&
+          (s.status === 'active' || s.status === 'grace_period' || s.status === 'canceled') &&
           Date.parse(s.currentPeriodEnd || 0) > now.getTime()
       );
       const baseStart = existing ? new Date(existing.currentPeriodEnd) : now;
       const periodEnd = new Date(baseStart.getTime() + safeDays * 24 * 60 * 60 * 1000).toISOString();
       if (existing) {
-        existing.planCode = planCode;
+        const existingRank = resolveLocalPlanRank(existing.planCode, plansByCode);
+        const grantRank = resolveLocalPlanRank(planCode, plansByCode);
+        if (grantRank > existingRank) {
+          existing.planCode = planCode;
+        }
         existing.currentPeriodEnd = periodEnd;
         return { ...existing };
       }
@@ -1191,7 +1272,7 @@ export async function grantSubscriptionDays({
 
   await withTransaction(async (client) => {
     const planRes = await client.query(
-      `SELECT id, code FROM movie.plans
+      `SELECT id, code, price_vnd FROM movie.plans
        WHERE is_active = true
        ORDER BY CASE WHEN code = $1 THEN 0 WHEN code LIKE 'premium%' THEN 1 ELSE 2 END, price_vnd DESC
        LIMIT 1`,
@@ -1204,15 +1285,22 @@ export async function grantSubscriptionDays({
     resolvedPlanCode = plan.code;
 
     const existingRes = await client.query(
-      `SELECT id, current_period_end
-       FROM movie.user_subscriptions
-       WHERE user_id = $1 AND status IN ('active', 'grace_period') AND current_period_end > now()
-       ORDER BY current_period_end DESC
+      `SELECT s.id, s.plan_id, s.current_period_end, p.code AS plan_code, p.price_vnd AS plan_price_vnd
+       FROM movie.user_subscriptions s
+       JOIN movie.plans p ON p.id = s.plan_id
+       WHERE s.user_id = $1
+         AND s.status IN ('active', 'grace_period', 'canceled')
+         AND s.current_period_end > now()
+       ORDER BY s.current_period_end DESC
        LIMIT 1
-       FOR UPDATE`,
+       FOR UPDATE OF s`,
       [userId]
     );
     if (existingRes.rowCount > 0) {
+      const existingRow = existingRes.rows[0];
+      const keepExistingPlan = Number(existingRow.plan_price_vnd || 0) > Number(plan.price_vnd || 0);
+      const targetPlanId = keepExistingPlan ? existingRow.plan_id : plan.id;
+      resolvedPlanCode = keepExistingPlan ? existingRow.plan_code : plan.code;
       const upd = await client.query(
         `UPDATE movie.user_subscriptions
          SET plan_id = $2,
@@ -1220,7 +1308,7 @@ export async function grantSubscriptionDays({
              updated_at = now()
          WHERE id = $1
          RETURNING current_period_end`,
-        [existingRes.rows[0].id, plan.id, String(safeDays)]
+        [existingRow.id, targetPlanId, String(safeDays)]
       );
       periodEndIso = toIsoTimestamp(upd.rows[0].current_period_end);
     } else {

@@ -54,10 +54,13 @@ class AdminViewModel extends ChangeNotifier {
   String? reportFilterStatus;
   List<ContentReportItem> reports = const [];
   int totalReports = 0;
+  String? reportsError;
   TelemetryAdminSummary? telemetrySummary;
   List<AdminAuditLogItem> auditLogs = const [];
+  String? analyticsError;
   List<VoucherItem> vouchers = const [];
   List<AdCampaignItem> adCampaigns = const [];
+  String? sourcesError;
 
   AdminDiagnosticsSnapshot? diagnostics;
   List<AdminHttpRouteMetric> httpRouteMetrics = const [];
@@ -69,6 +72,7 @@ class AdminViewModel extends ChangeNotifier {
 
   final Set<int> _loadedTabs = <int>{};
   final Set<int> _loadingTabs = <int>{};
+  int _reportsEpoch = 0;
   bool _disposed = false;
 
   bool get hasMoreReviews => reviews.length < totalReviews;
@@ -92,6 +96,9 @@ class AdminViewModel extends ChangeNotifier {
 
     isLoading = true;
     errorMessage = null;
+    reportsError = null;
+    analyticsError = null;
+    sourcesError = null;
     currentPage = 1;
     _loadingTabs.addAll(const [
       tabReviews,
@@ -175,6 +182,11 @@ class AdminViewModel extends ChangeNotifier {
       currentPage = 1;
     } else if (tabIndex == tabReports) {
       isLoadingReports = true;
+      reportsError = null;
+    } else if (tabIndex == tabAnalytics) {
+      analyticsError = null;
+    } else if (tabIndex == tabSources) {
+      sourcesError = null;
     }
     notifyListeners();
 
@@ -195,11 +207,15 @@ class AdminViewModel extends ChangeNotifier {
         case tabReports:
           await _loadReportsData();
           if (_disposed) return;
-          _loadedTabs.add(tabReports);
+          if (reportsError == null) {
+            _loadedTabs.add(tabReports);
+          }
         case tabAnalytics:
           await _loadAnalyticsData();
           if (_disposed) return;
-          _loadedTabs.add(tabAnalytics);
+          if (analyticsError == null) {
+            _loadedTabs.add(tabAnalytics);
+          }
         case tabSources:
           final results = await Future.wait<dynamic>([
             _catalogRepository.fetchCatalogSources(),
@@ -214,12 +230,21 @@ class AdminViewModel extends ChangeNotifier {
               datasetsStatus = ds;
             }
           }
-          _loadedTabs.add(tabSources);
+          if (sourcesError == null) {
+            _loadedTabs.add(tabSources);
+          }
       }
     } catch (e) {
       if (_disposed) return;
+      final formatted = formatUserError(e);
       if (isPrimary) {
-        errorMessage = formatUserError(e);
+        errorMessage = formatted;
+      } else if (tabIndex == tabReports) {
+        reportsError = formatted;
+      } else if (tabIndex == tabAnalytics) {
+        analyticsError = formatted;
+      } else if (tabIndex == tabSources) {
+        sourcesError = formatted;
       }
     } finally {
       _loadingTabs.remove(tabIndex);
@@ -254,52 +279,83 @@ class AdminViewModel extends ChangeNotifier {
   Future<void> _loadReportsData() async {
     final comm = commercialRepository;
     if (comm == null) return;
-    await _safeRun(() async {
+    final epoch = ++_reportsEpoch;
+    reportsError = null;
+    try {
       final res = await comm.fetchAdminReports(
         status: reportFilterStatus,
         page: 1,
         limit: 40,
       );
-      if (_disposed) return;
+      if (_disposed || epoch != _reportsEpoch) return;
       reports = res.items;
       totalReports = res.total;
-    });
+      reportsError = null;
+    } catch (e) {
+      if (_disposed || epoch != _reportsEpoch) return;
+      reportsError = formatUserError(e);
+    }
   }
 
   Future<void> _loadAnalyticsData() async {
     final comm = commercialRepository;
     if (comm == null) return;
+    analyticsError = null;
+    String? firstError;
     await Future.wait([
-      _safeRun(() async {
-        final summary = await comm.fetchTelemetryAdminSummary(days: 7);
-        if (_disposed) return;
-        telemetrySummary = summary;
-      }),
-      _safeRun(() async {
-        final logs = await comm.fetchAdminAuditLogs(limit: 40);
-        if (_disposed) return;
-        auditLogs = logs;
-      }),
+      () async {
+        try {
+          final summary = await comm.fetchTelemetryAdminSummary(days: 7);
+          if (_disposed) return;
+          telemetrySummary = summary;
+        } catch (e) {
+          firstError ??= formatUserError(e);
+        }
+      }(),
+      () async {
+        try {
+          final logs = await comm.fetchAdminAuditLogs(limit: 40);
+          if (_disposed) return;
+          auditLogs = logs;
+        } catch (e) {
+          firstError ??= formatUserError(e);
+        }
+      }(),
     ]);
+    if (!_disposed && firstError != null) {
+      analyticsError = firstError;
+    }
   }
 
   Future<void> _loadVouchersAndAdsData() async {
     final comm = commercialRepository;
     final billing = billingRepository;
+    String? firstError;
     await Future.wait([
       if (comm != null)
-        _safeRun(() async {
-          final camps = await comm.fetchAdminAdCampaigns();
-          if (_disposed) return;
-          adCampaigns = camps;
-        }),
+        () async {
+          try {
+            final camps = await comm.fetchAdminAdCampaigns();
+            if (_disposed) return;
+            adCampaigns = camps;
+          } catch (e) {
+            firstError ??= formatUserError(e);
+          }
+        }(),
       if (billing != null)
-        _safeRun(() async {
-          final items = await billing.fetchAdminVouchers();
-          if (_disposed) return;
-          vouchers = items;
-        }),
+        () async {
+          try {
+            final items = await billing.fetchAdminVouchers();
+            if (_disposed) return;
+            vouchers = items;
+          } catch (e) {
+            firstError ??= formatUserError(e);
+          }
+        }(),
     ]);
+    if (!_disposed && firstError != null) {
+      sourcesError ??= firstError;
+    }
   }
 
   Future<void> _safeRun(Future<void> Function() task) async {
@@ -406,9 +462,14 @@ class AdminViewModel extends ChangeNotifier {
   }
 
   Future<void> setReportFilterStatus(String? status) async {
+    final epoch = ++_reportsEpoch;
     reportFilterStatus = status;
+    reportsError = null;
     final comm = commercialRepository;
-    if (comm == null) return;
+    if (comm == null) {
+      if (!_disposed) notifyListeners();
+      return;
+    }
     isLoadingReports = true;
     notifyListeners();
     try {
@@ -417,13 +478,16 @@ class AdminViewModel extends ChangeNotifier {
         page: 1,
         limit: 40,
       );
-      if (_disposed) return;
+      if (_disposed || epoch != _reportsEpoch) return;
       reports = res.items;
       totalReports = res.total;
+      reportsError = null;
       _loadedTabs.add(tabReports);
-    } catch (_) {
+    } catch (e) {
+      if (_disposed || epoch != _reportsEpoch) return;
+      reportsError = formatUserError(e);
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _reportsEpoch) {
         isLoadingReports = false;
         notifyListeners();
       }

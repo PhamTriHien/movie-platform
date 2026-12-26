@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
@@ -8,7 +9,11 @@ import path from 'node:path';
 import test from 'node:test';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../../app.js';
-import { closeAllSseConnections, subscribeUserEvents } from '../../common/events.bus.js';
+import {
+  _setRedisPubSubForTests,
+  closeAllSseConnections,
+  subscribeUserEvents,
+} from '../../common/events.bus.js';
 import { resetRateLimitersForTests } from '../../common/security.middleware.js';
 import { clearSsrfDnsCache } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
@@ -19,6 +24,8 @@ import {
 import { clearPhimApiCache } from '../../integrations/video-provider/phimapi.live.js';
 import { invalidateUserProfileCache } from '../auth/supabase-auth.middleware.js';
 import {
+  MAX_PUSH_SUBSCRIPTIONS_PER_USER,
+  broadcastAdminNotification,
   clearReminderTitleCacheForTests,
   createNotification,
   deletePushSubscription,
@@ -26,6 +33,9 @@ import {
   listNotifications,
   listTitleReminders,
   listUserPushSubscriptions,
+  markAllNotificationsRead,
+  markNotificationRead,
+  purgeUserNotificationsAndReminders,
   syncTitleReminderAlerts,
   upsertPushSubscription,
   upsertTitleReminder,
@@ -457,8 +467,20 @@ test('Web Push subscriptions validate endpoints via SSRF guard, persist in push-
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
 
+  const makeValidP256dh = () => {
+    const ecdh = crypto.createECDH('prime256v1');
+    ecdh.generateKeys();
+    return ecdh.getPublicKey().toString('base64url');
+  };
+  const makeValidAuth = () => crypto.randomBytes(16).toString('base64url');
+  const validP256dh1 = makeValidP256dh();
+  const validAuth1 = makeValidAuth();
+  const validP256dh2 = makeValidP256dh();
+  const validAuth2 = makeValidAuth();
+
   try {
     assert.deepEqual(getPushDeliveryStatus(), {
+      enabled: false,
       configured: false,
       provider: 'unconfigured',
       publicKey: null,
@@ -466,20 +488,22 @@ test('Web Push subscriptions validate endpoints via SSRF guard, persist in push-
       subject: null,
     });
 
+    const pushConfigRes = await original.fetch(`${baseUrl}/v1/notifications/push-config`);
+    assert.equal(pushConfigRes.status, 200);
+    const pushConfigBody = await pushConfigRes.json();
+    assert.equal(pushConfigBody.enabled, false);
+    assert.equal(pushConfigBody.publicKey, null);
+
     const unauthRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
-        keys: {
-          p256dh: 'BOr7_9p256dhKeyExample1234567890abcdef',
-          auth: 'AuthSecretKey123456',
-        },
+        keys: { p256dh: validP256dh1, auth: validAuth1 },
       }),
     });
     assert.equal(unauthRes.status, 401);
 
-    // SSRF guard blocks loopback/private endpoints
     const ssrfRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
       method: 'POST',
       headers: {
@@ -488,15 +512,11 @@ test('Web Push subscriptions validate endpoints via SSRF guard, persist in push-
       },
       body: JSON.stringify({
         endpoint: 'https://127.0.0.1/fcm/send/private',
-        keys: {
-          p256dh: 'BOr7_9p256dhKeyExample1234567890abcdef',
-          auth: 'AuthSecretKey123456',
-        },
+        keys: { p256dh: validP256dh1, auth: validAuth1 },
       }),
     });
     assert.equal(ssrfRes.status, 403);
 
-    // Invalid keys rejected with 400
     const badKeysRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
       method: 'POST',
       headers: {
@@ -510,7 +530,33 @@ test('Web Push subscriptions validate endpoints via SSRF guard, persist in push-
     });
     assert.equal(badKeysRes.status, 400);
 
-    // Valid subscription persists to push-subscriptions.json
+    const nonUncompressedP256dh = Buffer.concat([Buffer.from([0x02]), crypto.randomBytes(64)]).toString('base64url');
+    const badPrefixRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenUserA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
+        keys: { p256dh: nonUncompressedP256dh, auth: validAuth1 },
+      }),
+    });
+    assert.equal(badPrefixRes.status, 400);
+
+    const badAuthLenRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenUserA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
+        keys: { p256dh: validP256dh1, auth: crypto.randomBytes(12).toString('base64url') },
+      }),
+    });
+    assert.equal(badAuthLenRes.status, 400);
+
     const saveRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
       method: 'POST',
       headers: {
@@ -519,10 +565,7 @@ test('Web Push subscriptions validate endpoints via SSRF guard, persist in push-
       },
       body: JSON.stringify({
         endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
-        keys: {
-          p256dh: 'BOr7_9p256dhKeyExample1234567890abcdef',
-          auth: 'AuthSecretKey123456',
-        },
+        keys: { p256dh: validP256dh1, auth: validAuth1 },
         deviceLabel: 'Chrome on Windows',
       }),
     });
@@ -532,44 +575,60 @@ test('Web Push subscriptions validate endpoints via SSRF guard, persist in push-
     assert.equal(savedBody.deviceLabel, 'Chrome on Windows');
     assert.equal(savedBody.delivery.configured, false);
 
-    // Verify file on disk and listUserPushSubscriptions
     const rawDisk = await fs.readFile(path.join(tempDir, 'push-subscriptions.json'), 'utf8');
     assert.match(rawDisk, /fcm\.googleapis\.com\/fcm\/send\/sub-1/);
 
     const subs = await listUserPushSubscriptions('push-user-a');
     assert.equal(subs.length, 1);
-    assert.equal(subs[0].keys.p256dh, 'BOr7_9p256dhKeyExample1234567890abcdef');
+    assert.equal(subs[0].keys.p256dh, validP256dh1);
 
-    // Configured VAPID status reports honestly without leaking private key
-    process.env.VAPID_PUBLIC_KEY = 'BPublicVapidKeyExample1234567890';
-    process.env.VAPID_PRIVATE_KEY = 'SecretPrivateVapidKeyNeverExposed';
+    process.env.VAPID_PUBLIC_KEY = validP256dh1;
+    process.env.VAPID_PRIVATE_KEY = crypto.randomBytes(32).toString('base64url');
     process.env.VAPID_SUBJECT = 'mailto:ops@example.com';
     const status = getPushDeliveryStatus();
     assert.deepEqual(status, {
+      enabled: true,
       configured: true,
       provider: 'web-push-vapid',
-      publicKey: 'BPublicVapidKeyExample1234567890',
+      publicKey: validP256dh1,
       hasPrivateKey: true,
       subject: 'mailto:ops@example.com',
     });
 
-    // Upsert same endpoint updates keys without duplicating
+    const configuredConfigRes = await original.fetch(`${baseUrl}/v1/notifications/push-config`);
+    assert.equal(configuredConfigRes.status, 200);
+    const configuredConfigBody = await configuredConfigRes.json();
+    assert.equal(configuredConfigBody.enabled, true);
+    assert.equal(configuredConfigBody.publicKey, validP256dh1);
+    assert.equal(configuredConfigBody.subject, 'mailto:ops@example.com');
+
     const updated = await upsertPushSubscription({
       userId: 'push-user-a',
       endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
-      keys: {
-        p256dh: 'BUpdatedP256dhKeyExample1234567890abcd',
-        auth: 'UpdatedAuthSecret99',
-      },
+      keys: { p256dh: validP256dh2, auth: validAuth2 },
       deviceLabel: 'Edge Desktop',
     });
     assert.equal(updated.delivery.configured, true);
     const afterUpsert = await listUserPushSubscriptions('push-user-a');
     assert.equal(afterUpsert.length, 1);
     assert.equal(afterUpsert[0].deviceLabel, 'Edge Desktop');
-    assert.equal(afterUpsert[0].keys.auth, 'UpdatedAuthSecret99');
+    assert.equal(afterUpsert[0].keys.auth, validAuth2);
 
-    // DELETE removes the subscription
+    await upsertPushSubscription({
+      userId: 'push-user-a',
+      endpoint: 'https://push.example.org',
+      keys: { p256dh: validP256dh1, auth: validAuth1 },
+    });
+    const delNormalized = await original.fetch(
+      `${baseUrl}/v1/notifications/push-subscription?endpoint=${encodeURIComponent('https://push.example.org')}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${tokenUserA}` },
+      }
+    );
+    assert.equal(delNormalized.status, 200);
+    assert.deepEqual(await delNormalized.json(), { deleted: true, removedCount: 1 });
+
     const delRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
       method: 'DELETE',
       headers: {
@@ -581,6 +640,17 @@ test('Web Push subscriptions validate endpoints via SSRF guard, persist in push-
     assert.equal(delRes.status, 200);
     const delBody = await delRes.json();
     assert.deepEqual(delBody, { deleted: true, removedCount: 1 });
+    assert.equal((await listUserPushSubscriptions('push-user-a')).length, 0);
+
+    for (let i = 1; i <= MAX_PUSH_SUBSCRIPTIONS_PER_USER + 3; i += 1) {
+      await upsertPushSubscription({
+        userId: 'push-user-a',
+        endpoint: `https://fcm.googleapis.com/fcm/send/cap-${i}`,
+        keys: { p256dh: validP256dh1, auth: validAuth1 },
+      });
+    }
+    assert.equal((await listUserPushSubscriptions('push-user-a')).length, MAX_PUSH_SUBSCRIPTIONS_PER_USER);
+    await purgeUserNotificationsAndReminders({ userId: 'push-user-a' });
     assert.equal((await listUserPushSubscriptions('push-user-a')).length, 0);
 
     // Direct delete on non-existent endpoint succeeds idempotently with removedCount 0
@@ -607,5 +677,133 @@ test('Web Push subscriptions validate endpoints via SSRF guard, persist in push-
     clearSsrfDnsCache();
     invalidateUserProfileCache();
     await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('broadcast notifications isolate per-user read receipts, trigger realtime SSE + Redis broadcast, and block REST guest leaks', async () => {
+  const original = {
+    dataDir: env.dataDir,
+    hasDatabaseUrl: env.hasDatabaseUrl,
+    supabaseRestEnabled: env.supabaseRestEnabled,
+    supabaseUrl: env.supabaseUrl,
+    supabasePublishableKey: env.supabasePublishableKey,
+    fetch: globalThis.fetch,
+  };
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'notifications-broadcast-sec-'));
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+
+  const redisPublished = [];
+  _setRedisPubSubForTests({
+    pub: {
+      publish: async (channel, raw) => {
+        redisPublished.push({ channel, msg: JSON.parse(raw) });
+      },
+    },
+    sub: { on() {}, subscribe: async () => {}, unsubscribe: async () => {} },
+  });
+
+  const userARes = createMockSseResponse();
+  const unsubA = subscribeUserEvents('user-bc-a', userARes);
+
+  try {
+    const bc = await broadcastAdminNotification({
+      category: 'system',
+      title: 'Bảo trì hệ thống',
+      body: 'Hệ thống sẽ nâng cấp lúc 2:00 sáng.',
+      actionUrl: '/notifications',
+    });
+    assert.equal(bc.userId, null);
+    assert.equal(bc.deviceFingerprint, null);
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.match(userARes.chunks.join(''), /event: notification/);
+    assert.match(userARes.chunks.join(''), /Bảo trì hệ thống/);
+    assert.ok(
+      redisPublished.some(
+        (entry) =>
+          entry.channel === 'sse:system:broadcast' &&
+          entry.msg.control === '__system_broadcast' &&
+          entry.msg.broadcastEventType === 'notification'
+      )
+    );
+
+    const beforeA = await listNotifications({ userId: 'user-bc-a' });
+    const beforeB = await listNotifications({ userId: 'user-bc-b' });
+    assert.equal(beforeA.unreadCount, 1);
+    assert.equal(beforeB.unreadCount, 1);
+    assert.equal(beforeA.items[0].isRead, false);
+    assert.equal(beforeB.items[0].isRead, false);
+
+    await markNotificationRead({ notificationId: bc.id, userId: 'user-bc-a' });
+    const afterA = await listNotifications({ userId: 'user-bc-a' });
+    const afterB = await listNotifications({ userId: 'user-bc-b' });
+    assert.equal(afterA.unreadCount, 0);
+    assert.equal(afterA.items[0].isRead, true);
+    assert.equal(afterB.unreadCount, 1);
+    assert.equal(afterB.items[0].isRead, false);
+
+    const bc2 = await broadcastAdminNotification({
+      category: 'system',
+      title: 'Phiên bản mới',
+      body: 'Cập nhật v1.0.32.',
+    });
+    const markAllB = await markAllNotificationsRead({ userId: 'user-bc-b' });
+    assert.equal(markAllB.updatedCount, 2);
+    assert.equal((await listNotifications({ userId: 'user-bc-b' })).unreadCount, 0);
+    const checkA = await listNotifications({ userId: 'user-bc-a' });
+    assert.equal(checkA.unreadCount, 1);
+    assert.equal(checkA.items.find((n) => n.id === bc2.id).isRead, false);
+
+    env.supabaseRestEnabled = true;
+    env.supabaseUrl = 'https://notif-rest.supabase.test';
+    env.supabasePublishableKey = 'sb_publishable_key';
+    let capturedOrFilter = null;
+    globalThis.fetch = async (url) => {
+      const parsed = new URL(String(url));
+      if (parsed.pathname === '/rest/v1/user_notifications') {
+        capturedOrFilter = parsed.searchParams.get('or');
+        return jsonResponse([
+          {
+            id: 'bc-rest-1',
+            user_id: null,
+            device_fingerprint: null,
+            category: 'system',
+            title: 'Global',
+            body: 'Body',
+            action_url: null,
+            is_read: true,
+            created_at: '2026-12-26T00:00:00Z',
+          },
+        ]);
+      }
+      if (parsed.pathname === '/rest/v1/notification_broadcast_reads') {
+        return jsonResponse([]);
+      }
+      return jsonResponse([]);
+    };
+
+    const restList = await listNotifications({
+      userId: 'user-rest-1',
+      accessToken: 'jwt-rest-1',
+    });
+    assert.equal(
+      capturedOrFilter,
+      '(user_id.eq.user-rest-1,and(user_id.is.null,device_fingerprint.is.null))'
+    );
+    assert.equal(restList.items[0].isRead, false);
+    assert.equal(restList.unreadCount, 1);
+  } finally {
+    unsubA();
+    await closeAllSseConnections();
+    _setRedisPubSubForTests(null);
+    globalThis.fetch = original.fetch;
+    env.dataDir = original.dataDir;
+    env.hasDatabaseUrl = original.hasDatabaseUrl;
+    env.supabaseRestEnabled = original.supabaseRestEnabled;
+    env.supabaseUrl = original.supabaseUrl;
+    env.supabasePublishableKey = original.supabasePublishableKey;
+    await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

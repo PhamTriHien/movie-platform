@@ -137,7 +137,10 @@ class _PlansScreenState extends State<PlansScreen> {
           ),
           FilledButton(
             onPressed: () => Navigator.of(dialogContext).pop(true),
-            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(dialogContext).colorScheme.error,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
             child: const Text('Xác nhận hủy'),
           ),
         ],
@@ -325,6 +328,7 @@ class _PlansScreenState extends State<PlansScreen> {
             );
           } else {
             final isWideDesktop = MediaQuery.sizeOf(context).width >= 900;
+            final colorScheme = Theme.of(context).colorScheme;
 
             body = Center(
               key: const ValueKey('plans-content'),
@@ -336,8 +340,8 @@ class _PlansScreenState extends State<PlansScreen> {
                   if (_paymentReturnBanner != null) ...[
                     Card(
                       color: (_paymentReturnSuccess
-                              ? Colors.green
-                              : Colors.orange)
+                              ? AppTheme.success
+                              : colorScheme.primary)
                           .withValues(alpha: 0.14),
                       child: Padding(
                         padding: const EdgeInsets.all(14),
@@ -348,8 +352,8 @@ class _PlansScreenState extends State<PlansScreen> {
                                   ? Icons.check_circle_outline
                                   : Icons.info_outline,
                               color: _paymentReturnSuccess
-                                  ? Colors.greenAccent
-                                  : Colors.orangeAccent,
+                                  ? AppTheme.success
+                                  : colorScheme.primary,
                             ),
                             const SizedBox(width: 10),
                             Expanded(
@@ -659,6 +663,7 @@ class _VoucherBoxCard extends StatelessWidget {
                   SizedBox(
                     width: 210,
                     child: DropdownButtonFormField<String>(
+                      key: ValueKey<String?>(selectedPlanCode),
                       initialValue: selectedPlanCode,
                       isDense: true,
                       decoration: const InputDecoration(
@@ -707,7 +712,7 @@ class _VoucherBoxCard extends StatelessWidget {
               Text(
                 'Mã ${preview!.code} hợp lệ: giảm ${formatCurrencyVnd(preview!.discountVnd)} · Còn ${formatCurrencyVnd(preview!.finalAmountVnd)}',
                 style: const TextStyle(
-                  color: Colors.greenAccent,
+                  color: AppTheme.success,
                   fontWeight: FontWeight.w600,
                   fontSize: 13,
                 ),
@@ -717,7 +722,10 @@ class _VoucherBoxCard extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 errorMessage!,
-                style: const TextStyle(color: Colors.redAccent, fontSize: 13),
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.error,
+                  fontSize: 13,
+                ),
               ),
             ],
           ],
@@ -834,7 +842,7 @@ class _ReferralCard extends StatelessWidget {
               Text(
                 successMessage!,
                 style: const TextStyle(
-                  color: Colors.greenAccent,
+                  color: AppTheme.success,
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
                 ),
@@ -844,7 +852,7 @@ class _ReferralCard extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 errorMessage!,
-                style: const TextStyle(color: Colors.redAccent, fontSize: 13),
+                style: TextStyle(color: colorScheme.error, fontSize: 13),
               ),
             ],
           ],
@@ -908,7 +916,7 @@ class _MyRentalsSection extends StatelessWidget {
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
                       color: r.isActiveNow
-                          ? Colors.greenAccent
+                          ? AppTheme.success
                           : AppTheme.textSecondary,
                     ),
                   ),

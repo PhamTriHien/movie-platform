@@ -76,6 +76,7 @@ class RewardsViewModel extends ChangeNotifier {
   RedeemRewardResult? lastRedeemResult;
 
   Timer? _adTimer;
+  int _loadEpoch = 0;
   bool _disposed = false;
 
   bool get isSignedIn => _authSession.isSignedIn;
@@ -83,6 +84,7 @@ class RewardsViewModel extends ChangeNotifier {
       activeAdSession != null && adCountdownSeconds <= 0 && !isClaimingAd;
 
   Future<void> load() async {
+    final epoch = ++_loadEpoch;
     isLoading = true;
     errorMessage = null;
     notifyListeners();
@@ -92,16 +94,16 @@ class RewardsViewModel extends ChangeNotifier {
         _coinRepository.fetchWallet(),
         _coinRepository.fetchRewardsCatalog(),
       ]);
-      if (_disposed) return;
+      if (_disposed || epoch != _loadEpoch) return;
       wallet = results[0] as CoinWalletSummary;
       final catalog = results[1] as CoinRewardsCatalog;
       rewards = catalog.rewards;
       redemptions = catalog.redemptions;
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _loadEpoch) return;
       errorMessage = formatUserError(e);
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _loadEpoch) {
         isLoading = false;
         notifyListeners();
       }
@@ -155,8 +157,8 @@ class RewardsViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> startRewardedAd() async {
-    if (isStartingAd || activeAdSession != null) return;
+  Future<bool> startRewardedAd() async {
+    if (isStartingAd || activeAdSession != null) return false;
     isStartingAd = true;
     actionErrorMessage = null;
     successMessage = null;
@@ -165,17 +167,20 @@ class RewardsViewModel extends ChangeNotifier {
 
     try {
       final session = await _coinRepository.startAdReward();
-      if (_disposed) return;
+      if (_disposed) return true;
       activeAdSession = session;
       adCountdownSeconds = session.minWatchSeconds;
       adCountdownNotifier.value = adCountdownSeconds;
       _startAdCountdown();
+      return true;
     } on DomainApiException catch (e) {
-      if (_disposed) return;
+      if (_disposed) return false;
       actionErrorMessage = e.message;
+      return false;
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed) return false;
       actionErrorMessage = formatUserError(e);
+      return false;
     } finally {
       if (!_disposed) {
         isStartingAd = false;

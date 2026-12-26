@@ -18,8 +18,9 @@
 -keepclassmembers class * implements androidx.media3.exoplayer.offline.Downloader {
     public <init>(...);
 }
+-keep class androidx.tvprovider.** { *; }
 -keep class android.media.MediaDrm** { *; }
--keep class android.media.audiofx.LoudnessEnhancer { *; }
+-keep class android.media.audiofx.** { *; }
 
 -keep class kotlin.Metadata { *; }
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations

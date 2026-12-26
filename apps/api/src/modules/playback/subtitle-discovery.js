@@ -13,6 +13,7 @@ import {
   isSquashedPinyin,
   VI_DIACRITIC_RE,
 } from '../../integrations/metadata/title-translation.service.js';
+import { sanitizeUpstreamHeaders } from '../../integrations/video-provider/external-hls.provider.js';
 import {
   createTtlCache,
   deterministicUuid,
@@ -35,10 +36,13 @@ const ASR_SCRIPT_PATH = path.resolve(__dirname, '../../../scripts/asr_transcribe
 const DISCOVERY_CACHE_TTL_MS = 30 * 60 * 1000;
 const NEGATIVE_DISCOVERY_CACHE_TTL_MS = 3 * 60 * 1000;
 const DISCOVERY_TIMEOUT_MS = 6000;
+const MAX_DISCOVERY_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_HLS_MANIFEST_BYTES = 4 * 1024 * 1024;
 const AUTO_SYNC_MAX_SHIFT_SECONDS = 30;
 const AUTO_SYNC_VAD_TIMEOUT_MS = 25_000;
+const MAX_CONCURRENT_VAD_PROCS = 2;
 const NEGATIVE_CACHE_SENTINEL = { __negative: true };
+const VAD_HEADER_KEY_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 
 const HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -49,6 +53,22 @@ const NON_LATIN_SCRIPT_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\u0e00-\u0e
 const discoveryCache = createTtlCache(250);
 const inFlightDiscovery = new Map();
 let customAutoSyncVadRunner = null;
+let activeVadProcs = 0;
+
+function sanitizeVadHeaders(rawHeaders) {
+  const filtered = sanitizeUpstreamHeaders(rawHeaders);
+  const clean = {};
+  for (const [key, value] of Object.entries(filtered)) {
+    if (/[\u0000-\u001f\u007f]/.test(key)) continue;
+    const cleanKey = key.trim();
+    if (!cleanKey || !VAD_HEADER_KEY_RE.test(cleanKey)) continue;
+    const cleanVal = String(value).replace(/[\u0000-\u001f\u007f\r\n]+/g, '').trim();
+    if (cleanVal) {
+      clean[cleanKey] = cleanVal;
+    }
+  }
+  return clean;
+}
 
 function isEmptyDiscoveryPayload(payload) {
   if (!payload) return true;
@@ -70,20 +90,22 @@ async function fetchJsonWithTimeout(url, timeoutMs = DISCOVERY_TIMEOUT_MS) {
     return inFlightDiscovery.get(url);
   }
   const task = (async () => {
-    const validated = await assertSafeExternalUrl(url);
     try {
-      const response = await fetch(validated.toString(), {
+      const { response } = await fetchWithSafeRedirects(url, {
         headers: {
           'user-agent': SUBTITLE_HEADERS['user-agent'],
           accept: 'application/json',
         },
-        signal: AbortSignal.timeout(timeoutMs),
+        maxRedirects: 3,
+        timeoutMs,
       });
       if (!response.ok) {
+        response.body?.cancel?.().catch(() => {});
         discoveryCache.set(url, NEGATIVE_CACHE_SENTINEL, NEGATIVE_DISCOVERY_CACHE_TTL_MS);
         return null;
       }
-      const payload = await response.json();
+      const rawBuf = await readBufferWithLimit(response, MAX_DISCOVERY_JSON_BYTES);
+      const payload = JSON.parse(rawBuf.toString('utf8'));
       const ttl = isEmptyDiscoveryPayload(payload)
         ? NEGATIVE_DISCOVERY_CACHE_TTL_MS
         : DISCOVERY_CACHE_TTL_MS;
@@ -658,6 +680,7 @@ async function discoverHlsManifestSubtitles({
       timeoutMs: 3500,
     });
     if (!response.ok) {
+      response.body?.cancel?.().catch(() => {});
       return [];
     }
     const manifestBuf = await readBufferWithLimit(response, MAX_HLS_MANIFEST_BYTES);
@@ -1167,23 +1190,51 @@ export function estimateSubtitleShiftFromOnsets(
     return { shiftSeconds: 0, confidence: 0, matchedOnsets: 0 };
   }
 
+  const mergedSpeech = [];
+  for (const sp of speech) {
+    const prev = mergedSpeech[mergedSpeech.length - 1];
+    if (prev && sp.start <= prev.end) {
+      if (sp.end > prev.end) prev.end = sp.end;
+    } else {
+      mergedSpeech.push({ start: sp.start, end: sp.end });
+    }
+  }
+
   const scoreDelta = (delta) => {
     let score = 0;
     let matchedOnsets = 0;
-    for (const cue of evalCues) {
+    let onsetIdx = 0;
+    let ovIdx = 0;
+    const speechLen = speech.length;
+    const mergedLen = mergedSpeech.length;
+
+    for (let cIdx = 0; cIdx < evalCues.length; cIdx += 1) {
+      const cue = evalCues[cIdx];
       const shiftedStart = cue.start + delta;
       const shiftedEnd = cue.end + delta;
       if (shiftedEnd < 0 || shiftedStart > maxSpeechEnd + 2) continue;
 
+      while (onsetIdx < speechLen && speech[onsetIdx].start < shiftedStart) {
+        onsetIdx += 1;
+      }
       let bestOnsetDiff = Infinity;
-      let overlapSec = 0;
-      for (const sp of speech) {
-        const diff = Math.abs(shiftedStart - sp.start);
-        if (diff < bestOnsetDiff) {
-          bestOnsetDiff = diff;
+      if (onsetIdx < speechLen) {
+        bestOnsetDiff = Math.abs(shiftedStart - speech[onsetIdx].start);
+      }
+      if (onsetIdx > 0) {
+        const prevDiff = Math.abs(shiftedStart - speech[onsetIdx - 1].start);
+        if (prevDiff < bestOnsetDiff) {
+          bestOnsetDiff = prevDiff;
         }
-        const ovStart = Math.max(shiftedStart, sp.start);
-        const ovEnd = Math.min(shiftedEnd, sp.end);
+      }
+
+      while (ovIdx < mergedLen && mergedSpeech[ovIdx].end <= shiftedStart) {
+        ovIdx += 1;
+      }
+      let overlapSec = 0;
+      for (let j = ovIdx; j < mergedLen && mergedSpeech[j].start < shiftedEnd; j += 1) {
+        const ovStart = shiftedStart > mergedSpeech[j].start ? shiftedStart : mergedSpeech[j].start;
+        const ovEnd = shiftedEnd < mergedSpeech[j].end ? shiftedEnd : mergedSpeech[j].end;
         if (ovEnd > ovStart) {
           overlapSec += ovEnd - ovStart;
         }
@@ -1244,16 +1295,32 @@ export function estimateSubtitleShiftFromOnsets(
 }
 
 async function runPythonVadOnStream({ streamUrl, streamType = '', headers = null, maxDurationSeconds = 60 }) {
-  if (customAutoSyncVadRunner) {
-    return customAutoSyncVadRunner({ streamUrl, streamType, headers, maxDurationSeconds });
+  if (activeVadProcs >= MAX_CONCURRENT_VAD_PROCS) {
+    throw new HttpError(
+      429,
+      'Too many concurrent audio auto-sync requests, please retry shortly',
+      'Too Many Requests'
+    );
   }
-  await assertSafeExternalUrl(streamUrl);
-  const pythonBin = env.asrPythonBin || 'python';
-  return new Promise((resolve, reject) => {
-    const proc = spawn(pythonBin, [ASR_SCRIPT_PATH, '--vad-only'], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+  const safeHeaders = sanitizeVadHeaders(headers);
+  activeVadProcs += 1;
+  try {
+    if (customAutoSyncVadRunner) {
+      return await customAutoSyncVadRunner({
+        streamUrl,
+        streamType,
+        headers: safeHeaders,
+        maxDurationSeconds,
+      });
+    }
+    await assertSafeExternalUrl(streamUrl);
+    const pythonBin = env.asrPythonBin || 'python';
+    return await new Promise((resolve, reject) => {
+      const proc = spawn(pythonBin, [ASR_SCRIPT_PATH, '--vad-only'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      proc.stdin?.on('error', () => {});
     let settled = false;
     let vadPayload = null;
     let workerError = null;
@@ -1309,20 +1376,23 @@ async function runPythonVadOnStream({ streamUrl, streamType = '', headers = null
       finish(new HttpError(422, `Unable to analyze stream audio for auto-sync: ${detail}`, 'Unprocessable Entity'));
     });
 
-    try {
-      proc.stdin.write(
-        `${JSON.stringify({
-          streamUrl,
-          streamType,
-          headers: headers && typeof headers === 'object' ? headers : {},
-          maxDurationSeconds,
-        })}\n`
-      );
-      proc.stdin.end();
-    } catch (err) {
-      finish(new HttpError(502, err?.message || 'Failed to send stream to VAD worker', 'Bad Gateway'));
-    }
-  });
+      try {
+        proc.stdin.write(
+          `${JSON.stringify({
+            streamUrl,
+            streamType,
+            headers: safeHeaders,
+            maxDurationSeconds,
+          })}\n`
+        );
+        proc.stdin.end();
+      } catch (err) {
+        finish(new HttpError(502, err?.message || 'Failed to send stream to VAD worker', 'Bad Gateway'));
+      }
+    });
+  } finally {
+    activeVadProcs = Math.max(0, activeVadProcs - 1);
+  }
 }
 
 async function resolveAutoSyncCueIntervals({ vttText, vttUrl, cueTimestamps }) {

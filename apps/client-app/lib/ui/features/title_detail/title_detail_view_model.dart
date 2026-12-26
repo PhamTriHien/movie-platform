@@ -328,7 +328,7 @@ class TitleDetailViewModel extends ChangeNotifier {
                   await _catalogRepository.fetchWatchlist(includeRemote: true);
               if (_disposed || epoch != _loadEpoch) return;
               final nextSaved =
-                  localSaved || watchlist.any((item) => item.id == fetched.id);
+                  watchlist.any((item) => item.id == fetched.id);
               if (isInWatchlist != nextSaved) {
                 isInWatchlist = nextSaved;
                 notifyIfCurrent();
@@ -338,7 +338,7 @@ class TitleDetailViewModel extends ChangeNotifier {
         }(),
         _loadReviewsInternal(notifyLoading: false),
         () async {
-          await _loadFallbackRecommendations(fetched);
+          await _loadFallbackRecommendations(fetched, epoch);
           if (fallbackRelatedTitles.isNotEmpty) {
             notifyIfCurrent();
           }
@@ -374,7 +374,11 @@ class TitleDetailViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> _loadFallbackRecommendations(TitleDetail fetched) async {
+  Future<void> _loadFallbackRecommendations(
+    TitleDetail fetched,
+    int epoch,
+  ) async {
+    if (epoch != _loadEpoch || _disposed) return;
     if (fetched.relatedTitles.isNotEmpty) {
       fallbackRelatedTitles = const [];
       return;
@@ -389,11 +393,10 @@ class TitleDetailViewModel extends ChangeNotifier {
         isKids: isKidsMode,
         limit: 12,
       );
-      if (!_disposed) {
-        fallbackRelatedTitles = isKidsMode
-            ? rec.items.where(isKidsSafeTitle).toList(growable: false)
-            : rec.items;
-      }
+      if (epoch != _loadEpoch || _disposed) return;
+      fallbackRelatedTitles = isKidsMode
+          ? rec.items.where(isKidsSafeTitle).toList(growable: false)
+          : rec.items;
     } catch (_) {
       // Non-fatal fallback recommendation failure
     }

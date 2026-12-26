@@ -13,14 +13,14 @@ import {
   SECURITY_HEADERS,
 } from './serve-flutter-web.js';
 
-function rawRequest(port, reqPath, headers = {}) {
+function rawRequest(port, reqPath, headers = {}, method = 'GET') {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
         host: '127.0.0.1',
         port,
         path: reqPath,
-        method: 'GET',
+        method,
         headers,
       },
       (res) => {
@@ -60,7 +60,20 @@ describe('serve-flutter-web', () => {
 
     await fsp.writeFile(
       path.join(webRoot, 'index.html'),
-      '<!DOCTYPE html><html><head><title>Rạp Phim Trực Tuyến</title></head><body>ok</body></html>'
+      [
+        '<!DOCTYPE html><html><head>',
+        '<meta name="description" content="Default description">',
+        '<meta property="og:type" content="website">',
+        '<meta property="og:title" content="Rạp Phim Trực Tuyến">',
+        '<meta property="og:description" content="Default description">',
+        '<meta property="og:image" content="icons/Icon-512.png">',
+        '<meta name="twitter:card" content="summary_large_image">',
+        '<meta name="twitter:title" content="Rạp Phim Trực Tuyến">',
+        '<meta name="twitter:description" content="Default description">',
+        '<meta name="twitter:image" content="icons/Icon-512.png">',
+        '<title>Rạp Phim Trực Tuyến</title>',
+        '</head><body>ok</body></html>',
+      ].join('\n')
     );
     await fsp.writeFile(
       path.join(webRoot, 'flutter_service_worker.js'),
@@ -87,6 +100,11 @@ describe('serve-flutter-web', () => {
         title: 'Phim BBBB',
         synopsis: 'Mô tả phim BBBB có độ dài bằng nhau.',
         posterUrl: 'https://cdn.example.com/b.jpg',
+      },
+      'dollar-title': {
+        title: "Million $& Dollar $'100",
+        synopsis: "Synopsis with $& and $' tokens.",
+        posterUrl: 'https://cdn.example.com/dollar.jpg',
       },
     };
 
@@ -186,10 +204,16 @@ describe('serve-flutter-web', () => {
     assert.equal(indexRes.headers['cache-control'], 'no-store, must-revalidate');
 
     const vendorRes = await rawRequest(port, '/vendor/hls.min.js');
-    assert.equal(vendorRes.headers['cache-control'], 'public, max-age=31536000, immutable');
+    assert.equal(
+      vendorRes.headers['cache-control'],
+      'public, max-age=3600, stale-while-revalidate=86400'
+    );
 
     const ckRes = await rawRequest(port, '/canvaskit/canvaskit.wasm');
-    assert.equal(ckRes.headers['cache-control'], 'public, max-age=31536000, immutable');
+    assert.equal(
+      ckRes.headers['cache-control'],
+      'public, max-age=3600, stale-while-revalidate=86400'
+    );
 
     assert.equal(
       getCacheControl(path.join(webRoot, 'assets', 'app.json'), webRoot),
@@ -216,5 +240,54 @@ describe('serve-flutter-web', () => {
     });
     assert.equal(cachedA.status, 304);
     assert.equal(fetchCalls.get('slug-a'), 1);
+  });
+
+  it('replaces existing OG/Twitter meta tags without duplicates, supports /phim/ + HEAD, preserves $& tokens, and returns 404 for missing static assets', async () => {
+    const phimRes = await rawRequest(port, '/phim/dollar-title');
+    assert.equal(phimRes.status, 200);
+    assert.equal((phimRes.body.match(/property="og:title"/g) || []).length, 1);
+    assert.equal((phimRes.body.match(/property="og:description"/g) || []).length, 1);
+    assert.equal((phimRes.body.match(/property="og:image"/g) || []).length, 1);
+    assert.equal((phimRes.body.match(/property="og:url"/g) || []).length, 1);
+    assert.equal((phimRes.body.match(/name="twitter:title"/g) || []).length, 1);
+    assert.equal((phimRes.body.match(/name="twitter:description"/g) || []).length, 1);
+    assert.equal((phimRes.body.match(/name="twitter:image"/g) || []).length, 1);
+    assert.match(
+      phimRes.body,
+      new RegExp(`property="og:url" content="http://127\\.0\\.0\\.1:${port}/phim/dollar-title"`)
+    );
+    assert.match(phimRes.body, /Million \$&amp; Dollar \$&#39;100/);
+    assert.match(phimRes.body, /Synopsis with \$&amp; and \$&#39; tokens\./);
+
+    const headRes = await rawRequest(port, '/phim/dollar-title', {}, 'HEAD');
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.etag, phimRes.headers.etag);
+    assert.equal(headRes.body, '');
+
+    for (const missingAsset of [
+      '/assets/missing.png',
+      '/canvaskit/missing.wasm',
+      '/vendor/missing.js',
+      '/icons/missing.png',
+      '/nonexistent.css',
+    ]) {
+      const missingRes = await rawRequest(port, missingAsset);
+      assert.equal(missingRes.status, 404, `Expected 404 for ${missingAsset}`);
+    }
+
+    // SPA routes still fall back to index.html
+    const spaRes = await rawRequest(port, '/library');
+    assert.equal(spaRes.status, 200);
+    assert.match(spaRes.body, /Rạp Phim Trực Tuyến/);
+
+    // Concurrent Brotli compression requests complete cleanly
+    const [br1, br2] = await Promise.all([
+      rawRequest(port, '/assets/app.json', { 'Accept-Encoding': 'br' }),
+      rawRequest(port, '/assets/app.json', { 'Accept-Encoding': 'br' }),
+    ]);
+    assert.equal(br1.status, 200);
+    assert.equal(br2.status, 200);
+    assert.equal(br1.headers['content-encoding'], 'br');
+    assert.equal(br2.headers['content-encoding'], 'br');
   });
 });

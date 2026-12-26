@@ -41,6 +41,7 @@ class _ReviewsSectionState extends State<_ReviewsSection> {
   void initState() {
     super.initState();
     _authorController.text = widget.defaultAuthorName;
+    widget.viewModel.addListener(_onViewModelChanged);
     _syncFromMyReview();
   }
 
@@ -48,33 +49,49 @@ class _ReviewsSectionState extends State<_ReviewsSection> {
   void didUpdateWidget(covariant _ReviewsSection oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.viewModel != widget.viewModel) {
+      oldWidget.viewModel.removeListener(_onViewModelChanged);
+      widget.viewModel.addListener(_onViewModelChanged);
       _syncedMyReviewKey = null;
       _selectedRating = 5;
       _commentController.clear();
       _authorController.text = widget.defaultAuthorName;
+      _syncFromMyReview();
+    } else if (oldWidget.defaultAuthorName != widget.defaultAuthorName &&
+        _authorController.text.trim().isEmpty) {
+      _authorController.text = widget.defaultAuthorName;
     }
-    _syncFromMyReview();
   }
 
-  void _syncFromMyReview() {
+  void _onViewModelChanged() {
+    if (!mounted) return;
+    if (_syncFromMyReview()) {
+      setState(() {});
+    }
+  }
+
+  bool _syncFromMyReview() {
     final myReview = widget.viewModel.reviewsResponse?.myReview;
     final nextKey = myReview == null
         ? 'none'
         : '${myReview.id}:${myReview.rating}:${myReview.authorName}:${myReview.comment}';
-    if (_syncedMyReviewKey == nextKey) return;
+    if (_syncedMyReviewKey == nextKey) return false;
     _syncedMyReviewKey = nextKey;
 
     if (myReview != null) {
       _selectedRating = myReview.rating.clamp(1, 5);
       _authorController.text = myReview.authorName;
       _commentController.text = myReview.comment;
+      return true;
     } else if (_authorController.text.trim().isEmpty) {
       _authorController.text = widget.defaultAuthorName;
+      return true;
     }
+    return false;
   }
 
   @override
   void dispose() {
+    widget.viewModel.removeListener(_onViewModelChanged);
     _authorController.dispose();
     _commentController.dispose();
     super.dispose();
@@ -116,7 +133,6 @@ class _ReviewsSectionState extends State<_ReviewsSection> {
 
   @override
   Widget build(BuildContext context) {
-    _syncFromMyReview();
     final vm = widget.viewModel;
     final response = vm.reviewsResponse;
 
@@ -574,8 +590,8 @@ class _ReviewComposerCard extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 errorMessage!,
-                style: const TextStyle(
-                  color: Colors.redAccent,
+                style: TextStyle(
+                  color: colorScheme.error,
                   fontSize: 12,
                 ),
               ),

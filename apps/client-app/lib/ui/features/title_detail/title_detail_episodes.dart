@@ -103,6 +103,7 @@ class _EpisodesBlock extends StatelessWidget {
       children: [
         if (seasons.length > 1) ...[
           DropdownButtonFormField<int>(
+            key: ValueKey<int>(selectedSeasonIndex),
             initialValue: selectedSeasonIndex,
             decoration: const InputDecoration(labelText: 'Chọn mùa'),
             items: [
@@ -244,26 +245,20 @@ class _EpisodesBlock extends StatelessWidget {
               ),
             ),
           )
-        else
-          for (final episode in visibleEpisodes)
-            _EpisodeTile(
-              episode: episode,
-              isSingleMovie: isSingleMovie,
-              durationFallback:
-                  isSingleMovie ? singleMovieDurationFallback : null,
-              isDownloaded: downloadedEpisodeIds.contains(episode.id),
-              isCurrentProgress: activeProgressEpisodeId == episode.id,
-              isLocked: isEpisodeLocked?.call(episode) ?? false,
-              isUnlockedByCoins:
-                  isEpisodeUnlockedByCoins?.call(episode) ?? false,
-              unlockCostCoins: unlockCostCoins,
-              activeTask: activeDownloads[episode.id],
-              downloadProgress: downloadProgressByEpisode[episode.id] ??
-                  activeDownloads[episode.id]?.progress,
-              onWatch: () => onWatchEpisode(episode),
-              onDownload: () => onDownloadEpisode(episode),
-              onCancelDownload: () => onCancelDownload(episode.id),
+        else if (showAllFiltered &&
+            visibleEpisodes.length > _filteredRenderLimit)
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 560),
+            child: ListView.builder(
+              primary: false,
+              itemCount: visibleEpisodes.length,
+              itemBuilder: (context, index) => _buildEpisodeTile(
+                visibleEpisodes[index],
+              ),
             ),
+          )
+        else
+          for (final episode in visibleEpisodes) _buildEpisodeTile(episode),
         if (hasOverflowingFilter)
           Align(
             alignment: Alignment.center,
@@ -273,6 +268,25 @@ class _EpisodesBlock extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+
+  Widget _buildEpisodeTile(EpisodeItem episode) {
+    return _EpisodeTile(
+      episode: episode,
+      isSingleMovie: isSingleMovie,
+      durationFallback: isSingleMovie ? singleMovieDurationFallback : null,
+      isDownloaded: downloadedEpisodeIds.contains(episode.id),
+      isCurrentProgress: activeProgressEpisodeId == episode.id,
+      isLocked: isEpisodeLocked?.call(episode) ?? false,
+      isUnlockedByCoins: isEpisodeUnlockedByCoins?.call(episode) ?? false,
+      unlockCostCoins: unlockCostCoins,
+      activeTask: activeDownloads[episode.id],
+      downloadProgress: downloadProgressByEpisode[episode.id] ??
+          activeDownloads[episode.id]?.progress,
+      onWatch: () => onWatchEpisode(episode),
+      onDownload: () => onDownloadEpisode(episode),
+      onCancelDownload: () => onCancelDownload(episode.id),
     );
   }
 }
@@ -399,7 +413,7 @@ class _EpisodeTile extends StatelessWidget {
                               vertical: 2,
                             ),
                             decoration: BoxDecoration(
-                              color: Colors.green.withValues(alpha: 0.16),
+                              color: AppTheme.success.withValues(alpha: 0.16),
                               borderRadius: BorderRadius.circular(999),
                             ),
                             child: const Text(
@@ -407,7 +421,7 @@ class _EpisodeTile extends StatelessWidget {
                               style: TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.w700,
-                                color: Colors.greenAccent,
+                                color: AppTheme.success,
                               ),
                             ),
                           ),
@@ -445,8 +459,10 @@ class _EpisodeTile extends StatelessWidget {
                   onPressed: activeTask?.isCancelling == true
                       ? null
                       : onCancelDownload,
-                  icon:
-                      const Icon(Icons.cancel_outlined, color: Colors.redAccent),
+                  icon: Icon(
+                    Icons.cancel_outlined,
+                    color: colorScheme.error,
+                  ),
                 )
               else
                 IconButton(

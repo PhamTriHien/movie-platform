@@ -10,9 +10,15 @@ typedef RealtimeSseFrameCallback = void Function(
 });
 
 class RealtimeSseConnection {
-  RealtimeSseConnection({required this._close});
+  RealtimeSseConnection({
+    required this._close,
+    required this._isClosed,
+  });
 
   final Future<void> Function() _close;
+  final bool Function() _isClosed;
+
+  bool get isClosed => _isClosed();
 
   Future<void> close() => _close();
 }
@@ -25,6 +31,8 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
   required RealtimeSseFrameCallback onEvent,
   required void Function(Object? error) onDisconnected,
   http.Client Function()? httpClientFactory,
+  void Function(Future<void> Function() abort)? onRegisterAbort,
+  Duration connectTimeout = const Duration(seconds: 15),
 }) async {
   final client = httpClientFactory?.call() ?? http.Client();
   var closed = false;
@@ -33,10 +41,17 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
   Future<void> closeConnection() async {
     if (closed) return;
     closed = true;
-    await lineSub?.cancel();
+    final sub = lineSub;
     lineSub = null;
-    client.close();
+    try {
+      await sub?.cancel();
+    } catch (_) {}
+    try {
+      client.close();
+    } catch (_) {}
   }
+
+  onRegisterAbort?.call(closeConnection);
 
   try {
     final request = http.Request('GET', uri);
@@ -49,17 +64,27 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
       request.headers['Last-Event-ID'] = lastEventId;
     }
 
-    final response = await client.send(request);
+    final response = await client.send(request).timeout(connectTimeout);
     if (closed) {
-      client.close();
-      return RealtimeSseConnection(close: closeConnection);
+      try {
+        client.close();
+      } catch (_) {}
+      return RealtimeSseConnection(
+        close: closeConnection,
+        isClosed: () => closed,
+      );
     }
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       closed = true;
-      client.close();
+      try {
+        client.close();
+      } catch (_) {}
       onDisconnected(StateError('SSE HTTP ${response.statusCode}'));
-      return RealtimeSseConnection(close: closeConnection);
+      return RealtimeSseConnection(
+        close: closeConnection,
+        isClosed: () => closed,
+      );
     }
 
     onConnected();
@@ -140,5 +165,8 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
     }
   }
 
-  return RealtimeSseConnection(close: closeConnection);
+  return RealtimeSseConnection(
+    close: closeConnection,
+    isClosed: () => closed,
+  );
 }

@@ -258,6 +258,18 @@ Future<bool> _bootstrapLocalApi(Uri healthUri, int port) async {
     return false;
   }
 
+  if (Platform.isWindows && spawnedPid > 0) {
+    try {
+      const channel = MethodChannel('com.movieplatform/window_controls');
+      await channel.invokeMethod<bool>(
+        'attachChildProcessToJob',
+        {'pid': spawnedPid},
+      );
+    } catch (_) {
+      // Ignore if platform channel is unavailable (e.g. headless tests).
+    }
+  }
+
   final deadline = DateTime.now().add(const Duration(milliseconds: 6000));
   while (DateTime.now().isBefore(deadline)) {
     await Future<void>.delayed(const Duration(milliseconds: 200));

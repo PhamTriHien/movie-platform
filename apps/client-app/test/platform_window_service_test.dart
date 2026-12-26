@@ -14,6 +14,7 @@ import 'package:movie_client_app/data/services/api_client.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
 import 'package:movie_client_app/data/services/platform_window_service_io.dart';
 import 'package:movie_client_app/data/services/pwa_install_service.dart';
+import 'package:movie_client_app/data/services/web_push_service.dart';
 import 'package:movie_client_app/data/services/secure_key_value_store.dart';
 import 'package:movie_client_app/domain/models/auth_models.dart';
 import 'package:movie_client_app/domain/models/offline_models.dart';
@@ -174,6 +175,7 @@ void main() {
             case 'removeWatchNextProgram':
             case 'shareText':
             case 'saveJsonDocument':
+            case 'attachChildProcessToJob':
               return true;
             case 'setMinimizeToTray':
               final args = call.arguments as Map<Object?, Object?>?;
@@ -509,6 +511,7 @@ void main() {
           'episodeTitle': 'Tập 4',
           'seasonNumber': 1,
           'episodeNumber': 4,
+          'posterAspectRatio': '16:9',
         });
 
         final removeCall = recordedCalls
@@ -605,8 +608,282 @@ void main() {
           ),
           isFalse,
         );
+        expect(
+          await allPlatformsService.attachChildProcessToJob(4242),
+          isFalse,
+        );
       },
     );
+
+    test(
+      'sends -1.0 for Android brightness reset instead of clamping to 0.0',
+      () async {
+        final androidService = PlatformWindowService(
+          registerCallbackHandler: false,
+          isWindowsOverride: false,
+          isAndroidOverride: true,
+        );
+        addTearDown(androidService.dispose);
+
+        await androidService.setScreenBrightness(-1.0);
+        await androidService.setScreenBrightness(-0.25);
+        await androidService.setScreenBrightness(0.0);
+        await androidService.setScreenBrightness(0.65);
+        await androidService.setScreenBrightness(1.8);
+        await androidService.setScreenBrightness(double.nan);
+
+        final brightnessCalls = recordedCalls
+            .where((c) => c.method == 'setScreenBrightness')
+            .toList();
+        expect(brightnessCalls, hasLength(5));
+        expect(brightnessCalls[0].arguments, {'brightness': -1.0});
+        expect(brightnessCalls[1].arguments, {'brightness': -1.0});
+        expect(brightnessCalls[2].arguments, {'brightness': 0.0});
+        expect(brightnessCalls[3].arguments, {'brightness': 0.65});
+        expect(brightnessCalls[4].arguments, {'brightness': 1.0});
+
+        recordedCalls.clear();
+        final nonAndroidService = PlatformWindowService(
+          registerCallbackHandler: false,
+          isWindowsOverride: true,
+          isAndroidOverride: false,
+        );
+        addTearDown(nonAndroidService.dispose);
+        await nonAndroidService.setScreenBrightness(-1.0);
+        expect(recordedCalls, isEmpty);
+      },
+    );
+
+    test(
+      'registerCallbackHandler: false does not hijack or clear active channel handler',
+      () async {
+        final liveCommands = <String>[];
+        final liveSub = service.mediaCommands.listen(liveCommands.add);
+        addTearDown(liveSub.cancel);
+
+        final transient = PlatformWindowService(
+          registerCallbackHandler: false,
+          isWindowsOverride: true,
+          isAndroidOverride: true,
+        );
+        final transientCommands = <String>[];
+        final transientSub = transient.mediaCommands.listen(
+          transientCommands.add,
+        );
+        addTearDown(transientSub.cancel);
+
+        expect(await transient.shareText(text: 'https://example.com'), isTrue);
+        expect(await transient.attachChildProcessToJob(9001), isTrue);
+
+        await emitNativeCallback('onPictureInPictureModeChanged', true);
+        await emitNativeCallback('onMediaCommand', 'play');
+        await Future<void>.delayed(Duration.zero);
+
+        expect(service.isInPictureInPicture.value, isTrue);
+        expect(transient.isInPictureInPicture.value, isFalse);
+        expect(liveCommands, ['play']);
+        expect(transientCommands, isEmpty);
+
+        transient.dispose();
+
+        await emitNativeCallback('onPictureInPictureModeChanged', false);
+        await emitNativeCallback('onMediaCommand', 'pause');
+        await Future<void>.delayed(Duration.zero);
+
+        expect(service.isInPictureInPicture.value, isFalse);
+        expect(liveCommands, ['play', 'pause']);
+      },
+    );
+
+    test(
+      'forwards custom posterAspectRatio on syncWatchNextProgram and attaches Windows child PIDs to job object',
+      () async {
+        final androidService = PlatformWindowService(
+          registerCallbackHandler: false,
+          isWindowsOverride: false,
+          isAndroidOverride: true,
+        );
+        addTearDown(androidService.dispose);
+
+        expect(
+          await androidService.syncWatchNextProgram(
+            internalProviderId: 'movie-poster-2x3',
+            title: 'Phim Điện Ảnh',
+            intentUri: 'movieplatform://watch/phim-dien-anh',
+            posterArtUri: 'https://cdn.example.com/poster-2x3.jpg',
+            posterAspectRatio: '2:3',
+          ),
+          isTrue,
+        );
+        expect(
+          await androidService.syncWatchNextProgram(
+            internalProviderId: 'movie-poster-blank',
+            title: 'Phim Mặc Định',
+            intentUri: 'movieplatform://watch/phim-mac-dinh',
+            posterAspectRatio: '   ',
+          ),
+          isTrue,
+        );
+
+        final syncCalls = recordedCalls
+            .where((c) => c.method == 'syncWatchNextProgram')
+            .toList();
+        expect(syncCalls, hasLength(2));
+        expect(
+          (syncCalls[0].arguments as Map<Object?, Object?>)['posterAspectRatio'],
+          '2:3',
+        );
+        expect(
+          (syncCalls[1].arguments as Map<Object?, Object?>)['posterAspectRatio'],
+          '16:9',
+        );
+
+        recordedCalls.clear();
+        final winService = PlatformWindowService(
+          registerCallbackHandler: false,
+          isWindowsOverride: true,
+          isAndroidOverride: false,
+        );
+        addTearDown(winService.dispose);
+
+        expect(await winService.attachChildProcessToJob(4242), isTrue);
+        expect(await winService.attachChildProcessToJob(0), isFalse);
+        expect(await winService.attachChildProcessToJob(-5), isFalse);
+        expect(await androidService.attachChildProcessToJob(4242), isFalse);
+
+        final jobCalls = recordedCalls
+            .where((c) => c.method == 'attachChildProcessToJob')
+            .toList();
+        expect(jobCalls, hasLength(1));
+        expect(jobCalls.single.arguments, {'pid': 4242});
+      },
+    );
+
+    test(
+      'applies isWindowsOverride and isAndroidOverride consistently across all platform-guarded methods',
+      () async {
+        final androidOnly = PlatformWindowService(
+          registerCallbackHandler: false,
+          isWindowsOverride: false,
+          isAndroidOverride: true,
+        );
+        addTearDown(androidOnly.dispose);
+
+        await androidOnly.setAlwaysOnTop(true);
+        await androidOnly.setFullscreen(true);
+        expect(await androidOnly.startWindowDrag(), isFalse);
+        await androidOnly.updateMediaPositionState(
+          durationSeconds: 120,
+          positionSeconds: 30,
+        );
+        expect(await androidOnly.setMinimizeToTray(true), isFalse);
+        expect(await androidOnly.attachChildProcessToJob(1234), isFalse);
+        expect(recordedCalls, isEmpty);
+
+        expect(await androidOnly.enterPictureInPicture(), isTrue);
+        expect(await androidOnly.exitPictureInPicture(), isTrue);
+        expect(
+          await androidOnly.setPipPlaybackState(isPlaying: true),
+          isTrue,
+        );
+        expect(
+          await androidOnly.updateMediaMetadata(
+            title: 'Android Film',
+            isPlaying: true,
+          ),
+          isTrue,
+        );
+        await androidOnly.setScreenBrightness(0.5);
+        await androidOnly.setKeepScreenOn(true);
+
+        expect(
+          recordedCalls.map((c) => c.method).toList(),
+          [
+            'enterPictureInPicture',
+            'exitPictureInPicture',
+            'setPipPlaybackState',
+            'updateMediaMetadata',
+            'setScreenBrightness',
+            'setKeepScreenOn',
+          ],
+        );
+
+        recordedCalls.clear();
+        final windowsOnly = PlatformWindowService(
+          registerCallbackHandler: false,
+          isWindowsOverride: true,
+          isAndroidOverride: false,
+        );
+        addTearDown(windowsOnly.dispose);
+
+        await windowsOnly.setScreenBrightness(0.5);
+        expect(recordedCalls, isEmpty);
+
+        await windowsOnly.setAlwaysOnTop(true);
+        await windowsOnly.setFullscreen(true);
+        expect(await windowsOnly.startWindowDrag(), isTrue);
+        expect(await windowsOnly.enterPictureInPicture(), isTrue);
+        expect(await windowsOnly.exitPictureInPicture(), isTrue);
+        expect(
+          await windowsOnly.setPipPlaybackState(isPlaying: true),
+          isTrue,
+        );
+        expect(
+          await windowsOnly.updateMediaMetadata(
+            title: 'Windows Film',
+            isPlaying: true,
+          ),
+          isTrue,
+        );
+        await windowsOnly.setKeepScreenOn(true);
+        expect(await windowsOnly.attachChildProcessToJob(777), isTrue);
+
+        expect(
+          recordedCalls.map((c) => c.method).toList(),
+          [
+            'setAlwaysOnTop',
+            'setFullscreen',
+            'startWindowDrag',
+            'enterPictureInPicture',
+            'exitPictureInPicture',
+            'setPipPlaybackState',
+            'updateMediaMetadata',
+            'setKeepScreenOn',
+            'attachChildProcessToJob',
+          ],
+        );
+      },
+    );
+
+    test('WebPushService IO fallback and WebPushSubscriptionData value semantics',
+        () async {
+      const pushService = WebPushService();
+      expect(pushService.isSupported, isFalse);
+      expect(await pushService.getPermissionState(), 'unsupported');
+      expect(await pushService.getCurrentSubscription(), isNull);
+      expect(await pushService.subscribe('dGVzdA'), isNull);
+      expect(await pushService.unsubscribe(), isNull);
+
+      const subA = WebPushSubscriptionData(
+        endpoint: 'https://push.example.com/sub/1',
+        p256dh: 'p256dh-key',
+        auth: 'auth-key',
+      );
+      const subB = WebPushSubscriptionData(
+        endpoint: 'https://push.example.com/sub/1',
+        p256dh: 'p256dh-key',
+        auth: 'auth-key',
+      );
+      expect(subA, equals(subB));
+      expect(subA.hashCode, equals(subB.hashCode));
+      expect(subA.toJson(), {
+        'endpoint': 'https://push.example.com/sub/1',
+        'keys': {
+          'p256dh': 'p256dh-key',
+          'auth': 'auth-key',
+        },
+      });
+    });
   });
 
   group('PwaInstallService update hooks & OfflineDownloadStatus', () {

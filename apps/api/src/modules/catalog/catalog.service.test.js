@@ -15,6 +15,7 @@ import {
 } from '../../integrations/video-provider/multi-source.aggregator.js';
 import { clearPhimApiCache } from '../../integrations/video-provider/phimapi.live.js';
 import { addToWatchlist, upsertWatchProgress } from '../activity/activity.service.js';
+import { buildPostgresKidsSafeSqlCondition } from './catalog-kids.js';
 import {
   clearCatalogCreditsCache,
   getCatalogRecommendations,
@@ -713,6 +714,32 @@ test('v1.0.31 Catalog Postgres split runs listTitles count+items in parallel and
     );
     assert.equal(seenSql.length, 1, `Expected early Kids short-circuit with 1 query, got ${seenSql.length}`);
     assert.ok(!seenSql.some((s) => s.includes('movie.title_credits') || s.includes('FROM movie.seasons')));
+
+    // v1.0.32 Kids SQL alignment + recommendations backfill exclusion + index-friendly joins
+    const kidsSql = buildPostgresKidsSafeSqlCondition('t');
+    assert.ok(kidsSql.includes('synopsis'), 'Expected Kids SQL filter to inspect synopsis/title text');
+    assert.ok(kidsSql.includes('18\\+'), 'Expected Kids SQL filter to block 18+ text');
+    assert.equal(isKidsSafeTitle({ title: 'Phim 18+ đặc biệt', genres: ['hai-huoc'] }), false);
+    assert.equal(isKidsSafeTitle({ title: 'Doraemon tập mới', genres: [] }), true);
+
+    seenSql.length = 0;
+    await getCatalogRecommendations({
+      userId: '00000000-0000-4000-8000-000000000055',
+      excludeSlugs: ['already-watched-slug'],
+      limit: 10,
+      kids: true,
+    });
+    const prefQueries = seenSql.filter(
+      (s) => s.includes('movie.live_watch_progress') || s.includes('movie.title_reviews')
+    );
+    assert.equal(prefQueries.length, 2);
+    for (const q of prefQueries) {
+      assert.ok(!q.includes(' OR t.'), `Expected index-friendly joins without OR join in: ${q}`);
+    }
+    const backfillQuery = seenSql.find(
+      (s) => s.includes('FROM movie.titles t') && s.includes('NOT (lower(t.slug) = ANY($1::text[]))')
+    );
+    assert.ok(backfillQuery, 'Expected backfill query to exclude watched/excluded slugs in SQL');
   } finally {
     await closePool();
     await new Promise((resolve) => server.close(resolve));

@@ -164,6 +164,14 @@ class Media3DownloadService : DownloadService(
         super.onCreate()
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        try {
+            downloadManager.pauseDownloads()
+        } catch (_: Exception) {
+        }
+        stopSelf(startId)
+    }
+
     override fun getDownloadManager(): DownloadManager =
         Media3DownloadService.getDownloadManager(applicationContext)
 

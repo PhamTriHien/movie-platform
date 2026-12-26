@@ -15,7 +15,8 @@ extension _AccountSettingsSection on _AccountScreenState {
       return const SizedBox.shrink();
     }
 
-    final primary = Theme.of(context).colorScheme.primary;
+    final colorScheme = Theme.of(context).colorScheme;
+    final primary = colorScheme.primary;
     final isSyncing = _viewModel.isSyncing;
     final lastSyncedAt = _viewModel.lastSyncedAt;
     final hasError = _viewModel.lastSyncError != null;
@@ -51,7 +52,7 @@ extension _AccountSettingsSection on _AccountScreenState {
                     : (lastSyncedAt != null
                         ? Icons.cloud_done_outlined
                         : Icons.cloud_sync_outlined),
-                color: hasError ? Colors.amberAccent : primary,
+                color: hasError ? colorScheme.error : primary,
               ),
             ),
             const SizedBox(width: 14),
@@ -68,7 +69,7 @@ extension _AccountSettingsSection on _AccountScreenState {
                     statusText,
                     style: TextStyle(
                       color: hasError
-                          ? Colors.amberAccent
+                          ? colorScheme.error
                           : AppTheme.textSecondary,
                       fontSize: 13,
                     ),
@@ -322,6 +323,43 @@ extension _AccountSettingsSection on _AccountScreenState {
                   ),
               ],
             ),
+            const Divider(height: 24),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Gu phim yêu thích',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        s.tasteGenres.isEmpty
+                            ? 'Chưa chọn thể loại yêu thích cho mục Dành cho bạn.'
+                            : s.tasteGenres
+                                .map(HomeTastePicker.labelForSlug)
+                                .join(', '),
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  onPressed: _openEditTasteGenresDialog,
+                  icon: const Icon(Icons.auto_awesome_outlined, size: 17),
+                  label: const Text('Chỉnh sửa gu phim'),
+                ),
+              ],
+            ),
           ],
         ),
       ),
@@ -556,17 +594,18 @@ extension _AccountSettingsSection on _AccountScreenState {
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: effectiveBgOpacity),
+                    color: Color(
+                      0xFF000000 | (s.subtitleBackgroundColorHex & 0x00FFFFFF),
+                    ).withValues(alpha: effectiveBgOpacity),
                     borderRadius: BorderRadius.circular(6),
                   ),
-                  child: Text(
-                    'Ví dụ phụ đề hiển thị khi xem phim',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: effectiveFontSize,
-                      color: Color(s.subtitleColorHex),
-                      height: 1.35,
-                    ),
+                  child: _buildSubtitlePreviewLine(
+                    text: 'Ví dụ phụ đề hiển thị khi xem phim',
+                    fontSize: effectiveFontSize,
+                    colorHex: s.subtitleColorHex,
+                    fontFamilyKey: s.subtitleFontFamily,
+                    edgeStyle: s.subtitleEdgeStyle,
+                    outlineEnabled: s.subtitleOutlineEnabled,
                   ),
                 ),
               ),
@@ -597,6 +636,101 @@ extension _AccountSettingsSection on _AccountScreenState {
         ),
       ),
     );
+  }
+
+  (String, List<String>) _resolveSubtitlePreviewFont(String family) {
+    return switch (family.trim().toLowerCase()) {
+      'serif' => ('Georgia', const <String>['Times New Roman', 'serif']),
+      'rounded' => (
+          'BeVietnamPro',
+          const <String>['ui-rounded', 'Segoe UI', 'sans-serif'],
+        ),
+      'mono' => ('Consolas', const <String>['Courier New', 'monospace']),
+      _ => ('BeVietnamPro', const <String>['sans-serif']),
+    };
+  }
+
+  Widget _buildSubtitlePreviewLine({
+    required String text,
+    required double fontSize,
+    required int colorHex,
+    required String fontFamilyKey,
+    required String edgeStyle,
+    required bool outlineEnabled,
+  }) {
+    final (fontFamily, fontFallback) =
+        _resolveSubtitlePreviewFont(fontFamilyKey);
+    final baseStyle = TextStyle(
+      fontSize: fontSize,
+      height: 1.35,
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFallback,
+    );
+    final textColor = Color(colorHex);
+    final normalizedEdge = edgeStyle.trim().toLowerCase();
+    final effectiveEdge =
+        (!outlineEnabled && normalizedEdge == 'outline') ? 'none' : normalizedEdge;
+
+    return switch (effectiveEdge) {
+      'none' => Text(
+          text,
+          textAlign: TextAlign.center,
+          style: baseStyle.copyWith(color: textColor),
+        ),
+      'shadow' => Text(
+          text,
+          textAlign: TextAlign.center,
+          style: baseStyle.copyWith(
+            color: textColor,
+            shadows: const [
+              Shadow(
+                color: Color(0xE6000000),
+                offset: Offset(1.5, 2.0),
+                blurRadius: 4.0,
+              ),
+            ],
+          ),
+        ),
+      'raised' => Text(
+          text,
+          textAlign: TextAlign.center,
+          style: baseStyle.copyWith(
+            color: textColor,
+            shadows: const [
+              Shadow(
+                color: Color(0x73FFFFFF),
+                offset: Offset(-0.8, -0.8),
+                blurRadius: 1.0,
+              ),
+              Shadow(
+                color: Color(0xF0000000),
+                offset: Offset(1.5, 2.0),
+                blurRadius: 2.5,
+              ),
+            ],
+          ),
+        ),
+      _ => Stack(
+          alignment: Alignment.center,
+          children: [
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: baseStyle.copyWith(
+                foreground: Paint()
+                  ..style = PaintingStyle.stroke
+                  ..strokeWidth = 2.6
+                  ..color = const Color(0xE6000000),
+              ),
+            ),
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: baseStyle.copyWith(color: textColor),
+            ),
+          ],
+        ),
+    };
   }
 
   Future<void> _confirmClearWatchHistory() async {
@@ -691,11 +825,19 @@ extension _AccountSettingsSection on _AccountScreenState {
       }
 
       if (PlatformInfo.isAndroid) {
-        final windowControl = widget.windowControl ?? PlatformWindowService();
-        final saved = await windowControl.saveJsonDocument(
-          fileName: 'movie-platform-backup.json',
-          content: rawJson,
-        );
+        final fallbackControl = widget.windowControl == null
+            ? PlatformWindowService(registerCallbackHandler: false)
+            : null;
+        final windowControl = widget.windowControl ?? fallbackControl!;
+        final bool saved;
+        try {
+          saved = await windowControl.saveJsonDocument(
+            fileName: fileName,
+            content: rawJson,
+          );
+        } finally {
+          fallbackControl?.dispose();
+        }
         if (!mounted) return;
         if (saved) {
           messenger.showSnackBar(

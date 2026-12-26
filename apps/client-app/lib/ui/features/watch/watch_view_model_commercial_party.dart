@@ -1,6 +1,32 @@
 part of 'watch_view_model.dart';
 
 extension WatchViewModelCommercialParty on WatchViewModel {
+  void _triggerSmartDownloadOnCompleted({
+    EpisodeItem? completedEpisodeOverride,
+    EpisodeItem? nextEpisodeOverride,
+  }) {
+    final completedEpId = completedEpisodeOverride?.id ??
+        currentEpisode?.id ??
+        offlineRecord?.episodeId;
+    if (completedEpId == null ||
+        settingsRepository?.current.smartDownloadsEnabled != true) {
+      return;
+    }
+    final targetNext = nextEpisodeOverride ?? nextEpisode;
+    final targetDetail = detail;
+    unawaited(
+      Future<void>(() async {
+        try {
+          await _offlineRepository.handleSmartDownloadOnCompleted(
+            completedEpisodeId: completedEpId,
+            nextEpisode: targetNext,
+            titleDetail: targetDetail,
+          );
+        } catch (_) {}
+      }),
+    );
+  }
+
   void _handlePlaybackCompleted() {
     _saveLocalProgress(forceCompleted: true);
     commercialRepository?.recordTelemetryEvent(
@@ -17,35 +43,32 @@ extension WatchViewModelCommercialParty on WatchViewModel {
       return;
     }
 
-    final completedEpId = currentEpisode?.id ?? offlineRecord?.episodeId;
-    if (completedEpId != null &&
-        settingsRepository?.current.smartDownloadsEnabled == true) {
-      unawaited(
-        Future<void>(() async {
-          try {
-            await _offlineRepository.handleSmartDownloadOnCompleted(
-              completedEpisodeId: completedEpId,
-              nextEpisode: nextEpisode,
-              titleDetail: detail,
-            );
-          } catch (_) {}
-        }),
-      );
-    }
+    _triggerSmartDownloadOnCompleted();
 
-    if (autoNextEnabled && hasNextEpisode) {
+    if (autoNextEnabled && hasNextEpisode && _canAutoAdvanceOrSkip) {
       _startAutoNextCountdown();
     }
   }
 
-  void _startAutoNextCountdown() {
+  void _startAutoNextCountdown({bool fromOutro = false}) {
     _autoNextTimer?.cancel();
     _autoNextTimer = null;
-    final countdown = bingeCountdownSeconds;
-    if (countdown <= 0) {
+    _autoNextTriggeredFromOutro = fromOutro;
+    if (!autoNextEnabled || !hasNextEpisode || !_canAutoAdvanceOrSkip) {
+      _autoNextTriggeredFromOutro = false;
       autoNextCountdownSeconds = null;
       _notifyStateChanged();
-      unawaited(playNextEpisode());
+      return;
+    }
+    final countdown = bingeCountdownSeconds;
+    if (countdown <= 0) {
+      _autoNextTriggeredFromOutro = false;
+      autoNextCountdownSeconds = null;
+      _notifyStateChanged();
+      if (fromOutro) {
+        _triggerSmartDownloadOnCompleted();
+      }
+      unawaited(playNextEpisode(markPreviousCompleted: true));
       return;
     }
     autoNextCountdownSeconds = countdown;
@@ -53,6 +76,14 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     _autoNextTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (_disposed) {
         timer.cancel();
+        return;
+      }
+      if (!autoNextEnabled || !hasNextEpisode || !_canAutoAdvanceOrSkip) {
+        timer.cancel();
+        _autoNextTimer = null;
+        _autoNextTriggeredFromOutro = false;
+        autoNextCountdownSeconds = null;
+        _notifyStateChanged();
         return;
       }
       final current = autoNextCountdownSeconds;
@@ -63,9 +94,14 @@ extension WatchViewModelCommercialParty on WatchViewModel {
       if (current <= 1) {
         timer.cancel();
         _autoNextTimer = null;
+        final triggeredFromOutro = _autoNextTriggeredFromOutro;
+        _autoNextTriggeredFromOutro = false;
         autoNextCountdownSeconds = null;
         _notifyStateChanged();
-        playNextEpisode();
+        if (triggeredFromOutro) {
+          _triggerSmartDownloadOnCompleted();
+        }
+        unawaited(playNextEpisode(markPreviousCompleted: true));
       } else {
         autoNextCountdownSeconds = current - 1;
       }
@@ -88,6 +124,7 @@ extension WatchViewModelCommercialParty on WatchViewModel {
   void cancelAutoNext() {
     _autoNextTimer?.cancel();
     _autoNextTimer = null;
+    _autoNextTriggeredFromOutro = false;
     if (autoNextCountdownSeconds != null) {
       autoNextCountdownSeconds = null;
     }
@@ -97,8 +134,13 @@ extension WatchViewModelCommercialParty on WatchViewModel {
   }
 
   Future<void> playNextNow() async {
+    final fromOutro = _autoNextTriggeredFromOutro;
+    final fromAutoNext = isAutoNextCountdownActive || fromOutro;
     cancelAutoNext();
-    await playNextEpisode();
+    if (fromOutro) {
+      _triggerSmartDownloadOnCompleted();
+    }
+    await playNextEpisode(markPreviousCompleted: fromAutoNext);
   }
 
   void setSleepTimer(SleepTimerPreset preset) {

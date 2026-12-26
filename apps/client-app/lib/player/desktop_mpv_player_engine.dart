@@ -11,9 +11,11 @@ import 'app_player_engine.dart';
 class DesktopMpvPlayerEngine implements AppPlayerEngine {
   static bool _mediaKitInitialized = false;
   static const List<int> _eqFrequenciesHz = [60, 230, 910, 3600, 14000];
+  static const Duration _eqApplyMinInterval = Duration(milliseconds: 90);
 
   mk.Player? _player;
   mkv.VideoController? _videoController;
+  Future<void>? _initFuture;
   final _snapshotController = StreamController<PlayerSnapshot>.broadcast();
   final List<StreamSubscription<dynamic>> _subscriptions = [];
 
@@ -26,8 +28,14 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   double _subtitleDelaySeconds = 0.0;
   String _audioEnhancementMode = 'normal';
   List<double> _equalizerGainsDb = const [0.0, 0.0, 0.0, 0.0, 0.0];
+  Timer? _eqDebounceTimer;
+  DateTime? _lastEqAppliedAt;
   bool _videoTrackDisabled = false;
+  String? _pendingVideoQualityId;
   bool _disposed = false;
+
+  bool get _hasActiveEqualizer =>
+      _equalizerGainsDb.any((g) => g.abs() >= 0.05);
   int _loadEpoch = 0;
   int _pendingInitialSeekEpoch = 0;
   bool _loadOpenCompleted = false;
@@ -44,28 +52,51 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   Stream<PlayerSnapshot> get snapshotStream => _snapshotController.stream;
 
   @override
-  Future<void> initialize() async {
-    if (_player != null) return;
+  Future<void> initialize() {
+    if (_disposed || _player != null) return Future<void>.value();
+    final existing = _initFuture;
+    if (existing != null) return existing;
+    final future = _initializeInternal();
+    _initFuture = future;
+    return future.whenComplete(() {
+      if (identical(_initFuture, future)) {
+        _initFuture = null;
+      }
+    });
+  }
+
+  Future<void> _initializeInternal() async {
+    if (_disposed || _player != null) return;
     if (!_mediaKitInitialized) {
       mk.MediaKit.ensureInitialized();
       _mediaKitInitialized = true;
     }
 
     final player = mk.Player();
-    final platform = player.platform;
-    if (platform is mk.NativePlayer) {
-      await platform.setProperty('audio-pitch-correction', 'yes');
-      await platform.setProperty('audio-channels', 'stereo');
-      await platform.setProperty('audio-buffer', '0.2');
-      await platform.setProperty('demuxer-max-bytes', '32MiB');
-      await platform.setProperty('demuxer-max-back-bytes', '12MiB');
-      await platform.setProperty('cache-secs', '30');
+    try {
+      final platform = player.platform;
+      if (platform is mk.NativePlayer) {
+        await platform.setProperty('audio-pitch-correction', 'yes');
+        await platform.setProperty('audio-channels', 'stereo');
+        await platform.setProperty('audio-buffer', '0.2');
+        await platform.setProperty('demuxer-max-bytes', '32MiB');
+        await platform.setProperty('demuxer-max-back-bytes', '12MiB');
+        await platform.setProperty('cache-secs', '30');
+      }
+      if (_disposed) {
+        await player.dispose();
+        return;
+      }
+      final controller = mkv.VideoController(player);
+      _player = player;
+      _videoController = controller;
+    } catch (_) {
+      await player.dispose();
+      rethrow;
     }
-    final controller = mkv.VideoController(player);
-    _player = player;
-    _videoController = controller;
-    if (_audioEnhancementMode != 'normal' ||
-        _equalizerGainsDb.any((g) => g.abs() >= 0.05)) {
+
+    if (_audioEnhancementMode != 'normal' || _hasActiveEqualizer) {
+      _lastEqAppliedAt = DateTime.now();
       await _applyAudioFilterChain();
     }
     if (_videoTrackDisabled) {
@@ -250,7 +281,9 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     final activeId = track.video.id;
     final hasOption =
         _snapshot.videoQualities.any((opt) => opt.id == activeId);
-    final nextId = hasOption ? activeId : 'auto';
+    final nextId = _videoTrackDisabled
+        ? (_pendingVideoQualityId ?? _snapshot.selectedQualityId)
+        : (hasOption ? activeId : 'auto');
 
     final activeAudioId = track.audio.id;
     final hasAudioOption =
@@ -272,10 +305,13 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   @override
   Future<void> load(PlayerMediaSource source) async {
     await initialize();
-    final player = _player!;
+    if (_disposed) return;
+    final player = _player;
+    if (player == null) return;
 
     _videoTracks = const [];
     _audioTracks = const [];
+    _pendingVideoQualityId = null;
     _emit(_snapshot.copyWith(
       status: PlayerStatus.loading,
       position: Duration.zero,
@@ -387,13 +423,38 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       'loudness' || 'night' || 'boost' => normalized,
       _ => 'normal',
     };
+    _eqDebounceTimer?.cancel();
+    _eqDebounceTimer = null;
+    _lastEqAppliedAt = DateTime.now();
     await _applyAudioFilterChain();
   }
 
   @override
   Future<void> setVideoTrackDisabled(bool disabled) async {
     _videoTrackDisabled = disabled;
+    if (disabled) {
+      await _applyVideoTrackDisabled();
+      return;
+    }
+    final pendingQuality = _pendingVideoQualityId;
+    _pendingVideoQualityId = null;
+    final player = _player;
+    if (player == null || _disposed) return;
+    if (pendingQuality != null && pendingQuality != 'auto') {
+      final match = _videoTracks.cast<mk.VideoTrack?>().firstWhere(
+            (t) => t?.id == pendingQuality,
+            orElse: () => null,
+          );
+      if (match != null) {
+        await player.setVideoTrack(match);
+        _emit(_snapshot.copyWith(selectedQualityId: match.id));
+        return;
+      }
+    }
     await _applyVideoTrackDisabled();
+    if (_disposed || _videoTrackDisabled) return;
+    await player.setVideoTrack(mk.VideoTrack.auto());
+    _emit(_snapshot.copyWith(selectedQualityId: 'auto'));
   }
 
   Future<void> _applyVideoTrackDisabled() async {
@@ -417,7 +478,30 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       },
       growable: false,
     );
-    await _applyAudioFilterChain();
+    if (_disposed || _player == null) return;
+
+    final isResetToFlat = !_hasActiveEqualizer;
+    final now = DateTime.now();
+    final lastApplied = _lastEqAppliedAt;
+    final canApplyImmediately = isResetToFlat ||
+        (_eqDebounceTimer == null &&
+            (lastApplied == null ||
+                now.difference(lastApplied) >= _eqApplyMinInterval));
+    if (canApplyImmediately) {
+      _eqDebounceTimer?.cancel();
+      _eqDebounceTimer = null;
+      _lastEqAppliedAt = now;
+      await _applyAudioFilterChain();
+      return;
+    }
+
+    _eqDebounceTimer?.cancel();
+    _eqDebounceTimer = Timer(_eqApplyMinInterval, () {
+      _eqDebounceTimer = null;
+      if (_disposed) return;
+      _lastEqAppliedAt = DateTime.now();
+      unawaited(_applyAudioFilterChain());
+    });
   }
 
   Future<void> _applyAudioFilterChain() async {
@@ -589,10 +673,16 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> selectVideoQuality(String qualityId) async {
+    if (_videoTrackDisabled) {
+      _pendingVideoQualityId = qualityId;
+      _emit(_snapshot.copyWith(selectedQualityId: qualityId));
+      return;
+    }
     final player = _player;
     if (player == null) return;
 
     if (qualityId == 'auto') {
+      _pendingVideoQualityId = null;
       await player.setVideoTrack(mk.VideoTrack.auto());
       _emit(_snapshot.copyWith(selectedQualityId: 'auto'));
       return;
@@ -603,6 +693,7 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
           orElse: () => null,
         );
     if (match == null) return;
+    _pendingVideoQualityId = null;
     await player.setVideoTrack(match);
     _emit(_snapshot.copyWith(selectedQualityId: match.id));
   }
@@ -793,6 +884,16 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     _pendingInitialSeekEpoch = 0;
     _subtitleOpSeq += 1;
     _pendingSubtitleTrack = null;
+    _pendingVideoQualityId = null;
+    _eqDebounceTimer?.cancel();
+    _eqDebounceTimer = null;
+    final pendingInit = _initFuture;
+    _initFuture = null;
+    if (pendingInit != null) {
+      try {
+        await pendingInit;
+      } catch (_) {}
+    }
     for (final sub in _subscriptions) {
       await sub.cancel();
     }

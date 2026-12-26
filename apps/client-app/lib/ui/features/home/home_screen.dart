@@ -408,6 +408,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         SliverToBoxAdapter(
                           child: RepaintBoundary(
                             child: HomeTastePicker(
+                              initialGenres: _viewModel.currentTasteGenres,
                               isKidsMode: _viewModel.isKidsMode,
                               isSaving: _viewModel.isSavingTasteGenres,
                               onSaveGenres: _viewModel.saveTasteGenres,
@@ -428,6 +429,10 @@ class _HomeScreenState extends State<HomeScreen> {
                                       .recommendedTitles.isNotEmpty &&
                                   _viewModel.recommendedTitles
                                       .every((t) => t.isLandscapePoster),
+                              seeAllLabel: 'Chỉnh sửa gu phim',
+                              onSeeAll: _viewModel.canEditTasteGenres
+                                  ? _viewModel.openTasteEditor
+                                  : null,
                               onTapTitle: (title) {
                                 context.push(buildTitleRoute(title.slug));
                               },
@@ -636,8 +641,10 @@ class _HomeLoadingSkeleton extends StatelessWidget {
 }
 
 double _portraitTextScaleExtra(BuildContext context) {
-  final scaled = MediaQuery.textScalerOf(context).scale(14.0);
-  return math.max(0.0, scaled - 14.0);
+  final scaler = MediaQuery.textScalerOf(context);
+  final titleExtra = math.max(0.0, scaler.scale(14.0) - 14.0) * 1.25 * 2;
+  final subtitleExtra = math.max(0.0, scaler.scale(12.0) - 12.0) * 1.35;
+  return titleExtra + subtitleExtra;
 }
 
 class _RailScrollState {

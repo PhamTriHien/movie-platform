@@ -12,6 +12,12 @@ SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
+import threading
+import time
+import urllib.error
+
+import asr_hls
+import asr_model
 import asr_transcribe
 import neural_tts_worker
 import trickplay_worker
@@ -344,6 +350,245 @@ class TestNeuralTtsWorker(unittest.TestCase):
         gap_start = chunk_len + 5
         gap_end = chunk_len + int(0.045 * sample_rate) - 5
         self.assertEqual(float(_real_np.max(_real_np.abs(joined[gap_start:gap_end]))), 0.0)
+
+    def test_espeak_lock_serializes_concurrent_piper_synthesize(self):
+        if _real_np is None:
+            self.skipTest('numpy not installed; skipping Piper concurrency test')
+
+        active = {'count': 0, 'max_concurrent': 0}
+        counter_lock = threading.Lock()
+
+        class _FakeChunk:
+            def __init__(self):
+                self.audio_float_array = _real_np.full(2205, 0.25, dtype=_real_np.float32)
+
+        class _FakeVoice:
+            class config:
+                sample_rate = 22050
+
+            def synthesize(self, text, cfg):
+                with counter_lock:
+                    active['count'] += 1
+                    if active['count'] > active['max_concurrent']:
+                        active['max_concurrent'] = active['count']
+                try:
+                    time.sleep(0.03)
+                    yield _FakeChunk()
+                finally:
+                    with counter_lock:
+                        active['count'] -= 1
+
+        class _FakeSynthesisConfig:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        fake_voice = _FakeVoice()
+        errors = []
+        results = []
+
+        def _run(idx):
+            try:
+                out = neural_tts_worker._synthesize_piper(
+                    {'modelKey': 'cake_v3', 'text': f'Xin chào {idx}'},
+                    1.0,
+                    req_id=f'req-{idx}',
+                )
+                results.append(out)
+            except Exception as exc:
+                errors.append(exc)
+
+        with (
+            mock.patch.object(neural_tts_worker, 'HAS_PIPER', True),
+            mock.patch.object(neural_tts_worker, 'np', _real_np),
+            mock.patch.object(neural_tts_worker, 'SynthesisConfig', _FakeSynthesisConfig),
+            mock.patch.object(neural_tts_worker, '_get_piper_voice', return_value=fake_voice),
+            mock.patch.object(neural_tts_worker, '_encode_pcm_to_mp3', return_value=b'ID3-fake-mp3'),
+        ):
+            threads = [threading.Thread(target=_run, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 4)
+        self.assertEqual(active['max_concurrent'], 1)
+
+
+class TestWave1SecurityAndModularity(unittest.TestCase):
+    def test_asr_hls_sanitize_headers_blocks_crlf_keys_and_values(self):
+        sanitized = asr_hls.sanitize_headers({
+            'Referer': 'https://cdn.example/video\r\nX-Injected: evil',
+            'X-Bad\r\nKey': 'val',
+            'X-Bad\nKey2': 'val',
+            'Authorization': 'Bearer secret',
+            'Cookie': 'sid=123',
+            'X-Valid-Header': '  clean-value\x00  ',
+        })
+        self.assertEqual(sanitized['Referer'], 'https://cdn.example/videoX-Injected: evil')
+        self.assertEqual(sanitized['X-Valid-Header'], 'clean-value')
+        self.assertNotIn('X-Bad\r\nKey', sanitized)
+        self.assertNotIn('X-Bad\nKey2', sanitized)
+        self.assertNotIn('Authorization', sanitized)
+        self.assertNotIn('Cookie', sanitized)
+
+        tp_sanitized = trickplay_worker.sanitize_headers({
+            'X-Bad\r\nKey': 'val',
+            'Referer': 'https://ok.test/\r\nInject: 1',
+        })
+        self.assertNotIn('X-Bad\r\nKey', tp_sanitized)
+        self.assertEqual(tp_sanitized['Referer'], 'https://ok.test/Inject: 1')
+
+    def test_safe_fetch_bytes_enforces_max_bytes_and_never_retries_403_or_404(self):
+        class _FakeUrllib3Resp:
+            def __init__(self, status=200, chunks=None, headers=None):
+                self.status = status
+                self._chunks = list(chunks or [])
+                self.headers = headers or {}
+                self.reason = 'Error' if status >= 400 else 'OK'
+                self.released = False
+                self.closed = False
+
+            def stream(self, amt=65536):
+                for c in self._chunks:
+                    yield c
+
+            def close(self):
+                self.closed = True
+
+            def release_conn(self):
+                self.released = True
+
+        # 1. max_bytes cap rejects oversized stream with preload_content=False
+        oversized_resp = _FakeUrllib3Resp(200, [b'a' * 64, b'b' * 64])
+        pool_calls = []
+
+        class _FakePool:
+            def __init__(self, handler):
+                self._handler = handler
+
+            def request(self, method, url, **kwargs):
+                pool_calls.append((method, url, kwargs))
+                return self._handler(method, url, kwargs)
+
+        with (
+            mock.patch.object(asr_hls, 'assert_safe_url', side_effect=lambda u: u),
+            mock.patch.object(asr_hls, '_HTTP_POOL', _FakePool(lambda m, u, kw: oversized_resp)),
+        ):
+            with self.assertRaises(ValueError):
+                asr_hls.safe_fetch_bytes('https://93.184.216.34/seg.ts', {}, retries=2, max_bytes=100)
+        self.assertEqual(len(pool_calls), 1)
+        self.assertIs(pool_calls[0][2].get('preload_content'), False)
+        self.assertTrue(oversized_resp.released)
+
+        # 2. Deterministic 404 and 403 fail immediately without sleeping or retrying
+        for status_code in (403, 404):
+            for mod in (asr_hls, trickplay_worker):
+                attempts = []
+                sleep_calls = []
+                fake_pool = _FakePool(lambda m, u, kw, sc=status_code: (attempts.append(u), _FakeUrllib3Resp(sc))[1])
+                with (
+                    mock.patch.object(mod, 'assert_safe_url', side_effect=lambda u: u),
+                    mock.patch.object(mod, '_HTTP_POOL', fake_pool),
+                    mock.patch.object(mod.time, 'sleep', side_effect=sleep_calls.append),
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        mod.safe_fetch_bytes('https://93.184.216.34/missing.ts', {}, retries=3)
+                self.assertEqual(ctx.exception.code, status_code)
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(sleep_calls, [])
+
+        # 3. Transient 503 retries and succeeds on 2nd attempt
+        seq = [_FakeUrllib3Resp(503), _FakeUrllib3Resp(200, [b'ok-data'])]
+        sleep_calls = []
+        with (
+            mock.patch.object(asr_hls, 'assert_safe_url', side_effect=lambda u: u),
+            mock.patch.object(asr_hls, '_HTTP_POOL', _FakePool(lambda m, u, kw: seq.pop(0))),
+            mock.patch.object(asr_hls.time, 'sleep', side_effect=sleep_calls.append),
+        ):
+            data, _ = asr_hls.safe_fetch_bytes('https://93.184.216.34/retry.ts', {}, retries=3)
+        self.assertEqual(data, b'ok-data')
+        self.assertEqual(len(sleep_calls), 1)
+
+    def test_resolve_safe_stream_url_blocks_ssrf_redirect_and_av_open_disables_redirects(self):
+        class _RedirectPool:
+            def request(self, method, url, **kwargs):
+                class _Resp:
+                    status = 302
+                    headers = {'Location': 'http://127.0.0.1/internal.mp4'}
+                    reason = 'Found'
+                    def close(self): pass
+                    def release_conn(self): pass
+                return _Resp()
+
+        with mock.patch.object(asr_hls, '_HTTP_POOL', _RedirectPool()):
+            with self.assertRaises(ValueError):
+                asr_hls.resolve_safe_stream_url('https://93.184.216.34/start.mp4', {})
+
+        # Verify run_vad_only passes follow_redirects='0' and calls resolve_safe_stream_url
+        captured_av_calls = []
+
+        class _FakeContainer:
+            class streams:
+                audio = ['fake-audio']
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def decode(self, stream): return []
+
+        class _FakeAv:
+            class AudioResampler:
+                def __init__(self, **kw): pass
+            @staticmethod
+            def open(url, options=None):
+                captured_av_calls.append((url, dict(options or {})))
+                return _FakeContainer()
+
+        emitted = []
+        with (
+            mock.patch.object(asr_transcribe, 'av', _FakeAv),
+            mock.patch.object(asr_transcribe, 'np', _real_np if _real_np is not None else mock.MagicMock()),
+            mock.patch.object(
+                asr_transcribe,
+                'resolve_safe_stream_url',
+                return_value='https://93.184.216.34/final.mp4',
+            ) as resolve_mock,
+            mock.patch.object(asr_transcribe, 'detect_speech_intervals_vad', return_value=[]),
+        ):
+            asr_transcribe.run_vad_only(
+                {'streamUrl': 'https://93.184.216.34/start.mp4', 'streamType': 'mp4'},
+                emit_fn=emitted.append,
+            )
+        resolve_mock.assert_called_once()
+        self.assertEqual(len(captured_av_calls), 1)
+        self.assertEqual(captured_av_calls[0][0], 'https://93.184.216.34/final.mp4')
+        self.assertEqual(captured_av_calls[0][1].get('follow_redirects'), '0')
+
+    def test_asr_model_split_exports_and_cuda_vram_guard(self):
+        self.assertIs(asr_transcribe.resolve_model_and_beam, asr_model.resolve_model_and_beam)
+        self.assertIs(asr_transcribe.resolve_device_and_compute, asr_model.resolve_device_and_compute)
+        self.assertIs(asr_transcribe._is_cuda_runtime_error, asr_model._is_cuda_runtime_error)
+        self.assertEqual(asr_model.resolve_model_and_beam('auto', 0, 'cuda'), ('small', 2))
+        self.assertEqual(asr_model.resolve_model_and_beam('auto', 0, 'cpu'), ('base', 1))
+
+        class _DummyModel:
+            def __init__(self, name, **kwargs):
+                self.name = name
+                self.kwargs = kwargs
+            def transcribe(self, audio, **kwargs):
+                return [], None
+
+        model, dev, comp, eff_model, eff_beam, is_auto_m, is_auto_b = asr_model.resolve_and_load_whisper_model(
+            'auto',
+            0,
+            'cuda',
+            'int8',
+            4,
+            whisper_model_cls=_DummyModel,
+            probe_cuda_dlls=lambda: True,
+            probe_cuda_free_vram_bytes=lambda: int(1.4 * 1024 * 1024 * 1024),
+        )
+        self.assertEqual((dev, comp, eff_model, eff_beam, is_auto_m, is_auto_b), ('cuda', 'int8_float16', 'base', 2, True, True))
+        self.assertEqual(model.name, 'base')
 
 
 if __name__ == '__main__':

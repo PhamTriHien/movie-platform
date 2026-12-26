@@ -41,7 +41,8 @@ class _FloatingHomeHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final themeColors = AppThemeColors.of(context);
     final colorScheme = Theme.of(context).colorScheme;
-    final compact = MediaQuery.sizeOf(context).width < 520;
+    final width = MediaQuery.sizeOf(context).width;
+    final compact = width < 520;
     final buttonStyle = IconButton.styleFrom(
       backgroundColor: Colors.black.withValues(alpha: 0.42),
       foregroundColor: AppTheme.textPrimary,
@@ -145,6 +146,52 @@ class _FloatingHomeHeader extends StatelessWidget {
                       onPressed: onTapKidsBadge,
                     ),
                     const SizedBox(width: 8),
+                  ] else if (isKidsMode && compact) ...[
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: 'Chế độ trẻ em',
+                      child: TvFocusable(
+                        borderRadius: BorderRadius.circular(999),
+                        focusBorderColor: Colors.white,
+                        ensureVisible: false,
+                        semanticLabel: 'Chế độ trẻ em',
+                        onTap: onTapKidsBadge,
+                        builder: (context, isFocused, isHovered) => Container(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: width >= 400 ? 7 : 5,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isHovered
+                                ? colorScheme.primary.withValues(alpha: 0.9)
+                                : colorScheme.primary,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.child_care,
+                                size: 14,
+                                color: colorScheme.onPrimary,
+                              ),
+                              if (width >= 400) ...[
+                                const SizedBox(width: 3),
+                                Text(
+                                  'Trẻ em',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: colorScheme.onPrimary,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
                   ],
                   if (showRewardsPill && onTapRewards != null) ...[
                     TvFocusable(

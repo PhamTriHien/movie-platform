@@ -222,15 +222,22 @@ class ProfileRepository extends ChangeNotifier {
     if (target == null) {
       throw StateError('Không tìm thấy hồ sơ.');
     }
+    if (target.hasPin) {
+      final ok = await verifyProfilePin(target.id, currentPin ?? '');
+      if (!ok) {
+        throw StateError('Mã PIN hiện tại không chính xác.');
+      }
+    } else if ((activeProfile.isKids || isKidsMode) &&
+        !target.isKids &&
+        _hasKidsPin) {
+      final ok = await verifyKidsPin(currentPin ?? '');
+      if (!ok) {
+        throw StateError('Mã PIN phụ huynh không chính xác.');
+      }
+    }
     final trimmedPin = pin?.trim() ?? '';
     final ViewerProfile updated;
     if (trimmedPin.isEmpty) {
-      if (target.hasPin && currentPin != null) {
-        final ok = await verifyProfilePin(profileId, currentPin);
-        if (!ok) {
-          throw StateError('Mã PIN hiện tại không chính xác.');
-        }
-      }
       updated = target.copyWith(
         clearPinHash: true,
         updatedAt: DateTime.now().toUtc(),
@@ -263,17 +270,34 @@ class ProfileRepository extends ChangeNotifier {
     return _verifyEncodedPin(stored, pin);
   }
 
-  Future<void> deleteProfile(String profileId, {String? pin}) async {
+  Future<void> deleteProfile(
+    String profileId, {
+    String? pin,
+    String? kidsPin,
+  }) async {
+    if (!_loaded) {
+      await load();
+    }
     if (profileId == ViewerProfile.defaultProfileId) {
       throw StateError('Không thể xóa hồ sơ mặc định.');
     }
+    final target = findProfileById(profileId);
+    if (target != null && target.hasPin) {
+      final ok = await verifyProfilePin(target.id, pin ?? kidsPin ?? '');
+      if (!ok) {
+        throw StateError('Mã PIN hồ sơ không chính xác.');
+      }
+    }
     if (isKidsMode && _hasKidsPin) {
-      final ok = await verifyKidsPin(pin ?? '');
+      final ok = await verifyKidsPin(kidsPin ?? pin ?? '');
       if (!ok) {
         throw StateError('Vui lòng nhập đúng mã PIN phụ huynh.');
       }
     }
+    final thumbPaths =
+        await _localDb.listMomentThumbnailPaths(profileId: profileId);
     await _localDb.deleteViewerProfile(profileId);
+    await _localDb.deleteMomentThumbnailFiles(thumbPaths);
     _profiles = await _localDb.listViewerProfiles();
     final activeChanged = _activeProfileId == profileId;
     if (activeChanged) {

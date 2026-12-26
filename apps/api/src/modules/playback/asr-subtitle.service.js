@@ -54,6 +54,7 @@ export {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ASR_SCRIPT_PATH = path.resolve(__dirname, '../../../scripts/asr_transcribe.py');
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const ASR_CACHE_VERSION = 2;
 const ASR_CACHE_MAX_FILES = 500;
@@ -565,13 +566,14 @@ async function resolveEpisodeStream({ episodeId, sourceId, titleSlug = null, con
     };
   }
 
-  if (env.hasDatabaseUrl) {
+  const trimmedEpisodeId = typeof episodeId === 'string' ? episodeId.trim() : '';
+  if (env.hasDatabaseUrl && UUID_RE.test(trimmedEpisodeId)) {
     const epResult = await query(
       `SELECT e.id, e.duration_seconds, t.slug AS title_slug, t.title, t.original_title, t.synopsis
        FROM movie.episodes e
        JOIN movie.titles t ON t.id = e.title_id
        WHERE e.id = $1 AND e.status = 'published' AND t.status = 'published'`,
-      [episodeId]
+      [trimmedEpisodeId]
     );
     const dbEp = epResult.rows[0];
     if (!dbEp) {
@@ -718,10 +720,12 @@ function mergeSortedCues(existingCues, incomingCues) {
 
 function spawnDefaultWorker() {
   const pythonBin = env.asrPythonBin || 'python';
-  return spawn(pythonBin, [ASR_SCRIPT_PATH], {
+  const proc = spawn(pythonBin, [ASR_SCRIPT_PATH], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
+  proc.stdin?.on('error', () => {});
+  return proc;
 }
 
 function enqueueJobAction(job, workerSeq, fn) {
@@ -837,6 +841,7 @@ async function handleJobWorkerEvent(job, event, workerSeq) {
           sourceLanguage: job.language,
           previousLines: job.previousTranslatedLines || [],
           storyBible: job.storyBible,
+          _userGlossaryApplied: true,
           ...(hasSpeakerHints ? { speakers: combinedSpeakers } : {}),
         };
         const translatedResult = await translateWithRetry(combinedInputs, translationContext);
@@ -941,6 +946,7 @@ async function handleJobWorkerEvent(job, event, workerSeq) {
           sourceLanguage: job.language,
           previousLines: job.previousTranslatedLines || [],
           storyBible: job.storyBible,
+          _userGlossaryApplied: true,
         };
         const nextCues = [...job.cues];
         let flushedAny = false;
@@ -1024,6 +1030,7 @@ function ensurePersistentAsrWorker() {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
+  proc.stdin?.on('error', () => {});
   persistentWorkerProc = proc;
   persistentWorkerStderrLines = [];
 
@@ -1116,6 +1123,7 @@ function wireOneShotJobWorker(job, configPayload) {
   job.workerSeq = workerSeq;
   job.usingPersistentWorker = false;
   const proc = (customWorkerFactory || spawnDefaultWorker)(configPayload);
+  proc.stdin?.on('error', () => {});
   job.process = proc;
   resetJobIdleTimer(job);
 

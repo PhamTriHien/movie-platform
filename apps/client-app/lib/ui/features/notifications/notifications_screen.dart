@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/platform/platform_info.dart';
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
+import '../../../data/services/web_push_service.dart';
 import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/commercial_models.dart';
 import '../../app_router.dart';
@@ -19,11 +21,13 @@ class NotificationsScreen extends StatefulWidget {
     required this.commercialRepository,
     this.activityBus,
     this.settingsRepository,
+    this.webPushService,
   });
 
   final CommercialRepository commercialRepository;
   final UserActivityBus? activityBus;
   final SettingsRepository? settingsRepository;
+  final WebPushService? webPushService;
 
   @override
   State<NotificationsScreen> createState() => _NotificationsScreenState();
@@ -38,6 +42,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     (key: 'comment_reply', label: 'Phản hồi'),
     (key: 'billing', label: 'Gói cước'),
     (key: 'support', label: 'Hỗ trợ'),
+    (key: 'system', label: 'Hệ thống'),
   ];
 
   static const List<({String key, String label})> _mutableCategories = [
@@ -207,6 +212,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
 
   Future<void> _markItemRead(AppNotificationItem item) async {
     if (item.isRead) return;
+    final previousItems = _items;
     setState(() {
       _items = _items
           .map((e) => e.id == item.id ? e.copyWith(isRead: true) : e)
@@ -218,8 +224,20 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     try {
       await widget.commercialRepository.markNotificationRead(item.id);
       _notifyNotificationsBusIfNeeded(beforeVersion);
-    } catch (_) {
-      _notifyNotificationsBusIfNeeded(beforeVersion);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _items = _items.any((e) => e.id == item.id)
+              ? _items
+                  .map((e) => e.id == item.id ? e.copyWith(isRead: false) : e)
+                  .toList(growable: false)
+              : previousItems;
+          _unreadCount = _items.where((e) => !e.isRead).length;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(formatUserError(e))),
+        );
+      }
     } finally {
       _suppressActivityReload = false;
     }
@@ -246,260 +264,19 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     }
   }
 
-  String _formatHour(int hour) =>
-      '${hour.clamp(0, 23).toString().padLeft(2, '0')}:00';
-
   Future<void> _openNotificationSettingsSheet() async {
     await showAppAdaptiveSheet<void>(
       context: context,
       desktopWidth: 440,
       builder: (sheetContext) {
-        return StatefulBuilder(
-          builder: (context, setSheetState) {
-            final colors = AppThemeColors.of(context);
-            final colorScheme = Theme.of(context).colorScheme;
-            final settings = _currentSettings;
-            final quietEnabled = settings.quietHoursStartHour != null &&
-                settings.quietHoursEndHour != null;
-            final startHour = settings.quietHoursStartHour ?? 22;
-            final endHour = settings.quietHoursEndHour ?? 7;
-            final inQuietNow = settings.isInQuietHours();
-
-            Future<void> applySettings(AppSettings next) async {
-              await _persistSettings(next);
-              if (sheetContext.mounted) {
-                setSheetState(() {});
-              }
-            }
-
-            return SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.tune_rounded,
-                        color: colorScheme.primary,
-                        size: 22,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          'Cài đặt thông báo',
-                          style: Theme.of(context)
-                              .textTheme
-                              .titleMedium
-                              ?.copyWith(fontWeight: FontWeight.w800),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Đóng',
-                        onPressed: () => Navigator.of(sheetContext).pop(),
-                        icon: const Icon(Icons.close, size: 20),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: colors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: colorScheme.outline),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        SwitchListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: Row(
-                            children: [
-                              const Text(
-                                'Giờ yên tĩnh',
-                                style: TextStyle(fontWeight: FontWeight.w700),
-                              ),
-                              if (inQuietNow) ...[
-                                const SizedBox(width: 8),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: colorScheme.primary
-                                        .withValues(alpha: 0.16),
-                                    borderRadius: BorderRadius.circular(999),
-                                  ),
-                                  child: Text(
-                                    'Đang bật',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                      color: colorScheme.primary,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                          subtitle: Text(
-                            quietEnabled
-                                ? 'Tạm ẩn thông báo từ ${_formatHour(startHour)} đến ${_formatHour(endHour)}'
-                                : 'Tạm ẩn thông báo trong khung giờ nghỉ ngơi',
-                            style: const TextStyle(
-                              fontSize: 12.5,
-                              color: AppTheme.textSecondary,
-                            ),
-                          ),
-                          value: quietEnabled,
-                          onChanged: (enabled) {
-                            if (enabled) {
-                              applySettings(
-                                settings.copyWith(
-                                  quietHoursStartHour: startHour,
-                                  quietHoursEndHour: endHour,
-                                ),
-                              );
-                            } else {
-                              applySettings(
-                                settings.copyWith(clearQuietHours: true),
-                              );
-                            }
-                          },
-                        ),
-                        if (quietEnabled) ...[
-                          const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: DropdownButtonFormField<int>(
-                                  initialValue: startHour,
-                                  isDense: true,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Bắt đầu',
-                                  ),
-                                  items: [
-                                    for (var h = 0; h < 24; h++)
-                                      DropdownMenuItem(
-                                        value: h,
-                                        child: Text(_formatHour(h)),
-                                      ),
-                                  ],
-                                  onChanged: (value) {
-                                    if (value == null) return;
-                                    applySettings(
-                                      settings.copyWith(
-                                        quietHoursStartHour: value,
-                                        quietHoursEndHour: endHour,
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: DropdownButtonFormField<int>(
-                                  initialValue: endHour,
-                                  isDense: true,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Kết thúc',
-                                  ),
-                                  items: [
-                                    for (var h = 0; h < 24; h++)
-                                      DropdownMenuItem(
-                                        value: h,
-                                        child: Text(_formatHour(h)),
-                                      ),
-                                  ],
-                                  onChanged: (value) {
-                                    if (value == null) return;
-                                    applySettings(
-                                      settings.copyWith(
-                                        quietHoursStartHour: startHour,
-                                        quietHoursEndHour: value,
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    'Tắt thông báo theo nhóm',
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    decoration: BoxDecoration(
-                      color: colors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: colorScheme.outline),
-                    ),
-                    child: Column(
-                      children: [
-                        for (var i = 0; i < _mutableCategories.length; i++) ...[
-                          if (i > 0) const Divider(height: 1),
-                          Builder(
-                            builder: (context) {
-                              final cat = _mutableCategories[i];
-                              final isMuted = settings.mutedNotificationTypes
-                                  .contains(cat.key);
-                              return SwitchListTile(
-                                dense: true,
-                                title: Text(
-                                  cat.label,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                subtitle: Text(
-                                  isMuted
-                                      ? 'Đã tắt thông báo'
-                                      : 'Đang nhận thông báo',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    color: AppTheme.textSecondary,
-                                  ),
-                                ),
-                                value: isMuted,
-                                onChanged: (mute) {
-                                  final next = List<String>.from(
-                                    settings.mutedNotificationTypes,
-                                  );
-                                  if (mute) {
-                                    if (!next.contains(cat.key)) {
-                                      next.add(cat.key);
-                                    }
-                                  } else {
-                                    next.remove(cat.key);
-                                  }
-                                  applySettings(
-                                    settings.copyWith(
-                                      mutedNotificationTypes: next,
-                                    ),
-                                  );
-                                },
-                              );
-                            },
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
+        return _NotificationSettingsSheet(
+          commercialRepository: widget.commercialRepository,
+          webPushService: widget.webPushService ?? const WebPushService(),
+          settingsRepository: _resolvedSettingsRepo,
+          readCurrentSettings: () => _currentSettings,
+          persistSettings: _persistSettings,
+          mutableCategories: _mutableCategories,
+          onClose: () => Navigator.of(sheetContext).pop(),
         );
       },
     );
@@ -914,6 +691,507 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _NotificationSettingsSheet extends StatefulWidget {
+  const _NotificationSettingsSheet({
+    required this.commercialRepository,
+    required this.webPushService,
+    required this.settingsRepository,
+    required this.readCurrentSettings,
+    required this.persistSettings,
+    required this.mutableCategories,
+    required this.onClose,
+  });
+
+  final CommercialRepository commercialRepository;
+  final WebPushService webPushService;
+  final SettingsRepository? settingsRepository;
+  final AppSettings Function() readCurrentSettings;
+  final Future<void> Function(AppSettings next) persistSettings;
+  final List<({String key, String label})> mutableCategories;
+  final VoidCallback onClose;
+
+  @override
+  State<_NotificationSettingsSheet> createState() =>
+      _NotificationSettingsSheetState();
+}
+
+class _NotificationSettingsSheetState
+    extends State<_NotificationSettingsSheet> {
+  bool _pushConfigEnabled = false;
+  String? _pushPublicKey;
+  String _pushPermission = 'default';
+  WebPushSubscriptionData? _pushSubscription;
+  bool _isUpdatingPush = false;
+  String? _pushError;
+  bool _showQuietHoursAdjustedHelper = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.settingsRepository?.addListener(_handleExternalSettingsChanged);
+    if (widget.webPushService.isSupported) {
+      _loadWebPushState();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.settingsRepository?.removeListener(_handleExternalSettingsChanged);
+    super.dispose();
+  }
+
+  void _handleExternalSettingsChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  String _formatHour(int hour) =>
+      '${hour.clamp(0, 23).toString().padLeft(2, '0')}:00';
+
+  Future<void> _loadWebPushState() async {
+    try {
+      final config = await widget.commercialRepository.fetchPushConfig();
+      if (!mounted) return;
+      final permission = await widget.webPushService.getPermissionState();
+      if (!mounted) return;
+      final subscription = permission == 'granted'
+          ? await widget.webPushService.getCurrentSubscription()
+          : null;
+      if (!mounted) return;
+      setState(() {
+        _pushConfigEnabled = config.enabled;
+        _pushPublicKey = config.publicKey;
+        _pushPermission = permission;
+        _pushSubscription = subscription;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _toggleWebPush(bool enabled) async {
+    final publicKey = _pushPublicKey?.trim();
+    if (_isUpdatingPush || publicKey == null || publicKey.isEmpty) return;
+    setState(() {
+      _isUpdatingPush = true;
+      _pushError = null;
+    });
+    try {
+      if (enabled) {
+        final sub = await widget.webPushService.subscribe(publicKey);
+        final permission = await widget.webPushService.getPermissionState();
+        if (!mounted) return;
+        if (sub == null) {
+          setState(() {
+            _pushPermission = permission;
+            _pushSubscription = null;
+            if (permission != 'denied') {
+              _pushError = 'Không thể bật thông báo đẩy trên trình duyệt này.';
+            }
+          });
+          return;
+        }
+        try {
+          await widget.commercialRepository.savePushSubscription(
+            endpoint: sub.endpoint,
+            p256dh: sub.p256dh,
+            auth: sub.auth,
+            deviceLabel: PlatformInfo.deviceName,
+          );
+        } catch (e) {
+          try {
+            await widget.webPushService.unsubscribe();
+          } catch (_) {}
+          if (!mounted) return;
+          setState(() {
+            _pushPermission = permission;
+            _pushSubscription = null;
+            _pushError = formatUserError(e);
+          });
+          return;
+        }
+        if (!mounted) return;
+        setState(() {
+          _pushPermission = 'granted';
+          _pushSubscription = sub;
+        });
+      } else {
+        final previousEndpoint = _pushSubscription?.endpoint;
+        final unsubscribedEndpoint = await widget.webPushService.unsubscribe();
+        final endpointToDelete =
+            (unsubscribedEndpoint != null && unsubscribedEndpoint.isNotEmpty)
+                ? unsubscribedEndpoint
+                : previousEndpoint;
+        if (endpointToDelete != null && endpointToDelete.isNotEmpty) {
+          await widget.commercialRepository
+              .deletePushSubscription(endpointToDelete);
+        }
+        final permission = await widget.webPushService.getPermissionState();
+        if (!mounted) return;
+        setState(() {
+          _pushPermission = permission;
+          _pushSubscription = null;
+        });
+      }
+    } catch (e) {
+      final currentSub = await widget.webPushService.getCurrentSubscription();
+      final permission = await widget.webPushService.getPermissionState();
+      if (!mounted) return;
+      setState(() {
+        _pushPermission = permission;
+        _pushSubscription = currentSub;
+        _pushError = formatUserError(e);
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _isUpdatingPush = false);
+      }
+    }
+  }
+
+  Future<void> _applySettings(AppSettings next) async {
+    await widget.persistSettings(next);
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
+    final settings = widget.readCurrentSettings();
+    final quietEnabled = settings.quietHoursStartHour != null &&
+        settings.quietHoursEndHour != null;
+    final startHour = settings.quietHoursStartHour ?? 22;
+    final endHour = settings.quietHoursEndHour ?? 7;
+    final hasSameQuietHour = quietEnabled && startHour == endHour;
+    final inQuietNow = settings.isInQuietHours();
+    final showWebPushCard = widget.webPushService.isSupported &&
+        _pushConfigEnabled &&
+        _pushPublicKey != null &&
+        _pushPublicKey!.isNotEmpty;
+    final isPushDenied = _pushPermission == 'denied';
+    final isPushActive = !isPushDenied &&
+        _pushPermission == 'granted' &&
+        _pushSubscription != null;
+    final pushStatusText = isPushDenied
+        ? 'Trình duyệt đang chặn thông báo — hãy bật lại trong cài đặt trang web'
+        : isPushActive
+            ? 'Đang bật trên trình duyệt này'
+            : 'Chưa bật';
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.tune_rounded,
+                color: colorScheme.primary,
+                size: 22,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Cài đặt thông báo',
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleMedium
+                      ?.copyWith(fontWeight: FontWeight.w800),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Đóng',
+                onPressed: widget.onClose,
+                icon: const Icon(Icons.close, size: 20),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (showWebPushCard) ...[
+            Material(
+              color: colors.surfaceElevated,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: BorderSide(color: colorScheme.outline),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text(
+                      'Thông báo đẩy trình duyệt',
+                      style: TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    subtitle: Text(
+                      pushStatusText,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                    value: isPushActive,
+                    onChanged: (_isUpdatingPush || isPushDenied)
+                        ? null
+                        : _toggleWebPush,
+                  ),
+                  if (_pushError != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      _pushError!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colorScheme.error,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+          Material(
+            color: colors.surfaceElevated,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: colorScheme.outline),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      const Text(
+                        'Giờ yên tĩnh',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      if (inQuietNow)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color:
+                                colorScheme.primary.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            'Đang bật',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: colorScheme.primary,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  subtitle: Text(
+                    !quietEnabled
+                        ? 'Tạm ẩn thông báo trong khung giờ nghỉ ngơi'
+                        : hasSameQuietHour
+                            ? 'Giờ bắt đầu và kết thúc cần khác nhau'
+                            : 'Tạm ẩn thông báo từ ${_formatHour(startHour)} đến ${_formatHour(endHour)}',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: hasSameQuietHour
+                          ? colorScheme.error
+                          : AppTheme.textSecondary,
+                    ),
+                  ),
+                  value: quietEnabled,
+                  onChanged: (enabled) {
+                    _showQuietHoursAdjustedHelper = false;
+                    if (enabled) {
+                      final safeEnd = endHour == startHour
+                          ? (startHour + 1) % 24
+                          : endHour;
+                      _applySettings(
+                        settings.copyWith(
+                          quietHoursStartHour: startHour,
+                          quietHoursEndHour: safeEnd,
+                        ),
+                      );
+                    } else {
+                      _applySettings(
+                        settings.copyWith(clearQuietHours: true),
+                      );
+                    }
+                  },
+                ),
+                if (quietEnabled) ...[
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: DropdownButtonFormField<int>(
+                          key: ValueKey<String>('quiet-hours-start-$startHour'),
+                          initialValue: startHour,
+                          isDense: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Bắt đầu',
+                          ),
+                          items: [
+                            for (var h = 0; h < 24; h++)
+                              DropdownMenuItem(
+                                value: h,
+                                child: Text(_formatHour(h)),
+                              ),
+                          ],
+                          onChanged: (value) {
+                            if (value == null) return;
+                            final adjusted = value == endHour;
+                            final nextEnd =
+                                adjusted ? (value + 1) % 24 : endHour;
+                            _showQuietHoursAdjustedHelper = adjusted;
+                            _applySettings(
+                              settings.copyWith(
+                                quietHoursStartHour: value,
+                                quietHoursEndHour: nextEnd,
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: DropdownButtonFormField<int>(
+                          key: ValueKey<String>('quiet-hours-end-$endHour'),
+                          initialValue: endHour,
+                          isDense: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Kết thúc',
+                          ),
+                          items: [
+                            for (var h = 0; h < 24; h++)
+                              DropdownMenuItem(
+                                value: h,
+                                child: Text(_formatHour(h)),
+                              ),
+                          ],
+                          onChanged: (value) {
+                            if (value == null) return;
+                            final adjusted = value == startHour;
+                            final nextEnd =
+                                adjusted ? (startHour + 1) % 24 : value;
+                            _showQuietHoursAdjustedHelper = adjusted;
+                            _applySettings(
+                              settings.copyWith(
+                                quietHoursStartHour: startHour,
+                                quietHoursEndHour: nextEnd,
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (_showQuietHoursAdjustedHelper || hasSameQuietHour) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Giờ bắt đầu và kết thúc cần khác nhau',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: hasSameQuietHour
+                            ? colorScheme.error
+                            : AppTheme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ],
+              ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            'Nhận thông báo theo nhóm',
+            style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+          ),
+          const SizedBox(height: 8),
+          Material(
+            color: colors.surfaceElevated,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: colorScheme.outline),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                for (var i = 0; i < widget.mutableCategories.length; i++) ...[
+                  if (i > 0) const Divider(height: 1),
+                  Builder(
+                    builder: (context) {
+                      final cat = widget.mutableCategories[i];
+                      final isMuted = settings.mutedNotificationTypes
+                          .contains(cat.key);
+                      return SwitchListTile(
+                        dense: true,
+                        title: Text(
+                          cat.label,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        subtitle: Text(
+                          isMuted
+                              ? 'Đã tắt nhóm này'
+                              : 'Đang nhận thông báo',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppTheme.textSecondary,
+                          ),
+                        ),
+                        value: !isMuted,
+                        onChanged: (enabled) {
+                          final next = List<String>.from(
+                            settings.mutedNotificationTypes,
+                          );
+                          if (enabled) {
+                            next.remove(cat.key);
+                          } else {
+                            if (!next.contains(cat.key)) {
+                              next.add(cat.key);
+                            }
+                          }
+                          _applySettings(
+                            settings.copyWith(
+                              mutedNotificationTypes: next,
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +17,9 @@ export const MAX_CONCURRENT_TRICKPLAY_JOBS = 2;
 export const MAX_TRICKPLAY_CACHE_EPISODES = 50;
 export const MAX_TRICKPLAY_CACHE_BYTES = 250 * 1024 * 1024;
 const MAX_QUEUED_TRICKPLAY_JOBS = 16;
+const MAX_ERROR_JOBS = 64;
+const MAX_TRACKED_JOBS = 200;
+const ERROR_JOB_TTL_MS = 10 * 60 * 1000;
 const WORKER_TIMEOUT_MS = 180 * 1000;
 const CACHE_ID_RE = /^[0-9a-f]{40}$/;
 const SHEET_FILENAME_RE = /^sheet-(\d{1,2})\.webp$/;
@@ -173,7 +175,7 @@ async function readDiskMeta(cacheId) {
   const vttPath = path.join(dir, 'storyboard.vtt');
   const metaPath = path.join(dir, 'meta.json');
   try {
-    await fsp.access(vttPath, fs.constants.R_OK);
+    await fsp.access(vttPath, fsp.constants.R_OK);
   } catch {
     return null;
   }
@@ -189,6 +191,33 @@ async function readDiskMeta(cacheId) {
   }
 }
 
+function pruneTrackedJobs(nowMs = Date.now()) {
+  const errorKeys = [];
+  for (const [key, job] of jobsByCacheId.entries()) {
+    if (job.status === 'error') {
+      if (job.updatedAtMs && nowMs - job.updatedAtMs > ERROR_JOB_TTL_MS) {
+        jobsByCacheId.delete(key);
+      } else {
+        errorKeys.push(key);
+      }
+    }
+  }
+  if (errorKeys.length > MAX_ERROR_JOBS) {
+    const overflow = errorKeys.length - MAX_ERROR_JOBS;
+    for (let i = 0; i < overflow; i += 1) {
+      jobsByCacheId.delete(errorKeys[i]);
+    }
+  }
+  if (jobsByCacheId.size > MAX_TRACKED_JOBS) {
+    for (const [key, job] of jobsByCacheId.entries()) {
+      if (jobsByCacheId.size <= MAX_TRACKED_JOBS) break;
+      if (job.status !== 'processing' && job.status !== 'queued') {
+        jobsByCacheId.delete(key);
+      }
+    }
+  }
+}
+
 export function getCachedTrickplayUrl({
   episodeId,
   streamUrl,
@@ -198,15 +227,49 @@ export function getCachedTrickplayUrl({
     return null;
   }
   const cacheId = computeTrickplayCacheId(episodeId, streamUrl);
+  const existing = jobsByCacheId.get(cacheId);
+  if (existing?.status === 'ready') {
+    return buildTrickplayUrl(cacheId, apiPublicUrl);
+  }
+  return null;
+}
+
+export async function getCachedTrickplayUrlAsync({
+  episodeId,
+  streamUrl,
+  apiPublicUrl = env.apiPublicUrl,
+} = {}) {
+  if (!episodeId || !streamUrl || typeof episodeId !== 'string' || typeof streamUrl !== 'string') {
+    return null;
+  }
+  const cacheId = computeTrickplayCacheId(episodeId, streamUrl);
+  const existing = jobsByCacheId.get(cacheId);
+  if (existing?.status === 'ready') {
+    return buildTrickplayUrl(cacheId, apiPublicUrl);
+  }
+  if (existing && (existing.status === 'processing' || existing.status === 'queued')) {
+    return null;
+  }
   const vttPath = path.join(getCacheRoot(), cacheId, 'storyboard.vtt');
   try {
-    if (fs.existsSync(vttPath)) {
-      return buildTrickplayUrl(cacheId, apiPublicUrl);
-    }
+    await fsp.access(vttPath);
+    const meta = await readDiskMeta(cacheId);
+    jobsByCacheId.set(cacheId, {
+      cacheId,
+      episodeId,
+      streamUrl,
+      status: 'ready',
+      sheetCount: meta?.sheetCount || 1,
+      tileCount: meta?.tileCount || 0,
+      apiPublicUrl,
+      error: null,
+      updatedAtMs: Date.now(),
+    });
+    pruneTrackedJobs();
+    return buildTrickplayUrl(cacheId, apiPublicUrl);
   } catch {
     return null;
   }
-  return null;
 }
 
 async function computeDirectoryBytes(dirPath) {
@@ -354,10 +417,14 @@ function runTrickplayJob(job) {
       job.sheetCount = Number(parsed?.sheetCount || 0);
       job.tileCount = Number(parsed?.tileCount || 0);
       job.error = null;
+      job.updatedAtMs = Date.now();
+      pruneTrackedJobs();
       void pruneTrickplayDiskCache().catch(() => {});
     } else {
       job.status = 'error';
       job.error = errMsg || 'Trickplay generation failed';
+      job.updatedAtMs = Date.now();
+      pruneTrackedJobs();
     }
     activeWorkers = Math.max(0, activeWorkers - 1);
     drainTrickplayQueue();
@@ -477,7 +544,9 @@ export async function startTrickplayJob({
       apiPublicUrl: resolvedApiPublicUrl,
       error: null,
     };
+    cachedJob.updatedAtMs = Date.now();
     jobsByCacheId.set(cacheId, cachedJob);
+    pruneTrackedJobs();
     return formatJobResponse(cachedJob, resolvedApiPublicUrl);
   }
 
@@ -512,8 +581,10 @@ export async function startTrickplayJob({
     tileCount: 0,
     error: null,
     process: null,
+    updatedAtMs: Date.now(),
   };
   jobsByCacheId.set(cacheId, job);
+  pruneTrackedJobs();
   jobQueue.push(job);
   drainTrickplayQueue();
 

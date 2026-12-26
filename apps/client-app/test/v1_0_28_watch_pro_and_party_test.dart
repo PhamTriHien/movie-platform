@@ -155,6 +155,9 @@ class _TestAuthSession extends ChangeNotifier implements AuthSessionPort {
 }
 
 class _FakeWindowControl implements WindowControlPort {
+  final List<bool> fullscreenCalls = [];
+  int pipCalls = 0;
+
   @override
   final ValueNotifier<bool> isInPictureInPicture = ValueNotifier<bool>(false);
 
@@ -168,8 +171,10 @@ class _FakeWindowControl implements WindowControlPort {
     Rect? sourceRect,
     String? title,
     String? subtitle,
-  }) async =>
-      false;
+  }) async {
+    pipCalls += 1;
+    return true;
+  }
 
   @override
   Future<bool> exitPictureInPicture() async => false;
@@ -178,7 +183,9 @@ class _FakeWindowControl implements WindowControlPort {
   Future<void> setAlwaysOnTop(bool enabled) async {}
 
   @override
-  Future<void> setFullscreen(bool enabled) async {}
+  Future<void> setFullscreen(bool enabled) async {
+    fullscreenCalls.add(enabled);
+  }
 
   @override
   Future<void> setKeepScreenOn(bool enabled) async {}
@@ -241,8 +248,12 @@ class _FakeWindowControl implements WindowControlPort {
     String? episodeTitle,
     int? seasonNumber,
     int? episodeNumber,
+    String posterAspectRatio = '16:9',
   }) async =>
       false;
+
+  @override
+  Future<bool> attachChildProcessToJob(int pid) async => false;
 
   @override
   Future<bool> removeWatchNextProgram(String internalProviderId) async => false;
@@ -1393,6 +1404,186 @@ void main() {
       expect(find.text('Đánh dấu mốc Intro / Outro'), findsOneWidget);
 
       // Cleanly unmount and flush sequential async DB writes before FakeAsync invariant check
+      await tester.pumpWidget(const SizedBox.shrink());
+      for (var i = 0; i < 4; i += 1) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+    },
+  );
+
+  testWidgets(
+    'WatchScreen ignores Ctrl+C/Ctrl+F/Ctrl+P combos, opens shortcuts on Ctrl+/ and ?, and renders compact Audio-Only PiP',
+    (tester) async {
+      final storage = await tester.runAsync(
+        () => createLocalStorage('watch_widget_w3_keys_'),
+      );
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          await storage!.localDb.close();
+          if (await storage.tempDir.exists()) {
+            await storage.tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      const baseUrl = 'http://127.0.0.1:4000';
+      final mockHttp = MockClient((request) async {
+        if (request.url.path == '/v1/catalog/titles/test-series') {
+          return _jsonResp(_sampleTitleDetailJson());
+        }
+        if (request.url.path == '/v1/playback/session') {
+          return _jsonResp(_sampleSessionJson('ep-1', baseUrl));
+        }
+        if (request.url.path.contains('/subtitles/cached/vi-')) {
+          return http.Response(_viVttSample, 200);
+        }
+        return _jsonResp({});
+      });
+
+      final apiClient = ApiClient(baseUrl: baseUrl, httpClient: mockHttp);
+      final auth = _TestAuthSession(apiBaseUrl: baseUrl);
+      final engine = _ProFakePlayerEngine();
+      final windowControl = _FakeWindowControl();
+
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: WatchScreen(
+            slug: 'test-series',
+            catalogRepository: CatalogRepository(
+              apiClient: apiClient,
+              localDb: storage!.localDb,
+              authSession: auth,
+            ),
+            playbackRepository: PlaybackRepository(
+              apiClient: apiClient,
+              authSession: auth,
+              localDb: storage.localDb,
+              httpClient: mockHttp,
+            ),
+            offlineRepository: OfflineRepository(
+              apiClient: apiClient,
+              authSession: auth,
+              localDb: storage.localDb,
+              desktopVault: DesktopOfflineVault(),
+              androidBridge: AndroidMedia3OfflineBridge(),
+            ),
+            authSession: auth,
+            windowControl: windowControl,
+            playerEngineFactory: () => engine,
+            settingsRepository: storage.settingsRepo,
+            profileRepository: storage.profileRepo,
+          ),
+        ),
+      );
+
+      for (var i = 0;
+          i < 60 && engine.currentSnapshot.status != PlayerStatus.playing;
+          i += 1) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Ctrl+F, Ctrl+C, Ctrl+P must NOT trigger WatchScreen single-letter shortcuts
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyF);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyF);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyP);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyP);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(windowControl.fullscreenCalls, isEmpty);
+      expect(windowControl.pipCalls, 0);
+      expect(find.text('Bình luận & Đánh giá'), findsNothing);
+
+      // Ctrl+/ opens shortcuts dialog
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.slash);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.slash);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(find.text('Phím tắt trình phát'), findsOneWidget);
+
+      // Close shortcuts dialog
+      await tester.tap(find.text('Đóng'));
+      await tester.pumpAndSettle();
+      expect(find.text('Phím tắt trình phát'), findsNothing);
+
+      // Shift+/ ('?') opens shortcuts dialog via full focus pipeline
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.slash);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.slash);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(find.text('Phím tắt trình phát'), findsOneWidget);
+
+      await tester.tap(find.text('Đóng'));
+      await tester.pumpAndSettle();
+      expect(find.text('Phím tắt trình phát'), findsNothing);
+
+      // Non-US keyboard '?' event (no slash key, no Shift modifier) also opens shortcuts dialog
+      final watchFocus = tester.widget<Focus>(
+        find
+            .descendant(
+              of: find.byType(WatchScreen),
+              matching: find.byWidgetPredicate(
+                (w) => w is Focus && w.autofocus && w.onKeyEvent != null,
+              ),
+            )
+            .first,
+      );
+      final nonUsResult = watchFocus.onKeyEvent!(
+        watchFocus.focusNode!,
+        const KeyDownEvent(
+          physicalKey: PhysicalKeyboardKey.minus,
+          logicalKey: LogicalKeyboardKey.question,
+          character: '?',
+          timeStamp: Duration.zero,
+        ),
+      );
+      expect(nonUsResult, KeyEventResult.handled);
+      await tester.pumpAndSettle();
+      expect(find.text('Phím tắt trình phát'), findsOneWidget);
+
+      await tester.tap(find.text('Đóng'));
+      await tester.pumpAndSettle();
+
+      // Compact Audio-Only backdrop renders cleanly inside small PiP window without overflow
+      await tester.tap(find.byTooltip('Cài đặt phát'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.scrollUntilVisible(
+        find.text('Chế độ chỉ nghe âm thanh'),
+        160,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.tap(find.text('Chế độ chỉ nghe âm thanh'));
+      await tester.pump(const Duration(milliseconds: 50));
+
+      tester.view.physicalSize = const Size(240, 135);
+      windowControl.isInPictureInPicture.value = true;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.takeException(), isNull);
+      expect(find.byIcon(Icons.headphones_rounded), findsOneWidget);
+
+      windowControl.isInPictureInPicture.value = false;
       await tester.pumpWidget(const SizedBox.shrink());
       for (var i = 0; i < 4; i += 1) {
         await tester.runAsync(

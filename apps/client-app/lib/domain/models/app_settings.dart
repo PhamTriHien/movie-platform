@@ -448,16 +448,13 @@ class AppSettings {
         'volume': volume,
         'isMuted': isMuted,
         'fitMode': fitMode,
-        if (preferredAudioLanguage != null &&
-            preferredAudioLanguage!.isNotEmpty)
-          'preferredAudioLanguage': preferredAudioLanguage,
+        'preferredAudioLanguage':
+            _normalizeOptionalString(preferredAudioLanguage),
         'subtitlesEnabled': subtitlesEnabled,
-        if (preferredSubtitleLanguage != null &&
-            preferredSubtitleLanguage!.isNotEmpty)
-          'preferredSubtitleLanguage': preferredSubtitleLanguage,
+        'preferredSubtitleLanguage':
+            _normalizeOptionalString(preferredSubtitleLanguage),
         'subtitleDelayMs': subtitleDelayMs,
-        if (aiDubVoice != null && aiDubVoice!.isNotEmpty)
-          'aiDubVoice': aiDubVoice,
+        'aiDubVoice': _normalizeOptionalString(aiDubVoice),
         'themeSurfaceMode': themeSurfaceMode,
         'accentColorKey': accentColorKey,
         'downloadQuality': downloadQuality,
@@ -467,9 +464,8 @@ class AppSettings {
         'minimizeToTray': minimizeToTray,
         'tasteGenres': tasteGenres,
         'tastePickerDismissed': tastePickerDismissed,
-        if (quietHoursStartHour != null)
-          'quietHoursStartHour': quietHoursStartHour,
-        if (quietHoursEndHour != null) 'quietHoursEndHour': quietHoursEndHour,
+        'quietHoursStartHour': quietHoursStartHour,
+        'quietHoursEndHour': quietHoursEndHour,
         'mutedNotificationTypes': mutedNotificationTypes,
         'episodeSubtitleDelayMs': episodeSubtitleDelayMs,
       };

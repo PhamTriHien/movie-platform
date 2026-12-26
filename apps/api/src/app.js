@@ -223,6 +223,7 @@ export function createApp() {
   app.use('/v1/search', searchRouter);
   app.post('/v1/playback/subtitles/vietsub', aiPostLimiter);
   app.post('/v1/playback/subtitles/auto-generate', aiPostLimiter);
+  app.post('/v1/playback/subtitles/auto-sync', aiPostLimiter);
   app.post('/v1/playback/ai-dub/cues', aiPostLimiter);
   app.post('/v1/playback/trickplay/generate', aiPostLimiter);
   app.get('/v1/playback/ai-dub/tts', aiTtsLimiter);

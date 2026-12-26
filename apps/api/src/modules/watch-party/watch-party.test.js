@@ -11,6 +11,7 @@ import {
   clearWatchPartyRoomsForTests,
   createWatchPartyRoom,
   getInternalWatchPartyRoom,
+  getWatchPartyRoom,
   verifyWatchPartyHostToken,
 } from './watch-party.service.js';
 import { env } from '../../config/env.js';
@@ -629,6 +630,72 @@ test('Watch Party 2.0 ignores spoofed leftmost X-Forwarded-For values using trus
     for (const ws of sockets) {
       ws.close();
     }
+    clearWatchPartyRoomsForTests();
+    wsBridge.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('v1.0.32 Watch Party: multi-tab ?hostToken reconnect clears old tab isHost without rotating token on old tab close, and getWatchPartyRoom prunes expired rooms', async () => {
+  clearWatchPartyRoomsForTests();
+  const created = createWatchPartyRoom({
+    titleSlug: 'multi-tab-host-movie',
+    episodeId: 'ep-1',
+    hostName: 'HostMain',
+  });
+  const originalHostToken = created.hostToken;
+
+  const server = http.createServer();
+  const wsBridge = attachWatchPartyWebSocketServer(server);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const tab1 = connectClient(
+    `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${created.code}&name=HostTab1&hostToken=${encodeURIComponent(originalHostToken)}`
+  );
+  const guest = connectClient(
+    `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${created.code}&name=Guest1`
+  );
+
+  let tab2 = null;
+  try {
+    const tab1Snap = await tab1.nextMessage((m) => m.type === 'room_snapshot');
+    const guestSnap = await guest.nextMessage((m) => m.type === 'room_snapshot');
+    assert.equal(tab1Snap.selfIsHost, true);
+    assert.equal(guestSnap.selfIsHost, false);
+
+    tab2 = connectClient(
+      `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${created.code}&name=HostTab2&hostToken=${encodeURIComponent(originalHostToken)}`
+    );
+    const tab2Snap = await tab2.nextMessage((m) => m.type === 'room_snapshot');
+    assert.equal(tab2Snap.selfIsHost, true);
+    const roomObj = getInternalWatchPartyRoom(created.code);
+    const hostsAfterTab2 = Array.from(roomObj.clients.values()).filter((c) => c.isHost);
+    assert.equal(hostsAfterTab2.length, 1);
+    assert.equal(hostsAfterTab2[0].clientId, tab2Snap.selfClientId);
+
+    tab1.ws.close();
+    await tab2.nextMessage((m) => m.type === 'participants_update' && m.participantCount === 2);
+    assert.equal(verifyWatchPartyHostToken(roomObj, originalHostToken), true);
+    assert.equal(roomObj.clients.get(guestSnap.selfClientId)?.isHost, false);
+    assert.equal(roomObj.clients.get(tab2Snap.selfClientId)?.isHost, true);
+
+    tab2.ws.send(JSON.stringify({ type: 'state_sync', isPlaying: true, positionSeconds: 75 }));
+    const synced = await guest.nextMessage((m) => m.type === 'state_sync');
+    assert.equal(synced.isPlaying, true);
+    assert.equal(synced.positionSeconds, 75);
+
+    const stale = createWatchPartyRoom({ titleSlug: 'stale-room', episodeId: 'ep-9' });
+    const staleInternal = getInternalWatchPartyRoom(stale.code);
+    staleInternal.updatedAtMs = Date.now() - 3 * 60 * 60 * 1000;
+    assert.throws(
+      () => getWatchPartyRoom(stale.code),
+      (err) => err instanceof HttpError && err.statusCode === 404
+    );
+  } finally {
+    tab1.ws.close();
+    guest.ws.close();
+    tab2?.ws.close();
     clearWatchPartyRoomsForTests();
     wsBridge.close();
     await new Promise((resolve) => server.close(resolve));

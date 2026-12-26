@@ -9,7 +9,6 @@
 #include <SystemMediaTransportControlsInterop.h>
 #include <windows.foundation.h>
 #include <windows.media.h>
-#include <windows.storage.h>
 #include <windows.storage.streams.h>
 #include <windowsx.h>
 #include <winhttp.h>
@@ -37,14 +36,10 @@ constexpr ULONG_PTR kDeepLinkCopyDataId = 0x4D50444C;
 constexpr ULONG_PTR kActivateCopyDataId = 0x4D504143;
 constexpr UINT kSmtcMediaCommandMessage = WM_APP + 0x42;
 constexpr UINT kSmtcSeekRequestedMessage = WM_APP + 0x43;
-constexpr UINT kSmtcArtworkReadyMessage = WM_APP + 0x44;
 constexpr UINT kSmtcThumbnailReadyMessage = WM_APP + 0x45;
 constexpr UINT kTrayIconCallbackMessage = WM_APP + 0x46;
 constexpr wchar_t kWindowStateRegKey[] =
     L"Software\\MoviePlatform\\WindowState";
-constexpr wchar_t kSmtcArtworkFileName[] = L"movie_platform_smtc_art.img";
-constexpr wchar_t kSmtcArtworkTempFileName[] =
-    L"movie_platform_smtc_art.img.tmp";
 constexpr size_t kMaxSmtcArtworkBytes = 4u * 1024u * 1024u;
 constexpr DWORD kSmtcArtworkTimeoutMs = 5000;
 constexpr int64_t kTicksPerSecond = 10000000LL;
@@ -80,11 +75,6 @@ using SmtcButtonPressedHandler = ABI::Windows::Foundation::ITypedEventHandler<
 using SmtcPositionChangeHandler = ABI::Windows::Foundation::ITypedEventHandler<
     ABI::Windows::Media::SystemMediaTransportControls*,
     ABI::Windows::Media::PlaybackPositionChangeRequestedEventArgs*>;
-using StorageFileAsyncOp = ABI::Windows::Foundation::IAsyncOperation<
-    ABI::Windows::Storage::StorageFile*>;
-using StorageFileCompletedHandler =
-    ABI::Windows::Foundation::IAsyncOperationCompletedHandler<
-        ABI::Windows::Storage::StorageFile*>;
 
 bool ReadRegistryDword(const wchar_t* name, DWORD* out_value) {
   DWORD size = sizeof(DWORD);
@@ -164,6 +154,37 @@ std::wstring Utf8ToWide(const std::string& utf8) {
   return result;
 }
 
+std::optional<DWORD> ExtractPidArg(const flutter::EncodableValue* arguments,
+                                   const char* key) {
+  if (arguments == nullptr) {
+    return std::nullopt;
+  }
+  auto to_pid =
+      [](const flutter::EncodableValue& val) -> std::optional<DWORD> {
+    if (const auto* v32 = std::get_if<int32_t>(&val)) {
+      if (*v32 > 0) {
+        return static_cast<DWORD>(*v32);
+      }
+    } else if (const auto* v64 = std::get_if<int64_t>(&val)) {
+      if (*v64 > 0 &&
+          *v64 <= static_cast<int64_t>(std::numeric_limits<DWORD>::max())) {
+        return static_cast<DWORD>(*v64);
+      }
+    }
+    return std::nullopt;
+  };
+  if (const auto direct = to_pid(*arguments)) {
+    return direct;
+  }
+  if (const auto* args = std::get_if<flutter::EncodableMap>(arguments)) {
+    auto it = args->find(flutter::EncodableValue(key));
+    if (it != args->end()) {
+      return to_pid(it->second);
+    }
+  }
+  return std::nullopt;
+}
+
 double ExtractDoubleArg(const flutter::EncodableValue* arguments,
                         const char* key, double default_value = 0.0) {
   if (arguments == nullptr) {
@@ -219,84 +240,83 @@ bool IsPublicHttpsUrl(const std::string& url) {
   return !IsLoopbackHost(host);
 }
 
-bool GetSmtcArtworkPaths(std::wstring* final_path, std::wstring* temp_path) {
-  std::wstring dir(MAX_PATH + 1, L'\0');
-  DWORD len = ::GetTempPathW(static_cast<DWORD>(dir.size()), dir.data());
-  if (len == 0) {
-    return false;
+struct SmtcArtworkContext {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::atomic<bool> alive{true};
+  std::atomic<uint32_t> generation{0};
+  HWND hwnd = nullptr;
+  std::string pending_url;
+  uint32_t pending_generation = 0;
+  Microsoft::WRL::AgileRef ready_thumbnail;
+  std::string ready_thumbnail_fallback_url;
+  uint32_t ready_thumbnail_generation = 0;
+
+  std::mutex http_mutex;
+  HINTERNET active_session = nullptr;
+  HINTERNET active_connect = nullptr;
+  HINTERNET active_request = nullptr;
+};
+
+void AbortActiveArtworkHttp(const std::shared_ptr<SmtcArtworkContext>& ctx) {
+  if (!ctx) {
+    return;
   }
-  if (len >= dir.size()) {
-    dir.resize(static_cast<size_t>(len) + 1);
-    len = ::GetTempPathW(static_cast<DWORD>(dir.size()), dir.data());
-    if (len == 0 || len >= dir.size()) {
-      return false;
-    }
+  HINTERNET req = nullptr;
+  HINTERNET conn = nullptr;
+  HINTERNET sess = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(ctx->http_mutex);
+    req = ctx->active_request;
+    ctx->active_request = nullptr;
+    conn = ctx->active_connect;
+    ctx->active_connect = nullptr;
+    sess = ctx->active_session;
+    ctx->active_session = nullptr;
   }
-  dir.resize(len);
-  if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') {
-    dir.push_back(L'\\');
+  if (req != nullptr) {
+    ::WinHttpCloseHandle(req);
   }
-  if (final_path != nullptr) {
-    *final_path = dir + kSmtcArtworkFileName;
+  if (conn != nullptr) {
+    ::WinHttpCloseHandle(conn);
   }
-  if (temp_path != nullptr) {
-    *temp_path = dir + kSmtcArtworkTempFileName;
+  if (sess != nullptr) {
+    ::WinHttpCloseHandle(sess);
   }
-  return true;
 }
 
-class ScopedWinHttpHandle {
+class ScopedArtworkHttpCleanup {
  public:
-  explicit ScopedWinHttpHandle(HINTERNET handle = nullptr) : handle_(handle) {}
-  ~ScopedWinHttpHandle() { reset(); }
+  explicit ScopedArtworkHttpCleanup(std::shared_ptr<SmtcArtworkContext> ctx)
+      : ctx_(std::move(ctx)) {}
+  ~ScopedArtworkHttpCleanup() { AbortActiveArtworkHttp(ctx_); }
 
-  ScopedWinHttpHandle(const ScopedWinHttpHandle&) = delete;
-  ScopedWinHttpHandle& operator=(const ScopedWinHttpHandle&) = delete;
-
-  void reset(HINTERNET handle = nullptr) {
-    if (handle_ != nullptr) {
-      ::WinHttpCloseHandle(handle_);
-    }
-    handle_ = handle;
-  }
-
-  HINTERNET get() const { return handle_; }
-  explicit operator bool() const { return handle_ != nullptr; }
+  ScopedArtworkHttpCleanup(const ScopedArtworkHttpCleanup&) = delete;
+  ScopedArtworkHttpCleanup& operator=(const ScopedArtworkHttpCleanup&) = delete;
 
  private:
-  HINTERNET handle_ = nullptr;
+  std::shared_ptr<SmtcArtworkContext> ctx_;
 };
 
-class ScopedFileHandle {
- public:
-  explicit ScopedFileHandle(HANDLE handle = INVALID_HANDLE_VALUE)
-      : handle_(handle) {}
-  ~ScopedFileHandle() { reset(); }
+struct AsyncWaitState {
+  HANDLE event = nullptr;
+  std::atomic<bool> succeeded{false};
 
-  ScopedFileHandle(const ScopedFileHandle&) = delete;
-  ScopedFileHandle& operator=(const ScopedFileHandle&) = delete;
-
-  void reset(HANDLE handle = INVALID_HANDLE_VALUE) {
-    if (handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr) {
-      ::CloseHandle(handle_);
+  AsyncWaitState() : event(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+  ~AsyncWaitState() {
+    if (event != nullptr) {
+      ::CloseHandle(event);
     }
-    handle_ = handle;
   }
 
-  HANDLE get() const { return handle_; }
-  explicit operator bool() const {
-    return handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr;
-  }
-
- private:
-  HANDLE handle_ = INVALID_HANDLE_VALUE;
+  AsyncWaitState(const AsyncWaitState&) = delete;
+  AsyncWaitState& operator=(const AsyncWaitState&) = delete;
 };
 
-bool DownloadArtworkToTempFile(const std::string& url, uint32_t expected_gen,
-                               const std::atomic<uint32_t>& active_gen,
-                               const std::atomic<bool>& alive,
-                               std::wstring* out_path) {
-  if (out_path == nullptr || !StartsWithHttpScheme(url)) {
+bool DownloadArtworkToMemory(const std::string& url, uint32_t expected_gen,
+                             const std::shared_ptr<SmtcArtworkContext>& ctx,
+                             std::vector<uint8_t>* out_bytes) {
+  if (out_bytes == nullptr || !ctx || !StartsWithHttpScheme(url)) {
     return false;
   }
   const std::wstring wide_url = Utf8ToWide(url);
@@ -330,55 +350,72 @@ bool DownloadArtworkToTempFile(const std::string& url, uint32_t expected_gen,
     path_and_query.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
   }
 
+  ScopedArtworkHttpCleanup http_cleanup(ctx);
+  auto register_handle = [&](HINTERNET handle,
+                             HINTERNET SmtcArtworkContext::*slot) -> bool {
+    if (handle == nullptr) {
+      return false;
+    }
+    bool accepted = false;
+    {
+      std::lock_guard<std::mutex> lock(ctx->http_mutex);
+      if (ctx->alive.load() && ctx->generation.load() == expected_gen) {
+        ctx.get()->*slot = handle;
+        accepted = true;
+      }
+    }
+    if (!accepted) {
+      ::WinHttpCloseHandle(handle);
+    }
+    return accepted;
+  };
+
   const DWORD access_type = IsLoopbackHost(host)
                                 ? WINHTTP_ACCESS_TYPE_NO_PROXY
                                 : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-  ScopedWinHttpHandle session(::WinHttpOpen(L"MoviePlatformClient/1.0",
-                                            access_type, WINHTTP_NO_PROXY_NAME,
-                                            WINHTTP_NO_PROXY_BYPASS, 0));
-  if (!session && access_type == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
-    session.reset(::WinHttpOpen(L"MoviePlatformClient/1.0",
-                                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                WINHTTP_NO_PROXY_NAME,
-                                WINHTTP_NO_PROXY_BYPASS, 0));
+  HINTERNET session = ::WinHttpOpen(L"MoviePlatformClient/1.0", access_type,
+                                    WINHTTP_NO_PROXY_NAME,
+                                    WINHTTP_NO_PROXY_BYPASS, 0);
+  if (session == nullptr && access_type == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
+    session = ::WinHttpOpen(L"MoviePlatformClient/1.0",
+                            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   }
-  if (!session) {
+  if (!register_handle(session, &SmtcArtworkContext::active_session)) {
     return false;
   }
 
-  ::WinHttpSetTimeouts(session.get(), kSmtcArtworkTimeoutMs,
-                       kSmtcArtworkTimeoutMs, kSmtcArtworkTimeoutMs,
-                       kSmtcArtworkTimeoutMs);
+  ::WinHttpSetTimeouts(session, kSmtcArtworkTimeoutMs, kSmtcArtworkTimeoutMs,
+                       kSmtcArtworkTimeoutMs, kSmtcArtworkTimeoutMs);
 
-  ScopedWinHttpHandle connect(
-      ::WinHttpConnect(session.get(), host.c_str(), uc.nPort, 0));
-  if (!connect) {
+  HINTERNET connect = ::WinHttpConnect(session, host.c_str(), uc.nPort, 0);
+  if (!register_handle(connect, &SmtcArtworkContext::active_connect)) {
     return false;
   }
 
   const DWORD request_flags =
       (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-  ScopedWinHttpHandle request(::WinHttpOpenRequest(
-      connect.get(), L"GET", path_and_query.c_str(), nullptr,
-      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags));
-  if (!request) {
+  HINTERNET request = ::WinHttpOpenRequest(
+      connect, L"GET", path_and_query.c_str(), nullptr, WINHTTP_NO_REFERER,
+      WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags);
+  if (!register_handle(request, &SmtcArtworkContext::active_request)) {
     return false;
   }
 
-  if (!alive.load() || active_gen.load() != expected_gen) {
+  if (!ctx->alive.load() || ctx->generation.load() != expected_gen) {
     return false;
   }
 
-  if (!::WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+  if (!::WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-      !::WinHttpReceiveResponse(request.get(), nullptr)) {
+      !::WinHttpReceiveResponse(request, nullptr)) {
     return false;
   }
 
   DWORD status_code = 0;
   DWORD status_size = sizeof(status_code);
   if (!::WinHttpQueryHeaders(
-          request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+          request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
           WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size,
           WINHTTP_NO_HEADER_INDEX) ||
       status_code < 200 || status_code >= 300) {
@@ -387,40 +424,26 @@ bool DownloadArtworkToTempFile(const std::string& url, uint32_t expected_gen,
 
   DWORD content_length = 0;
   DWORD length_size = sizeof(content_length);
-  if (::WinHttpQueryHeaders(
-          request.get(),
-          WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+  const bool has_content_length =
+      ::WinHttpQueryHeaders(
+          request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
           WINHTTP_HEADER_NAME_BY_INDEX, &content_length, &length_size,
-          WINHTTP_NO_HEADER_INDEX) &&
-      content_length > kMaxSmtcArtworkBytes) {
+          WINHTTP_NO_HEADER_INDEX) != FALSE;
+  if (has_content_length && content_length > kMaxSmtcArtworkBytes) {
     return false;
   }
 
-  std::wstring final_path;
-  std::wstring temp_path;
-  if (!GetSmtcArtworkPaths(&final_path, &temp_path)) {
-    return false;
+  std::vector<uint8_t> data;
+  if (has_content_length && content_length > 0) {
+    data.reserve(content_length);
   }
-
-  ScopedFileHandle file(::CreateFileW(
-      temp_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
-      nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr));
-  if (!file) {
-    return false;
-  }
-
-  std::vector<char> chunk(16384);
-  size_t total_written = 0;
+  std::vector<uint8_t> chunk(16384);
   while (true) {
-    if (!alive.load() || active_gen.load() != expected_gen) {
-      file.reset();
-      ::DeleteFileW(temp_path.c_str());
+    if (!ctx->alive.load() || ctx->generation.load() != expected_gen) {
       return false;
     }
     DWORD available = 0;
-    if (!::WinHttpQueryDataAvailable(request.get(), &available)) {
-      file.reset();
-      ::DeleteFileW(temp_path.c_str());
+    if (!::WinHttpQueryDataAvailable(request, &available)) {
       return false;
     }
     if (available == 0) {
@@ -429,48 +452,152 @@ bool DownloadArtworkToTempFile(const std::string& url, uint32_t expected_gen,
     const DWORD to_read =
         static_cast<DWORD>(std::min<size_t>(available, chunk.size()));
     DWORD bytes_read = 0;
-    if (!::WinHttpReadData(request.get(), chunk.data(), to_read,
-                           &bytes_read)) {
-      file.reset();
-      ::DeleteFileW(temp_path.c_str());
+    if (!::WinHttpReadData(request, chunk.data(), to_read, &bytes_read)) {
       return false;
     }
     if (bytes_read == 0) {
       break;
     }
-    if (total_written + bytes_read > kMaxSmtcArtworkBytes) {
-      file.reset();
-      ::DeleteFileW(temp_path.c_str());
+    if (data.size() + bytes_read > kMaxSmtcArtworkBytes) {
       return false;
     }
-    DWORD written = 0;
-    if (!::WriteFile(file.get(), chunk.data(), bytes_read, &written, nullptr) ||
-        written != bytes_read) {
-      file.reset();
-      ::DeleteFileW(temp_path.c_str());
-      return false;
-    }
-    total_written += written;
+    data.insert(data.end(), chunk.begin(), chunk.begin() + bytes_read);
   }
-  file.reset();
 
-  if (total_written == 0) {
-    ::DeleteFileW(temp_path.c_str());
+  if (data.empty()) {
+    return false;
+  }
+  *out_bytes = std::move(data);
+  return true;
+}
+
+bool CreateThumbnailFromMemoryBytes(const std::vector<uint8_t>& bytes,
+                                    Microsoft::WRL::AgileRef* out_agile_ref) {
+  if (out_agile_ref == nullptr || bytes.empty() ||
+      bytes.size() > kMaxSmtcArtworkBytes) {
     return false;
   }
 
-  if (!::MoveFileExW(temp_path.c_str(), final_path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING)) {
-    const bool copied = ::CopyFileW(temp_path.c_str(), final_path.c_str(),
-                                    FALSE) != FALSE;
-    ::DeleteFileW(temp_path.c_str());
-    if (!copied) {
-      return false;
-    }
+  Microsoft::WRL::Wrappers::HStringReference mem_stream_class_id(
+      RuntimeClass_Windows_Storage_Streams_InMemoryRandomAccessStream);
+  Microsoft::WRL::ComPtr<IInspectable> stream_inspectable;
+  Microsoft::WRL::ComPtr<ABI::Windows::Storage::Streams::IRandomAccessStream>
+      stream;
+  if (FAILED(::RoActivateInstance(mem_stream_class_id.Get(),
+                                  &stream_inspectable)) ||
+      !stream_inspectable || FAILED(stream_inspectable.As(&stream)) ||
+      !stream) {
+    return false;
   }
 
-  *out_path = std::move(final_path);
-  return true;
+  Microsoft::WRL::ComPtr<ABI::Windows::Storage::Streams::IOutputStream>
+      output_stream;
+  if (FAILED(stream.As(&output_stream)) || !output_stream) {
+    return false;
+  }
+
+  Microsoft::WRL::Wrappers::HStringReference writer_class_id(
+      RuntimeClass_Windows_Storage_Streams_DataWriter);
+  Microsoft::WRL::ComPtr<ABI::Windows::Storage::Streams::IDataWriterFactory>
+      writer_factory;
+  Microsoft::WRL::ComPtr<ABI::Windows::Storage::Streams::IDataWriter> writer;
+  if (FAILED(::RoGetActivationFactory(writer_class_id.Get(),
+                                      IID_PPV_ARGS(&writer_factory))) ||
+      !writer_factory ||
+      FAILED(writer_factory->CreateDataWriter(output_stream.Get(), &writer)) ||
+      !writer) {
+    return false;
+  }
+
+  if (FAILED(writer->WriteBytes(static_cast<UINT32>(bytes.size()),
+                                const_cast<BYTE*>(bytes.data())))) {
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IAsyncOperation<UINT32>>
+      store_op;
+  if (FAILED(writer->StoreAsync(&store_op)) || !store_op) {
+    return false;
+  }
+  auto store_wait = std::make_shared<AsyncWaitState>();
+  if (store_wait->event == nullptr) {
+    return false;
+  }
+  auto store_handler = Microsoft::WRL::Callback<
+      ABI::Windows::Foundation::IAsyncOperationCompletedHandler<UINT32>>(
+      [store_wait](ABI::Windows::Foundation::IAsyncOperation<UINT32>* async_op,
+                   ABI::Windows::Foundation::AsyncStatus status) -> HRESULT {
+        UINT32 stored = 0;
+        if (status == ABI::Windows::Foundation::AsyncStatus::Completed &&
+            async_op != nullptr && SUCCEEDED(async_op->GetResults(&stored)) &&
+            stored > 0) {
+          store_wait->succeeded.store(true);
+        }
+        ::SetEvent(store_wait->event);
+        return S_OK;
+      });
+  if (!store_handler || FAILED(store_op->put_Completed(store_handler.Get())) ||
+      ::WaitForSingleObject(store_wait->event, kSmtcArtworkTimeoutMs) !=
+          WAIT_OBJECT_0 ||
+      !store_wait->succeeded.load()) {
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IAsyncOperation<bool>>
+      flush_op;
+  if (FAILED(writer->FlushAsync(&flush_op)) || !flush_op) {
+    return false;
+  }
+  auto flush_wait = std::make_shared<AsyncWaitState>();
+  if (flush_wait->event == nullptr) {
+    return false;
+  }
+  auto flush_handler = Microsoft::WRL::Callback<
+      ABI::Windows::Foundation::IAsyncOperationCompletedHandler<bool>>(
+      [flush_wait](ABI::Windows::Foundation::IAsyncOperation<bool>* async_op,
+                   ABI::Windows::Foundation::AsyncStatus status) -> HRESULT {
+        boolean flushed = FALSE;
+        if (status == ABI::Windows::Foundation::AsyncStatus::Completed &&
+            async_op != nullptr &&
+            SUCCEEDED(async_op->GetResults(&flushed)) && flushed != FALSE) {
+          flush_wait->succeeded.store(true);
+        }
+        ::SetEvent(flush_wait->event);
+        return S_OK;
+      });
+  if (!flush_handler || FAILED(flush_op->put_Completed(flush_handler.Get())) ||
+      ::WaitForSingleObject(flush_wait->event, kSmtcArtworkTimeoutMs) !=
+          WAIT_OBJECT_0 ||
+      !flush_wait->succeeded.load()) {
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<ABI::Windows::Storage::Streams::IOutputStream>
+      detached_stream;
+  writer->DetachStream(&detached_stream);
+
+  if (FAILED(stream->Seek(0))) {
+    return false;
+  }
+
+  Microsoft::WRL::Wrappers::HStringReference stream_ref_class_id(
+      RuntimeClass_Windows_Storage_Streams_RandomAccessStreamReference);
+  Microsoft::WRL::ComPtr<
+      ABI::Windows::Storage::Streams::IRandomAccessStreamReferenceStatics>
+      stream_ref_statics;
+  Microsoft::WRL::ComPtr<
+      ABI::Windows::Storage::Streams::IRandomAccessStreamReference>
+      thumbnail_ref;
+  if (FAILED(::RoGetActivationFactory(stream_ref_class_id.Get(),
+                                      IID_PPV_ARGS(&stream_ref_statics))) ||
+      !stream_ref_statics ||
+      FAILED(stream_ref_statics->CreateFromStream(stream.Get(),
+                                                  &thumbnail_ref)) ||
+      !thumbnail_ref) {
+    return false;
+  }
+
+  return SUCCEEDED(Microsoft::WRL::AsAgile(thumbnail_ref.Get(), out_agile_ref));
 }
 
 enum class MediaGlyph { kPrevious, kPlay, kPause, kNext };
@@ -508,8 +635,29 @@ bool IsSystemTaskbarLightTheme() {
   return false;
 }
 
-HICON CreateMediaGlyphIcon(MediaGlyph glyph, bool light_taskbar) {
-  const int size = std::clamp(::GetSystemMetrics(SM_CXSMICON), 16, 32);
+int GetSystemMetricsForWindowDpi(int index, HWND hwnd) {
+  using GetSystemMetricsForDpiFn = int(WINAPI*)(int, UINT);
+  static const auto fn = []() -> GetSystemMetricsForDpiFn {
+    HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+    if (user32 == nullptr) {
+      return nullptr;
+    }
+    return reinterpret_cast<GetSystemMetricsForDpiFn>(
+        ::GetProcAddress(user32, "GetSystemMetricsForDpi"));
+  }();
+  if (fn != nullptr) {
+    const UINT dpi = hwnd != nullptr ? FlutterDesktopGetDpiForHWND(hwnd) : 96u;
+    const int metric = fn(index, dpi > 0 ? dpi : 96u);
+    if (metric > 0) {
+      return metric;
+    }
+  }
+  return ::GetSystemMetrics(index);
+}
+
+HICON CreateMediaGlyphIcon(MediaGlyph glyph, bool light_taskbar, HWND hwnd) {
+  const int size =
+      std::clamp(GetSystemMetricsForWindowDpi(SM_CXSMICON, hwnd), 16, 48);
   BITMAPV5HEADER bi{};
   bi.bV5Size = sizeof(BITMAPV5HEADER);
   bi.bV5Width = size;
@@ -579,24 +727,6 @@ HICON CreateMediaGlyphIcon(MediaGlyph glyph, bool light_taskbar) {
   return icon;
 }
 
-struct SmtcArtworkContext {
-  std::mutex mutex;
-  std::condition_variable cv;
-  std::atomic<bool> alive{true};
-  std::atomic<uint32_t> generation{0};
-  HWND hwnd = nullptr;
-  bool worker_started = false;
-  std::string pending_url;
-  uint32_t pending_generation = 0;
-  std::wstring downloaded_path;
-  std::string downloaded_url;
-  bool downloaded_success = false;
-  uint32_t downloaded_generation = 0;
-  Microsoft::WRL::AgileRef ready_thumbnail;
-  std::string ready_thumbnail_fallback_url;
-  uint32_t ready_thumbnail_generation = 0;
-};
-
 }  // namespace
 
 struct FlutterWindow::SmtcState {
@@ -608,6 +738,7 @@ struct FlutterWindow::SmtcState {
       ABI::Windows::Media::ISystemMediaTransportControlsDisplayUpdater>
       display_updater;
   std::shared_ptr<SmtcArtworkContext> artwork_ctx;
+  std::thread artwork_thread;
   EventRegistrationToken button_token{};
   EventRegistrationToken position_change_token{};
   bool button_registered = false;
@@ -651,6 +782,7 @@ FlutterWindow::~FlutterWindow() {
   }
   ShutdownTaskbar();
   ShutdownSmtc();
+  CloseChildProcessJob();
 }
 
 void FlutterWindow::SetInitialDeepLink(std::string uri) {
@@ -665,6 +797,7 @@ bool FlutterWindow::OnCreate() {
   taskbar_button_created_msg_ =
       ::RegisterWindowMessageW(L"TaskbarButtonCreated");
   taskbar_recreated_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
+  EnsureChildProcessJob();
   RestoreWindowState();
   InitializeSmtc();
 
@@ -724,6 +857,11 @@ bool FlutterWindow::OnCreate() {
         } else if (method == "setMinimizeToTray") {
           SetMinimizeToTray(ExtractBoolArg(call.arguments(), "enabled", false));
           result->Success(flutter::EncodableValue(minimize_to_tray_));
+        } else if (method == "attachChildProcessToJob") {
+          const auto pid = ExtractPidArg(call.arguments(), "pid");
+          const bool attached =
+              pid.has_value() ? AttachChildProcessToJob(*pid) : false;
+          result->Success(flutter::EncodableValue(attached));
         } else {
           result->NotImplemented();
         }
@@ -753,7 +891,7 @@ bool FlutterWindow::OnCreate() {
 
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() {
+  flutter_controller_->engine()->SetNextFrameCallback([this]() {
     if (pending_maximize_) {
       pending_maximize_ = false;
       HWND hwnd = GetHandle();
@@ -944,8 +1082,8 @@ bool FlutterWindow::AddTrayIcon() {
     HINSTANCE instance = ::GetModuleHandleW(nullptr);
     HICON small_icon = static_cast<HICON>(::LoadImageW(
         instance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
-        ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON),
-        LR_DEFAULTCOLOR));
+        GetSystemMetricsForWindowDpi(SM_CXSMICON, hwnd),
+        GetSystemMetricsForWindowDpi(SM_CYSMICON, hwnd), LR_DEFAULTCOLOR));
     if (small_icon != nullptr) {
       tray_->icon = small_icon;
       tray_->own_icon = true;
@@ -1023,7 +1161,6 @@ void FlutterWindow::ShowTrayContextMenu() {
       EmitMediaCommand("togglePlayPause");
       break;
     case kTrayMenuExitId:
-      RemoveTrayIcon();
       ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
       break;
     default:
@@ -1051,9 +1188,9 @@ void FlutterWindow::InitializeTaskbar() {
   HINSTANCE instance = ::GetModuleHandleW(nullptr);
   HICON fallback_icon = ::LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
 
-  auto load_glyph = [light_taskbar, fallback_icon](MediaGlyph glyph,
-                                                   bool* owned) -> HICON {
-    HICON created = CreateMediaGlyphIcon(glyph, light_taskbar);
+  auto load_glyph = [light_taskbar, fallback_icon, hwnd](MediaGlyph glyph,
+                                                         bool* owned) -> HICON {
+    HICON created = CreateMediaGlyphIcon(glyph, light_taskbar, hwnd);
     if (created != nullptr) {
       *owned = true;
       return created;
@@ -1121,6 +1258,45 @@ void FlutterWindow::ShutdownTaskbar() {
     ::DestroyIcon(taskbar_->icon_next);
   }
   taskbar_.reset();
+}
+
+void FlutterWindow::RefreshTaskbarIcons() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || !taskbar_ || !taskbar_->list || !taskbar_->buttons_added) {
+    return;
+  }
+  if (taskbar_->own_prev && taskbar_->icon_prev != nullptr) {
+    ::DestroyIcon(taskbar_->icon_prev);
+  }
+  if (taskbar_->own_play && taskbar_->icon_play != nullptr) {
+    ::DestroyIcon(taskbar_->icon_play);
+  }
+  if (taskbar_->own_pause && taskbar_->icon_pause != nullptr) {
+    ::DestroyIcon(taskbar_->icon_pause);
+  }
+  if (taskbar_->own_next && taskbar_->icon_next != nullptr) {
+    ::DestroyIcon(taskbar_->icon_next);
+  }
+
+  const bool light_taskbar = IsSystemTaskbarLightTheme();
+  HINSTANCE instance = ::GetModuleHandleW(nullptr);
+  HICON fallback_icon = ::LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
+  auto load_glyph = [light_taskbar, fallback_icon, hwnd](MediaGlyph glyph,
+                                                         bool* owned) -> HICON {
+    HICON created = CreateMediaGlyphIcon(glyph, light_taskbar, hwnd);
+    if (created != nullptr) {
+      *owned = true;
+      return created;
+    }
+    *owned = false;
+    return fallback_icon;
+  };
+
+  taskbar_->icon_prev = load_glyph(MediaGlyph::kPrevious, &taskbar_->own_prev);
+  taskbar_->icon_play = load_glyph(MediaGlyph::kPlay, &taskbar_->own_play);
+  taskbar_->icon_pause = load_glyph(MediaGlyph::kPause, &taskbar_->own_pause);
+  taskbar_->icon_next = load_glyph(MediaGlyph::kNext, &taskbar_->own_next);
+  UpdateTaskbarButtons();
 }
 
 void FlutterWindow::UpdateTaskbarButtons() {
@@ -1310,9 +1486,13 @@ void FlutterWindow::ShutdownSmtc() {
       ctx->hwnd = nullptr;
       ctx->ready_thumbnail.Reset();
     }
+    AbortActiveArtworkHttp(ctx);
     ctx->cv.notify_one();
-    smtc_->artwork_ctx.reset();
   }
+  if (smtc_->artwork_thread.joinable()) {
+    smtc_->artwork_thread.join();
+  }
+  smtc_->artwork_ctx.reset();
   if (smtc_->controls2 && smtc_->position_change_registered) {
     smtc_->controls2->remove_PlaybackPositionChangeRequested(
         smtc_->position_change_token);
@@ -1333,13 +1513,6 @@ void FlutterWindow::ShutdownSmtc() {
   const bool should_uninit = smtc_->ro_initialized;
   smtc_.reset();
 
-  std::wstring final_art_path;
-  std::wstring temp_art_path;
-  if (GetSmtcArtworkPaths(&final_art_path, &temp_art_path)) {
-    ::DeleteFileW(temp_art_path.c_str());
-    ::DeleteFileW(final_art_path.c_str());
-  }
-
   if (should_uninit) {
     ::RoUninitialize();
   }
@@ -1347,11 +1520,44 @@ void FlutterWindow::ShutdownSmtc() {
 
 bool FlutterWindow::UpdateSmtcMetadata(
     const flutter::EncodableValue* arguments) {
+  const std::string title = ExtractStringArg(arguments, "title");
+  const bool is_title_blank =
+      title.find_first_not_of(" \t\r\n") == std::string::npos;
+  if (is_title_blank) {
+    has_media_metadata_ = false;
+    is_media_playing_ = false;
+    can_go_next_ = false;
+    can_go_previous_ = false;
+    if (smtc_) {
+      smtc_->enabled = false;
+      smtc_->last_artwork_url.clear();
+      if (smtc_->artwork_ctx) {
+        smtc_->artwork_ctx->generation.fetch_add(1);
+        {
+          std::lock_guard<std::mutex> lock(smtc_->artwork_ctx->mutex);
+          smtc_->artwork_ctx->ready_thumbnail.Reset();
+        }
+        AbortActiveArtworkHttp(smtc_->artwork_ctx);
+      }
+      if (smtc_->controls) {
+        smtc_->controls->put_PlaybackStatus(
+            ABI::Windows::Media::MediaPlaybackStatus_Closed);
+        smtc_->controls->put_IsEnabled(FALSE);
+      }
+      if (smtc_->display_updater) {
+        smtc_->display_updater->ClearAll();
+        smtc_->display_updater->Update();
+      }
+    }
+    ClearTaskbarProgress();
+    UpdateTaskbarButtons();
+    return true;
+  }
+
   if (!InitializeSmtc() || !smtc_ || !smtc_->controls) {
     return false;
   }
 
-  const std::string title = ExtractStringArg(arguments, "title");
   std::string subtitle = ExtractStringArg(arguments, "subtitle");
   if (subtitle.empty()) {
     subtitle = ExtractStringArg(arguments, "artist");
@@ -1364,28 +1570,6 @@ bool FlutterWindow::UpdateSmtcMetadata(
   const bool can_go_next = ExtractBoolArg(arguments, "canGoNext", false);
   const bool can_go_previous =
       ExtractBoolArg(arguments, "canGoPrevious", false);
-
-  if (title.empty()) {
-    has_media_metadata_ = false;
-    is_media_playing_ = false;
-    can_go_next_ = false;
-    can_go_previous_ = false;
-    smtc_->enabled = false;
-    smtc_->last_artwork_url.clear();
-    if (smtc_->artwork_ctx) {
-      smtc_->artwork_ctx->generation.fetch_add(1);
-    }
-    smtc_->controls->put_PlaybackStatus(
-        ABI::Windows::Media::MediaPlaybackStatus_Closed);
-    smtc_->controls->put_IsEnabled(FALSE);
-    if (smtc_->display_updater) {
-      smtc_->display_updater->ClearAll();
-      smtc_->display_updater->Update();
-    }
-    ClearTaskbarProgress();
-    UpdateTaskbarButtons();
-    return true;
-  }
 
   has_media_metadata_ = true;
   is_media_playing_ = is_playing;
@@ -1464,6 +1648,10 @@ void FlutterWindow::UpdateSmtcPlaybackState(bool is_playing) {
 
 bool FlutterWindow::UpdateSmtcTimeline(
     const flutter::EncodableValue* arguments) {
+  if (!has_media_metadata_) {
+    ClearTaskbarProgress();
+    return false;
+  }
   const double duration_sec = ExtractDoubleArg(arguments, "durationSeconds", 0.0);
   const double position_sec = ExtractDoubleArg(arguments, "positionSeconds", 0.0);
   const double playback_rate = ExtractDoubleArg(arguments, "playbackRate", 1.0);
@@ -1547,18 +1735,16 @@ void FlutterWindow::QueueSmtcArtworkDownload(const std::string& artwork_url) {
   }
   auto ctx = smtc_->artwork_ctx;
   const uint32_t next_gen = ctx->generation.fetch_add(1) + 1;
-  bool start_worker = false;
+  AbortActiveArtworkHttp(ctx);
   {
     std::lock_guard<std::mutex> lock(ctx->mutex);
     ctx->pending_url = artwork_url;
     ctx->pending_generation = next_gen;
-    if (!ctx->worker_started) {
-      ctx->worker_started = true;
-      start_worker = true;
-    }
   }
-  if (start_worker) {
-    std::thread([ctx]() {
+  if (!smtc_->artwork_thread.joinable()) {
+    smtc_->artwork_thread = std::thread([ctx]() {
+      const HRESULT ro_hr = ::RoInitialize(RO_INIT_MULTITHREADED);
+      const bool ro_initialized = SUCCEEDED(ro_hr);
       uint32_t processed_gen = 0;
       while (true) {
         std::string job_url;
@@ -1579,9 +1765,12 @@ void FlutterWindow::QueueSmtcArtworkDownload(const std::string& artwork_url) {
         if (job_url.empty()) {
           continue;
         }
-        std::wstring local_path;
-        const bool ok = DownloadArtworkToTempFile(
-            job_url, job_gen, ctx->generation, ctx->alive, &local_path);
+        std::vector<uint8_t> image_bytes;
+        Microsoft::WRL::AgileRef agile_ref;
+        if (DownloadArtworkToMemory(job_url, job_gen, ctx, &image_bytes) &&
+            ctx->alive.load() && ctx->generation.load() == job_gen) {
+          CreateThumbnailFromMemoryBytes(image_bytes, &agile_ref);
+        }
         if (!ctx->alive.load() || ctx->generation.load() != job_gen) {
           continue;
         }
@@ -1590,141 +1779,23 @@ void FlutterWindow::QueueSmtcArtworkDownload(const std::string& artwork_url) {
           std::lock_guard<std::mutex> lock(ctx->mutex);
           if (ctx->alive.load() && ctx->generation.load() == job_gen &&
               ctx->hwnd != nullptr) {
-            ctx->downloaded_path = ok ? std::move(local_path) : std::wstring{};
-            ctx->downloaded_url = std::move(job_url);
-            ctx->downloaded_success = ok;
-            ctx->downloaded_generation = job_gen;
-            target_hwnd = ctx->hwnd;
-          }
-        }
-        if (target_hwnd != nullptr) {
-          ::PostMessageW(target_hwnd, kSmtcArtworkReadyMessage,
-                         static_cast<WPARAM>(job_gen), 0);
-        }
-      }
-    }).detach();
-  }
-  ctx->cv.notify_one();
-}
-
-void FlutterWindow::HandleSmtcArtworkDownloaded(uint32_t generation) {
-  if (!smtc_ || !smtc_->artwork_ctx || !smtc_->enabled ||
-      !smtc_->display_updater) {
-    return;
-  }
-  auto ctx = smtc_->artwork_ctx;
-  if (ctx->generation.load() != generation) {
-    return;
-  }
-  std::wstring local_path;
-  std::string url;
-  bool ok = false;
-  {
-    std::lock_guard<std::mutex> lock(ctx->mutex);
-    if (ctx->downloaded_generation != generation ||
-        ctx->downloaded_url != smtc_->last_artwork_url) {
-      return;
-    }
-    local_path = ctx->downloaded_path;
-    url = ctx->downloaded_url;
-    ok = ctx->downloaded_success;
-  }
-
-  if (ok && !local_path.empty()) {
-    ApplySmtcThumbnailFromFile(local_path, url, generation);
-  } else if (IsPublicHttpsUrl(url)) {
-    ApplySmtcThumbnailFromUri(url);
-  }
-}
-
-void FlutterWindow::ApplySmtcThumbnailFromFile(const std::wstring& file_path,
-                                               const std::string& fallback_url,
-                                               uint32_t generation) {
-  if (!smtc_ || !smtc_->artwork_ctx) {
-    return;
-  }
-  Microsoft::WRL::Wrappers::HString path_hs;
-  if (FAILED(path_hs.Set(file_path.c_str(),
-                         static_cast<unsigned int>(file_path.size())))) {
-    if (IsPublicHttpsUrl(fallback_url)) {
-      ApplySmtcThumbnailFromUri(fallback_url);
-    }
-    return;
-  }
-
-  Microsoft::WRL::Wrappers::HStringReference storage_file_class_id(
-      RuntimeClass_Windows_Storage_StorageFile);
-  Microsoft::WRL::ComPtr<ABI::Windows::Storage::IStorageFileStatics>
-      file_statics;
-  Microsoft::WRL::ComPtr<StorageFileAsyncOp> get_file_op;
-  if (FAILED(::RoGetActivationFactory(storage_file_class_id.Get(),
-                                      IID_PPV_ARGS(&file_statics))) ||
-      !file_statics ||
-      FAILED(file_statics->GetFileFromPathAsync(path_hs.Get(),
-                                                &get_file_op)) ||
-      !get_file_op) {
-    if (IsPublicHttpsUrl(fallback_url)) {
-      ApplySmtcThumbnailFromUri(fallback_url);
-    }
-    return;
-  }
-
-  auto ctx = smtc_->artwork_ctx;
-  auto completed = Microsoft::WRL::Callback<StorageFileCompletedHandler>(
-      [ctx, generation, fallback_url](
-          StorageFileAsyncOp* op,
-          ABI::Windows::Foundation::AsyncStatus status) -> HRESULT {
-        if (!ctx->alive.load() || ctx->generation.load() != generation) {
-          return S_OK;
-        }
-        Microsoft::WRL::AgileRef agile_ref;
-        if (status == ABI::Windows::Foundation::AsyncStatus::Completed &&
-            op != nullptr) {
-          Microsoft::WRL::ComPtr<ABI::Windows::Storage::IStorageFile>
-              storage_file;
-          if (SUCCEEDED(op->GetResults(&storage_file)) && storage_file) {
-            Microsoft::WRL::Wrappers::HStringReference stream_class_id(
-                RuntimeClass_Windows_Storage_Streams_RandomAccessStreamReference);
-            Microsoft::WRL::ComPtr<
-                ABI::Windows::Storage::Streams::
-                    IRandomAccessStreamReferenceStatics>
-                stream_statics;
-            Microsoft::WRL::ComPtr<
-                ABI::Windows::Storage::Streams::IRandomAccessStreamReference>
-                thumbnail_ref;
-            if (SUCCEEDED(::RoGetActivationFactory(
-                    stream_class_id.Get(), IID_PPV_ARGS(&stream_statics))) &&
-                stream_statics &&
-                SUCCEEDED(stream_statics->CreateFromFile(storage_file.Get(),
-                                                         &thumbnail_ref)) &&
-                thumbnail_ref) {
-              Microsoft::WRL::AsAgile(thumbnail_ref.Get(), &agile_ref);
-            }
-          }
-        }
-
-        HWND target_hwnd = nullptr;
-        {
-          std::lock_guard<std::mutex> lock(ctx->mutex);
-          if (ctx->alive.load() && ctx->generation.load() == generation &&
-              ctx->hwnd != nullptr) {
             ctx->ready_thumbnail = std::move(agile_ref);
-            ctx->ready_thumbnail_fallback_url = fallback_url;
-            ctx->ready_thumbnail_generation = generation;
+            ctx->ready_thumbnail_fallback_url = std::move(job_url);
+            ctx->ready_thumbnail_generation = job_gen;
             target_hwnd = ctx->hwnd;
           }
         }
         if (target_hwnd != nullptr) {
           ::PostMessageW(target_hwnd, kSmtcThumbnailReadyMessage,
-                         static_cast<WPARAM>(generation), 0);
+                         static_cast<WPARAM>(job_gen), 0);
         }
-        return S_OK;
-      });
-  if (!completed || FAILED(get_file_op->put_Completed(completed.Get()))) {
-    if (IsPublicHttpsUrl(fallback_url)) {
-      ApplySmtcThumbnailFromUri(fallback_url);
-    }
+      }
+      if (ro_initialized) {
+        ::RoUninitialize();
+      }
+    });
   }
+  ctx->cv.notify_one();
 }
 
 void FlutterWindow::ApplySmtcThumbnailFromUri(const std::string& url) {
@@ -1799,6 +1870,49 @@ void FlutterWindow::HandleSmtcThumbnailReady(uint32_t generation) {
   }
 }
 
+bool FlutterWindow::EnsureChildProcessJob() {
+  if (child_process_job_ != nullptr) {
+    return true;
+  }
+  HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+  if (job == nullptr) {
+    return false;
+  }
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+  info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (!::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info,
+                                 sizeof(info))) {
+    ::CloseHandle(job);
+    return false;
+  }
+  child_process_job_ = job;
+  return true;
+}
+
+void FlutterWindow::CloseChildProcessJob() {
+  if (child_process_job_ != nullptr) {
+    ::CloseHandle(child_process_job_);
+    child_process_job_ = nullptr;
+  }
+}
+
+bool FlutterWindow::AttachChildProcessToJob(DWORD pid) {
+  if (pid == 0 || pid == ::GetCurrentProcessId()) {
+    return false;
+  }
+  if (!EnsureChildProcessJob()) {
+    return false;
+  }
+  HANDLE process =
+      ::OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid);
+  if (process == nullptr) {
+    return false;
+  }
+  const BOOL assigned = ::AssignProcessToJobObject(child_process_job_, process);
+  ::CloseHandle(process);
+  return assigned != FALSE;
+}
+
 void FlutterWindow::RestoreWindowState() {
   HWND hwnd = GetHandle();
   if (!hwnd) return;
@@ -1823,8 +1937,21 @@ void FlutterWindow::RestoreWindowState() {
     return;
   }
 
-  RECT saved_rect{x, y, x + width, y + height};
-  HMONITOR monitor = ::MonitorFromRect(&saved_rect, MONITOR_DEFAULTTONEAREST);
+  int primary_work_offset_x = 0;
+  int primary_work_offset_y = 0;
+  HMONITOR primary_monitor =
+      ::MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFO primary_mi{sizeof(MONITORINFO)};
+  if (primary_monitor != nullptr &&
+      ::GetMonitorInfoW(primary_monitor, &primary_mi)) {
+    primary_work_offset_x = primary_mi.rcWork.left - primary_mi.rcMonitor.left;
+    primary_work_offset_y = primary_mi.rcWork.top - primary_mi.rcMonitor.top;
+  }
+
+  RECT screen_rect{x + primary_work_offset_x, y + primary_work_offset_y,
+                   x + primary_work_offset_x + width,
+                   y + primary_work_offset_y + height};
+  HMONITOR monitor = ::MonitorFromRect(&screen_rect, MONITOR_DEFAULTTONEAREST);
   MONITORINFO mi{sizeof(MONITORINFO)};
   if (monitor == nullptr || !::GetMonitorInfoW(monitor, &mi)) {
     return;
@@ -1841,10 +1968,8 @@ void FlutterWindow::RestoreWindowState() {
   width = std::clamp(width, min_width, work_width);
   height = std::clamp(height, min_height, work_height);
 
-  const int work_offset_x = mi.rcWork.left - mi.rcMonitor.left;
-  const int work_offset_y = mi.rcWork.top - mi.rcMonitor.top;
-  const int ws_left = mi.rcWork.left - work_offset_x;
-  const int ws_top = mi.rcWork.top - work_offset_y;
+  const int ws_left = mi.rcWork.left - primary_work_offset_x;
+  const int ws_top = mi.rcWork.top - primary_work_offset_y;
   const int ws_max_x = ws_left + work_width - width;
   const int ws_max_y = ws_top + work_height - height;
   x = std::clamp(x, ws_left, ws_max_x);
@@ -1921,6 +2046,7 @@ void FlutterWindow::OnDestroy() {
   }
   ShutdownTaskbar();
   ShutdownSmtc();
+  CloseChildProcessJob();
   SetKeepScreenOn(false);
   if (window_channel_) {
     window_channel_->SetMethodCallHandler(nullptr);
@@ -1991,7 +2117,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     }
     case kTrayIconCallbackMessage: {
-      if (lparam == WM_LBUTTONDBLCLK) {
+      if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) {
         RestoreFromTray();
         return 0;
       }
@@ -2009,13 +2135,21 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       EmitMediaCommand(seek_cmd.c_str());
       return 0;
     }
-    case kSmtcArtworkReadyMessage: {
-      HandleSmtcArtworkDownloaded(static_cast<uint32_t>(wparam));
-      return 0;
-    }
     case kSmtcThumbnailReadyMessage: {
       HandleSmtcThumbnailReady(static_cast<uint32_t>(wparam));
       return 0;
+    }
+    case WM_SETTINGCHANGE: {
+      if (lparam != 0 &&
+          ::_wcsicmp(reinterpret_cast<const wchar_t*>(lparam),
+                     L"ImmersiveColorSet") == 0) {
+        RefreshTaskbarIcons();
+      }
+      break;
+    }
+    case WM_DPICHANGED: {
+      RefreshTaskbarIcons();
+      break;
     }
     case WM_NCHITTEST: {
       if (is_pip_) {

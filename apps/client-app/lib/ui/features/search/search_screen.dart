@@ -387,26 +387,11 @@ class _SearchScreenState extends State<SearchScreen>
                               child: ValueListenableBuilder<TextEditingValue>(
                                 valueListenable: _controller,
                                 builder: (context, value, _) {
-                                  return Actions(
-                                    actions: <Type, Action<Intent>>{
-                                      DirectionalFocusIntent:
-                                          CallbackAction<DirectionalFocusIntent>(
-                                        onInvoke: (intent) {
-                                          if (intent.direction ==
-                                              TraversalDirection.down) {
-                                            return _moveFocusDownFromSearch();
-                                          }
-                                          return FocusScope.of(context)
-                                              .focusInDirection(
-                                            intent.direction,
-                                          );
-                                        },
-                                      ),
-                                    },
-                                    child: TvTextFieldEscape(
-                                      controller: _controller,
-                                      focusNode: _searchFocusNode,
-                                      builder: (context, focusNode) => TextField(
+                                  return TvTextFieldEscape(
+                                    controller: _controller,
+                                    focusNode: _searchFocusNode,
+                                    onArrowDown: _moveFocusDownFromSearch,
+                                    builder: (context, focusNode) => TextField(
                                         focusNode: focusNode,
                                         controller: _controller,
                                         onChanged: _viewModel.onQueryChanged,
@@ -480,7 +465,6 @@ class _SearchScreenState extends State<SearchScreen>
                                               : null,
                                         ),
                                       ),
-                                    ),
                                   );
                                 },
                               ),

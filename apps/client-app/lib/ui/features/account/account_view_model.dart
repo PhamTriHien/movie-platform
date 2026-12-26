@@ -97,7 +97,9 @@ class AccountViewModel extends ChangeNotifier {
   Uri? pendingOAuthUri;
   String? pendingOAuthProvider;
   int _oauthAttemptId = 0;
+  int _loadEpoch = 0;
   bool _oauthInFlight = false;
+  bool _authActionInFlight = false;
   bool _disposed = false;
   bool _wasSignedIn = false;
   String? errorMessage;
@@ -125,10 +127,16 @@ class AccountViewModel extends ChangeNotifier {
 
   Future<void> _syncMinimizeToTray(bool enabled) async {
     if (!PlatformInfo.isWindows && windowControl == null) return;
+    final fallback = windowControl == null
+        ? PlatformWindowService(registerCallbackHandler: false)
+        : null;
     try {
-      final control = windowControl ?? PlatformWindowService();
+      final control = windowControl ?? fallback!;
       await control.setMinimizeToTray(enabled);
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      fallback?.dispose();
+    }
   }
 
   void _onSettingsChanged() {
@@ -210,7 +218,7 @@ class AccountViewModel extends ChangeNotifier {
     final nowSignedIn = _authSession.isSignedIn;
     if (nowSignedIn && !_wasSignedIn) {
       _wasSignedIn = true;
-      if (_oauthInFlight) {
+      if (_oauthInFlight || _authActionInFlight) {
         isOAuthPending = false;
         pendingOAuthUri = null;
         pendingOAuthProvider = null;
@@ -231,6 +239,7 @@ class AccountViewModel extends ChangeNotifier {
   }
 
   Future<void> load({bool preserveError = false}) async {
+    final epoch = ++_loadEpoch;
     isLoading = true;
     if (!preserveError) {
       errorMessage = null;
@@ -249,7 +258,7 @@ class AccountViewModel extends ChangeNotifier {
         if (appVersion == null && _loadAppVersion != null) {
           try {
             final version = await _loadAppVersion();
-            if (!_disposed) appVersion = version;
+            if (!_disposed && epoch == _loadEpoch) appVersion = version;
           } catch (_) {}
         }
       }
@@ -260,12 +269,14 @@ class AccountViewModel extends ChangeNotifier {
 
       Future<void> loadFingerprintTask() async {
         final fp = await _authSession.getOrCreateDeviceFingerprint();
-        if (!_disposed) currentFingerprint = fp;
+        if (!_disposed && epoch == _loadEpoch) currentFingerprint = fp;
       }
 
       Future<void> loadOAuthTask() async {
         final providers = await _authSession.fetchEnabledOAuthProviders();
-        if (!_disposed) enabledOAuthProviders = providers;
+        if (!_disposed && epoch == _loadEpoch) {
+          enabledOAuthProviders = providers;
+        }
       }
 
       Future<void> loadCoinTask() async {
@@ -278,14 +289,14 @@ class AccountViewModel extends ChangeNotifier {
 
       Future<void> loadProfileTask() async {
         final fetched = await _billingRepository.fetchProfile();
-        if (!_disposed) profile = fetched;
+        if (!_disposed && epoch == _loadEpoch) profile = fetched;
       }
 
       Future<void> loadDevicesChainTask() async {
         await _billingRepository.registerCurrentDevice();
-        if (_disposed) return;
+        if (_disposed || epoch != _loadEpoch) return;
         final listed = await _billingRepository.listDevices();
-        if (!_disposed) devices = listed;
+        if (!_disposed && epoch == _loadEpoch) devices = listed;
       }
 
       await Future.wait<void>([
@@ -300,11 +311,11 @@ class AccountViewModel extends ChangeNotifier {
         ],
       ]);
     } catch (e) {
-      if (!_disposed) {
+      if (!_disposed && epoch == _loadEpoch) {
         errorMessage = _formatError(e);
       }
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _loadEpoch) {
         isLoading = false;
         notifyListeners();
       }
@@ -377,6 +388,7 @@ class AccountViewModel extends ChangeNotifier {
     required String email,
     required String password,
   }) async {
+    _authActionInFlight = true;
     isLoading = true;
     errorMessage = null;
     infoMessage = null;
@@ -385,15 +397,20 @@ class AccountViewModel extends ChangeNotifier {
 
     try {
       await _authSession.signInWithPassword(email: email, password: password);
+      if (_disposed) return;
       await userSyncRepository?.syncNow();
+      if (_disposed) return;
       await load();
     } catch (e) {
+      if (_disposed) return;
       errorMessage = _formatError(e);
       if (e is DomainApiException && e.code == 'EMAIL_NOT_CONFIRMED') {
         unconfirmedEmail = email.trim();
       }
       isLoading = false;
       notifyListeners();
+    } finally {
+      _authActionInFlight = false;
     }
   }
 
@@ -402,6 +419,7 @@ class AccountViewModel extends ChangeNotifier {
     required String password,
     String? displayName,
   }) async {
+    _authActionInFlight = true;
     isLoading = true;
     errorMessage = null;
     infoMessage = null;
@@ -414,6 +432,7 @@ class AccountViewModel extends ChangeNotifier {
         password: password,
         displayName: displayName,
       );
+      if (_disposed) return;
       if (session == null) {
         unconfirmedEmail = email.trim();
         infoMessage =
@@ -422,12 +441,16 @@ class AccountViewModel extends ChangeNotifier {
         notifyListeners();
       } else {
         await userSyncRepository?.syncNow();
+        if (_disposed) return;
         await load();
       }
     } catch (e) {
+      if (_disposed) return;
       errorMessage = _formatError(e);
       isLoading = false;
       notifyListeners();
+    } finally {
+      _authActionInFlight = false;
     }
   }
 
@@ -456,6 +479,7 @@ class AccountViewModel extends ChangeNotifier {
 
   Future<void> revokeDevice(String deviceId) async {
     await _billingRepository.revokeDevice(deviceId);
+    if (_disposed) return;
     await load();
   }
 
@@ -473,10 +497,12 @@ class AccountViewModel extends ChangeNotifier {
     String? avatarUrl,
   }) async {
     try {
-      profile = await _billingRepository.updateProfile(
+      final updated = await _billingRepository.updateProfile(
         displayName: displayName,
         avatarUrl: avatarUrl,
       );
+      if (_disposed) return null;
+      profile = updated;
       notifyListeners();
       return null;
     } catch (e) {
@@ -496,6 +522,7 @@ class AccountViewModel extends ChangeNotifier {
   Future<String?> updateApiBaseUrl(String rawUrl) async {
     try {
       await _authSession.updateApiBaseUrl(rawUrl);
+      if (_disposed) return null;
       notifyListeners();
       return null;
     } catch (e) {
@@ -510,6 +537,7 @@ class AccountViewModel extends ChangeNotifier {
     try {
       return await _authSession.startOAuthSignIn(provider);
     } catch (e) {
+      if (_disposed) return null;
       errorMessage = _formatError(e);
       notifyListeners();
       return null;
@@ -618,10 +646,20 @@ class AccountViewModel extends ChangeNotifier {
     required int avatarColorHex,
     String? maxMaturity,
     String? pin,
+    String? kidsPin,
   }) async {
     final repo = _profileRepository;
     if (repo == null) return 'Tính năng hồ sơ chưa sẵn sàng.';
     try {
+      final effectiveIsKids = isKids ||
+          (maxMaturity != null &&
+              maxMaturity.trim().toLowerCase() == ViewerProfile.maturityKids);
+      if (repo.activeProfile.isKids && !effectiveIsKids && repo.hasKidsPin) {
+        final ok = await repo.verifyKidsPin(kidsPin ?? pin ?? '');
+        if (!ok) {
+          return 'Mã PIN phụ huynh không chính xác.';
+        }
+      }
       final created = await repo.createProfile(
         name: name,
         isKids: isKids,
@@ -629,7 +667,10 @@ class AccountViewModel extends ChangeNotifier {
         maxMaturity: maxMaturity,
         pin: pin,
       );
-      await repo.switchProfile(created.id, pin: pin);
+      await repo.switchProfile(
+        created.id,
+        pin: created.hasPin ? pin : (kidsPin ?? pin),
+      );
       return null;
     } catch (e) {
       return _formatError(e);
@@ -676,11 +717,15 @@ class AccountViewModel extends ChangeNotifier {
     }
   }
 
-  Future<String?> deleteViewerProfile(String profileId, {String? pin}) async {
+  Future<String?> deleteViewerProfile(
+    String profileId, {
+    String? pin,
+    String? kidsPin,
+  }) async {
     final repo = _profileRepository;
     if (repo == null) return 'Tính năng hồ sơ chưa sẵn sàng.';
     try {
-      await repo.deleteProfile(profileId, pin: pin);
+      await repo.deleteProfile(profileId, pin: pin, kidsPin: kidsPin);
       return null;
     } catch (e) {
       return _formatError(e);
@@ -710,7 +755,10 @@ class AccountViewModel extends ChangeNotifier {
   }
 
   Future<void> signOut() async {
+    ++_loadEpoch;
     await _authSession.signOut();
+    if (_disposed) return;
+    isLoading = false;
     _wasSignedIn = false;
     unconfirmedEmail = null;
     errorMessage = null;

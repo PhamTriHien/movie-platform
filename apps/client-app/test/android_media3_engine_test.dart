@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -567,5 +569,246 @@ void main() {
     expect(eqArgs, {
       'gainsDb': [4.0, 2.0, 0.0, -1.5, 3.0],
     });
+  });
+
+  test('re-hydration across multi-step PiP view recreations replays latest style, audio-only, EQ, and captures frame on active view',
+      () async {
+    final pngBytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]);
+    registerViewChannels(3);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(scopedMethodChannel(3), (MethodCall call) async {
+      recordedByView[3]!.add(call);
+      if (call.method == 'captureFrame') return pngBytes;
+      return null;
+    });
+
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    await engine.load(
+      const PlayerMediaSource(
+        uri: 'https://cdn.example.com/hls/pip/master.m3u8',
+        streamType: 'hls',
+        autoPlay: true,
+      ),
+    );
+    await engine.setSubtitleStyle(
+      const SubtitleStyleConfig(
+        fontSize: 24.0,
+        fontFamily: 'serif',
+        edgeStyle: 'shadow',
+        backgroundOpacity: 0.5,
+        backgroundColorHex: 0x112233,
+      ),
+    );
+    await engine.setVideoTrackDisabled(true);
+    await engine.setEqualizerBands(const [5.0, 2.5, 0.0, -1.0, 3.0]);
+
+    engine.onPlatformViewCreated(2);
+    await engine.flushForTesting();
+
+    expect(
+      recordedByView[2]!
+          .singleWhere((c) => c.method == 'setVideoTrackDisabled')
+          .arguments,
+      {'disabled': true},
+    );
+
+    await engine.setSubtitleStyle(
+      const SubtitleStyleConfig(
+        fontSize: 30.0,
+        fontFamily: 'mono',
+        edgeStyle: 'raised',
+        backgroundOpacity: 0.75,
+        backgroundColorHex: 0x000000,
+      ),
+    );
+    await engine.setVideoTrackDisabled(false);
+    await engine.setEqualizerBands(const [0.0, 0.0, 0.0, 0.0, 0.0]);
+
+    engine.onPlatformViewCreated(3);
+    await engine.flushForTesting();
+
+    final calls3 = recordedByView[3]!;
+    final styleArgs3 = Map<String, dynamic>.from(
+      calls3.singleWhere((c) => c.method == 'setSubtitleStyle').arguments as Map,
+    );
+    expect(styleArgs3['fontSize'], 30.0);
+    expect(styleArgs3['fontFamily'], 'mono');
+    expect(styleArgs3['edgeType'], 'raised');
+    expect(
+      Map<String, dynamic>.from(
+        calls3.singleWhere((c) => c.method == 'setVideoTrackDisabled').arguments
+            as Map,
+      ),
+      {'disabled': false},
+    );
+    expect(
+      Map<String, dynamic>.from(
+        calls3.singleWhere((c) => c.method == 'setEqualizerBands').arguments
+            as Map,
+      ),
+      {'gainsDb': [0.0, 0.0, 0.0, 0.0, 0.0]},
+    );
+    expect(await engine.captureFrame(), pngBytes);
+  });
+
+  test('re-hydration replays cached style, audio-only, and EQ even when view recreates before load',
+      () async {
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    await engine.setSubtitleStyle(
+      const SubtitleStyleConfig(
+        fontSize: 25.0,
+        fontFamily: 'rounded',
+        edgeStyle: 'outline',
+        backgroundOpacity: 0.5,
+        backgroundColorHex: 0x202020,
+      ),
+    );
+    await engine.setVideoTrackDisabled(true);
+    await engine.setEqualizerBands(const [3.5, 1.0, 0.0, -2.0, 2.5]);
+
+    engine.onPlatformViewCreated(2);
+    await engine.flushForTesting();
+
+    final methods2 = recordedByView[2]!.map((c) => c.method).toList();
+    expect(
+      methods2,
+      containsAll([
+        'setSubtitleStyle',
+        'setVideoTrackDisabled',
+        'setEqualizerBands',
+      ]),
+    );
+    expect(methods2, isNot(contains('load')));
+  });
+
+  test('re-hydration survives auxiliary command failure and still loads media',
+      () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(scopedMethodChannel(2), (MethodCall call) async {
+      recordedByView[2]!.add(call);
+      if (call.method == 'setEqualizerBands') {
+        throw PlatformException(code: 'EQ_UNAVAILABLE');
+      }
+      return null;
+    });
+
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    await engine.load(
+      const PlayerMediaSource(
+        uri: 'https://cdn.example.com/hls/resilient/master.m3u8',
+        streamType: 'hls',
+        autoPlay: true,
+      ),
+    );
+    await engine.setSubtitleStyle(const SubtitleStyleConfig(fontSize: 26.0));
+    await engine.setVideoTrackDisabled(true);
+    await engine.setEqualizerBands(const [4.0, 2.0, 0.0, -1.5, 3.0]);
+
+    engine.onPlatformViewCreated(2);
+    await engine.flushForTesting();
+
+    final methods2 = recordedByView[2]!.map((c) => c.method).toList();
+    expect(methods2, contains('setSubtitleStyle'));
+    expect(methods2, contains('setVideoTrackDisabled'));
+    expect(methods2, contains('setEqualizerBands'));
+    expect(methods2, contains('load'));
+  });
+
+  test('captureFrame returns null while video track is disabled and resumes after re-enabling',
+      () async {
+    final pngBytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(scopedMethodChannel(1), (MethodCall call) async {
+      recordedByView[1]!.add(call);
+      if (call.method == 'captureFrame') return pngBytes;
+      return null;
+    });
+
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    await engine.setVideoTrackDisabled(true);
+    expect(await engine.captureFrame(), isNull);
+    expect(recordedByView[1]!.where((c) => c.method == 'captureFrame'), isEmpty);
+
+    await engine.setVideoTrackDisabled(false);
+    expect(await engine.captureFrame(), pngBytes);
+    expect(recordedByView[1]!.where((c) => c.method == 'captureFrame'), hasLength(1));
+  });
+
+  test('captureFrame waits for in-flight re-hydration before invoking on recreated channel',
+      () async {
+    final pngBytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 0x01]);
+    final loadGate = Completer<void>();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(scopedMethodChannel(2), (MethodCall call) async {
+      recordedByView[2]!.add(call);
+      if (call.method == 'load') {
+        await loadGate.future;
+      }
+      if (call.method == 'captureFrame') return pngBytes;
+      return null;
+    });
+
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    await engine.load(
+      const PlayerMediaSource(
+        uri: 'https://cdn.example.com/hls/capture_wait/master.m3u8',
+        streamType: 'hls',
+        autoPlay: true,
+      ),
+    );
+
+    engine.onPlatformViewCreated(2);
+    final captureFuture = engine.captureFrame();
+    await Future<void>.delayed(Duration.zero);
+    expect(recordedByView[2]!.where((c) => c.method == 'captureFrame'), isEmpty);
+
+    loadGate.complete();
+    expect(await captureFuture, pngBytes);
+    final methods2 = recordedByView[2]!.map((c) => c.method).toList();
+    expect(methods2.indexOf('captureFrame'), greaterThan(methods2.indexOf('load')));
+  });
+
+  test('setSubtitleStyle sanitizes non-finite numeric fields safely', () async {
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    await engine.setSubtitleStyle(
+      const SubtitleStyleConfig(
+        fontSize: double.nan,
+        backgroundOpacity: double.infinity,
+        bottomOffset: double.negativeInfinity,
+        backgroundColorHex: 0x1A237E,
+      ),
+    );
+
+    final call =
+        recordedByView[1]!.singleWhere((c) => c.method == 'setSubtitleStyle');
+    final args = Map<String, dynamic>.from(call.arguments as Map);
+    expect(args['fontSize'], 22.0);
+    expect(args['backgroundOpacity'], 0.65);
+    expect(args['bottomOffset'], 0.0);
+    expect(args['backgroundColor'], 0xA61A237E);
   });
 }

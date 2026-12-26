@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -6,19 +7,30 @@ import path from 'node:path';
 import test from 'node:test';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../../app.js';
-import { setRedisClientForTests } from '../../cache/redis.js';
+import {
+  RENEW_LEASE_LUA,
+  getDelJson,
+  renewLease,
+  setRedisClientForTests,
+} from '../../cache/redis.js';
 import {
   _setRedisPubSubForTests,
+  broadcastSystemEvent,
   closeAllSseConnections,
+  disconnectUserDeviceStreams,
   getDevicePlaybackState,
   listOnlineDevices,
   listOnlineDevicesAsync,
   subscribeUserEvents,
+  updateDevicePlaybackState,
 } from '../../common/events.bus.js';
 import { resetRateLimitersForTests } from '../../common/security.middleware.js';
 import { env } from '../../config/env.js';
 import {
+  claimDeviceHandoff,
   clearDeviceHandoffsForTests,
+  createDevicePlaybackHandoff,
+  getDeviceHandoff,
   getDeviceHandoffRecord,
   isDeviceRevoked,
   registerUserDevice,
@@ -378,12 +390,12 @@ test('Device Handoff & Remote Cast control plane supports expanded platforms, on
     );
     assert.equal(validCmdRes.status, 200);
     const cmdBody = await validCmdRes.json();
-    assert.deepEqual(cmdBody, {
-      deviceId: 'fp-living-room-tv',
-      command: 'seek_delta',
-      delivered: 1,
-    });
     const tvCmdEvt = parseLastEvent(tvSse);
+    assert.equal(typeof cmdBody.commandId, 'string');
+    assert.equal(cmdBody.commandId, tvCmdEvt.data.commandId);
+    assert.equal(cmdBody.deviceId, 'fp-living-room-tv');
+    assert.equal(cmdBody.command, 'seek_delta');
+    assert.equal(cmdBody.delivered, 1);
     assert.equal(tvCmdEvt.event, 'remote_command');
     assert.equal(tvCmdEvt.data.command, 'seek_delta');
     assert.equal(tvCmdEvt.data.value, 15);
@@ -843,5 +855,246 @@ test('Device Handoff & Remote Cast control plane supports expanded platforms, on
     env.supabaseJwtAud = originalAud;
     invalidateUserProfileCache();
     await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('claimDeviceHandoff uses atomic getDelJson without falling back to local store on Redis miss, and redis.js renewLease refreshes payload', async () => {
+  const kv = new Map();
+  let getdelCalls = 0;
+  let evalCalls = 0;
+
+  const atomicRedis = {
+    async set(key, value) {
+      kv.set(key, value);
+      return 'OK';
+    },
+    async get(key) {
+      return kv.has(key) ? kv.get(key) : null;
+    },
+    async getdel(key) {
+      getdelCalls += 1;
+      const val = kv.has(key) ? kv.get(key) : null;
+      kv.delete(key);
+      return val;
+    },
+    async del(key) {
+      return kv.delete(key) ? 1 : 0;
+    },
+    async eval(script, numKeys, ...rest) {
+      evalCalls += 1;
+      if (script === RENEW_LEASE_LUA) {
+        const keys = rest.slice(0, numKeys);
+        const args = rest.slice(numKeys);
+        if (args[5]) {
+          kv.set(keys[1], args[5]);
+        }
+        return 1;
+      }
+      const key = rest[0];
+      const val = kv.has(key) ? kv.get(key) : null;
+      kv.delete(key);
+      return val;
+    },
+  };
+
+  setRedisClientForTests(atomicRedis);
+  clearDeviceHandoffsForTests();
+
+  try {
+    const created = await createDevicePlaybackHandoff({
+      userId: 'u-atomic-1',
+      targetDeviceId: 'dev-tv-1',
+      titleSlug: 'interstellar',
+      positionSeconds: 300,
+    });
+    assert.ok(getDeviceHandoffRecord('u-atomic-1', created.handoffId));
+
+    // Simulate another instance already claiming/deleting the key from Redis while local handoffStore still holds it
+    kv.delete(`handoff:u-atomic-1:${created.handoffId}`);
+    await assert.rejects(
+      () => getDeviceHandoff('u-atomic-1', created.handoffId),
+      (err) => err?.statusCode === 404
+    );
+
+    // Recreate so local store has it again, delete in Redis, verify claimDeviceHandoff does NOT fall through to local store
+    const created2 = await createDevicePlaybackHandoff({
+      userId: 'u-atomic-1',
+      targetDeviceId: 'dev-tv-1',
+      titleSlug: 'interstellar',
+      positionSeconds: 450,
+    });
+    kv.delete(`handoff:u-atomic-1:${created2.handoffId}`);
+    await assert.rejects(
+      () => claimDeviceHandoff('u-atomic-1', created2.handoffId),
+      (err) => err?.statusCode === 404
+    );
+    assert.equal(getdelCalls, 1);
+
+    // Verify Lua fallback when older Redis throws ERR unknown command 'getdel'
+    kv.set('test:lua-key', JSON.stringify({ hello: 'world' }));
+    atomicRedis.getdel = async () => {
+      throw new Error("ERR unknown command 'getdel'");
+    };
+    const luaRes = await getDelJson('test:lua-key');
+    assert.deepEqual(luaRes, { hello: 'world' });
+    assert.equal(kv.has('test:lua-key'), false);
+    assert.ok(evalCalls >= 1);
+
+    // Verify renewLease optional sessionPayload updates KEYS[2] while backward-compatible when omitted
+    const renewed = await renewLease({
+      userId: 'u-atomic-1',
+      sessionId: 'sess-payload-1',
+      ttlSeconds: 120,
+      deviceId: 'dev-tv-1',
+      sessionPayload: { sessionId: 'sess-payload-1', positionSeconds: 777, isPlaying: true },
+    });
+    assert.equal(renewed, true);
+    assert.deepEqual(JSON.parse(kv.get('playback:session:sess-payload-1')), {
+      sessionId: 'sess-payload-1',
+      positionSeconds: 777,
+      isPlaying: true,
+    });
+  } finally {
+    setRedisClientForTests(null);
+    clearDeviceHandoffsForTests();
+  }
+});
+
+test('events.bus handles multi-instance __disconnect_device, __system_broadcast, conditional playback presence cleanup, and monotonic IDs', async () => {
+  await closeAllSseConnections();
+
+  const published = [];
+  const hashes = new Map();
+  const fakeSub = new EventEmitter();
+  fakeSub.subscribe = async () => {};
+  fakeSub.unsubscribe = async () => {};
+  const fakePub = {
+    async publish(channel, msg) {
+      published.push({ channel, msg: JSON.parse(msg) });
+    },
+    async hset(key, field, val) {
+      if (!hashes.has(key)) hashes.set(key, new Map());
+      hashes.get(key).set(field, val);
+    },
+    async hgetall(key) {
+      const m = hashes.get(key);
+      return m ? Object.fromEntries(m.entries()) : {};
+    },
+    async hdel(key, ...fields) {
+      const m = hashes.get(key);
+      if (!m) return 0;
+      let removed = 0;
+      for (const f of fields) {
+        if (m.delete(f)) removed += 1;
+      }
+      return removed;
+    },
+    async expire() {
+      return 1;
+    },
+  };
+
+  _setRedisPubSubForTests({ pub: fakePub, sub: fakeSub });
+
+  try {
+    // broadcastSystemEvent publishes __system_broadcast even when 0 local streams are connected
+    const zeroLocal = broadcastSystemEvent('notification', { id: 'bc-zero', title: 'Alert' });
+    assert.equal(zeroLocal, 0);
+    assert.ok(
+      published.some(
+        (p) =>
+          p.channel === 'sse:system:broadcast' &&
+          p.msg.control === '__system_broadcast' &&
+          p.msg.payload.id === 'bc-zero'
+      )
+    );
+
+    const res = createMockSseRes();
+    const unsub = subscribeUserEvents('u-multi-1', res, {
+      deviceId: 'dev-shared',
+      deviceName: 'Shared TV',
+      platform: 'tv',
+    });
+    updateDevicePlaybackState('u-multi-1', 'dev-shared', {
+      titleSlug: 'dune-2',
+      positionSeconds: 120,
+      isPlaying: true,
+    });
+
+    // Simulate a second API instance still connected for the same deviceId
+    await fakePub.hset(
+      'sse:presence:u-multi-1',
+      'conn:remote-instance-99:dev-shared',
+      JSON.stringify({
+        kind: 'connection',
+        instanceId: 'remote-instance-99',
+        deviceId: 'dev-shared',
+        expiresAtMs: Date.now() + 60_000,
+      })
+    );
+
+    // Closing local connection must NOT delete playback:dev-shared while remote conn remains
+    unsub();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(hashes.get('sse:presence:u-multi-1').has('playback:dev-shared'), true);
+
+    // Remove remote conn, connect and disconnect locally -> playback:dev-shared IS cleaned up
+    await fakePub.hdel('sse:presence:u-multi-1', 'conn:remote-instance-99:dev-shared');
+    const res2 = createMockSseRes();
+    const unsub2 = subscribeUserEvents('u-multi-1', res2, {
+      deviceId: 'dev-shared',
+      deviceName: 'Shared TV',
+      platform: 'tv',
+    });
+    unsub2();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(hashes.get('sse:presence:u-multi-1').has('playback:dev-shared'), false);
+
+    // Remote __system_broadcast delivers to connected local users with monotonic Date.now()*1000 IDs
+    const res3 = createMockSseRes();
+    subscribeUserEvents('u-multi-2', res3, { deviceId: 'dev-remote-kill', platform: 'web' });
+    fakeSub.emit(
+      'message',
+      'sse:system:broadcast',
+      JSON.stringify({
+        instanceId: 'other-replica',
+        control: '__system_broadcast',
+        eventType: '__system_broadcast',
+        broadcastEventType: 'notification',
+        payload: { id: 'bc-remote', title: 'Remote Broadcast' },
+      })
+    );
+    const evt = parseLastEvent(res3);
+    assert.equal(evt.event, 'notification');
+    assert.equal(evt.data.id, 'bc-remote');
+    assert.ok(Number(evt.id) >= 1_700_000_000_000_000);
+
+    // Remote __disconnect_device closes local SSE streams on this replica
+    fakeSub.emit(
+      'message',
+      'sse:user:u-multi-2',
+      JSON.stringify({
+        instanceId: 'other-replica',
+        userId: 'u-multi-2',
+        control: '__disconnect_device',
+        eventType: '__disconnect_device',
+        payload: { deviceIds: ['dev-remote-kill'] },
+      })
+    );
+    assert.equal(res3.writableEnded, true);
+
+    // Local disconnectUserDeviceStreams publishes __disconnect_device to Redis
+    disconnectUserDeviceStreams('u-multi-2', ['dev-remote-kill']);
+    assert.ok(
+      published.some(
+        (p) =>
+          p.channel === 'sse:user:u-multi-2' &&
+          p.msg.eventType === '__disconnect_device' &&
+          p.msg.payload.deviceIds.includes('dev-remote-kill')
+      )
+    );
+  } finally {
+    await closeAllSseConnections();
+    _setRedisPubSubForTests(null);
   }
 });

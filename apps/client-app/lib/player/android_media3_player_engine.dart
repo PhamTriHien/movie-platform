@@ -70,6 +70,17 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   bool _lastDesiredPlaying = false;
   bool _hasReceivedNativePosition = false;
 
+  bool get _hasCachedState =>
+      _lastLoadedSource != null ||
+      _lastSubtitleStyle != null ||
+      _lastAudioEnhancement != null ||
+      _lastVideoTrackDisabled != null ||
+      _lastEqGainsDb != null ||
+      _lastAspectRatioPreset != null ||
+      _lastFitMode != null ||
+      _lastVolume != null ||
+      _lastPlaybackSpeed != null;
+
   bool get _hasPendingCommands =>
       _pendingLoad != null ||
       _pendingPlayAfterLoad != null ||
@@ -116,7 +127,7 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
 
     final hadPreviousView = _viewId != null;
     final shouldRehydrate =
-        hadPreviousView && !_hasPendingCommands && _lastLoadedSource != null;
+        hadPreviousView && !_hasPendingCommands && _hasCachedState;
 
     _viewId = viewId;
     final methodChannel = MethodChannel('$_methodChannelPrefix$viewId');
@@ -162,9 +173,14 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   }
 
   Future<MethodChannel?> _readyChannel() async {
-    final pendingFlush = _pendingFlush;
-    if (pendingFlush != null) {
-      await pendingFlush;
+    while (true) {
+      final pendingFlush = _pendingFlush;
+      if (pendingFlush == null) break;
+      try {
+        await pendingFlush;
+      } catch (_) {}
+      if (_disposed) return null;
+      if (identical(_pendingFlush, pendingFlush)) break;
     }
     if (_disposed) return null;
     return _methodChannel;
@@ -293,68 +309,106 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     }
   }
 
+  Future<void> _safeRehydrateStep(
+    int expectedViewId,
+    Future<void> Function() action,
+  ) async {
+    if (_disposed || _viewId != expectedViewId) return;
+    try {
+      await action();
+    } catch (_) {}
+  }
+
   Future<void> _rehydrateView(
     MethodChannel channel,
     int expectedViewId,
   ) async {
-    final source = _lastLoadedSource;
-    if (source == null) return;
-
     bool stale() => _disposed || _viewId != expectedViewId;
 
-    if (_lastSubtitleStyle != null) {
-      if (stale()) return;
-      await _invokeSubtitleStyle(channel, _lastSubtitleStyle!);
+    final subtitleStyle = _lastSubtitleStyle;
+    if (subtitleStyle != null) {
+      await _safeRehydrateStep(
+        expectedViewId,
+        () => _invokeSubtitleStyle(channel, subtitleStyle),
+      );
     }
-    if (_lastAudioEnhancement != null) {
-      if (stale()) return;
-      await _invokeAudioEnhancement(channel, _lastAudioEnhancement!);
+    final audioEnhancement = _lastAudioEnhancement;
+    if (audioEnhancement != null) {
+      await _safeRehydrateStep(
+        expectedViewId,
+        () => _invokeAudioEnhancement(channel, audioEnhancement),
+      );
     }
-    if (_lastVideoTrackDisabled != null) {
-      if (stale()) return;
-      await _invokeVideoTrackDisabled(channel, _lastVideoTrackDisabled!);
+    final videoTrackDisabled = _lastVideoTrackDisabled;
+    if (videoTrackDisabled != null) {
+      await _safeRehydrateStep(
+        expectedViewId,
+        () => _invokeVideoTrackDisabled(channel, videoTrackDisabled),
+      );
     }
-    if (_lastEqGainsDb != null) {
-      if (stale()) return;
-      await _invokeEqualizerBands(channel, _lastEqGainsDb!);
+    final eqGainsDb = _lastEqGainsDb;
+    if (eqGainsDb != null) {
+      await _safeRehydrateStep(
+        expectedViewId,
+        () => _invokeEqualizerBands(channel, eqGainsDb),
+      );
     }
     if (_aspectPresetAppliedLast) {
-      if (_lastFitMode != null) {
-        if (stale()) return;
-        await channel.invokeMethod<void>('setResizeMode', {
-          'mode': _lastFitMode!.name,
-        });
+      final fitMode = _lastFitMode;
+      if (fitMode != null) {
+        await _safeRehydrateStep(
+          expectedViewId,
+          () => channel.invokeMethod<void>('setResizeMode', {
+            'mode': fitMode.name,
+          }),
+        );
       }
-      if (_lastAspectRatioPreset != null) {
-        if (stale()) return;
-        await _invokeAspectRatioPreset(channel, _lastAspectRatioPreset!);
+      final aspectPreset = _lastAspectRatioPreset;
+      if (aspectPreset != null) {
+        await _safeRehydrateStep(
+          expectedViewId,
+          () => _invokeAspectRatioPreset(channel, aspectPreset),
+        );
       }
     } else {
-      if (_lastAspectRatioPreset != null) {
-        if (stale()) return;
-        await _invokeAspectRatioPreset(channel, _lastAspectRatioPreset!);
+      final aspectPreset = _lastAspectRatioPreset;
+      if (aspectPreset != null) {
+        await _safeRehydrateStep(
+          expectedViewId,
+          () => _invokeAspectRatioPreset(channel, aspectPreset),
+        );
       }
-      if (_lastFitMode != null) {
-        if (stale()) return;
-        await channel.invokeMethod<void>('setResizeMode', {
-          'mode': _lastFitMode!.name,
-        });
+      final fitMode = _lastFitMode;
+      if (fitMode != null) {
+        await _safeRehydrateStep(
+          expectedViewId,
+          () => channel.invokeMethod<void>('setResizeMode', {
+            'mode': fitMode.name,
+          }),
+        );
       }
     }
-    if (_lastVolume != null) {
-      if (stale()) return;
-      await channel.invokeMethod<void>('setVolume', {
-        'volume': _lastVolume!,
-      });
+    final volume = _lastVolume;
+    if (volume != null) {
+      await _safeRehydrateStep(
+        expectedViewId,
+        () => channel.invokeMethod<void>('setVolume', {
+          'volume': volume,
+        }),
+      );
     }
-    if (_lastPlaybackSpeed != null) {
-      if (stale()) return;
-      await channel.invokeMethod<void>('setSpeed', {
-        'speed': _lastPlaybackSpeed!,
-      });
+    final playbackSpeed = _lastPlaybackSpeed;
+    if (playbackSpeed != null) {
+      await _safeRehydrateStep(
+        expectedViewId,
+        () => channel.invokeMethod<void>('setSpeed', {
+          'speed': playbackSpeed,
+        }),
+      );
     }
 
-    if (stale()) return;
+    final source = _lastLoadedSource;
+    if (source == null || stale()) return;
     final resumePosition = _hasReceivedNativePosition ||
             _snapshot.position > Duration.zero
         ? _snapshot.position
@@ -363,38 +417,55 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       initialPosition: resumePosition,
       autoPlay: _lastDesiredPlaying,
     );
-    await _invokeLoad(channel, rehydratedSource);
+    await _safeRehydrateStep(
+      expectedViewId,
+      () => _invokeLoad(channel, rehydratedSource),
+    );
 
     if (_hasLastSubtitleSelection) {
-      if (stale()) return;
-      if (_lastSubtitleWasExternal && _lastSubtitleTrack != null) {
-        await _invokeAddExternalSubtitle(
-          channel,
-          _lastSubtitleTrack!,
-          resetDelay: false,
+      final subtitleTrack = _lastSubtitleTrack;
+      if (_lastSubtitleWasExternal && subtitleTrack != null) {
+        await _safeRehydrateStep(
+          expectedViewId,
+          () => _invokeAddExternalSubtitle(
+            channel,
+            subtitleTrack,
+            resetDelay: false,
+          ),
         );
       } else {
-        await _invokeSelectSubtitle(
-          channel,
-          _lastSubtitleTrack,
-          resetDelay: false,
+        await _safeRehydrateStep(
+          expectedViewId,
+          () => _invokeSelectSubtitle(
+            channel,
+            subtitleTrack,
+            resetDelay: false,
+          ),
         );
       }
     }
     final delayMs = _lastSubtitleDelayMs;
     if (delayMs != null && delayMs != 0) {
-      if (stale()) return;
-      await _invokeSubtitleDelay(channel, delayMs / 1000.0);
+      await _safeRehydrateStep(
+        expectedViewId,
+        () => _invokeSubtitleDelay(channel, delayMs / 1000.0),
+      );
     }
-    if (_lastVideoQualityId != null && _lastVideoQualityId != 'auto') {
-      if (stale()) return;
-      await _invokeSelectVideoQuality(channel, _lastVideoQualityId!);
+    final videoQualityId = _lastVideoQualityId;
+    if (videoQualityId != null && videoQualityId != 'auto') {
+      await _safeRehydrateStep(
+        expectedViewId,
+        () => _invokeSelectVideoQuality(channel, videoQualityId),
+      );
     }
-    if (_lastAudioTrackId != null) {
-      if (stale()) return;
-      await channel.invokeMethod<void>('selectAudioTrack', {
-        'trackId': _lastAudioTrackId!,
-      });
+    final audioTrackId = _lastAudioTrackId;
+    if (audioTrackId != null) {
+      await _safeRehydrateStep(
+        expectedViewId,
+        () => channel.invokeMethod<void>('selectAudioTrack', {
+          'trackId': audioTrackId,
+        }),
+      );
     }
   }
 
@@ -516,9 +587,16 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     MethodChannel channel,
     SubtitleStyleConfig style,
   ) async {
-    final alpha = (style.backgroundOpacity.clamp(0.0, 1.0) * 255.0)
-        .round()
-        .clamp(0, 255);
+    final safeFontSize = style.fontSize.isFinite
+        ? style.fontSize.clamp(12.0, 48.0).toDouble()
+        : 22.0;
+    final safeOpacity = style.backgroundOpacity.isFinite
+        ? style.backgroundOpacity.clamp(0.0, 1.0).toDouble()
+        : 0.65;
+    final safeBottomOffset = style.bottomOffset.isFinite
+        ? style.bottomOffset.clamp(0.0, 120.0).toDouble()
+        : 0.0;
+    final alpha = (safeOpacity * 255.0).round().clamp(0, 255);
     final rgb = style.backgroundColorHex & 0x00FFFFFF;
     final combinedArgb = alpha == 0 ? 0 : ((alpha << 24) | rgb);
     final normalizedEdge = style.edgeStyle.trim().toLowerCase();
@@ -535,11 +613,11 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       _ => 'sans',
     };
     await channel.invokeMethod<void>('setSubtitleStyle', {
-      'fontSize': style.fontSize,
+      'fontSize': safeFontSize,
       'colorHex': style.colorHex,
-      'backgroundOpacity': style.backgroundOpacity,
+      'backgroundOpacity': safeOpacity,
       'outlineEnabled': style.outlineEnabled,
-      'bottomOffset': style.bottomOffset,
+      'bottomOffset': safeBottomOffset,
       'fontFamily': effectiveFontFamily,
       'edgeType': effectiveEdgeType,
       'backgroundColor': combinedArgb,
@@ -738,12 +816,14 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
 
   @override
   Future<Uint8List?> captureFrame() async {
-    if (_disposed) return null;
-    final channel = await _readyChannel();
-    if (channel == null) return null;
+    if (_disposed || _lastVideoTrackDisabled == true) return null;
     try {
+      final channel = await _readyChannel();
+      if (channel == null || _disposed || _lastVideoTrackDisabled == true) {
+        return null;
+      }
       final bytes = await channel.invokeMethod<Uint8List>('captureFrame');
-      if (bytes == null || bytes.isEmpty) return null;
+      if (_disposed || bytes == null || bytes.isEmpty) return null;
       return bytes;
     } catch (_) {
       return null;
@@ -944,10 +1024,19 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     _disposed = true;
     _clearPendingQueue();
     _lastLoadedSource = null;
+    _lastVolume = null;
+    _lastPlaybackSpeed = null;
     _lastSubtitleTrack = null;
     _hasLastSubtitleSelection = false;
+    _lastSubtitleDelayMs = null;
+    _lastSubtitleStyle = null;
+    _lastAudioEnhancement = null;
     _lastVideoTrackDisabled = null;
     _lastEqGainsDb = null;
+    _lastAspectRatioPreset = null;
+    _lastFitMode = null;
+    _lastVideoQualityId = null;
+    _lastAudioTrackId = null;
     await _eventSubscription?.cancel();
     _eventSubscription = null;
     final channel = _methodChannel;

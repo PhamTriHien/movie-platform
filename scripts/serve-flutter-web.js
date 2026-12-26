@@ -93,6 +93,18 @@ export function resolveSafeWebPath(rootDir, pathname) {
   return null;
 }
 
+export function isStaticAssetPath(pathname) {
+  const normalized = String(pathname || '/').replace(/\\/g, '/');
+  if (/^\/(?:assets|canvaskit|vendor|icons)\//i.test(normalized)) {
+    return true;
+  }
+  if (/^\/(?:title|phim|watch|xem-phim|search|tim-kiem|shorts|phim-ngan)\//i.test(normalized)) {
+    return false;
+  }
+  const base = path.posix.basename(normalized);
+  return /\.[a-z0-9]{1,8}$/i.test(base);
+}
+
 export function getCacheControl(filePath, webRoot) {
   const resolvedRoot = path.resolve(webRoot);
   const relative = path.relative(resolvedRoot, path.resolve(filePath)).replace(/\\/g, '/');
@@ -103,7 +115,7 @@ export function getCacheControl(filePath, webRoot) {
     return 'no-store, must-revalidate';
   }
   if (relative.startsWith('canvaskit/') || relative.startsWith('vendor/')) {
-    return 'public, max-age=31536000, immutable';
+    return 'public, max-age=3600, stale-while-revalidate=86400';
   }
   if (relative.startsWith('assets/') || ASSET_EXTENSIONS.has(ext)) {
     return 'public, max-age=86400';
@@ -176,9 +188,13 @@ export function createWebServer(options = {}) {
   const maxOgCacheEntries = options.maxOgCacheEntries ?? MAX_OG_CACHE_ENTRIES;
 
   const compressedCache = new Map();
+  const inFlightCompress = new Map();
   let compressedCacheBytes = 0;
   const ogHtmlCache = new Map();
   let cachedIndexTemplate = null;
+  const configuredPublicOrigin = String(options.publicOrigin || process.env.WEB_PUBLIC_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
 
   function getCachedCompressed(key) {
     const hit = compressedCache.get(key);
@@ -323,9 +339,19 @@ export function createWebServer(options = {}) {
       const cacheKey = `${filePath}|${Math.floor(stat.mtimeMs)}|${stat.size}|${encoding}`;
       let compressed = getCachedCompressed(cacheKey);
       if (!compressed) {
-        const raw = await fsp.readFile(filePath);
-        compressed = await compressBuffer(raw, encoding);
-        setCachedCompressed(cacheKey, compressed);
+        let pending = inFlightCompress.get(cacheKey);
+        if (!pending) {
+          pending = (async () => {
+            const raw = await fsp.readFile(filePath);
+            const output = await compressBuffer(raw, encoding);
+            setCachedCompressed(cacheKey, output);
+            return output;
+          })().finally(() => {
+            inFlightCompress.delete(cacheKey);
+          });
+          inFlightCompress.set(cacheKey, pending);
+        }
+        compressed = await pending;
       }
       headers['Content-Encoding'] = encoding;
       headers['Content-Length'] = compressed.byteLength;
@@ -344,11 +370,59 @@ export function createWebServer(options = {}) {
       res.end();
       return;
     }
-    fs.createReadStream(filePath).pipe(res);
+    const fileStream = fs.createReadStream(filePath);
+    const onClose = () => {
+      if (!fileStream.destroyed) {
+        fileStream.destroy();
+      }
+    };
+    res.once('close', onClose);
+    fileStream.once('error', () => {
+      res.off('close', onClose);
+      if (!res.headersSent) {
+        res.writeHead(500, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/plain; charset=utf-8',
+        });
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+    });
+    fileStream.once('end', () => {
+      res.off('close', onClose);
+    });
+    fileStream.pipe(res);
   }
 
-  async function tryRenderTitleOgHtml(slug) {
-    const cached = getCachedOgEntry(slug);
+  function resolvePublicOrigin(req) {
+    if (configuredPublicOrigin) {
+      return configuredPublicOrigin;
+    }
+    const rawProto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : 'http';
+    const rawHost = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '')
+      .split(',')[0]
+      .trim();
+    const safeHost = rawHost && !/[\s\r\n\/@]/.test(rawHost) ? rawHost : `localhost:${defaultPort}`;
+    return `${proto}://${safeHost}`;
+  }
+
+  function upsertMetaTag(html, attrName, attrValue, escapedContent, appendedTags) {
+    const escapedAttr = attrValue.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`<meta\\b[^>]*\\b${attrName}=["']${escapedAttr}["'][^>]*>`, 'i');
+    const replacementTag = `<meta ${attrName}="${attrValue}" content="${escapedContent}">`;
+    if (pattern.test(html)) {
+      return html.replace(pattern, () => replacementTag);
+    }
+    appendedTags.push(replacementTag);
+    return html;
+  }
+
+  async function tryRenderTitleOgHtml(slug, req, pathname) {
+    const publicOrigin = resolvePublicOrigin(req);
+    const cacheKey = `${publicOrigin}|${pathname}`;
+    const cached = getCachedOgEntry(cacheKey);
     if (cached) {
       return cached;
     }
@@ -359,7 +433,10 @@ export function createWebServer(options = {}) {
         `${localApiBaseUrl}/v1/catalog/titles/${encodeURIComponent(slug)}`,
         { signal: AbortSignal.timeout(OG_FETCH_TIMEOUT_MS) }
       );
-      if (!response.ok) return null;
+      if (!response.ok) {
+        response.body?.cancel?.().catch(() => {});
+        return null;
+      }
       titleMeta = await response.json();
     } catch {
       return null;
@@ -376,23 +453,34 @@ export function createWebServer(options = {}) {
     const escapedTitle = escapeHtml(`${title} - Rạp Phim Trực Tuyến`);
     const escapedOgTitle = escapeHtml(title);
     const escapedDesc = escapeHtml(description);
-    const posterUrl =
-      typeof titleMeta?.posterUrl === 'string' && /^https:\/\//i.test(titleMeta.posterUrl)
-        ? escapeHtml(titleMeta.posterUrl)
-        : '';
+    const absolutePageUrl = escapeHtml(`${publicOrigin}${pathname}`);
+    const resolvedPosterUrl =
+      typeof titleMeta?.posterUrl === 'string' && /^https?:\/\//i.test(titleMeta.posterUrl.trim())
+        ? escapeHtml(titleMeta.posterUrl.trim())
+        : escapeHtml(`${publicOrigin}/icons/Icon-512.png`);
+    const ogType = titleMeta?.type === 'series' ? 'video.tv_show' : 'video.movie';
 
-    const baseHtml = await readIndexTemplate();
-    const ogTags = [
-      `<meta property="og:title" content="${escapedOgTitle}">`,
-      `<meta property="og:description" content="${escapedDesc}">`,
-      ...(posterUrl ? [`<meta property="og:image" content="${posterUrl}">`] : []),
-    ].join('\n  ');
-    const renderedHtml = baseHtml
-      .replace(/<title>[^<]*<\/title>/i, `<title>${escapedTitle}</title>`)
-      .replace('</head>', `  ${ogTags}\n</head>`);
+    let renderedHtml = await readIndexTemplate();
+    const appendedTags = [];
+    renderedHtml = renderedHtml.replace(/<title>[^<]*<\/title>/i, () => `<title>${escapedTitle}</title>`);
+    renderedHtml = upsertMetaTag(renderedHtml, 'name', 'description', escapedDesc, appendedTags);
+    renderedHtml = upsertMetaTag(renderedHtml, 'property', 'og:type', ogType, appendedTags);
+    renderedHtml = upsertMetaTag(renderedHtml, 'property', 'og:url', absolutePageUrl, appendedTags);
+    renderedHtml = upsertMetaTag(renderedHtml, 'property', 'og:title', escapedOgTitle, appendedTags);
+    renderedHtml = upsertMetaTag(renderedHtml, 'property', 'og:description', escapedDesc, appendedTags);
+    renderedHtml = upsertMetaTag(renderedHtml, 'property', 'og:image', resolvedPosterUrl, appendedTags);
+    renderedHtml = upsertMetaTag(renderedHtml, 'name', 'twitter:card', 'summary_large_image', appendedTags);
+    renderedHtml = upsertMetaTag(renderedHtml, 'name', 'twitter:title', escapedOgTitle, appendedTags);
+    renderedHtml = upsertMetaTag(renderedHtml, 'name', 'twitter:description', escapedDesc, appendedTags);
+    renderedHtml = upsertMetaTag(renderedHtml, 'name', 'twitter:image', resolvedPosterUrl, appendedTags);
+
+    if (appendedTags.length > 0) {
+      const injected = appendedTags.join('\n  ');
+      renderedHtml = renderedHtml.replace(/<\/head>/i, () => `  ${injected}\n</head>`);
+    }
     const htmlBuffer = Buffer.from(renderedHtml, 'utf8');
     const etag = computeOgEtag(htmlBuffer);
-    setCachedOgEntry(slug, htmlBuffer, etag);
+    setCachedOgEntry(cacheKey, htmlBuffer, etag);
     return { htmlBuffer, etag };
   }
 
@@ -438,9 +526,18 @@ export function createWebServer(options = {}) {
         return;
       }
 
-      const titleMatch = pathname.match(/^\/title\/([^/?#]+)$/);
-      if (titleMatch && method === 'GET') {
-        const rendered = await tryRenderTitleOgHtml(titleMatch[1]);
+      if (isStaticAssetPath(pathname)) {
+        res.writeHead(404, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/plain; charset=utf-8',
+        });
+        res.end(method === 'HEAD' ? undefined : 'Not Found');
+        return;
+      }
+
+      const titleMatch = pathname.match(/^(?:\/title|\/phim)\/([^/?#]+)$/);
+      if (titleMatch && (method === 'GET' || method === 'HEAD')) {
+        const rendered = await tryRenderTitleOgHtml(titleMatch[1], req, pathname);
         if (rendered) {
           await sendBuffer(req, res, {
             buffer: rendered.htmlBuffer,

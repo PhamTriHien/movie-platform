@@ -5,6 +5,7 @@ import {
   broadcastAdminNotification,
   deletePushSubscription,
   deleteTitleReminder,
+  getPushDeliveryStatus,
   listNotifications,
   listTitleReminders,
   markAllNotificationsRead,
@@ -62,6 +63,10 @@ notificationsRouter.delete('/reminders/:slug', optionalAuth, async (req, res) =>
     accessToken: req.accessToken ?? null,
   });
   res.json(result);
+});
+
+notificationsRouter.get('/push-config', optionalAuth, (_req, res) => {
+  res.json(getPushDeliveryStatus());
 });
 
 notificationsRouter.post('/push-subscription', requireAuth, async (req, res) => {

@@ -16,6 +16,7 @@ test('normalizeNguonCDetail normalizes NguonC movie payload into movie.* schema'
       time: '40 phút/tập',
       quality: 'FHD',
       language: 'Vietsub',
+      current_episode: 'Tập 2',
       poster_url_webp: 'https://img.nguonc.com/poster.webp',
       thumb_url_webp: 'https://img.nguonc.com/thumb.webp',
       category: {
@@ -43,6 +44,7 @@ test('normalizeNguonCDetail normalizes NguonC movie payload into movie.* schema'
   assert.equal(normalized.countryCode, 'han-quoc');
   assert.equal(normalized.posterUrl, 'https://img.nguonc.com/thumb.webp');
   assert.equal(normalized.backdropUrl, 'https://img.nguonc.com/poster.webp');
+  assert.equal(normalized.seoMeta.episodeCurrent, 'Tập 2');
   assert.equal(normalized.episodes.length, 1);
   assert.equal(normalized.episodes[0].stillUrl, 'https://img.nguonc.com/poster.webp');
   assert.equal(normalized.episodes[0].mediaAssets[0].providerType, 'external_hls');

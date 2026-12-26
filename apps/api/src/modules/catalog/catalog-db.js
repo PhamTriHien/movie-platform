@@ -538,6 +538,7 @@ export async function getTitleBySlugFromPostgres(slug, { kidsMode = false } = {}
 
   const baseSlug = extractSeriesBaseSlug(titleRow.slug);
   const escapedLikePrefix = baseSlug ? `${baseSlug.replace(/[\\%_]/g, '\\$&')}-%` : '';
+  const kidsClause = kidsMode ? ` AND ${buildPostgresKidsSafeSqlCondition('t')}` : '';
 
   const [seasonsResult, episodesResult, creditsResult, relatedResult, siblingSeasonsResult] = await Promise.all([
     query(
@@ -596,7 +597,7 @@ export async function getTitleBySlugFromPostgres(slug, { kidsMode = false } = {}
       `${TITLE_SUMMARY_SELECT}
        FROM movie.titles t
        WHERE t.id <> $1
-         AND t.status = 'published'
+         AND t.status = 'published'${kidsClause}
          AND EXISTS (
            SELECT 1
            FROM movie.title_genres tg
@@ -612,7 +613,7 @@ export async function getTitleBySlugFromPostgres(slug, { kidsMode = false } = {}
           `${TITLE_SUMMARY_SELECT}
            FROM movie.titles t
            WHERE t.id <> $1
-             AND t.status = 'published'
+             AND t.status = 'published'${kidsClause}
              AND (t.slug = $2 OR t.slug LIKE $3 ESCAPE '\\')
            ORDER BY t.release_year ASC NULLS LAST, t.slug ASC
            LIMIT 16`,

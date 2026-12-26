@@ -119,11 +119,17 @@ export function copyOptionalSpeakerMeta(target, source) {
   if (typeof source?.speaker === 'string' && source.speaker.trim()) {
     target.speaker = source.speaker.trim();
   }
+  if (typeof source?.speakerName === 'string' && source.speakerName.trim()) {
+    target.speakerName = source.speakerName.trim();
+  }
   if (typeof source?.gender === 'string' && source.gender.trim()) {
     target.gender = source.gender.trim();
   }
   if (typeof source?.pitchBand === 'string' && source.pitchBand.trim()) {
     target.pitchBand = source.pitchBand.trim();
+  }
+  if (typeof source?.suggestedVoice === 'string' && source.suggestedVoice.trim()) {
+    target.suggestedVoice = source.suggestedVoice.trim();
   }
   return target;
 }
@@ -408,6 +414,7 @@ export async function startProgressiveTranslationJob({
   const translatedPriority = await translateTextsToVietnamese(priorityTexts, {
     ...compactCtx,
     storyBible,
+    _userGlossaryApplied: true,
   });
 
   const workingCues = [...headCues.map((c) => ({ ...c })), ...tailCues];
@@ -480,6 +487,7 @@ export async function startProgressiveTranslationJob({
               ...compactCtx,
               previousLines,
               storyBible,
+              _userGlossaryApplied: true,
             });
             previousLines = translatedChunk.slice(-4);
           } catch {
@@ -544,17 +552,27 @@ export async function startProgressiveVietsubFromInput({
   startSeconds = 0,
   ownerKey = null,
 } = {}) {
-  const { cues } = await loadSubtitleCuesFromInput({ url, content });
+  const { sourceText, cues } = await loadSubtitleCuesFromInput({ url, content });
   const mergedCtx = compactSubtitleContext({
     ...(titleSlug ? { titleSlug } : {}),
     ...(context && typeof context === 'object' ? context : {}),
   });
+  const sourceCacheKey = crypto
+    .createHash('sha1')
+    .update(
+      typeof url === 'string' && url.trim()
+        ? `vietsub:url:${url.trim()}`
+        : `vietsub:txt:${sourceText}`
+    )
+    .digest('hex')
+    .slice(0, 24);
   return startProgressiveTranslationJob({
     cues,
     context: mergedCtx || {},
     label,
     apiPublicUrl,
     startSeconds,
+    sourceCacheKey,
     ownerKey,
   });
 }

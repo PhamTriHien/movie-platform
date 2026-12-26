@@ -735,8 +735,19 @@ export async function getDeviceHandoff(userId, handoffId) {
   const cleanId = cleanHandoffId(handoffId);
   if (redis.isConfigured()) {
     const key = getHandoffRedisKey(userId, cleanId);
-    const remote = await redis.getJson(key).catch(() => null);
-    if (remote && typeof remote === 'object') {
+    let redisSucceeded = false;
+    let remote = null;
+    try {
+      remote = await redis.getJson(key);
+      redisSucceeded = true;
+    } catch {
+      // Fall back to local handoffStore only when Redis fails
+    }
+    if (redisSucceeded) {
+      if (!remote || typeof remote !== 'object') {
+        handoffStore.delete(cleanId);
+        throw new HttpError(404, 'Playback handoff not found or expired');
+      }
       if (remote.expiresAt && Date.parse(remote.expiresAt) <= Date.now()) {
         await redis.del(key).catch(() => {});
         handoffStore.delete(cleanId);
@@ -756,11 +767,17 @@ export async function claimDeviceHandoff(userId, handoffId) {
   const cleanId = cleanHandoffId(handoffId);
   if (redis.isConfigured()) {
     const key = getHandoffRedisKey(userId, cleanId);
-    const remote = await redis.getJson(key).catch(() => null);
-    if (remote && typeof remote === 'object') {
-      const deleted = await redis.del(key);
+    let redisSucceeded = false;
+    let remote = null;
+    try {
+      remote = await redis.getDelJson(key);
+      redisSucceeded = true;
+    } catch {
+      // Fall back to local handoffStore only when Redis fails
+    }
+    if (redisSucceeded) {
       handoffStore.delete(cleanId);
-      if (Number(deleted) < 1) {
+      if (!remote || typeof remote !== 'object') {
         throw new HttpError(404, 'Playback handoff not found or already claimed');
       }
       if (remote.expiresAt && Date.parse(remote.expiresAt) <= Date.now()) {
@@ -1052,6 +1069,7 @@ export async function sendDeviceRemoteCommand({
   }
 
   return {
+    commandId: payload.commandId,
     deviceId: cleanDeviceId,
     command: cleanCommand,
     delivered: result.delivered,

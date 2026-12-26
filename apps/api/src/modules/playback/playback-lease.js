@@ -679,6 +679,13 @@ export async function renewPlaybackSession({
         sessionId,
         ttlSeconds: LEASE_TTL_SECONDS,
         deviceId: cachedSession.deviceId || '',
+        sessionPayload: {
+          ...cachedSession,
+          positionSeconds: leaseMeta.positionSeconds,
+          durationSeconds: leaseMeta.durationSeconds,
+          isPlaying: leaseMeta.isPlaying,
+          expiresAt,
+        },
       });
       if (!renewed) {
         throw new HttpError(404, 'Playback session not found or expired');

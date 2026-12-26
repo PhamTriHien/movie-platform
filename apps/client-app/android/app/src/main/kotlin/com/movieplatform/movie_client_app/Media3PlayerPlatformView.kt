@@ -46,9 +46,11 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.ln
@@ -275,7 +277,44 @@ class Media3PlayerPlatformView(
     private var equalizerGainsDb: List<Double> = emptyList()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val subtitleExecutor: ExecutorService = Executors.newCachedThreadPool()
+    private val pendingCaptures = CopyOnWriteArraySet<PendingFrameCapture>()
     private var isDisposed = false
+
+    private class PendingFrameCapture(
+        private val onResult: (ByteArray?) -> Unit,
+    ) {
+        private val completed = AtomicBoolean(false)
+        val bitmapClaimed = AtomicBoolean(false)
+
+        @Volatile
+        var bitmap: Bitmap? = null
+
+        @Volatile
+        var pixelCopyInFlight: Boolean = false
+
+        val isCompleted: Boolean
+            get() = completed.get()
+
+        fun complete(bytes: ByteArray?) {
+            if (completed.compareAndSet(false, true)) {
+                onResult(bytes)
+            }
+        }
+
+        fun recycleBitmapIfUnclaimed() {
+            if (pixelCopyInFlight) return
+            if (bitmapClaimed.compareAndSet(false, true)) {
+                val unencoded = bitmap
+                bitmap = null
+                if (unencoded != null && !unencoded.isRecycled) {
+                    try {
+                        unencoded.recycle()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
 
     internal val disposed: Boolean
         get() = isDisposed
@@ -1349,12 +1388,16 @@ class Media3PlayerPlatformView(
     }
 
     fun captureFrame(onResult: (ByteArray?) -> Unit) {
-        if (isDisposed || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+        if (isDisposed) {
             onResult(null)
             return
         }
         val videoSurface = playerView.videoSurfaceView
         if (videoSurface is SurfaceView) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                onResult(null)
+                return
+            }
             val surface = videoSurface.holder?.surface
             if (surface == null || !surface.isValid || videoSurface.width <= 0 || videoSurface.height <= 0) {
                 onResult(null)
@@ -1374,42 +1417,72 @@ class Media3PlayerPlatformView(
                 onResult(null)
                 return
             }
+            val capture = PendingFrameCapture(onResult).apply {
+                this.bitmap = bitmap
+                this.pixelCopyInFlight = true
+            }
+            pendingCaptures.add(capture)
             try {
                 PixelCopy.request(
                     videoSurface,
                     bitmap,
                     { copyResult ->
-                        if (copyResult == PixelCopy.SUCCESS && !isDisposed) {
-                            encodeBitmapPngAsync(bitmap, onResult)
+                        capture.pixelCopyInFlight = false
+                        if (copyResult == PixelCopy.SUCCESS && !isDisposed && !capture.isCompleted) {
+                            encodeBitmapPngAsync(bitmap, capture)
                         } else {
-                            bitmap.recycle()
-                            onResult(null)
+                            pendingCaptures.remove(capture)
+                            capture.recycleBitmapIfUnclaimed()
+                            capture.complete(null)
                         }
                     },
                     mainHandler,
                 )
             } catch (_: IllegalArgumentException) {
-                bitmap.recycle()
-                onResult(null)
+                capture.pixelCopyInFlight = false
+                pendingCaptures.remove(capture)
+                capture.recycleBitmapIfUnclaimed()
+                capture.complete(null)
             } catch (_: Exception) {
-                bitmap.recycle()
-                onResult(null)
+                capture.pixelCopyInFlight = false
+                pendingCaptures.remove(capture)
+                capture.recycleBitmapIfUnclaimed()
+                capture.complete(null)
             }
             return
         }
         if (videoSurface is TextureView) {
-            val bitmap = videoSurface.bitmap
+            if (!videoSurface.isAvailable || videoSurface.width <= 0 || videoSurface.height <= 0) {
+                onResult(null)
+                return
+            }
+            val (targetWidth, targetHeight) = resolveCaptureDimensions(videoSurface)
+            if (targetWidth <= 0 || targetHeight <= 0) {
+                onResult(null)
+                return
+            }
+            val bitmap = try {
+                videoSurface.getBitmap(targetWidth, targetHeight)
+            } catch (_: OutOfMemoryError) {
+                null
+            } catch (_: IllegalArgumentException) {
+                null
+            }
             if (bitmap == null) {
                 onResult(null)
                 return
             }
-            encodeBitmapPngAsync(bitmap, onResult)
+            val capture = PendingFrameCapture(onResult).apply {
+                this.bitmap = bitmap
+            }
+            pendingCaptures.add(capture)
+            encodeBitmapPngAsync(bitmap, capture)
             return
         }
         onResult(null)
     }
 
-    private fun resolveCaptureDimensions(surfaceView: SurfaceView): Pair<Int, Int> {
+    private fun resolveCaptureDimensions(surfaceView: View): Pair<Int, Int> {
         val videoSize = exoPlayer?.videoSize
         val rawW = if (videoSize != null && videoSize.width > 0 && videoSize.height > 0) {
             videoSize.width
@@ -1429,27 +1502,44 @@ class Media3PlayerPlatformView(
             (rawH * scale).roundToInt().coerceAtLeast(1)
     }
 
-    private fun encodeBitmapPngAsync(bitmap: Bitmap, onResult: (ByteArray?) -> Unit) {
+    private fun encodeBitmapPngAsync(bitmap: Bitmap, capture: PendingFrameCapture) {
         try {
             subtitleExecutor.execute {
+                if (!capture.bitmapClaimed.compareAndSet(false, true)) {
+                    return@execute
+                }
                 val bytes = try {
-                    ByteArrayOutputStream().use { out ->
-                        if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
-                            out.toByteArray()
-                        } else {
-                            null
+                    if (isDisposed || capture.isCompleted) {
+                        null
+                    } else {
+                        ByteArrayOutputStream().use { out ->
+                            if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                                out.toByteArray()
+                            } else {
+                                null
+                            }
                         }
                     }
                 } catch (_: Throwable) {
                     null
                 } finally {
-                    bitmap.recycle()
+                    capture.bitmap = null
+                    if (!bitmap.isRecycled) {
+                        try {
+                            bitmap.recycle()
+                        } catch (_: Exception) {
+                        }
+                    }
                 }
-                mainHandler.post { onResult(bytes) }
+                mainHandler.post {
+                    pendingCaptures.remove(capture)
+                    capture.complete(if (isDisposed) null else bytes)
+                }
             }
         } catch (_: RejectedExecutionException) {
-            bitmap.recycle()
-            onResult(null)
+            pendingCaptures.remove(capture)
+            capture.recycleBitmapIfUnclaimed()
+            capture.complete(null)
         }
     }
 
@@ -1734,8 +1824,15 @@ class Media3PlayerPlatformView(
             activeInstance = null
         }
         subtitleLoadGeneration.incrementAndGet()
-        mainHandler.removeCallbacksAndMessages(null)
+        mainHandler.removeCallbacks(progressRunnable)
+        mainHandler.removeCallbacks(subtitleTickerRunnable)
         subtitleExecutor.shutdownNow()
+        val activeCaptures = pendingCaptures.toList()
+        pendingCaptures.clear()
+        for (capture in activeCaptures) {
+            capture.recycleBitmapIfUnclaimed()
+            capture.complete(null)
+        }
         releaseLoudnessEnhancer()
         releaseEqualizer()
         customSubtitleView.setCues(emptyList())

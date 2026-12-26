@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
@@ -116,8 +117,15 @@ class _DeferredScreenLoaderState extends State<_DeferredScreenLoader> {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     if (_loadError != null) {
+      final canPop = Navigator.of(context).canPop();
       return Scaffold(
         backgroundColor: colors.background,
+        appBar: canPop
+            ? AppBar(
+                backgroundColor: colors.background,
+                elevation: 0,
+              )
+            : null,
         body: Center(
           child: Padding(
             padding: const EdgeInsets.all(24),
@@ -135,12 +143,28 @@ class _DeferredScreenLoaderState extends State<_DeferredScreenLoader> {
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 16),
-                FilledButton(
-                  onPressed: () {
-                    setState(() => _loadError = null);
-                    _triggerLoad();
-                  },
-                  child: const Text('Thử lại'),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    FilledButton(
+                      onPressed: () {
+                        setState(() => _loadError = null);
+                        _triggerLoad();
+                      },
+                      child: const Text('Thử lại'),
+                    ),
+                    if (canPop)
+                      OutlinedButton(
+                        onPressed: () => Navigator.of(context).maybePop(),
+                        child: const Text('Quay lại'),
+                      ),
+                    TextButton(
+                      onPressed: () => GoRouter.maybeOf(context)?.go('/'),
+                      child: const Text('Về Trang chủ'),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -244,6 +268,7 @@ class _WatchPartyDeepLinkResolverState
     extends State<_WatchPartyDeepLinkResolver> {
   String? _errorMessage;
   bool _isResolving = true;
+  int _resolveEpoch = 0;
 
   @override
   void initState() {
@@ -251,7 +276,20 @@ class _WatchPartyDeepLinkResolverState
     _resolve();
   }
 
+  @override
+  void didUpdateWidget(covariant _WatchPartyDeepLinkResolver oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.code != widget.code ||
+        oldWidget.fallbackSlug != widget.fallbackSlug ||
+        oldWidget.fallbackEpisodeId != widget.fallbackEpisodeId ||
+        oldWidget.sourceId != widget.sourceId ||
+        oldWidget.resumeSeconds != widget.resumeSeconds) {
+      _resolve();
+    }
+  }
+
   Future<void> _resolve() async {
+    final epoch = ++_resolveEpoch;
     if (mounted) {
       setState(() {
         _isResolving = true;
@@ -260,7 +298,7 @@ class _WatchPartyDeepLinkResolverState
     }
     try {
       final room = await widget.watchPartyRepository.fetchRoom(widget.code);
-      if (!mounted) return;
+      if (!mounted || epoch != _resolveEpoch) return;
       final slug = room.titleSlug.trim().isNotEmpty
           ? room.titleSlug.trim()
           : (widget.fallbackSlug?.trim() ?? '');
@@ -286,7 +324,7 @@ class _WatchPartyDeepLinkResolverState
       );
       context.pushReplacement(target);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || epoch != _resolveEpoch) return;
       setState(() {
         _isResolving = false;
         _errorMessage = formatUserError(e);
@@ -490,15 +528,135 @@ class _HandoffClaimResolverState extends State<_HandoffClaimResolver> {
   }
 }
 
-String? normalizeDeepLinkUri(Uri uri) {
-  if (uri.scheme.toLowerCase() == 'movieplatform') {
+String? resolveSearchInitialQuery(Map<String, String> queryParameters) {
+  for (final key in const ['q', 'title', 'url']) {
+    final value = queryParameters[key]?.trim();
+    if (value != null && value.isNotEmpty) {
+      return value;
+    }
+  }
+  return null;
+}
+
+String? _normalizePartyRoute(
+  Uri uri,
+  List<String> segments, {
+  required bool allowPathOnly,
+}) {
+  final rawCode = segments.length >= 2
+      ? segments[1]
+      : (uri.queryParameters['code'] ?? '');
+  final code = rawCode.trim().toUpperCase();
+  if (code.isEmpty) return null;
+  final slug =
+      (uri.queryParameters['slug'] ?? uri.queryParameters['title'] ?? '')
+          .trim();
+  if (slug.isNotEmpty) {
+    return buildWatchRoute(
+      slug,
+      episodeId: uri.queryParameters['episodeId'],
+      sourceId: uri.queryParameters['sourceId'],
+      partyCode: code,
+      resumeSeconds: parseWatchResumeSeconds(uri.queryParameters),
+    );
+  }
+  if (!allowPathOnly &&
+      segments.length >= 2 &&
+      !uri.queryParameters.containsKey('code')) {
+    return null;
+  }
+  final remainingQuery = Map<String, String>.from(uri.queryParameters)
+    ..remove('code');
+  final basePath = '/party/${Uri.encodeComponent(code)}';
+  return remainingQuery.isEmpty
+      ? basePath
+      : Uri(path: basePath, queryParameters: remainingQuery).toString();
+}
+
+String? _normalizeHandoffRoute(
+  Uri uri,
+  List<String> segments, {
+  required bool allowPathOnly,
+}) {
+  final rawId = segments.length >= 2
+      ? segments[1]
+      : (uri.queryParameters['id'] ?? uri.queryParameters['handoffId'] ?? '');
+  final handoffId = rawId.trim();
+  if (handoffId.isEmpty) return null;
+  if (!allowPathOnly &&
+      segments.length >= 2 &&
+      !uri.queryParameters.containsKey('id') &&
+      !uri.queryParameters.containsKey('handoffId')) {
+    return null;
+  }
+  final remainingQuery = Map<String, String>.from(uri.queryParameters)
+    ..remove('id')
+    ..remove('handoffId');
+  final basePath = '/handoff/${Uri.encodeComponent(handoffId)}';
+  return remainingQuery.isEmpty
+      ? basePath
+      : Uri(path: basePath, queryParameters: remainingQuery).toString();
+}
+
+String _normalizeOpenProtocolUri(
+  Uri uri, {
+  required bool isWeb,
+  required int depth,
+}) {
+  final rawUrl = uri.queryParameters['url']?.trim();
+  if (rawUrl == null || rawUrl.isEmpty) return '/';
+  if (depth < 2) {
+    final target = Uri.tryParse(rawUrl);
+    if (target != null) {
+      final targetScheme = target.scheme.toLowerCase();
+      if (targetScheme == 'movieplatform' ||
+          targetScheme == 'web+movieplatform') {
+        return _normalizeDeepLinkUri(target, isWeb: isWeb, depth: depth + 1) ??
+            '/';
+      }
+      if (targetScheme == 'http' || targetScheme == 'https') {
+        final resolved =
+            _normalizeDeepLinkUri(target, isWeb: isWeb, depth: depth + 1);
+        if (resolved != null) return resolved;
+      } else if (targetScheme.isEmpty && target.path.startsWith('/')) {
+        final resolved = _normalizeDeepLinkUri(
+          target.replace(scheme: 'https', host: 'movieplatform.local'),
+          isWeb: isWeb,
+          depth: depth + 1,
+        );
+        if (resolved != null) return resolved;
+      }
+    }
+  }
+  return Uri(path: '/search', queryParameters: {'q': rawUrl}).toString();
+}
+
+String? normalizeDeepLinkUri(Uri uri, {bool isWeb = kIsWeb}) {
+  return _normalizeDeepLinkUri(uri, isWeb: isWeb, depth: 0);
+}
+
+String? _normalizeDeepLinkUri(
+  Uri uri, {
+  required bool isWeb,
+  required int depth,
+}) {
+  final scheme = uri.scheme.toLowerCase();
+  final downloadsTarget = isWeb ? '/library?tab=0' : '/library?tab=3';
+
+  if (scheme == 'movieplatform' || scheme == 'web+movieplatform') {
     final segments = <String>[
       if (uri.host.isNotEmpty) uri.host,
       ...uri.pathSegments.where((s) => s.isNotEmpty),
     ];
 
-    if (segments.length >= 2 && segments[0] == 'auth' && segments[1] == 'callback') {
+    if (segments.length >= 2 &&
+        segments[0] == 'auth' &&
+        segments[1] == 'callback') {
       return '/account';
+    }
+
+    if (segments.length == 1 && segments[0] == 'open') {
+      return _normalizeOpenProtocolUri(uri, isWeb: isWeb, depth: depth);
     }
 
     if (segments.length >= 2 && segments[0] == 'title') {
@@ -528,53 +686,19 @@ String? normalizeDeepLinkUri(Uri uri) {
     }
 
     if (segments.isNotEmpty && segments[0] == 'handoff') {
-      final rawId = segments.length >= 2
-          ? segments[1]
-          : (uri.queryParameters['id'] ??
-              uri.queryParameters['handoffId'] ??
-              '');
-      final handoffId = rawId.trim();
-      if (handoffId.isNotEmpty) {
-        final remainingQuery = Map<String, String>.from(uri.queryParameters)
-          ..remove('id')
-          ..remove('handoffId');
-        final basePath = '/handoff/${Uri.encodeComponent(handoffId)}';
-        return remainingQuery.isEmpty
-            ? basePath
-            : Uri(path: basePath, queryParameters: remainingQuery).toString();
-      }
+      final normalized =
+          _normalizeHandoffRoute(uri, segments, allowPathOnly: true);
+      if (normalized != null) return normalized;
     }
 
     if (segments.isNotEmpty && segments[0] == 'party') {
-      final rawCode = segments.length >= 2
-          ? segments[1]
-          : (uri.queryParameters['code'] ?? '');
-      final code = rawCode.trim().toUpperCase();
-      if (code.isNotEmpty) {
-        final slug =
-            (uri.queryParameters['slug'] ?? uri.queryParameters['title'] ?? '')
-                .trim();
-        if (slug.isNotEmpty) {
-          return buildWatchRoute(
-            slug,
-            episodeId: uri.queryParameters['episodeId'],
-            sourceId: uri.queryParameters['sourceId'],
-            partyCode: code,
-            resumeSeconds: parseWatchResumeSeconds(uri.queryParameters),
-          );
-        }
-        final remainingQuery = Map<String, String>.from(uri.queryParameters)
-          ..remove('code');
-        final basePath = '/party/${Uri.encodeComponent(code)}';
-        return remainingQuery.isEmpty
-            ? basePath
-            : Uri(path: basePath, queryParameters: remainingQuery).toString();
-      }
+      final normalized =
+          _normalizePartyRoute(uri, segments, allowPathOnly: true);
+      if (normalized != null) return normalized;
     }
 
     if (segments.length == 1 && segments[0] == 'downloads') {
-      const targetPath = '/library?tab=3';
-      return uri.hasQuery ? '$targetPath&${uri.query}' : targetPath;
+      return uri.hasQuery ? '$downloadsTarget&${uri.query}' : downloadsTarget;
     }
 
     if (segments.length == 1 &&
@@ -597,21 +721,30 @@ String? normalizeDeepLinkUri(Uri uri) {
     return '/';
   }
 
+  final isHttp = scheme == 'http' || scheme == 'https';
+  if (scheme.isNotEmpty && !isHttp) {
+    return null;
+  }
+
   final rawPath = uri.path;
   final cleanPath =
       rawPath.length > 1 ? rawPath.replaceFirst(RegExp(r'/+$'), '') : rawPath;
+  if (cleanPath == '/open') {
+    return _normalizeOpenProtocolUri(uri, isWeb: isWeb, depth: depth);
+  }
   if (cleanPath == '/auth/callback') {
     return '/account';
   }
-  if (cleanPath == '/' &&
+  if (!isHttp &&
+      cleanPath == '/' &&
       (uri.queryParameters.containsKey('code') ||
           uri.queryParameters.containsKey('error') ||
           uri.queryParameters.containsKey('error_description'))) {
     return '/account';
   }
-  const staticAliases = <String, String>{
+  final staticAliases = <String, String>{
     '/goi-cuoc': '/plans',
-    '/downloads': '/library?tab=3',
+    '/downloads': downloadsTarget,
     '/doi-thuong': '/rewards',
     '/lich-chieu': '/schedule',
     '/sap-chieu': '/schedule?tab=upcoming',
@@ -620,7 +753,7 @@ String? normalizeDeepLinkUri(Uri uri) {
     '/tai-khoan': '/account',
     '/tim-kiem': '/search',
     '/phim-ngan': '/shorts',
-    '/login': '/account',
+    if (!isHttp) '/login': '/account',
     '/dang-nhap': '/account',
   };
   final directTarget = staticAliases[cleanPath];
@@ -631,15 +764,15 @@ String? normalizeDeepLinkUri(Uri uri) {
   }
 
   final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
-  if (segments.length >= 2 && segments[0] == 'phim') {
+  if (segments.length == 2 && segments[0] == 'phim') {
     final targetPath = buildTitleRoute(segments[1]);
     return uri.hasQuery ? '$targetPath?${uri.query}' : targetPath;
   }
-  if (segments.length >= 2 && segments[0] == 'xem') {
+  if (segments.length == 2 && segments[0] == 'xem') {
     final targetPath = buildWatchRoute(segments[1]);
     return uri.hasQuery ? '$targetPath?${uri.query}' : targetPath;
   }
-  if (segments.length >= 2 && segments[0] == 'shorts') {
+  if (segments.length == 2 && segments[0] == 'shorts') {
     final shortId = segments[1].trim();
     final params = <String, String>{
       ...uri.queryParameters,
@@ -648,6 +781,32 @@ String? normalizeDeepLinkUri(Uri uri) {
     return params.isEmpty
         ? '/shorts'
         : Uri(path: '/shorts', queryParameters: params).toString();
+  }
+  if (segments.isNotEmpty && segments[0] == 'party' && segments.length <= 2) {
+    final normalized =
+        _normalizePartyRoute(uri, segments, allowPathOnly: isHttp);
+    if (normalized != null) return normalized;
+  }
+  if (segments.isNotEmpty && segments[0] == 'handoff' && segments.length <= 2) {
+    final normalized =
+        _normalizeHandoffRoute(uri, segments, allowPathOnly: isHttp);
+    if (normalized != null) return normalized;
+  }
+
+  if (isHttp) {
+    if (segments.length == 2 && segments[0] == 'title') {
+      final targetPath = buildTitleRoute(segments[1]);
+      return uri.hasQuery ? '$targetPath?${uri.query}' : targetPath;
+    }
+    if (segments.length == 2 && segments[0] == 'watch') {
+      final targetPath = buildWatchRoute(segments[1]);
+      return uri.hasQuery ? '$targetPath?${uri.query}' : targetPath;
+    }
+    if (segments.length == 2 && segments[0] == 'person') {
+      final targetPath = buildPersonRoute(segments[1]);
+      return uri.hasQuery ? '$targetPath?${uri.query}' : targetPath;
+    }
+    return null;
   }
 
   if (cleanPath != rawPath) {
@@ -664,40 +823,97 @@ bool _isShortsLocation(String route) {
   return cleanPath == '/shorts';
 }
 
+class _SafeValueNotifier<T> extends ValueNotifier<T> {
+  _SafeValueNotifier(super.value);
+
+  bool _isDisposed = false;
+
+  @override
+  void removeListener(VoidCallback listener) {
+    if (_isDisposed) return;
+    super.removeListener(listener);
+  }
+
+  @override
+  void dispose() {
+    if (_isDisposed) return;
+    _isDisposed = true;
+    super.dispose();
+  }
+}
+
+class _ManagedAppRouter extends GoRouter {
+  _ManagedAppRouter({
+    required ValueNotifier<RoutingConfig> routingConfig,
+    required this.homeRetapSignal,
+    required this.shortsActiveSignal,
+    super.navigatorKey,
+    super.initialLocation,
+    super.overridePlatformDefaultLocation,
+    super.errorBuilder,
+  })  : _routingConfig = routingConfig,
+        super.routingConfig(routingConfig: routingConfig) {
+    routerDelegate.addListener(_syncShortsActive);
+    _syncShortsActive();
+  }
+
+  final ValueNotifier<RoutingConfig> _routingConfig;
+  final _SafeValueNotifier<int> homeRetapSignal;
+  final _SafeValueNotifier<bool> shortsActiveSignal;
+  bool _disposed = false;
+
+  void _syncShortsActive() {
+    if (_disposed) return;
+    final currentPath = routerDelegate.currentConfiguration.uri.path;
+    final nextActive = _isShortsLocation(currentPath);
+    if (shortsActiveSignal.value != nextActive) {
+      shortsActiveSignal.value = nextActive;
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    routerDelegate.removeListener(_syncShortsActive);
+    super.dispose();
+    _routingConfig.dispose();
+    homeRetapSignal.dispose();
+    shortsActiveSignal.dispose();
+  }
+}
+
 GoRouter createAppRouter(
   AppDependencies deps, {
   String? initialLocation,
 }) {
   GoRouter.optionURLReflectsImperativeAPIs = true;
   final rootNavigatorKey = GlobalKey<NavigatorState>();
-  final homeRetapSignal = ValueNotifier<int>(0);
-  final shortsActiveSignal = ValueNotifier<bool>(
+  final homeRetapSignal = _SafeValueNotifier<int>(0);
+  final shortsActiveSignal = _SafeValueNotifier<bool>(
     _isShortsLocation(initialLocation ?? '/'),
   );
   String? lastTriggeredSearchUri;
   var searchRouteEpoch = 0;
 
-  final router = GoRouter(
-    navigatorKey: rootNavigatorKey,
-    initialLocation: initialLocation ?? '/',
-    overridePlatformDefaultLocation: initialLocation != null,
-    redirect: (context, state) {
-      final normalized = normalizeDeepLinkUri(state.uri);
-      if (normalized != null) return normalized;
+  String? handleRedirect(BuildContext context, GoRouterState state) {
+    final normalized = normalizeDeepLinkUri(state.uri);
+    if (normalized != null) return normalized;
 
-      final currentPath = state.uri.path;
-      final currentUri = state.uri.toString();
-      if (currentPath == '/search') {
-        if (state.uri.queryParameters.isEmpty) {
-          lastTriggeredSearchUri = null;
-        } else if (currentUri != lastTriggeredSearchUri) {
-          searchRouteEpoch += 1;
-          lastTriggeredSearchUri = currentUri;
-        }
+    final currentPath = state.uri.path;
+    final currentUri = state.uri.toString();
+    if (currentPath == '/search') {
+      if (state.uri.queryParameters.isEmpty) {
+        lastTriggeredSearchUri = null;
+      } else if (currentUri != lastTriggeredSearchUri) {
+        searchRouteEpoch += 1;
+        lastTriggeredSearchUri = currentUri;
       }
-      return null;
-    },
-    errorBuilder: (context, state) {
+    }
+    return null;
+  }
+
+  Widget buildErrorPage(BuildContext context, GoRouterState state) {
       final textTheme = Theme.of(context).textTheme;
       return Scaffold(
         body: Center(
@@ -734,8 +950,12 @@ GoRouter createAppRouter(
           ),
         ),
       );
-    },
-    routes: [
+  }
+
+  final routingConfig = ValueNotifier<RoutingConfig>(
+    RoutingConfig(
+      redirect: handleRedirect,
+      routes: [
       StatefulShellRoute(
         navigatorContainerBuilder: (context, navigationShell, children) {
           return FocusSafeBranchContainer(
@@ -811,6 +1031,19 @@ GoRouter createAppRouter(
             routes: [
               GoRoute(
                 path: '/search',
+                redirect: (context, state) {
+                  final sharedUrl = state.uri.queryParameters['url']?.trim();
+                  if (sharedUrl != null && sharedUrl.isNotEmpty) {
+                    final parsed = Uri.tryParse(sharedUrl);
+                    if (parsed != null) {
+                      final resolved = normalizeDeepLinkUri(parsed);
+                      if (resolved != null && resolved != state.uri.toString()) {
+                        return resolved;
+                      }
+                    }
+                  }
+                  return null;
+                },
                 pageBuilder: (context, state) {
                   final rawCategory = state.uri.queryParameters['category'];
                   final legacySource =
@@ -833,7 +1066,8 @@ GoRouter createAppRouter(
                         userSyncRepository: deps.userSyncRepository,
                         activityBus: deps.activityBus,
                         routeTriggerEpoch: searchRouteEpoch,
-                        initialQuery: state.uri.queryParameters['q'],
+                        initialQuery:
+                            resolveSearchInitialQuery(state.uri.queryParameters),
                         initialSort: state.uri.queryParameters['sort'],
                         initialGenre: state.uri.queryParameters['genre'],
                         initialType: state.uri.queryParameters['type'],
@@ -857,7 +1091,7 @@ GoRouter createAppRouter(
                   final rawTab =
                       state.uri.queryParameters['tab']?.trim().toLowerCase();
                   final tab = rawTab == 'downloads'
-                      ? 3
+                      ? (kIsWeb ? 0 : 3)
                       : (int.tryParse(rawTab ?? '0') ?? 0);
                   return buildShellTabPage(
                     key: state.pageKey,
@@ -1154,20 +1388,19 @@ GoRouter createAppRouter(
           );
         },
       ),
-    ],
+      ],
+    ),
   );
 
-  void syncShortsActive() {
-    final currentPath = router.routerDelegate.currentConfiguration.uri.path;
-    final nextActive = _isShortsLocation(currentPath);
-    if (shortsActiveSignal.value != nextActive) {
-      shortsActiveSignal.value = nextActive;
-    }
-  }
-
-  router.routerDelegate.addListener(syncShortsActive);
-  syncShortsActive();
-  return router;
+  return _ManagedAppRouter(
+    routingConfig: routingConfig,
+    homeRetapSignal: homeRetapSignal,
+    shortsActiveSignal: shortsActiveSignal,
+    navigatorKey: rootNavigatorKey,
+    initialLocation: initialLocation ?? '/',
+    overridePlatformDefaultLocation: initialLocation != null,
+    errorBuilder: buildErrorPage,
+  );
 }
 
 class FocusSafeBranchContainer extends StatefulWidget {

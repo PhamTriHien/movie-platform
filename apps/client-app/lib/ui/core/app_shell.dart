@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
@@ -225,6 +226,16 @@ class _GlobalOverlayHostState extends State<GlobalOverlayHost> {
   }
 
   void _openSearch() {
+    if (_isCommandPaletteOpen ||
+        _isKeyboardShortcutsOpen ||
+        _isWatchRoute ||
+        !mounted) {
+      return;
+    }
+    final rootNavigator = widget.router.routerDelegate.navigatorKey.currentState;
+    if (_hasActiveModalOverlay(rootNavigator?.overlay?.context, rootNavigator)) {
+      return;
+    }
     widget.router.go('/search');
   }
 
@@ -256,10 +267,12 @@ class _GlobalOverlayHostState extends State<GlobalOverlayHost> {
         !mounted) {
       return;
     }
-    final dialogContext = widget
-        .router.routerDelegate.navigatorKey.currentState?.overlay?.context;
+    final rootNavigator = widget.router.routerDelegate.navigatorKey.currentState;
+    final dialogContext = rootNavigator?.overlay?.context;
     if (dialogContext == null || !dialogContext.mounted) return;
+    if (_hasActiveModalOverlay(dialogContext, rootNavigator)) return;
     HoverPreviewController.instance.dismiss();
+    var openShortcutsAfterClose = false;
     _isCommandPaletteOpen = true;
     try {
       await showCommandPaletteDialog(
@@ -268,22 +281,34 @@ class _GlobalOverlayHostState extends State<GlobalOverlayHost> {
         profileRepository: _profileRepository,
         settingsRepository: _settingsRepository,
         onNavigate: _navigateToRoute,
+        onOpenShortcuts: () {
+          openShortcutsAfterClose = true;
+        },
       );
     } finally {
       _isCommandPaletteOpen = false;
     }
+    if (openShortcutsAfterClose && mounted) {
+      await _openKeyboardShortcuts(skipModalOverlayCheck: true);
+    }
   }
 
-  Future<void> _openKeyboardShortcuts() async {
+  Future<void> _openKeyboardShortcuts({
+    bool skipModalOverlayCheck = false,
+  }) async {
     if (_isKeyboardShortcutsOpen ||
         _isCommandPaletteOpen ||
         _isWatchRoute ||
         !mounted) {
       return;
     }
-    final dialogContext = widget
-        .router.routerDelegate.navigatorKey.currentState?.overlay?.context;
+    final rootNavigator = widget.router.routerDelegate.navigatorKey.currentState;
+    final dialogContext = rootNavigator?.overlay?.context;
     if (dialogContext == null || !dialogContext.mounted) return;
+    if (!skipModalOverlayCheck &&
+        _hasActiveModalOverlay(dialogContext, rootNavigator)) {
+      return;
+    }
     HoverPreviewController.instance.dismiss();
     _isKeyboardShortcutsOpen = true;
     try {
@@ -394,6 +419,42 @@ class AppShell extends StatefulWidget {
   State<AppShell> createState() => _AppShellState();
 }
 
+bool _hasActivePopupRoute(NavigatorState? navigator) {
+  if (navigator == null || !navigator.mounted) return false;
+  Route<dynamic>? topRoute;
+  navigator.popUntil((route) {
+    topRoute = route;
+    return true;
+  });
+  final route = topRoute;
+  return route is PopupRoute && route.isActive;
+}
+
+bool _hasActiveModalOverlay(
+  BuildContext? hostContext,
+  NavigatorState? rootNavigator,
+) {
+  if (_hasActivePopupRoute(rootNavigator)) return true;
+  final focusContext = FocusManager.instance.primaryFocus?.context;
+  if (focusContext != null && focusContext.mounted) {
+    final focusedRoute = ModalRoute.of(focusContext);
+    if (focusedRoute is PopupRoute && focusedRoute.isActive) return true;
+    final focusNavigator = Navigator.maybeOf(focusContext);
+    if (focusNavigator != null &&
+        focusNavigator != rootNavigator &&
+        _hasActivePopupRoute(focusNavigator)) {
+      return true;
+    }
+  }
+  if (hostContext != null && hostContext.mounted) {
+    final currentRoute = ModalRoute.of(hostContext);
+    if (currentRoute != null && !currentRoute.isCurrent) {
+      return true;
+    }
+  }
+  return false;
+}
+
 class _RealtimeToastData {
   const _RealtimeToastData({
     required this.id,
@@ -502,59 +563,68 @@ Widget _buildOfflineBannerWidget(
       if (!offline) {
         return const SizedBox.shrink();
       }
-      return Semantics(
-        liveRegion: true,
-        label: 'Không có kết nối mạng',
-        child: Material(
-          color: colors.surfaceElevated,
-          child: Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            decoration: BoxDecoration(
-              border: Border(
-                bottom: BorderSide(color: colorScheme.outline),
+      return TvOverscanGuard(
+        padding: EdgeInsets.fromLTRB(
+          TvOverscanGuard.defaultPadding.left,
+          TvOverscanGuard.defaultPadding.top,
+          TvOverscanGuard.defaultPadding.right,
+          0,
+        ),
+        child: Semantics(
+          liveRegion: true,
+          label: 'Không có kết nối mạng',
+          child: Material(
+            color: colors.surfaceElevated,
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                border: Border(
+                  bottom: BorderSide(color: colorScheme.outline),
+                ),
               ),
-            ),
-            child: SafeArea(
-              bottom: false,
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.wifi_off_rounded,
-                    size: 18,
-                    color: colorScheme.primary,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'Không có kết nối mạng',
-                      style: TextStyle(
-                        color: colorScheme.onSurface,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
+              child: SafeArea(
+                bottom: false,
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.wifi_off_rounded,
+                      size: 18,
+                      color: colorScheme.primary,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Không có kết nối mạng',
+                        style: TextStyle(
+                          color: colorScheme.onSurface,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
-                  ),
-                  TextButton(
-                    onPressed: onOpenDownloads,
-                    style: TextButton.styleFrom(
-                      foregroundColor: colorScheme.primary,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
+                    if (!kIsWeb)
+                      TextButton(
+                        onPressed: onOpenDownloads,
+                        style: TextButton.styleFrom(
+                          foregroundColor: colorScheme.primary,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: const Text(
+                          'Mở mục Tải xuống',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
                       ),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    child: const Text(
-                      'Mở mục Tải xuống',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -579,74 +649,82 @@ Widget _buildPwaUpdateBannerWidget(
       if (!updateAvailable || dismissed) {
         return const SizedBox.shrink();
       }
-      return Semantics(
-        liveRegion: true,
-        label: 'Phiên bản mới đã sẵn sàng',
-        child: Material(
-          color: colors.surfaceElevated,
-          child: Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-            decoration: BoxDecoration(
-              border: Border(
-                bottom: BorderSide(
-                  color: colorScheme.primary.withValues(alpha: 0.35),
+      return TvOverscanGuard(
+        padding: EdgeInsets.fromLTRB(
+          TvOverscanGuard.defaultPadding.left,
+          TvOverscanGuard.defaultPadding.top,
+          TvOverscanGuard.defaultPadding.right,
+          0,
+        ),
+        child: Semantics(
+          liveRegion: true,
+          label: 'Phiên bản mới đã sẵn sàng',
+          child: Material(
+            color: colors.surfaceElevated,
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+              decoration: BoxDecoration(
+                border: Border(
+                  bottom: BorderSide(
+                    color: colorScheme.primary.withValues(alpha: 0.35),
+                  ),
                 ),
               ),
-            ),
-            child: SafeArea(
-              bottom: false,
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.system_update_rounded,
-                    size: 18,
-                    color: colorScheme.primary,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'Phiên bản mới đã sẵn sàng',
-                      style: TextStyle(
-                        color: colorScheme.onSurface,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
+              child: SafeArea(
+                bottom: false,
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.system_update_rounded,
+                      size: 18,
+                      color: colorScheme.primary,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Phiên bản mới đã sẵn sàng',
+                        style: TextStyle(
+                          color: colorScheme.onSurface,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
-                  ),
-                  TextButton(
-                    onPressed: () {
-                      pwaService.applyAppUpdate();
-                    },
-                    style: TextButton.styleFrom(
-                      foregroundColor: colorScheme.primary,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
+                    TextButton(
+                      onPressed: () {
+                        pwaService.applyAppUpdate();
+                      },
+                      style: TextButton.styleFrom(
+                        foregroundColor: colorScheme.primary,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    child: const Text(
-                      'Tải lại',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
+                      child: const Text(
+                        'Tải lại',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
-                  ),
-                  IconButton(
-                    tooltip: hasOverlay ? 'Đóng' : null,
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 16,
-                    onPressed: onDismiss,
-                    icon: Icon(
-                      Icons.close_rounded,
-                      semanticLabel: 'Đóng',
-                      color: Theme.of(context).textTheme.bodySmall?.color,
+                    IconButton(
+                      tooltip: hasOverlay ? 'Đóng' : null,
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 16,
+                      onPressed: onDismiss,
+                      icon: Icon(
+                        Icons.close_rounded,
+                        semanticLabel: 'Đóng',
+                        color: Theme.of(context).textTheme.bodySmall?.color,
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -706,8 +784,11 @@ Widget _buildRealtimeOverlayStack(
               transitionBuilder: buildTransition,
               child: toast == null
                   ? const SizedBox.shrink(key: ValueKey('no-realtime-toast'))
-                  : Semantics(
+                  : TvOverscanGuard(
                       key: ValueKey('realtime-toast-${toast.id}'),
+                      backgroundColor: Colors.transparent,
+                      padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
+                      child: Semantics(
                       liveRegion: true,
                       label: toast.body.isNotEmpty
                           ? '${toast.title}. ${toast.body}'
@@ -796,6 +877,7 @@ Widget _buildRealtimeOverlayStack(
                         ),
                       ),
                     ),
+                  ),
             ),
             if (toast != null && handoff != null) const SizedBox(height: 8),
             AnimatedSwitcher(
@@ -805,14 +887,26 @@ Widget _buildRealtimeOverlayStack(
               transitionBuilder: buildTransition,
               child: handoff == null
                   ? const SizedBox.shrink(key: ValueKey('no-handoff-toast'))
-                  : _buildHandoffPromptCardWidget(
-                      event: handoff,
-                      colors: colors,
-                      colorScheme: colorScheme,
-                      textTheme: textTheme,
-                      hasOverlay: hasOverlay,
-                      onDismiss: onDismissHandoff,
-                      onOpen: () => onOpenHandoff(handoff),
+                  : TvOverscanGuard(
+                      key: ValueKey(
+                        'handoff-toast-${handoff.handoffId.isNotEmpty ? handoff.handoffId : handoff.titleSlug}',
+                      ),
+                      backgroundColor: Colors.transparent,
+                      padding: EdgeInsets.fromLTRB(
+                        24,
+                        toast == null ? 12 : 0,
+                        24,
+                        0,
+                      ),
+                      child: _buildHandoffPromptCardWidget(
+                        event: handoff,
+                        colors: colors,
+                        colorScheme: colorScheme,
+                        textTheme: textTheme,
+                        hasOverlay: hasOverlay,
+                        onDismiss: onDismissHandoff,
+                        onOpen: () => onOpenHandoff(handoff),
+                      ),
                     ),
             ),
           ],
@@ -1167,6 +1261,9 @@ class _AppShellState extends State<AppShell> {
   }
 
   void _openSearch() {
+    if (_isCommandPaletteOpen || _isKeyboardShortcutsOpen || !mounted) return;
+    final rootNavigator = Navigator.maybeOf(context, rootNavigator: true);
+    if (_hasActiveModalOverlay(context, rootNavigator)) return;
     final shell = widget.navigationShell;
     if (shell != null) {
       shell.goBranch(2);
@@ -1177,7 +1274,10 @@ class _AppShellState extends State<AppShell> {
 
   Future<void> _openCommandPalette() async {
     if (_isCommandPaletteOpen || _isKeyboardShortcutsOpen || !mounted) return;
+    final rootNavigator = Navigator.maybeOf(context, rootNavigator: true);
+    if (_hasActiveModalOverlay(context, rootNavigator)) return;
     HoverPreviewController.instance.dismiss();
+    var openShortcutsAfterClose = false;
     _isCommandPaletteOpen = true;
     try {
       await showCommandPaletteDialog(
@@ -1185,14 +1285,27 @@ class _AppShellState extends State<AppShell> {
         catalogRepository: widget.catalogRepository,
         profileRepository: widget.profileRepository,
         settingsRepository: widget.settingsRepository,
+        onOpenShortcuts: () {
+          openShortcutsAfterClose = true;
+        },
       );
     } finally {
       _isCommandPaletteOpen = false;
     }
+    if (openShortcutsAfterClose && mounted) {
+      await _openKeyboardShortcuts(skipModalOverlayCheck: true);
+    }
   }
 
-  Future<void> _openKeyboardShortcuts() async {
+  Future<void> _openKeyboardShortcuts({
+    bool skipModalOverlayCheck = false,
+  }) async {
     if (_isKeyboardShortcutsOpen || _isCommandPaletteOpen || !mounted) return;
+    final rootNavigator = Navigator.maybeOf(context, rootNavigator: true);
+    if (!skipModalOverlayCheck &&
+        _hasActiveModalOverlay(context, rootNavigator)) {
+      return;
+    }
     HoverPreviewController.instance.dismiss();
     _isKeyboardShortcutsOpen = true;
     try {
@@ -1307,70 +1420,82 @@ class _AppShellState extends State<AppShell> {
                       node: _navFocusScopeNode,
                       escapeDirection: TraversalDirection.right,
                       targetNode: _contentFocusScopeNode,
-                      child: NavigationRail(
-                        minWidth: isTv ? 96 : null,
-                        selectedIconTheme: isTv
-                            ? IconThemeData(
-                                color: colorScheme.primary,
-                                size: 28,
-                              )
-                            : null,
-                        unselectedIconTheme: isTv
-                            ? IconThemeData(
-                                color: secondaryTextColor,
-                                size: 26,
-                              )
-                            : null,
-                        selectedLabelTextStyle: isTv
-                            ? TextStyle(
-                                color: colorScheme.primary,
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w700,
-                              )
-                            : null,
-                        unselectedLabelTextStyle: isTv
-                            ? TextStyle(
-                                color: secondaryTextColor,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w500,
-                              )
-                            : null,
-                        selectedIndex: selectedIndex,
-                        onDestinationSelected: (index) {
-                          if (index != selectedIndex) {
-                            AppHaptics.selection();
-                          }
-                          _onSelect(context, index);
-                        },
-                        labelType: NavigationRailLabelType.all,
-                        leading: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 16),
-                          child: Tooltip(
-                            message: 'Trang chủ',
-                            child: TvFocusable(
-                              borderRadius: BorderRadius.circular(12),
-                              ensureVisible: false,
-                              scaleOnHover: 1.05,
-                              trackHover: true,
-                              semanticLabel: 'Trang chủ',
-                              onTap: () => _onSelect(context, 0),
-                              builder: (_, _, _) => const AppBrandLogo(
-                                size: 42,
-                                borderRadius: 12,
-                                showBorder: true,
+                      child: Theme(
+                        data: Theme.of(context).copyWith(
+                          focusColor: colorScheme.primary.withValues(alpha: 0.30),
+                          hoverColor: colorScheme.primary.withValues(alpha: 0.14),
+                        ),
+                        child: NavigationRail(
+                          minWidth: isTv ? 96 : null,
+                          selectedIconTheme: isTv
+                              ? IconThemeData(
+                                  color: colorScheme.primary,
+                                  size: 28,
+                                )
+                              : null,
+                          unselectedIconTheme: isTv
+                              ? IconThemeData(
+                                  color: secondaryTextColor,
+                                  size: 26,
+                                )
+                              : null,
+                          selectedLabelTextStyle: isTv
+                              ? TextStyle(
+                                  color: colorScheme.primary,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700,
+                                )
+                              : null,
+                          unselectedLabelTextStyle: isTv
+                              ? TextStyle(
+                                  color: secondaryTextColor,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                )
+                              : null,
+                          selectedIndex: selectedIndex,
+                          onDestinationSelected: (index) {
+                            if (index != selectedIndex) {
+                              AppHaptics.selection();
+                            }
+                            _onSelect(context, index);
+                          },
+                          labelType: NavigationRailLabelType.all,
+                          leading: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 16),
+                            child: Tooltip(
+                              message: 'Trang chủ',
+                              child: TvFocusable(
+                                borderRadius: BorderRadius.circular(12),
+                                ensureVisible: false,
+                                scaleOnHover: 1.05,
+                                trackHover: true,
+                                semanticLabel: 'Trang chủ',
+                                onTap: () => _onSelect(context, 0),
+                                builder: (_, _, _) => const AppBrandLogo(
+                                  size: 42,
+                                  borderRadius: 12,
+                                  showBorder: true,
+                                ),
                               ),
                             ),
                           ),
+                          destinations: _destinations
+                              .map(
+                                (d) => NavigationRailDestination(
+                                  icon: _RailFocusIcon(
+                                    icon: d.icon,
+                                    isTv: isTv,
+                                  ),
+                                  selectedIcon: _RailFocusIcon(
+                                    icon: d.selectedIcon,
+                                    isTv: isTv,
+                                  ),
+                                  label: Text(d.label),
+                                ),
+                              )
+                              .toList(growable: false),
                         ),
-                        destinations: _destinations
-                            .map(
-                              (d) => NavigationRailDestination(
-                                icon: Icon(d.icon),
-                                selectedIcon: Icon(d.selectedIcon),
-                                label: Text(d.label),
-                              ),
-                            )
-                            .toList(growable: false),
                       ),
                     ),
                     const VerticalDivider(width: 1),
@@ -1459,6 +1584,37 @@ class _AppShellState extends State<AppShell> {
         }
       },
       child: shellBody,
+    );
+  }
+}
+
+class _RailFocusIcon extends StatelessWidget {
+  const _RailFocusIcon({
+    required this.icon,
+    required this.isTv,
+  });
+
+  final IconData icon;
+  final bool isTv;
+
+  @override
+  Widget build(BuildContext context) {
+    final hasFocus = Focus.maybeOf(context)?.hasFocus ?? false;
+    if (!hasFocus) return Icon(icon);
+    final colorScheme = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: colorScheme.primary,
+          width: isTv ? 2.0 : 1.6,
+        ),
+        color: colorScheme.primary.withValues(alpha: 0.16),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1),
+        child: Icon(icon, color: colorScheme.primary),
+      ),
     );
   }
 }

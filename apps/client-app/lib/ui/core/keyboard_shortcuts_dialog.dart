@@ -106,9 +106,11 @@ const _shortsSection = _ShortcutSection(
   items: [
     _ShortcutItem(keys: ['↑ / ↓'], description: 'Chuyển video'),
     _ShortcutItem(keys: ['← / →'], description: 'Tua 5s'),
+    _ShortcutItem(keys: ['M'], description: 'Tắt / bật tiếng'),
     _ShortcutItem(keys: ['L'], description: 'Thích'),
     _ShortcutItem(keys: ['C'], description: 'Bình luận'),
-    _ShortcutItem(keys: ['S'], description: 'Chia sẻ'),
+    _ShortcutItem(keys: ['S', 'B'], description: 'Lưu danh sách'),
+    _ShortcutItem(keys: ['E'], description: 'Danh sách tập'),
     _ShortcutItem(keys: ['V'], description: 'Vietsub AI'),
     _ShortcutItem(keys: ['H'], description: 'Ẩn giao diện'),
   ],

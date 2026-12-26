@@ -18,6 +18,7 @@ import '../../../data/services/app_update_service.dart';
 import '../../../data/services/platform_window_service.dart';
 import '../../../data/services/pwa_install_service.dart';
 import '../../../domain/models/app_settings.dart';
+import '../../../domain/models/title_models.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../../domain/ports/window_control_port.dart';
@@ -28,6 +29,7 @@ import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/tv_focus_utils.dart';
 import '../../core/user_error_formatter.dart';
+import '../home/home_taste_picker.dart';
 import 'account_view_model.dart';
 
 part 'account_auth_card.dart';

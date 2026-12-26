@@ -91,17 +91,13 @@ function getPool() {
     const useStartupSearchPath = supportsStartupSearchPathOption(config.databaseUrl);
     if (useStartupSearchPath) {
       poolConfig.options = `-c search_path=${searchPathCsv}`;
+    } else {
+      poolConfig.onConnect = async (client) => {
+        await client.query(searchPathSql);
+      };
     }
 
     pool = new Pool(poolConfig);
-
-    if (!useStartupSearchPath) {
-      pool.on('connect', (client) => {
-        client.query(searchPathSql).catch((err) => {
-          console.error('Failed to set worker PostgreSQL search_path:', err.message);
-        });
-      });
-    }
 
     pool.on('error', (err) => {
       console.error('Worker PostgreSQL pool error:', err.message);

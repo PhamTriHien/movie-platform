@@ -89,6 +89,14 @@ end
 return {count, ttl}
 `;
 
+const GETDEL_LUA = `
+local val = redis.call('GET', KEYS[1])
+if val then
+  redis.call('DEL', KEYS[1])
+end
+return val
+`;
+
 export const RENEW_LEASE_LUA = `
 local zkey = KEYS[1]
 local skey = KEYS[2]
@@ -98,6 +106,7 @@ local expMs = tonumber(ARGV[2])
 local sessionId = ARGV[3]
 local ttlMs = tonumber(ARGV[4])
 local deviceId = ARGV[5]
+local payload = ARGV[6]
 
 redis.call('ZREMRANGEBYSCORE', zkey, '-inf', nowMs)
 local existing = redis.call('ZSCORE', zkey, sessionId)
@@ -106,7 +115,11 @@ if not existing and redis.call('EXISTS', skey) == 0 then
 end
 redis.call('ZADD', zkey, expMs, sessionId)
 redis.call('PEXPIRE', zkey, ttlMs)
-redis.call('PEXPIRE', skey, ttlMs)
+if payload and payload ~= '' then
+  redis.call('SET', skey, payload, 'PX', ttlMs)
+else
+  redis.call('PEXPIRE', skey, ttlMs)
+end
 if deviceId and deviceId ~= '' then
   redis.call('HSET', dkey, deviceId, sessionId)
 end
@@ -179,6 +192,40 @@ export async function getJson(key) {
   const client = await getClient();
   if (!client) return null;
   const raw = await client.get(key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function getDelJson(key) {
+  const client = await getClient();
+  if (!client) return null;
+  let raw = null;
+  if (typeof client.getdel === 'function') {
+    try {
+      raw = await client.getdel(key);
+    } catch (err) {
+      const msg = String(err?.message || '');
+      if (/unknown command|not supported/i.test(msg) && typeof client.eval === 'function') {
+        raw = await client.eval(GETDEL_LUA, 1, key);
+      } else {
+        throw err;
+      }
+    }
+  } else if (typeof client.eval === 'function') {
+    raw = await client.eval(GETDEL_LUA, 1, key);
+  } else {
+    raw = await client.get(key);
+    if (raw !== null && raw !== undefined) {
+      const deleted = await client.del(key);
+      if (Number(deleted) < 1) {
+        return null;
+      }
+    }
+  }
   if (!raw) return null;
   try {
     return JSON.parse(raw);
@@ -291,24 +338,40 @@ export async function acquireLease({
   };
 }
 
-export async function renewLease({ userId, sessionId, ttlSeconds, deviceId = '' }) {
+export async function renewLease({
+  userId,
+  sessionId,
+  ttlSeconds,
+  deviceId = '',
+  sessionPayload = null,
+}) {
   const client = await getClient();
   if (!client) return null;
   const nowMs = Date.now();
   const ttlMs = Math.max(1000, ttlSeconds * 1000);
   const expMs = nowMs + ttlMs;
   const normalizedDeviceId = typeof deviceId === 'string' ? deviceId.trim() : '';
+  const serializedPayload =
+    sessionPayload && typeof sessionPayload === 'object'
+      ? JSON.stringify(sessionPayload)
+      : typeof sessionPayload === 'string'
+        ? sessionPayload
+        : '';
+  const evalArgs = [
+    String(nowMs),
+    String(expMs),
+    sessionId,
+    String(ttlMs),
+    normalizedDeviceId,
+    ...(serializedPayload ? [serializedPayload] : []),
+  ];
   const result = await client.eval(
     RENEW_LEASE_LUA,
     3,
     userLeaseKey(userId),
     sessionLeaseKey(sessionId),
     userDeviceLeaseKey(userId),
-    String(nowMs),
-    String(expMs),
-    sessionId,
-    String(ttlMs),
-    normalizedDeviceId
+    ...evalArgs
   );
   return Number(result) === 1;
 }

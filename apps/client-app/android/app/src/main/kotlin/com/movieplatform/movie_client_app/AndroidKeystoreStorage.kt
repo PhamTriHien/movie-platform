@@ -29,16 +29,17 @@ class AndroidKeystoreStorage(
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val keyLock = Any()
 
     init {
         MethodChannel(messenger, CHANNEL_NAME).setMethodCallHandler(this)
     }
 
-    private fun getOrCreateSecretKey(): SecretKey {
+    private fun getOrCreateSecretKey(): SecretKey = synchronized(keyLock) {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
         if (existing != null) {
-            return existing
+            return@synchronized existing
         }
 
         val keyGenerator = KeyGenerator.getInstance(
@@ -54,7 +55,7 @@ class AndroidKeystoreStorage(
             .setKeySize(256)
             .build()
         keyGenerator.init(spec)
-        return keyGenerator.generateKey()
+        keyGenerator.generateKey()
     }
 
     private fun encrypt(plainText: String): String {

@@ -19,6 +19,7 @@ const DEFAULT_PG_MIN_VOTES = 2;
 const ANISKIP_TIMEOUT_MS = 2500;
 const ANISKIP_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const ANISKIP_NEGATIVE_CACHE_TTL_MS = 60 * 60 * 1000;
+const ANISKIP_TRANSIENT_ERROR_CACHE_TTL_MS = 3 * 60 * 1000;
 const ANISKIP_NEGATIVE_SENTINEL = { __empty: true };
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const FALLBACK_PG_CODES = new Set([
@@ -345,8 +346,11 @@ function recomputeCommunityConsensus(votesMap, { minVotes = 1 } = {}) {
   );
 
   const required = Math.max(1, Number.isInteger(minVotes) ? minVotes : 1);
+  const introQuorum = introAgreement >= required;
+  const recapQuorum = recapAgreement >= required;
+  const outroQuorum = outroAgreement >= required;
   const maxAgreeing = Math.max(introAgreement, recapAgreement, outroAgreement);
-  const quorumReached = votes.length > 0 && maxAgreeing >= required;
+  const quorumReached = votes.length > 0 && (introQuorum || recapQuorum || outroQuorum);
   const voteCount = votes.length;
   const confidenceScore =
     voteCount === 0
@@ -370,7 +374,7 @@ function recomputeCommunityConsensus(votesMap, { minVotes = 1 } = {}) {
 
   let introStartSeconds = null;
   let introEndSeconds = null;
-  if (introPairs.length > 0) {
+  if (introQuorum && introPairs.length > 0) {
     introStartSeconds = computeMedian(introPairs.map((p) => p.s));
     introEndSeconds = computeMedian(introPairs.map((p) => p.e));
     if (introEndSeconds <= introStartSeconds + MIN_INTRO_DURATION_EXCLUSIVE) {
@@ -384,7 +388,7 @@ function recomputeCommunityConsensus(votesMap, { minVotes = 1 } = {}) {
 
   let recapStartSeconds = null;
   let recapEndSeconds = null;
-  if (recapPairs.length > 0) {
+  if (recapQuorum && recapPairs.length > 0) {
     recapStartSeconds = computeMedian(recapPairs.map((p) => p.s));
     recapEndSeconds = computeMedian(recapPairs.map((p) => p.e));
     if (recapEndSeconds <= recapStartSeconds + MIN_RECAP_DURATION_EXCLUSIVE) {
@@ -396,7 +400,7 @@ function recomputeCommunityConsensus(votesMap, { minVotes = 1 } = {}) {
     }
   }
 
-  const outroStartSeconds = outroStarts.length > 0 ? computeMedian(outroStarts) : null;
+  const outroStartSeconds = outroQuorum && outroStarts.length > 0 ? computeMedian(outroStarts) : null;
 
   return {
     introStartSeconds,
@@ -653,7 +657,7 @@ async function querySkipMarkersFromPostgres(slugCandidates, episodeNumber) {
                FROM movie.episode_skip_markers
                WHERE title_slug = $1 AND episode_number IN ($2, 0)
                ORDER BY CASE WHEN episode_number = $2 THEN 0 ELSE 1 END
-               LIMIT 1`,
+               LIMIT 2`,
               [slug, episodeNumber]
             )
           : await dbQueryFn(
@@ -678,7 +682,7 @@ async function querySkipMarkersFromPostgres(slugCandidates, episodeNumber) {
                  FROM movie.episode_skip_markers
                  WHERE title_slug = $1 AND episode_number IN ($2, 0)
                  ORDER BY CASE WHEN episode_number = $2 THEN 0 ELSE 1 END
-                 LIMIT 1`,
+                 LIMIT 2`,
                 [slug, episodeNumber]
               )
             : await dbQueryFn(
@@ -701,7 +705,7 @@ async function querySkipMarkersFromPostgres(slugCandidates, episodeNumber) {
                  FROM movie.episode_skip_markers
                  WHERE title_slug = $1 AND episode_number IN ($2, 0)
                  ORDER BY CASE WHEN episode_number = $2 THEN 0 ELSE 1 END
-                 LIMIT 1`,
+                 LIMIT 2`,
                 [slug, episodeNumber]
               )
             : await dbQueryFn(
@@ -715,8 +719,8 @@ async function querySkipMarkersFromPostgres(slugCandidates, episodeNumber) {
       }
     }
 
-    const row = res?.rows?.[0];
-    if (row) {
+    const rows = Array.isArray(res?.rows) ? res.rows : [];
+    for (const row of rows) {
       const formatted = formatSkipMarkersRecord(mapDbRowToRecord(row));
       if (formatted) {
         return formatted;
@@ -733,6 +737,21 @@ async function runInSkipMarkerTx(fn) {
   return dbWithTransactionFn(fn);
 }
 
+async function execWithSchemaSavepoint(execQuery, sql, params) {
+  await execQuery('SAVEPOINT sp_skip_schema', []);
+  try {
+    const result = await execQuery(sql, params);
+    await execQuery('RELEASE SAVEPOINT sp_skip_schema', []);
+    return result;
+  } catch (err) {
+    if (err?.code === '42703') {
+      await execQuery('ROLLBACK TO SAVEPOINT sp_skip_schema', []);
+      await execQuery('RELEASE SAVEPOINT sp_skip_schema', []);
+    }
+    throw err;
+  }
+}
+
 async function submitSkipMarkersToPostgres({
   titleSlug,
   episodeNumber,
@@ -747,7 +766,8 @@ async function submitSkipMarkersToPostgres({
     let schemaLevel = 11;
 
     try {
-      existingRes = await execQuery(
+      existingRes = await execWithSchemaSavepoint(
+        execQuery,
         `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
                 outro_start_seconds, recap_start_seconds, recap_end_seconds,
                 vote_count, confidence_score, submissions, is_admin_override, updated_at
@@ -763,7 +783,8 @@ async function submitSkipMarkersToPostgres({
       }
       try {
         schemaLevel = 9;
-        existingRes = await execQuery(
+        existingRes = await execWithSchemaSavepoint(
+          execQuery,
           `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
                   outro_start_seconds, recap_start_seconds, recap_end_seconds,
                   submissions, is_admin_override, updated_at
@@ -817,7 +838,8 @@ async function submitSkipMarkersToPostgres({
 
     if (schemaLevel === 11) {
       try {
-        await execQuery(
+        await execWithSchemaSavepoint(
+          execQuery,
           `INSERT INTO movie.episode_skip_markers (
              title_slug,
              episode_number,
@@ -870,7 +892,8 @@ async function submitSkipMarkersToPostgres({
 
     if (schemaLevel === 9) {
       try {
-        await execQuery(
+        await execWithSchemaSavepoint(
+          execQuery,
           `INSERT INTO movie.episode_skip_markers (
              title_slug,
              episode_number,
@@ -1133,7 +1156,12 @@ async function fetchAniSkipMarkers({ malId, episodeNumber, durationSeconds = 0 }
       timeoutMs: ANISKIP_TIMEOUT_MS,
     });
     if (!response.ok) {
-      aniskipCache.set(cacheKey, ANISKIP_NEGATIVE_SENTINEL, ANISKIP_NEGATIVE_CACHE_TTL_MS);
+      response.body?.cancel?.().catch(() => {});
+      const ttl =
+        response.status === 429 || response.status >= 500
+          ? ANISKIP_TRANSIENT_ERROR_CACHE_TTL_MS
+          : ANISKIP_NEGATIVE_CACHE_TTL_MS;
+      aniskipCache.set(cacheKey, ANISKIP_NEGATIVE_SENTINEL, ttl);
       return null;
     }
     const payload = await response.json();
@@ -1184,7 +1212,7 @@ async function fetchAniSkipMarkers({ malId, episodeNumber, durationSeconds = 0 }
     aniskipCache.set(cacheKey, formatted, ANISKIP_CACHE_TTL_MS);
     return formatted;
   } catch {
-    aniskipCache.set(cacheKey, ANISKIP_NEGATIVE_SENTINEL, ANISKIP_NEGATIVE_CACHE_TTL_MS);
+    aniskipCache.set(cacheKey, ANISKIP_NEGATIVE_SENTINEL, ANISKIP_TRANSIENT_ERROR_CACHE_TTL_MS);
     return null;
   }
 }

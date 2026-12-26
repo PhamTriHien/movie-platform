@@ -78,6 +78,7 @@ class CinemaScrubberPainter extends CustomPainter {
   CinemaScrubberPainter({
     required this.playbackSnapshotListenable,
     required this.interactionListenable,
+    Listenable? repaintListenable,
     this.skipMarkers,
     this.abLoopStart,
     this.abLoopEnd,
@@ -112,13 +113,17 @@ class CinemaScrubberPainter extends CustomPainter {
           ..strokeWidth = 1.5,
         _thumbShadowPaint = Paint()
           ..color = const Color(0x88000000)
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3.0),
+          ..maskFilter = _thumbShadowMaskFilter,
         super(
-          repaint: Listenable.merge([
-            playbackSnapshotListenable,
-            interactionListenable,
-          ]),
+          repaint: repaintListenable ??
+              Listenable.merge([
+                playbackSnapshotListenable,
+                interactionListenable,
+              ]),
         );
+
+  static const MaskFilter _thumbShadowMaskFilter =
+      MaskFilter.blur(BlurStyle.normal, 3.0);
 
   final ValueListenable<PlayerSnapshot> playbackSnapshotListenable;
   final ValueListenable<ScrubberInteractionState> interactionListenable;
@@ -148,6 +153,7 @@ class CinemaScrubberPainter extends CustomPainter {
   final Paint _hoverTickPaint;
   final Paint _focusBorderPaint;
   final Paint _thumbShadowPaint;
+  final Path _momentPinPath = Path();
 
   void _paintSegment(
     Canvas canvas, {
@@ -190,14 +196,15 @@ class CinemaScrubberPainter extends CustomPainter {
     required bool expanded,
   }) {
     final r = expanded ? 5.0 : 3.6;
-    final diamond = Path()
+    _momentPinPath
+      ..reset()
       ..moveTo(x, centerY - r)
       ..lineTo(x + r, centerY)
       ..lineTo(x, centerY + r)
       ..lineTo(x - r, centerY)
       ..close();
-    canvas.drawPath(diamond, _momentPinPaint);
-    canvas.drawPath(diamond, _momentPinStrokePaint);
+    canvas.drawPath(_momentPinPath, _momentPinPaint);
+    canvas.drawPath(_momentPinPath, _momentPinStrokePaint);
   }
 
   @override

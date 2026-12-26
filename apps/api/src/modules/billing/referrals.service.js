@@ -51,10 +51,21 @@ export async function getOrCreateReferralSummary(userId, { accessToken = null } 
     const inserted = await query(
       `INSERT INTO movie.referral_codes (code, owner_user_id, reward_days, uses_count)
        VALUES ($1, $2, 7, 0)
+       ON CONFLICT (owner_user_id) DO NOTHING
        RETURNING code, reward_days, uses_count, created_at`,
       [code, userId]
     );
-    const row = inserted.rows[0];
+    let row = inserted.rows[0];
+    if (!row) {
+      const refetched = await query(
+        `SELECT code, reward_days, uses_count, created_at
+         FROM movie.referral_codes
+         WHERE owner_user_id = $1
+         LIMIT 1`,
+        [userId]
+      );
+      row = refetched.rows[0];
+    }
     return {
       code: row.code,
       rewardDays: Number(row.reward_days),
@@ -145,7 +156,7 @@ export async function redeemReferralCode({ userId, code, accessToken = null }) {
         const existingSub = state.subscriptions.find(
           (s) =>
             s.userId === uid &&
-            (s.status === 'active' || s.status === 'grace_period') &&
+            (s.status === 'active' || s.status === 'grace_period' || s.status === 'canceled') &&
             Date.parse(s.currentPeriodEnd || 0) > now.getTime()
         );
         const baseStart = existingSub ? new Date(existingSub.currentPeriodEnd) : now;
@@ -226,7 +237,11 @@ export async function redeemReferralCode({ userId, code, accessToken = null }) {
     );
 
     const planRes = await client.query(
-      `SELECT id FROM movie.plans WHERE is_active = true ORDER BY price_vnd DESC LIMIT 1`
+      `SELECT id
+       FROM movie.plans
+       WHERE is_active = true AND code <> 'free'
+       ORDER BY CASE WHEN code = 'standard_monthly' THEN 0 ELSE 1 END, price_vnd ASC
+       LIMIT 1`
     );
     const fallbackPlanId = planRes.rows[0]?.id;
     if (!fallbackPlanId) return;
@@ -235,7 +250,9 @@ export async function redeemReferralCode({ userId, code, accessToken = null }) {
       const subRes = await client.query(
         `SELECT id, current_period_end
          FROM movie.user_subscriptions
-         WHERE user_id = $1 AND status IN ('active', 'grace_period') AND current_period_end > now()
+         WHERE user_id = $1
+           AND status IN ('active', 'grace_period', 'canceled')
+           AND current_period_end > now()
          ORDER BY current_period_end DESC
          LIMIT 1
          FOR UPDATE`,
@@ -244,7 +261,8 @@ export async function redeemReferralCode({ userId, code, accessToken = null }) {
       if (subRes.rowCount > 0) {
         await client.query(
           `UPDATE movie.user_subscriptions
-           SET current_period_end = current_period_end + ($2 || ' days')::interval
+           SET current_period_end = current_period_end + ($2 || ' days')::interval,
+               updated_at = now()
            WHERE id = $1`,
           [subRes.rows[0].id, String(rewardDays)]
         );
@@ -259,8 +277,10 @@ export async function redeemReferralCode({ userId, code, accessToken = null }) {
       }
     };
 
-    await grantDays(userId);
-    await grantDays(ownerUserId);
+    const orderedUserIds = userId < ownerUserId ? [userId, ownerUserId] : [ownerUserId, userId];
+    for (const targetUid of orderedUserIds) {
+      await grantDays(targetUid);
+    }
   });
 
   await Promise.allSettled([

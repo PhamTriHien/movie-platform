@@ -72,7 +72,7 @@ class WatchMomentsController extends ChangeNotifier {
     required String titleSlug,
     required String titleName,
     String? episodeLabel,
-    required int positionSeconds,
+    int? positionSeconds,
     String? note,
   }) async {
     final cleanEpisodeId = episodeId.trim();
@@ -80,24 +80,34 @@ class WatchMomentsController extends ChangeNotifier {
     if (_disposed || _isSaving || cleanEpisodeId.isEmpty || cleanSlug.isEmpty) {
       return null;
     }
+    final resolvedPositionSeconds =
+        positionSeconds ?? _playerEngine.currentSnapshot.position.inSeconds;
     _isSaving = true;
     notifyListeners();
+    String? thumbnailPath;
     try {
       final momentId =
           'moment-${DateTime.now().microsecondsSinceEpoch}-${cleanEpisodeId.hashCode.abs()}';
-      Uint8List? snapshotBytes;
-      try {
-        snapshotBytes = await _playerEngine.captureFrame();
-      } catch (_) {
-        snapshotBytes = null;
-      }
-      if (_disposed) return null;
+      if (supportsMomentSnapshotStorage) {
+        Uint8List? snapshotBytes;
+        try {
+          snapshotBytes = await _playerEngine.captureFrame();
+        } catch (_) {
+          snapshotBytes = null;
+        }
+        if (_disposed) return null;
 
-      String? thumbnailPath;
-      if (snapshotBytes != null && snapshotBytes.isNotEmpty) {
-        thumbnailPath = await saveMomentSnapshotBytes(momentId, snapshotBytes);
+        if (snapshotBytes != null && snapshotBytes.isNotEmpty) {
+          thumbnailPath =
+              await saveMomentSnapshotBytes(momentId, snapshotBytes);
+        }
+        if (_disposed) {
+          if (thumbnailPath != null) {
+            unawaited(deleteMomentSnapshotFile(thumbnailPath));
+          }
+          return null;
+        }
       }
-      if (_disposed) return null;
 
       final cleanNote = note?.trim();
       final cleanEpLabel = episodeLabel?.trim();
@@ -108,13 +118,21 @@ class WatchMomentsController extends ChangeNotifier {
         titleName: titleName.trim().isNotEmpty ? titleName.trim() : cleanSlug,
         episodeLabel:
             (cleanEpLabel != null && cleanEpLabel.isNotEmpty) ? cleanEpLabel : null,
-        positionSeconds: positionSeconds < 0 ? 0 : positionSeconds,
+        positionSeconds:
+            resolvedPositionSeconds < 0 ? 0 : resolvedPositionSeconds,
         note: (cleanNote != null && cleanNote.isNotEmpty) ? cleanNote : null,
         thumbnailPath: thumbnailPath,
         createdAt: DateTime.now().toUtc(),
       );
 
-      await _playbackRepository.saveTimestampMoment(moment);
+      try {
+        await _playbackRepository.saveTimestampMoment(moment);
+      } catch (_) {
+        if (thumbnailPath != null) {
+          unawaited(deleteMomentSnapshotFile(thumbnailPath));
+        }
+        rethrow;
+      }
       if (_disposed) return moment;
 
       if (_currentEpisodeId == null || _currentEpisodeId == cleanEpisodeId) {
@@ -145,9 +163,19 @@ class WatchMomentsController extends ChangeNotifier {
           (m) => m?.id == cleanId,
           orElse: () => null,
         );
+    var thumbnailPath = existing?.thumbnailPath?.trim();
+    if (thumbnailPath == null || thumbnailPath.isEmpty) {
+      try {
+        thumbnailPath =
+            (await _playbackRepository.getTimestampMomentThumbnailPath(cleanId))
+                ?.trim();
+      } catch (_) {
+        thumbnailPath = null;
+      }
+    }
     await _playbackRepository.deleteTimestampMoment(cleanId);
-    if (existing?.thumbnailPath != null) {
-      unawaited(deleteMomentSnapshotFile(existing!.thumbnailPath));
+    if (thumbnailPath != null && thumbnailPath.isNotEmpty) {
+      unawaited(deleteMomentSnapshotFile(thumbnailPath));
     }
     if (_disposed) return;
     momentsNotifier.value = List<TimestampMoment>.unmodifiable(

@@ -57,6 +57,7 @@ abstract class WindowControlPort {
     String? episodeTitle,
     int? seasonNumber,
     int? episodeNumber,
+    String posterAspectRatio = '16:9',
   });
   Future<bool> removeWatchNextProgram(String internalProviderId);
   Future<bool> shareText({
@@ -67,4 +68,5 @@ abstract class WindowControlPort {
     required String fileName,
     required String content,
   });
+  Future<bool> attachChildProcessToJob(int pid);
 }

@@ -31,6 +31,66 @@ extension _AccountProfilesSection on _AccountScreenState {
     );
   }
 
+  Future<void> _confirmAndDeleteViewerProfile(ViewerProfile target) async {
+    final confirmed = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Xóa hồ sơ "${target.name}"?'),
+        content: const Text(
+          'Toàn bộ lịch sử xem, danh sách theo dõi và khoảnh khắc đã ghim của hồ sơ này sẽ bị xóa vĩnh viễn.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(dialogContext).colorScheme.error,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
+            child: const Text('Xóa hồ sơ'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    String? profilePin;
+    String? kidsPin;
+    if (target.hasPin) {
+      profilePin = await _promptPinDialog(
+        title: 'Nhập mã PIN hồ sơ',
+        subtitle:
+            'Nhập mã PIN 4 chữ số của hồ sơ "${target.name}" để xác nhận xóa.',
+      );
+      if (profilePin == null || !mounted) return;
+    }
+
+    final isInKidsMode = _viewModel.activeViewerProfile?.isKids ?? false;
+    if (isInKidsMode && _viewModel.hasKidsPin) {
+      kidsPin = await _promptPinDialog(
+        title: 'Nhập mã PIN phụ huynh',
+        subtitle:
+            'Cần xác thực mã PIN phụ huynh để xóa hồ sơ khi đang ở chế độ trẻ em.',
+      );
+      if (kidsPin == null || !mounted) return;
+    }
+
+    final err = await _viewModel.deleteViewerProfile(
+      target.id,
+      pin: profilePin,
+      kidsPin: kidsPin,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(err ?? 'Đã xóa hồ sơ "${target.name}".'),
+      ),
+    );
+  }
+
   String _maturityLabel(String maturity) {
     switch (maturity) {
       case ViewerProfile.maturityKids:
@@ -122,26 +182,7 @@ extension _AccountProfilesSection on _AccountScreenState {
                         onPressed: () => _onSelectViewerProfile(p),
                         onDeleted: p.id == ViewerProfile.defaultProfileId
                             ? null
-                            : () async {
-                                String? pin;
-                                if ((active?.isKids ?? false) &&
-                                    _viewModel.hasKidsPin) {
-                                  pin = await _promptPinDialog(
-                                    title: 'Nhập mã PIN phụ huynh',
-                                    subtitle: 'Cần xác thực để xóa hồ sơ.',
-                                  );
-                                  if (pin == null) return;
-                                }
-                                final err = await _viewModel.deleteViewerProfile(
-                                  p.id,
-                                  pin: pin,
-                                );
-                                if (mounted && err != null) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(content: Text(err)),
-                                  );
-                                }
-                              },
+                            : () => _confirmAndDeleteViewerProfile(p),
                       ),
                       IconButton(
                         tooltip: 'Chỉnh sửa hồ sơ ${p.name}',

@@ -2,11 +2,48 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { HttpError } from '../../common/errors.js';
 import { createJsonStore } from '../../common/json-store.js';
-import { assertSafeExternalUrl } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
 import { query } from '../../database/db.js';
 import { isSupabaseRestEnabled, supabaseRestRequest } from '../../database/supabase-rest.js';
-import { getTitleBySlug } from '../catalog/catalog.service.js';
+import {
+  MAX_PUSH_SUBSCRIPTIONS_PER_USER,
+  deletePushSubscription,
+  getPushDeliveryStatus,
+  listUserPushSubscriptions,
+  purgeUserPushSubscriptions,
+  upsertPushSubscription,
+} from './push-subscriptions.service.js';
+import {
+  clearReminderTitleCacheForTests,
+  deleteTitleReminder,
+  listTitleReminders,
+  syncTitleReminderAlerts,
+  upsertTitleReminder,
+} from './reminders.service.js';
+import {
+  buildWebPushPayload,
+  isWebPushConfigured,
+  sendWebPushNotification,
+  sendWebPushToSubscriptions,
+} from './web-push.service.js';
+
+export {
+  MAX_PUSH_SUBSCRIPTIONS_PER_USER,
+  buildWebPushPayload,
+  clearReminderTitleCacheForTests,
+  deletePushSubscription,
+  deleteTitleReminder,
+  getPushDeliveryStatus,
+  isWebPushConfigured,
+  listTitleReminders,
+  listUserPushSubscriptions,
+  purgeUserPushSubscriptions,
+  sendWebPushNotification,
+  sendWebPushToSubscriptions,
+  syncTitleReminderAlerts,
+  upsertPushSubscription,
+  upsertTitleReminder,
+};
 
 const VALID_CATEGORIES = new Set([
   'episode_update',
@@ -16,117 +53,33 @@ const VALID_CATEGORIES = new Set([
   'system',
   'support',
 ]);
-const VALID_REMINDER_TYPES = new Set(['upcoming_premiere', 'new_episode']);
-const MAX_REMINDER_CATALOG_LOOKUPS = 10;
-const REMINDER_LOOKUP_CONCURRENCY = 4;
-const REMINDER_TITLE_CACHE_TTL_MS = 30_000;
-const REMINDER_TITLE_CACHE_MAX_ENTRIES = 200;
+const MAX_LOCAL_BROADCAST_READS_PER_ACTOR = 500;
+const MAX_FALLBACK_BROADCAST_ACTORS = 2000;
 
-const reminderTitleCache = new Map();
-const inFlightReminderTitleLookups = new Map();
-
-export function clearReminderTitleCacheForTests() {
-  reminderTitleCache.clear();
-  inFlightReminderTitleLookups.clear();
-}
-
-function getCachedReminderTitle(slug) {
-  const entry = reminderTitleCache.get(slug);
-  if (!entry) return undefined;
-  if (entry.expiresAt <= Date.now()) {
-    reminderTitleCache.delete(slug);
-    return undefined;
-  }
-  reminderTitleCache.delete(slug);
-  reminderTitleCache.set(slug, entry);
-  return entry.value;
-}
-
-function setCachedReminderTitle(slug, value) {
-  if (reminderTitleCache.has(slug)) {
-    reminderTitleCache.delete(slug);
-  } else if (reminderTitleCache.size >= REMINDER_TITLE_CACHE_MAX_ENTRIES) {
-    const oldestKey = reminderTitleCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      reminderTitleCache.delete(oldestKey);
-    }
-  }
-  reminderTitleCache.set(slug, {
-    value,
-    expiresAt: Date.now() + REMINDER_TITLE_CACHE_TTL_MS,
-  });
-}
-
-async function fetchTitleDetailForReminder(titleSlug) {
-  const cached = getCachedReminderTitle(titleSlug);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const existingInFlight = inFlightReminderTitleLookups.get(titleSlug);
-  if (existingInFlight) {
-    return existingInFlight;
-  }
-  const lookupPromise = (async () => {
-    try {
-      const detail = await getTitleBySlug(titleSlug);
-      if (detail) {
-        setCachedReminderTitle(titleSlug, detail);
-      }
-      return detail || null;
-    } catch {
-      return null;
-    } finally {
-      inFlightReminderTitleLookups.delete(titleSlug);
-    }
-  })();
-  inFlightReminderTitleLookups.set(titleSlug, lookupPromise);
-  return lookupPromise;
-}
-
-async function runWithConcurrency(items, concurrency, worker) {
-  const limit = Math.max(1, Math.min(concurrency, items.length));
-  let nextIndex = 0;
-  const runners = Array.from({ length: limit }, async () => {
-    while (nextIndex < items.length) {
-      const idx = nextIndex;
-      nextIndex += 1;
-      await worker(items[idx], idx);
-    }
-  });
-  await Promise.all(runners);
-}
-
-const notificationsStore = createJsonStore(
+export const notificationsStore = createJsonStore(
   () => path.join(env.dataDir, 'notifications.json'),
-  () => ({ notifications: [], reminders: [] })
+  () => ({ notifications: [], reminders: [], broadcastReads: {} })
 );
 
-const pushSubscriptionsStore = createJsonStore(
-  () => path.join(env.dataDir, 'push-subscriptions.json'),
-  () => ({ subscriptions: [] })
-);
-
-const MAX_PUSH_SUBSCRIPTIONS_PER_USER = 20;
-const BASE64_KEY_RE = /^[A-Za-z0-9+/_-]+=*$/;
-
-const reminderRuntimeMeta = new Map();
+const fallbackBroadcastReadsByActor = new Map();
 let eventsBusPromise = null;
 
-async function emitUserRealtimeEvent(userId, eventType, payload) {
-  if (!userId) return;
-  try {
-    eventsBusPromise ??= import('../../common/events.bus.js').catch(() => null);
-    const bus = await eventsBusPromise;
-    bus?.publishUserEvent?.(userId, eventType, payload);
-  } catch {
-    // Non-fatal realtime event dispatch
-  }
+function buildActorKey({ userId = null, deviceFingerprint = null }) {
+  if (userId) return `u:${userId}`;
+  if (deviceFingerprint) return `fp:${deviceFingerprint}`;
+  return null;
 }
 
-function isMissingColumnError(err) {
+function isBroadcastNotification(row) {
+  const uid = row?.user_id !== undefined ? row.user_id : row?.userId;
+  const fp = row?.device_fingerprint !== undefined ? row.device_fingerprint : row?.deviceFingerprint;
+  return (uid === null || uid === undefined) && (fp === null || fp === undefined);
+}
+
+function isMissingTableError(err) {
   if (!err) return false;
-  if (err.code === '42703') return true;
-  return /PGRST204|column .* does not exist|Could not find the .* column/i.test(String(err.message || ''));
+  if (err.code === '42P01' || err.statusCode === 404) return true;
+  return /PGRST205|relation .* does not exist|Could not find the table/i.test(String(err.message || ''));
 }
 
 function isCategoryConstraintError(err) {
@@ -135,148 +88,93 @@ function isCategoryConstraintError(err) {
   return err.statusCode === 400 && /category|check constraint/i.test(String(err.message || ''));
 }
 
-function rememberRuntimeReminderMeta(reminderId, meta) {
-  if (!reminderId) return;
-  if (reminderRuntimeMeta.size >= 2000 && !reminderRuntimeMeta.has(reminderId)) {
-    const oldest = reminderRuntimeMeta.keys().next().value;
-    if (oldest) reminderRuntimeMeta.delete(oldest);
-  }
-  const prev = reminderRuntimeMeta.get(reminderId) || {};
-  reminderRuntimeMeta.set(reminderId, {
-    lastKnownEpisode: meta.lastKnownEpisode !== undefined ? meta.lastKnownEpisode : prev.lastKnownEpisode ?? null,
-    isCompleted: meta.isCompleted !== undefined ? Boolean(meta.isCompleted) : Boolean(prev.isCompleted),
-  });
+function getFallbackBroadcastReadSet(actorKey) {
+  if (!actorKey) return null;
+  return fallbackBroadcastReadsByActor.get(actorKey) || null;
 }
 
-function normalizeEpisodeNumber(raw) {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    return Math.floor(raw);
+function recordFallbackBroadcastReads(actorKey, notificationIds) {
+  if (!actorKey || !Array.isArray(notificationIds) || notificationIds.length === 0) {
+    return 0;
   }
-  if (typeof raw !== 'string') return null;
-  const clean = raw.trim().toLowerCase();
-  if (!clean || /trailer|sắp chiếu|sap chieu/i.test(clean)) return null;
-  const parenMatch = clean.match(/\((\d+)\s*\/\s*\d+\)/);
-  if (parenMatch) return Number.parseInt(parenMatch[1], 10);
-  const epMatch = clean.match(/(?:tập|tap|episode|ep\.?|第)\s*0*(\d+)/i);
-  if (epMatch) return Number.parseInt(epMatch[1], 10);
-  const slashMatch = clean.match(/0*(\d+)\s*\/\s*\d+/);
-  if (slashMatch) return Number.parseInt(slashMatch[1], 10);
-  const bareMatch = clean.match(/\b(\d+)\b/);
-  return bareMatch ? Number.parseInt(bareMatch[1], 10) : null;
+  let set = fallbackBroadcastReadsByActor.get(actorKey);
+  if (set) {
+    fallbackBroadcastReadsByActor.delete(actorKey);
+    fallbackBroadcastReadsByActor.set(actorKey, set);
+  } else {
+    while (fallbackBroadcastReadsByActor.size >= MAX_FALLBACK_BROADCAST_ACTORS) {
+      const oldest = fallbackBroadcastReadsByActor.keys().next().value;
+      if (oldest === undefined) break;
+      fallbackBroadcastReadsByActor.delete(oldest);
+    }
+    set = new Set();
+    fallbackBroadcastReadsByActor.set(actorKey, set);
+  }
+  let added = 0;
+  for (const id of notificationIds) {
+    if (id && !set.has(id)) {
+      set.add(id);
+      added += 1;
+    }
+  }
+  while (set.size > MAX_LOCAL_BROADCAST_READS_PER_ACTOR) {
+    const oldestId = set.values().next().value;
+    if (oldestId === undefined) break;
+    set.delete(oldestId);
+  }
+  return added;
 }
 
-function isNewerEpisodeDrop(lastKnownRaw, currentRaw) {
-  const current = typeof currentRaw === 'string' ? currentRaw.trim() : '';
-  if (!current || /trailer|sắp chiếu|sap chieu/i.test(current)) return false;
-  const lastKnown = typeof lastKnownRaw === 'string' ? lastKnownRaw.trim() : '';
-  if (!lastKnown) return true;
-  if (current.toLowerCase() === lastKnown.toLowerCase()) return false;
-  if (/trailer|sắp chiếu|sap chieu/i.test(lastKnown)) return true;
-  const lastNum = normalizeEpisodeNumber(lastKnown);
-  const currNum = normalizeEpisodeNumber(current);
-  if (lastNum !== null && currNum !== null) {
-    return currNum > lastNum;
-  }
-  if (currNum !== null && lastNum === null) {
-    return true;
-  }
-  return false;
+async function loadEventsBus() {
+  eventsBusPromise ??= import('../../common/events.bus.js').catch(() => null);
+  return eventsBusPromise;
 }
 
-function isDetailSeries(detail) {
-  if (!detail || typeof detail !== 'object') return false;
-  if (detail.type === 'series') return true;
-  if (Array.isArray(detail.seasons) && detail.seasons.length > 0) return true;
-  if (Array.isArray(detail.episodes) && detail.episodes.length > 1) return true;
-  return false;
-}
-
-function extractDetailEpisodeCurrent(detail, isSeries) {
-  const direct =
-    (typeof detail?.episodeCurrent === 'string' && detail.episodeCurrent.trim()) ||
-    (typeof detail?.seoMeta?.episodeCurrent === 'string' && detail.seoMeta.episodeCurrent.trim()) ||
-    null;
-  if (direct) return direct;
-  const episodes = [
-    ...(Array.isArray(detail?.episodes) ? detail.episodes : []),
-    ...(Array.isArray(detail?.seasons)
-      ? detail.seasons.flatMap((s) => (Array.isArray(s?.episodes) ? s.episodes : []))
-      : []),
-  ];
-  if (episodes.length === 0) return null;
-  if (!isSeries) return 'Full';
-  const maxNum = episodes.reduce((max, ep) => {
-    const num = Number(ep?.episodeNumber);
-    return Number.isFinite(num) && num > max ? num : max;
-  }, 0);
-  return maxNum > 0 ? `Tập ${maxNum}` : `Tập ${episodes.length}`;
-}
-
-function mapReminderRow(row) {
-  const runtime = row?.id ? reminderRuntimeMeta.get(row.id) : null;
-  const rawLastKnown = row.last_known_episode ?? row.lastKnownEpisode;
-  const lastKnownEpisode =
-    typeof rawLastKnown === 'string' && rawLastKnown.trim()
-      ? rawLastKnown.trim()
-      : runtime?.lastKnownEpisode ?? null;
-  const hasExplicitCompleted = row.is_completed !== undefined || row.isCompleted !== undefined;
-  const isCompleted = hasExplicitCompleted
-    ? Boolean(row.is_completed ?? row.isCompleted)
-    : Boolean(runtime?.isCompleted);
-  return {
-    id: row.id,
-    userId: row.user_id ?? row.userId ?? null,
-    deviceFingerprint: row.device_fingerprint ?? row.deviceFingerprint ?? null,
-    titleSlug: row.title_slug ?? row.titleSlug,
-    titleName: row.title_name ?? row.titleName,
-    posterUrl: row.poster_url ?? row.posterUrl ?? null,
-    releaseDate: row.release_date ?? row.releaseDate ?? null,
-    releaseLabel: row.release_label ?? row.releaseLabel ?? null,
-    reminderType: row.reminder_type ?? row.reminderType ?? 'upcoming_premiere',
-    lastKnownEpisode,
-    isCompleted,
-    notifiedAt: row.notified_at
-      ? (row.notified_at instanceof Date ? row.notified_at.toISOString() : row.notified_at)
-      : (row.notifiedAt ?? null),
-    createdAt:
-      row.created_at instanceof Date
-        ? row.created_at.toISOString()
-        : (row.created_at ?? row.createdAt),
-    updatedAt:
-      row.updated_at instanceof Date
-        ? row.updated_at.toISOString()
-        : (row.updated_at ?? row.updatedAt),
-  };
-}
-
-function normalizeReminderActor({ userId = null, deviceFingerprint = null } = {}) {
-  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
-  const cleanFp =
-    !cleanUserId && typeof deviceFingerprint === 'string' && deviceFingerprint.trim()
-      ? deviceFingerprint.trim()
-      : null;
-  return { userId: cleanUserId, deviceFingerprint: cleanFp };
-}
-
-function isReminderReleaseDue(releaseDate, todayYmd = new Date().toISOString().slice(0, 10)) {
-  if (typeof releaseDate !== 'string') {
-    return false;
+async function emitUserRealtimeEvent(userId, eventType, payload) {
+  if (!userId) return;
+  try {
+    const bus = await loadEventsBus();
+    bus?.publishUserEvent?.(userId, eventType, payload);
+  } catch {
+    // Non-fatal realtime event dispatch
   }
-  const clean = releaseDate.trim();
-  if (!clean) {
-    return false;
-  }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
-    return clean <= todayYmd;
-  }
-  if (/^\d{4}-\d{2}$/.test(clean)) {
-    return clean <= todayYmd.slice(0, 7);
-  }
-  const parsedMs = Date.parse(clean);
-  return Number.isFinite(parsedMs) && parsedMs <= Date.now();
 }
 
-function mapNotificationRow(row) {
+async function emitSystemRealtimeBroadcast(eventType, payload) {
+  try {
+    const bus = await loadEventsBus();
+    bus?.broadcastSystemEvent?.(eventType, payload);
+  } catch {
+    // Non-fatal realtime broadcast dispatch
+  }
+}
+
+async function dispatchWebPushForUser(userId, notification, accessToken = null) {
+  if (!userId || !notification || !isWebPushConfigured()) {
+    return;
+  }
+  try {
+    const subscriptions = await listUserPushSubscriptions(userId, { accessToken });
+    if (!Array.isArray(subscriptions) || subscriptions.length === 0) {
+      return;
+    }
+    const pushPayload = buildWebPushPayload(notification);
+    await sendWebPushToSubscriptions(subscriptions, pushPayload, {
+      onExpired: async (sub) => {
+        if (!sub?.endpoint) return;
+        await deletePushSubscription({
+          userId,
+          endpoint: sub.endpoint,
+          accessToken,
+        }).catch(() => {});
+      },
+    });
+  } catch {
+    // Non-blocking background push delivery
+  }
+}
+
+function mapNotificationRow(row, isReadOverride = undefined) {
   return {
     id: row.id,
     userId: row.user_id ?? null,
@@ -285,7 +183,7 @@ function mapNotificationRow(row) {
     title: row.title,
     body: row.body,
     actionUrl: row.action_url ?? null,
-    isRead: Boolean(row.is_read),
+    isRead: isReadOverride !== undefined ? Boolean(isReadOverride) : Boolean(row.is_read),
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
   };
 }
@@ -306,7 +204,8 @@ export async function createNotification({
   const cleanTitle = typeof title === 'string' ? title.trim().slice(0, 140) : '';
   const rawBody = body ?? message;
   const cleanBody = typeof rawBody === 'string' ? rawBody.trim().slice(0, 600) : '';
-  const cleanUrl = typeof actionUrl === 'string' && actionUrl.trim() ? actionUrl.trim().slice(0, 300) : null;
+  const cleanUrl =
+    typeof actionUrl === 'string' && actionUrl.trim() ? actionUrl.trim().slice(0, 300) : null;
 
   if (!cleanTitle || !cleanBody) {
     throw new HttpError(400, 'Notification title and body are required');
@@ -379,12 +278,13 @@ export async function createNotification({
       if (state.notifications.length > 1000) {
         state.notifications.length = 1000;
       }
-      return entry;
+      return { ...entry };
     });
   }
 
   if (userId && created) {
     void emitUserRealtimeEvent(userId, 'notification', created);
+    void dispatchWebPushForUser(userId, created, accessToken);
   }
   return created;
 }
@@ -399,19 +299,49 @@ export async function listNotifications({
   if (!userId && !deviceFingerprint) {
     return { items: [], unreadCount: 0 };
   }
+  const actorKey = buildActorKey({ userId, deviceFingerprint });
 
   if (isSupabaseRestEnabled() && accessToken && userId) {
     const rows = await supabaseRestRequest('user_notifications', {
       method: 'GET',
       query: {
-        or: `(user_id.eq.${userId},user_id.is.null)`,
+        or: `(user_id.eq.${userId},and(user_id.is.null,device_fingerprint.is.null))`,
         select: 'id,user_id,device_fingerprint,category,title,body,action_url,is_read,created_at',
         order: 'created_at.desc',
         limit: String(safeLimit),
       },
       accessToken,
     });
-    const items = (Array.isArray(rows) ? rows : []).map(mapNotificationRow);
+    const rawList = Array.isArray(rows) ? rows : [];
+    const broadcastIds = rawList
+      .filter((row) => isBroadcastNotification(row) && row?.id)
+      .map((row) => row.id);
+
+    const readBroadcastIds = new Set(getFallbackBroadcastReadSet(actorKey) || []);
+    if (broadcastIds.length > 0) {
+      try {
+        const receipts = await supabaseRestRequest('notification_broadcast_reads', {
+          method: 'GET',
+          query: {
+            user_id: `eq.${userId}`,
+            notification_id: `in.(${broadcastIds.join(',')})`,
+            select: 'notification_id',
+          },
+          accessToken,
+        });
+        for (const r of Array.isArray(receipts) ? receipts : []) {
+          if (r?.notification_id) readBroadcastIds.add(r.notification_id);
+        }
+      } catch (err) {
+        if (!isMissingTableError(err)) throw err;
+      }
+    }
+
+    const items = rawList.map((row) =>
+      isBroadcastNotification(row)
+        ? mapNotificationRow(row, readBroadcastIds.has(row.id))
+        : mapNotificationRow(row)
+    );
     return {
       items,
       unreadCount: items.filter((item) => !item.isRead).length,
@@ -419,25 +349,67 @@ export async function listNotifications({
   }
 
   if (env.hasDatabaseUrl) {
-    const res = userId
-      ? await query(
+    if (userId) {
+      let res;
+      let usedBroadcastTable = true;
+      try {
+        res = await query(
+          `SELECT n.id, n.user_id, n.device_fingerprint, n.category, n.title, n.body, n.action_url,
+                  CASE
+                    WHEN n.user_id IS NULL AND n.device_fingerprint IS NULL
+                      THEN (r.notification_id IS NOT NULL)
+                    ELSE n.is_read
+                  END AS is_read,
+                  n.created_at
+           FROM movie.user_notifications n
+           LEFT JOIN movie.notification_broadcast_reads r
+             ON r.notification_id = n.id AND r.user_id = $1
+           WHERE n.user_id = $1 OR (n.user_id IS NULL AND n.device_fingerprint IS NULL)
+           ORDER BY n.created_at DESC
+           LIMIT $2`,
+          [userId, safeLimit]
+        );
+      } catch (err) {
+        if (!isMissingTableError(err)) throw err;
+        usedBroadcastTable = false;
+        res = await query(
           `SELECT id, user_id, device_fingerprint, category, title, body, action_url, is_read, created_at
            FROM movie.user_notifications
            WHERE user_id = $1 OR (user_id IS NULL AND device_fingerprint IS NULL)
            ORDER BY created_at DESC
            LIMIT $2`,
           [userId, safeLimit]
-        )
-      : await query(
-          `SELECT id, user_id, device_fingerprint, category, title, body, action_url, is_read, created_at
-           FROM movie.user_notifications
-           WHERE (user_id IS NULL AND device_fingerprint = $1)
-              OR (user_id IS NULL AND device_fingerprint IS NULL)
-           ORDER BY created_at DESC
-           LIMIT $2`,
-          [deviceFingerprint, safeLimit]
         );
-    const items = res.rows.map(mapNotificationRow);
+      }
+      const fallbackSet = getFallbackBroadcastReadSet(actorKey);
+      const items = res.rows.map((row) => {
+        if (!usedBroadcastTable && isBroadcastNotification(row)) {
+          return mapNotificationRow(row, Boolean(fallbackSet?.has(row.id)));
+        }
+        return mapNotificationRow(row);
+      });
+      return {
+        items,
+        unreadCount: items.filter((item) => !item.isRead).length,
+      };
+    }
+
+    const res = await query(
+      `SELECT id, user_id, device_fingerprint, category, title, body, action_url, is_read, created_at
+       FROM movie.user_notifications
+       WHERE (user_id IS NULL AND device_fingerprint = $1)
+          OR (user_id IS NULL AND device_fingerprint IS NULL)
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [deviceFingerprint, safeLimit]
+    );
+    const fallbackSet = getFallbackBroadcastReadSet(actorKey);
+    const items = res.rows.map((row) => {
+      if (isBroadcastNotification(row)) {
+        return mapNotificationRow(row, Boolean(fallbackSet?.has(row.id)));
+      }
+      return mapNotificationRow(row);
+    });
     return {
       items,
       unreadCount: items.filter((item) => !item.isRead).length,
@@ -446,13 +418,19 @@ export async function listNotifications({
 
   const state = await notificationsStore.read();
   const raw = Array.isArray(state.notifications) ? state.notifications : [];
+  const broadcastReadIds = new Set(
+    Array.isArray(state.broadcastReads?.[actorKey]) ? state.broadcastReads[actorKey] : []
+  );
   const filtered = raw.filter((item) => {
-    if (item.userId === null && item.deviceFingerprint === null) return true;
+    if (isBroadcastNotification(item)) return true;
     if (userId && item.userId === userId) return true;
     if (!userId && deviceFingerprint && item.deviceFingerprint === deviceFingerprint) return true;
     return false;
   });
-  const items = filtered.slice(0, safeLimit);
+  const items = filtered.slice(0, safeLimit).map((item) => ({
+    ...item,
+    isRead: isBroadcastNotification(item) ? broadcastReadIds.has(item.id) : Boolean(item.isRead),
+  }));
   return {
     items,
     unreadCount: items.filter((item) => !item.isRead).length,
@@ -471,6 +449,7 @@ export async function markNotificationRead({
   if (!userId && !deviceFingerprint) {
     throw new HttpError(400, 'Identity or deviceFingerprint required');
   }
+  const actorKey = buildActorKey({ userId, deviceFingerprint });
 
   if (isSupabaseRestEnabled() && accessToken && userId) {
     const rows = await supabaseRestRequest('user_notifications', {
@@ -483,31 +462,104 @@ export async function markNotificationRead({
       accessToken,
       prefer: 'return=representation',
     });
-    if (!Array.isArray(rows) || rows.length === 0) {
+    if (Array.isArray(rows) && rows.length > 0) {
+      return { updated: true };
+    }
+
+    const broadcastRows = await supabaseRestRequest('user_notifications', {
+      method: 'GET',
+      query: {
+        id: `eq.${notificationId}`,
+        user_id: 'is.null',
+        device_fingerprint: 'is.null',
+        select: 'id',
+        limit: '1',
+      },
+      accessToken,
+    });
+    if (!Array.isArray(broadcastRows) || broadcastRows.length === 0) {
       throw new HttpError(404, 'Notification not found');
+    }
+
+    try {
+      await supabaseRestRequest('notification_broadcast_reads', {
+        method: 'POST',
+        query: { on_conflict: 'notification_id,user_id' },
+        body: {
+          notification_id: notificationId,
+          user_id: userId,
+          read_at: new Date().toISOString(),
+        },
+        accessToken,
+        prefer: 'resolution=merge-duplicates,return=representation',
+      });
+    } catch (err) {
+      if (!isMissingTableError(err)) throw err;
+      recordFallbackBroadcastReads(actorKey, [notificationId]);
     }
     return { updated: true };
   }
 
   if (env.hasDatabaseUrl) {
-    const res = userId
-      ? await query(
-          `UPDATE movie.user_notifications
-           SET is_read = true
-           WHERE id = $1 AND (user_id = $2 OR (user_id IS NULL AND device_fingerprint IS NULL))
-           RETURNING id`,
+    if (userId) {
+      const personalRes = await query(
+        `UPDATE movie.user_notifications
+         SET is_read = true
+         WHERE id = $1 AND user_id = $2
+         RETURNING id`,
+        [notificationId, userId]
+      );
+      if (personalRes.rowCount > 0) {
+        return { updated: true };
+      }
+
+      const broadcastCheck = await query(
+        `SELECT id
+         FROM movie.user_notifications
+         WHERE id = $1 AND user_id IS NULL AND device_fingerprint IS NULL
+         LIMIT 1`,
+        [notificationId]
+      );
+      if (broadcastCheck.rowCount === 0) {
+        throw new HttpError(404, 'Notification not found');
+      }
+
+      try {
+        await query(
+          `INSERT INTO movie.notification_broadcast_reads (notification_id, user_id, read_at)
+           VALUES ($1, $2, now())
+           ON CONFLICT (notification_id, user_id) DO NOTHING`,
           [notificationId, userId]
-        )
-      : await query(
-          `UPDATE movie.user_notifications
-           SET is_read = true
-           WHERE id = $1 AND user_id IS NULL AND device_fingerprint = $2
-           RETURNING id`,
-          [notificationId, deviceFingerprint]
         );
-    if (res.rowCount === 0) {
+      } catch (err) {
+        if (!isMissingTableError(err)) throw err;
+        recordFallbackBroadcastReads(actorKey, [notificationId]);
+      }
+      return { updated: true };
+    }
+
+    const guestRes = await query(
+      `UPDATE movie.user_notifications
+       SET is_read = true
+       WHERE id = $1 AND user_id IS NULL AND device_fingerprint = $2
+       RETURNING id`,
+      [notificationId, deviceFingerprint]
+    );
+    if (guestRes.rowCount > 0) {
+      return { updated: true };
+    }
+
+    const broadcastCheck = await query(
+      `SELECT id
+       FROM movie.user_notifications
+       WHERE id = $1 AND user_id IS NULL AND device_fingerprint IS NULL
+       LIMIT 1`,
+      [notificationId]
+    );
+    if (broadcastCheck.rowCount === 0) {
       throw new HttpError(404, 'Notification not found');
     }
+    recordFallbackBroadcastReads(actorKey, [notificationId]);
     return { updated: true };
   }
 
@@ -518,10 +570,26 @@ export async function markNotificationRead({
         item.id === notificationId &&
         ((userId && item.userId === userId) ||
           (!userId && deviceFingerprint && item.deviceFingerprint === deviceFingerprint) ||
-          (item.userId === null && item.deviceFingerprint === null))
+          isBroadcastNotification(item))
     );
     if (!target) {
       throw new HttpError(404, 'Notification not found');
+    }
+    if (isBroadcastNotification(target)) {
+      if (!state.broadcastReads || typeof state.broadcastReads !== 'object') {
+        state.broadcastReads = {};
+      }
+      const existing = Array.isArray(state.broadcastReads[actorKey])
+        ? state.broadcastReads[actorKey]
+        : [];
+      if (!existing.includes(target.id)) {
+        existing.push(target.id);
+        if (existing.length > MAX_LOCAL_BROADCAST_READS_PER_ACTOR) {
+          existing.splice(0, existing.length - MAX_LOCAL_BROADCAST_READS_PER_ACTOR);
+        }
+      }
+      state.broadcastReads[actorKey] = existing;
+      return { updated: true };
     }
     target.isRead = true;
     return { updated: true };
@@ -536,9 +604,10 @@ export async function markAllNotificationsRead({
   if (!userId && !deviceFingerprint) {
     return { updatedCount: 0 };
   }
+  const actorKey = buildActorKey({ userId, deviceFingerprint });
 
   if (isSupabaseRestEnabled() && accessToken && userId) {
-    const rows = await supabaseRestRequest('user_notifications', {
+    const personalRows = await supabaseRestRequest('user_notifications', {
       method: 'PATCH',
       query: {
         user_id: `eq.${userId}`,
@@ -548,30 +617,138 @@ export async function markAllNotificationsRead({
       accessToken,
       prefer: 'return=representation',
     });
-    return { updatedCount: Array.isArray(rows) ? rows.length : 0 };
+    let updatedCount = Array.isArray(personalRows) ? personalRows.length : 0;
+
+    const broadcastRows = await supabaseRestRequest('user_notifications', {
+      method: 'GET',
+      query: {
+        user_id: 'is.null',
+        device_fingerprint: 'is.null',
+        select: 'id',
+        order: 'created_at.desc',
+        limit: '100',
+      },
+      accessToken,
+    }).catch(() => []);
+    const broadcastIds = (Array.isArray(broadcastRows) ? broadcastRows : [])
+      .map((row) => row?.id)
+      .filter(Boolean);
+
+    if (broadcastIds.length > 0) {
+      try {
+        const existingReceipts = await supabaseRestRequest('notification_broadcast_reads', {
+          method: 'GET',
+          query: {
+            user_id: `eq.${userId}`,
+            notification_id: `in.(${broadcastIds.join(',')})`,
+            select: 'notification_id',
+          },
+          accessToken,
+        });
+        const alreadyRead = new Set(
+          (Array.isArray(existingReceipts) ? existingReceipts : []).map((r) => r.notification_id)
+        );
+        const unreadBroadcastIds = broadcastIds.filter((id) => !alreadyRead.has(id));
+        if (unreadBroadcastIds.length > 0) {
+          const nowIso = new Date().toISOString();
+          await supabaseRestRequest('notification_broadcast_reads', {
+            method: 'POST',
+            query: { on_conflict: 'notification_id,user_id' },
+            body: unreadBroadcastIds.map((id) => ({
+              notification_id: id,
+              user_id: userId,
+              read_at: nowIso,
+            })),
+            accessToken,
+            prefer: 'resolution=merge-duplicates,return=representation',
+          });
+          updatedCount += unreadBroadcastIds.length;
+        }
+      } catch (err) {
+        if (!isMissingTableError(err)) throw err;
+        updatedCount += recordFallbackBroadcastReads(actorKey, broadcastIds);
+      }
+    }
+
+    return { updatedCount };
   }
 
   if (env.hasDatabaseUrl) {
-    const res = userId
-      ? await query(
-          `UPDATE movie.user_notifications
-           SET is_read = true
-           WHERE is_read = false AND user_id = $1`,
+    if (userId) {
+      const personalRes = await query(
+        `UPDATE movie.user_notifications
+         SET is_read = true
+         WHERE is_read = false AND user_id = $1`,
+        [userId]
+      );
+      let updatedCount = personalRes.rowCount || 0;
+
+      try {
+        const broadcastRes = await query(
+          `INSERT INTO movie.notification_broadcast_reads (notification_id, user_id, read_at)
+           SELECT n.id, $1, now()
+           FROM movie.user_notifications n
+           WHERE n.user_id IS NULL AND n.device_fingerprint IS NULL
+           ON CONFLICT (notification_id, user_id) DO NOTHING`,
           [userId]
-        )
-      : await query(
-          `UPDATE movie.user_notifications
-           SET is_read = true
-           WHERE is_read = false AND user_id IS NULL AND device_fingerprint = $1`,
-          [deviceFingerprint]
         );
-    return { updatedCount: res.rowCount || 0 };
+        updatedCount += broadcastRes.rowCount || 0;
+      } catch (err) {
+        if (!isMissingTableError(err)) throw err;
+        const bcRows = await query(
+          `SELECT id
+           FROM movie.user_notifications
+           WHERE user_id IS NULL AND device_fingerprint IS NULL
+           ORDER BY created_at DESC
+           LIMIT 200`
+        );
+        updatedCount += recordFallbackBroadcastReads(
+          actorKey,
+          bcRows.rows.map((row) => row.id)
+        );
+      }
+      return { updatedCount };
+    }
+
+    const guestRes = await query(
+      `UPDATE movie.user_notifications
+       SET is_read = true
+       WHERE is_read = false AND user_id IS NULL AND device_fingerprint = $1`,
+      [deviceFingerprint]
+    );
+    let updatedCount = guestRes.rowCount || 0;
+    const bcRows = await query(
+      `SELECT id
+       FROM movie.user_notifications
+       WHERE user_id IS NULL AND device_fingerprint IS NULL
+       ORDER BY created_at DESC
+       LIMIT 200`
+    );
+    updatedCount += recordFallbackBroadcastReads(
+      actorKey,
+      bcRows.rows.map((row) => row.id)
+    );
+    return { updatedCount };
   }
 
   return notificationsStore.mutate((state) => {
     const list = Array.isArray(state.notifications) ? state.notifications : [];
+    if (!state.broadcastReads || typeof state.broadcastReads !== 'object') {
+      state.broadcastReads = {};
+    }
+    const existingBroadcastReads = new Set(
+      Array.isArray(state.broadcastReads[actorKey]) ? state.broadcastReads[actorKey] : []
+    );
     let updatedCount = 0;
+
     for (const item of list) {
+      if (isBroadcastNotification(item)) {
+        if (!existingBroadcastReads.has(item.id)) {
+          existingBroadcastReads.add(item.id);
+          updatedCount += 1;
+        }
+        continue;
+      }
       const matches =
         (userId && item.userId === userId) ||
         (!userId && deviceFingerprint && item.deviceFingerprint === deviceFingerprint);
@@ -580,12 +757,25 @@ export async function markAllNotificationsRead({
         updatedCount += 1;
       }
     }
+
+    const nextIds = Array.from(existingBroadcastReads);
+    if (nextIds.length > MAX_LOCAL_BROADCAST_READS_PER_ACTOR) {
+      state.broadcastReads[actorKey] = nextIds.slice(-MAX_LOCAL_BROADCAST_READS_PER_ACTOR);
+    } else {
+      state.broadcastReads[actorKey] = nextIds;
+    }
+
     return { updatedCount };
   });
 }
 
-export async function broadcastAdminNotification({ category = 'system', title, body, actionUrl = null }) {
-  return createNotification({
+export async function broadcastAdminNotification({
+  category = 'system',
+  title,
+  body,
+  actionUrl = null,
+}) {
+  const created = await createNotification({
     userId: null,
     deviceFingerprint: null,
     category,
@@ -593,650 +783,16 @@ export async function broadcastAdminNotification({ category = 'system', title, b
     body,
     actionUrl,
   });
-}
-
-export async function listTitleReminders({
-  userId = null,
-  deviceFingerprint = null,
-  accessToken = null,
-} = {}) {
-  const actor = normalizeReminderActor({ userId, deviceFingerprint });
-  if (!actor.userId && !actor.deviceFingerprint) {
-    return { items: [] };
-  }
-
-  if (isSupabaseRestEnabled() && accessToken && actor.userId) {
-    const rows = await supabaseRestRequest('title_reminders', {
-      method: 'GET',
-      query: {
-        user_id: `eq.${actor.userId}`,
-        order: 'created_at.desc',
-        limit: '100',
-      },
-      accessToken,
-    });
-    return { items: (Array.isArray(rows) ? rows : []).map(mapReminderRow) };
-  }
-
-  if (env.hasDatabaseUrl) {
-    const res = actor.userId
-      ? await query(
-          `SELECT *
-           FROM movie.title_reminders
-           WHERE user_id = $1
-           ORDER BY created_at DESC
-           LIMIT 100`,
-          [actor.userId]
-        )
-      : await query(
-          `SELECT *
-           FROM movie.title_reminders
-           WHERE user_id IS NULL AND device_fingerprint = $1
-           ORDER BY created_at DESC
-           LIMIT 100`,
-          [actor.deviceFingerprint]
-        );
-    return { items: res.rows.map(mapReminderRow) };
-  }
-
-  const state = await notificationsStore.read();
-  const list = Array.isArray(state.reminders) ? state.reminders : [];
-  const items = list
-    .filter((item) =>
-      actor.userId
-        ? item.userId === actor.userId
-        : item.userId === null && item.deviceFingerprint === actor.deviceFingerprint
-    )
-    .sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0))
-    .slice(0, 100)
-    .map(mapReminderRow);
-  return { items };
-}
-
-export async function upsertTitleReminder({
-  userId = null,
-  deviceFingerprint = null,
-  titleSlug,
-  titleName,
-  posterUrl = null,
-  releaseDate = null,
-  releaseLabel = null,
-  reminderType = 'upcoming_premiere',
-  lastKnownEpisode = null,
-  accessToken = null,
-} = {}) {
-  const actor = normalizeReminderActor({ userId, deviceFingerprint });
-  if (!actor.userId && !actor.deviceFingerprint) {
-    throw new HttpError(400, 'Authentication or x-device-fingerprint is required');
-  }
-
-  const cleanSlug = typeof titleSlug === 'string' ? titleSlug.trim().slice(0, 200) : '';
-  if (!cleanSlug) {
-    throw new HttpError(400, 'titleSlug is required');
-  }
-
-  const cleanType = typeof reminderType === 'string' ? reminderType.trim() : 'upcoming_premiere';
-  if (!VALID_REMINDER_TYPES.has(cleanType)) {
-    throw new HttpError(400, 'Invalid reminderType');
-  }
-
-  const cleanTitleName =
-    typeof titleName === 'string' && titleName.trim()
-      ? titleName.trim().slice(0, 200)
-      : cleanSlug;
-  const cleanPosterUrl =
-    typeof posterUrl === 'string' && posterUrl.trim() ? posterUrl.trim().slice(0, 500) : null;
-  const cleanReleaseDate =
-    typeof releaseDate === 'string' && releaseDate.trim() ? releaseDate.trim().slice(0, 64) : null;
-  const cleanReleaseLabel =
-    typeof releaseLabel === 'string' && releaseLabel.trim() ? releaseLabel.trim().slice(0, 120) : null;
-  const cleanLastKnownEpisode =
-    typeof lastKnownEpisode === 'string' && lastKnownEpisode.trim()
-      ? lastKnownEpisode.trim().slice(0, 120)
-      : null;
-  const nowIso = new Date().toISOString();
-
-  if (isSupabaseRestEnabled() && accessToken && actor.userId) {
-    const existingRows = await supabaseRestRequest('title_reminders', {
-      method: 'GET',
-      query: {
-        user_id: `eq.${actor.userId}`,
-        title_slug: `eq.${cleanSlug}`,
-        select: 'id',
-        limit: '1',
-      },
-      accessToken,
-    });
-    const existing = Array.isArray(existingRows) ? existingRows[0] : existingRows;
-    const basePatch = {
-      title_name: cleanTitleName,
-      poster_url: cleanPosterUrl,
-      release_date: cleanReleaseDate,
-      release_label: cleanReleaseLabel,
-      reminder_type: cleanType,
-      notified_at: null,
-      updated_at: nowIso,
-    };
-    if (existing?.id) {
-      let patched;
-      try {
-        patched = await supabaseRestRequest('title_reminders', {
-          method: 'PATCH',
-          query: {
-            id: `eq.${existing.id}`,
-            user_id: `eq.${actor.userId}`,
-          },
-          body: {
-            ...basePatch,
-            last_known_episode: cleanLastKnownEpisode,
-          },
-          accessToken,
-          prefer: 'return=representation',
-        });
-      } catch (err) {
-        if (!isMissingColumnError(err)) throw err;
-        patched = await supabaseRestRequest('title_reminders', {
-          method: 'PATCH',
-          query: {
-            id: `eq.${existing.id}`,
-            user_id: `eq.${actor.userId}`,
-          },
-          body: basePatch,
-          accessToken,
-          prefer: 'return=representation',
-        });
-      }
-      const row = Array.isArray(patched) ? patched[0] : patched;
-      rememberRuntimeReminderMeta(row?.id, { lastKnownEpisode: cleanLastKnownEpisode, isCompleted: false });
-      return mapReminderRow(row);
-    }
-
-    const baseCreate = {
-      user_id: actor.userId,
-      device_fingerprint: null,
-      title_slug: cleanSlug,
-      title_name: cleanTitleName,
-      poster_url: cleanPosterUrl,
-      release_date: cleanReleaseDate,
-      release_label: cleanReleaseLabel,
-      reminder_type: cleanType,
-      notified_at: null,
-    };
-    let created;
-    try {
-      created = await supabaseRestRequest('title_reminders', {
-        method: 'POST',
-        body: {
-          ...baseCreate,
-          last_known_episode: cleanLastKnownEpisode,
-        },
-        accessToken,
-        prefer: 'return=representation',
-      });
-    } catch (err) {
-      if (!isMissingColumnError(err)) throw err;
-      created = await supabaseRestRequest('title_reminders', {
-        method: 'POST',
-        body: baseCreate,
-        accessToken,
-        prefer: 'return=representation',
-      });
-    }
-    const row = Array.isArray(created) ? created[0] : created;
-    rememberRuntimeReminderMeta(row?.id, { lastKnownEpisode: cleanLastKnownEpisode, isCompleted: false });
-    return mapReminderRow(row);
-  }
-
-  if (env.hasDatabaseUrl) {
-    const runPgUpsert = async (withLastKnownColumn) => {
-      const colTail = withLastKnownColumn ? ', last_known_episode' : '';
-      const valTail = withLastKnownColumn ? ', $8' : '';
-      const updateTail = withLastKnownColumn
-        ? ', last_known_episode = EXCLUDED.last_known_episode'
-        : '';
-      const baseParams = [
-        actor.userId || actor.deviceFingerprint,
-        cleanSlug,
-        cleanTitleName,
-        cleanPosterUrl,
-        cleanReleaseDate,
-        cleanReleaseLabel,
-        cleanType,
-      ];
-      const params = withLastKnownColumn ? [...baseParams, cleanLastKnownEpisode] : baseParams;
-      return actor.userId
-        ? query(
-            `INSERT INTO movie.title_reminders (
-               user_id, device_fingerprint, title_slug, title_name, poster_url,
-               release_date, release_label, reminder_type, notified_at, updated_at${colTail}
-             )
-             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, NULL, now()${valTail})
-             ON CONFLICT (user_id, title_slug) WHERE user_id IS NOT NULL
-             DO UPDATE SET
-               title_name = EXCLUDED.title_name,
-               poster_url = EXCLUDED.poster_url,
-               release_date = EXCLUDED.release_date,
-               release_label = EXCLUDED.release_label,
-               reminder_type = EXCLUDED.reminder_type,
-               notified_at = NULL,
-               updated_at = now()${updateTail}
-             RETURNING *`,
-            params
-          )
-        : query(
-            `INSERT INTO movie.title_reminders (
-               user_id, device_fingerprint, title_slug, title_name, poster_url,
-               release_date, release_label, reminder_type, notified_at, updated_at${colTail}
-             )
-             VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, NULL, now()${valTail})
-             ON CONFLICT (device_fingerprint, title_slug) WHERE user_id IS NULL AND device_fingerprint IS NOT NULL
-             DO UPDATE SET
-               title_name = EXCLUDED.title_name,
-               poster_url = EXCLUDED.poster_url,
-               release_date = EXCLUDED.release_date,
-               release_label = EXCLUDED.release_label,
-               reminder_type = EXCLUDED.reminder_type,
-               notified_at = NULL,
-               updated_at = now()${updateTail}
-             RETURNING *`,
-            params
-          );
-    };
-    let res;
-    try {
-      res = await runPgUpsert(true);
-    } catch (err) {
-      if (!isMissingColumnError(err)) throw err;
-      res = await runPgUpsert(false);
-    }
-    const row = res.rows[0];
-    rememberRuntimeReminderMeta(row?.id, { lastKnownEpisode: cleanLastKnownEpisode, isCompleted: false });
-    return mapReminderRow(row);
-  }
-
-  return notificationsStore.mutate((state) => {
-    if (!Array.isArray(state.reminders)) state.reminders = [];
-    const existing = state.reminders.find(
-      (item) =>
-        item.titleSlug === cleanSlug &&
-        (actor.userId
-          ? item.userId === actor.userId
-          : item.userId === null && item.deviceFingerprint === actor.deviceFingerprint)
-    );
-    if (existing) {
-      existing.titleName = cleanTitleName;
-      existing.posterUrl = cleanPosterUrl;
-      existing.releaseDate = cleanReleaseDate;
-      existing.releaseLabel = cleanReleaseLabel;
-      existing.reminderType = cleanType;
-      existing.lastKnownEpisode = cleanLastKnownEpisode;
-      existing.isCompleted = false;
-      existing.notifiedAt = null;
-      existing.updatedAt = nowIso;
-      return mapReminderRow(existing);
-    }
-
-    const created = {
-      id: crypto.randomUUID(),
-      userId: actor.userId,
-      deviceFingerprint: actor.deviceFingerprint,
-      titleSlug: cleanSlug,
-      titleName: cleanTitleName,
-      posterUrl: cleanPosterUrl,
-      releaseDate: cleanReleaseDate,
-      releaseLabel: cleanReleaseLabel,
-      reminderType: cleanType,
-      lastKnownEpisode: cleanLastKnownEpisode,
-      isCompleted: false,
-      notifiedAt: null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-    state.reminders.unshift(created);
-    return mapReminderRow(created);
-  });
-}
-
-export async function deleteTitleReminder({
-  userId = null,
-  deviceFingerprint = null,
-  titleSlug,
-  accessToken = null,
-} = {}) {
-  const actor = normalizeReminderActor({ userId, deviceFingerprint });
-  if (!actor.userId && !actor.deviceFingerprint) {
-    throw new HttpError(400, 'Authentication or x-device-fingerprint is required');
-  }
-
-  const cleanSlug = typeof titleSlug === 'string' ? titleSlug.trim() : '';
-  if (!cleanSlug) {
-    throw new HttpError(400, 'titleSlug is required');
-  }
-
-  if (isSupabaseRestEnabled() && accessToken && actor.userId) {
-    await supabaseRestRequest('title_reminders', {
-      method: 'DELETE',
-      query: {
-        user_id: `eq.${actor.userId}`,
-        title_slug: `eq.${cleanSlug}`,
-      },
-      accessToken,
-    });
-    return { deleted: true };
-  }
-
-  if (env.hasDatabaseUrl) {
-    if (actor.userId) {
-      await query(`DELETE FROM movie.title_reminders WHERE user_id = $1 AND title_slug = $2`, [
-        actor.userId,
-        cleanSlug,
-      ]);
-    } else {
-      await query(
-        `DELETE FROM movie.title_reminders WHERE user_id IS NULL AND device_fingerprint = $1 AND title_slug = $2`,
-        [actor.deviceFingerprint, cleanSlug]
-      );
-    }
-    return { deleted: true };
-  }
-
-  await notificationsStore.mutate((state) => {
-    if (!Array.isArray(state.reminders)) state.reminders = [];
-    state.reminders = state.reminders.filter(
-      (item) =>
-        !(
-          item.titleSlug === cleanSlug &&
-          (actor.userId
-            ? item.userId === actor.userId
-            : item.userId === null && item.deviceFingerprint === actor.deviceFingerprint)
-        )
-    );
-    return true;
-  });
-  return { deleted: true };
-}
-
-async function updateReminderState({
-  reminderId,
-  userId = null,
-  deviceFingerprint = null,
-  notifiedAtIso = undefined,
-  lastKnownEpisode = undefined,
-  isCompleted = undefined,
-  updatedAtIso = new Date().toISOString(),
-  accessToken = null,
-}) {
-  rememberRuntimeReminderMeta(reminderId, { lastKnownEpisode, isCompleted });
-
-  if (isSupabaseRestEnabled() && accessToken && userId) {
-    const baseBody = { updated_at: updatedAtIso };
-    if (notifiedAtIso !== undefined) baseBody.notified_at = notifiedAtIso;
-    const fullBody = { ...baseBody };
-    if (lastKnownEpisode !== undefined) fullBody.last_known_episode = lastKnownEpisode;
-    try {
-      await supabaseRestRequest('title_reminders', {
-        method: 'PATCH',
-        query: {
-          id: `eq.${reminderId}`,
-          user_id: `eq.${userId}`,
-        },
-        body: fullBody,
-        accessToken,
-      });
-    } catch (err) {
-      if (!isMissingColumnError(err)) throw err;
-      await supabaseRestRequest('title_reminders', {
-        method: 'PATCH',
-        query: {
-          id: `eq.${reminderId}`,
-          user_id: `eq.${userId}`,
-        },
-        body: baseBody,
-        accessToken,
-      });
-    }
-    return;
-  }
-
-  if (env.hasDatabaseUrl) {
-    const runPgUpdate = async (withLastKnown) => {
-      const sets = ['updated_at = $2'];
-      const params = [reminderId, updatedAtIso];
-      if (notifiedAtIso !== undefined) {
-        params.push(notifiedAtIso);
-        sets.push(`notified_at = $${params.length}`);
-      }
-      if (withLastKnown && lastKnownEpisode !== undefined) {
-        params.push(lastKnownEpisode);
-        sets.push(`last_known_episode = $${params.length}`);
-      }
-      await query(`UPDATE movie.title_reminders SET ${sets.join(', ')} WHERE id = $1`, params);
-    };
-    try {
-      await runPgUpdate(true);
-    } catch (err) {
-      if (!isMissingColumnError(err)) throw err;
-      await runPgUpdate(false);
-    }
-    return;
-  }
-
-  await notificationsStore.mutate((state) => {
-    const list = Array.isArray(state.reminders) ? state.reminders : [];
-    const target = list.find(
-      (item) =>
-        item.id === reminderId &&
-        (userId ? item.userId === userId : item.userId === null && item.deviceFingerprint === deviceFingerprint)
-    );
-    if (target) {
-      if (notifiedAtIso !== undefined) target.notifiedAt = notifiedAtIso;
-      if (lastKnownEpisode !== undefined) target.lastKnownEpisode = lastKnownEpisode;
-      if (isCompleted !== undefined) target.isCompleted = Boolean(isCompleted);
-      target.updatedAt = updatedAtIso;
-    }
-    return true;
-  });
-}
-
-export async function syncTitleReminderAlerts({
-  userId = null,
-  deviceFingerprint = null,
-  accessToken = null,
-} = {}) {
-  const actor = normalizeReminderActor({ userId, deviceFingerprint });
-  if (!actor.userId && !actor.deviceFingerprint) {
-    return { triggeredCount: 0, notifications: [] };
-  }
-
-  const { items } = await listTitleReminders({
-    userId: actor.userId,
-    deviceFingerprint: actor.deviceFingerprint,
-    accessToken,
-  });
-
-  const activeReminders = items.filter((item) => {
-    if (item.isCompleted) return false;
-    if (!item.notifiedAt) return true;
-    if (item.reminderType === 'new_episode' || item.lastKnownEpisode) return true;
-    return false;
-  });
-  if (activeReminders.length === 0) {
-    return { triggeredCount: 0, notifications: [] };
-  }
-
-  const todayYmd = new Date().toISOString().slice(0, 10);
-  const nowIso = new Date().toISOString();
-  const notifications = [];
-
-  const slugsToLookup = [];
-  const seenSlugs = new Set();
-  for (const reminder of activeReminders) {
-    if (seenSlugs.has(reminder.titleSlug)) continue;
-    if (slugsToLookup.length >= MAX_REMINDER_CATALOG_LOOKUPS) break;
-    seenSlugs.add(reminder.titleSlug);
-    slugsToLookup.push(reminder.titleSlug);
-  }
-
-  const detailBySlug = new Map();
-  if (slugsToLookup.length > 0) {
-    await runWithConcurrency(slugsToLookup, REMINDER_LOOKUP_CONCURRENCY, async (slug) => {
-      const detail = await fetchTitleDetailForReminder(slug);
-      detailBySlug.set(slug, detail);
-    });
-  }
-
-  for (const reminder of activeReminders) {
-    const dateDue = isReminderReleaseDue(reminder.releaseDate, todayYmd);
-    const detail = detailBySlug.get(reminder.titleSlug) ?? null;
-
-    if (detail) {
-      const isSeries = isDetailSeries(detail);
-      const isPermanentlyDone = detail.status === 'completed' || !isSeries;
-      const liveEpisode = extractDetailEpisodeCurrent(detail, isSeries);
-      const hasLiveRelease = !detail.isUpcoming || dateDue;
-
-      if (!hasLiveRelease) {
-        continue;
-      }
-
-      if (isSeries) {
-        const baselineEpisode = reminder.lastKnownEpisode ?? null;
-        const episodeProgressed = baselineEpisode
-          ? isNewerEpisodeDrop(baselineEpisode, liveEpisode)
-          : !reminder.notifiedAt && (Boolean(liveEpisode && !/trailer|sắp chiếu|sap chieu/i.test(liveEpisode)) || hasLiveRelease);
-
-        if (!episodeProgressed) {
-          if (isPermanentlyDone && !reminder.isCompleted) {
-            await updateReminderState({
-              reminderId: reminder.id,
-              userId: actor.userId,
-              deviceFingerprint: actor.deviceFingerprint,
-              lastKnownEpisode: liveEpisode ?? reminder.lastKnownEpisode,
-              isCompleted: true,
-              updatedAtIso: nowIso,
-              accessToken,
-            });
-          }
-          continue;
-        }
-
-        const nextEpisodeLabel = liveEpisode ?? reminder.lastKnownEpisode;
-        const notification = await createNotification({
-          userId: actor.userId,
-          deviceFingerprint: actor.deviceFingerprint,
-          category: 'episode_update',
-          title: nextEpisodeLabel
-            ? `Tập mới: ${reminder.titleName} (${nextEpisodeLabel})`
-            : `Tập mới: ${reminder.titleName}`,
-          body: nextEpisodeLabel
-            ? `${reminder.titleName} vừa cập nhật ${nextEpisodeLabel}. Nhấn để xem ngay.`
-            : `${reminder.titleName} vừa có cập nhật mới. Nhấn để xem ngay.`,
-          actionUrl: `/phim/${reminder.titleSlug}`,
-          accessToken,
-        });
-
-        await updateReminderState({
-          reminderId: reminder.id,
-          userId: actor.userId,
-          deviceFingerprint: actor.deviceFingerprint,
-          notifiedAtIso: nowIso,
-          lastKnownEpisode: nextEpisodeLabel,
-          isCompleted: isPermanentlyDone,
-          updatedAtIso: nowIso,
-          accessToken,
-        });
-
-        notifications.push(notification);
-        continue;
-      }
-
-      if (reminder.notifiedAt) {
-        await updateReminderState({
-          reminderId: reminder.id,
-          userId: actor.userId,
-          deviceFingerprint: actor.deviceFingerprint,
-          lastKnownEpisode: liveEpisode ?? reminder.lastKnownEpisode,
-          isCompleted: true,
-          updatedAtIso: nowIso,
-          accessToken,
-        });
-        continue;
-      }
-
-      const notification = await createNotification({
-        userId: actor.userId,
-        deviceFingerprint: actor.deviceFingerprint,
-        category: 'episode_update',
-        title:
-          reminder.reminderType === 'new_episode'
-            ? `Tập mới: ${reminder.titleName}`
-            : `Đã đến lịch chiếu: ${reminder.titleName}`,
-        body:
-          reminder.reminderType === 'new_episode'
-            ? `${reminder.titleName} vừa có cập nhật mới. Nhấn để xem ngay.`
-            : `${reminder.titleName} đã chính thức công chiếu. Nhấn để xem ngay.`,
-        actionUrl: `/phim/${reminder.titleSlug}`,
-        accessToken,
-      });
-
-      await updateReminderState({
-        reminderId: reminder.id,
-        userId: actor.userId,
-        deviceFingerprint: actor.deviceFingerprint,
-        notifiedAtIso: nowIso,
-        lastKnownEpisode: liveEpisode ?? 'Full',
-        isCompleted: true,
-        updatedAtIso: nowIso,
-        accessToken,
-      });
-
-      notifications.push(notification);
-      continue;
-    }
-
-    if (reminder.notifiedAt || !dateDue) {
-      continue;
-    }
-
-    const notification = await createNotification({
-      userId: actor.userId,
-      deviceFingerprint: actor.deviceFingerprint,
-      category: 'episode_update',
-      title:
-        reminder.reminderType === 'new_episode'
-          ? `Tập mới: ${reminder.titleName}`
-          : `Đã đến lịch chiếu: ${reminder.titleName}`,
-      body:
-        reminder.reminderType === 'new_episode'
-          ? `${reminder.titleName} vừa có cập nhật mới. Nhấn để xem ngay.`
-          : `${reminder.titleName} đã chính thức công chiếu. Nhấn để xem ngay.`,
-      actionUrl: `/phim/${reminder.titleSlug}`,
-      accessToken,
-    });
-
-    await updateReminderState({
-      reminderId: reminder.id,
-      userId: actor.userId,
-      deviceFingerprint: actor.deviceFingerprint,
-      notifiedAtIso: nowIso,
-      isCompleted: reminder.reminderType !== 'new_episode',
-      updatedAtIso: nowIso,
-      accessToken,
-    });
-
-    notifications.push(notification);
-  }
-
-  return {
-    triggeredCount: notifications.length,
-    notifications,
-  };
+  void emitSystemRealtimeBroadcast('notification', created);
+  return created;
 }
 
 export async function purgeUserNotificationsAndReminders({ userId, accessToken = null }) {
   if (!userId) {
     return;
   }
+
+  fallbackBroadcastReadsByActor.delete(`u:${userId}`);
 
   if (isSupabaseRestEnabled() && accessToken) {
     await Promise.all([
@@ -1250,6 +806,14 @@ export async function purgeUserNotificationsAndReminders({ userId, accessToken =
         query: { user_id: `eq.${userId}` },
         accessToken,
       }),
+      supabaseRestRequest('notification_broadcast_reads', {
+        method: 'DELETE',
+        query: { user_id: `eq.${userId}` },
+        accessToken,
+      }).catch((err) => {
+        if (!isMissingTableError(err)) throw err;
+      }),
+      purgeUserPushSubscriptions({ userId, accessToken }),
     ]);
     return;
   }
@@ -1257,6 +821,12 @@ export async function purgeUserNotificationsAndReminders({ userId, accessToken =
   if (env.hasDatabaseUrl) {
     await query(`DELETE FROM movie.title_reminders WHERE user_id = $1`, [userId]);
     await query(`DELETE FROM movie.user_notifications WHERE user_id = $1`, [userId]);
+    await query(`DELETE FROM movie.notification_broadcast_reads WHERE user_id = $1`, [userId]).catch(
+      (err) => {
+        if (!isMissingTableError(err)) throw err;
+      }
+    );
+    await purgeUserPushSubscriptions({ userId });
     return;
   }
 
@@ -1267,293 +837,10 @@ export async function purgeUserNotificationsAndReminders({ userId, accessToken =
     state.reminders = (Array.isArray(state.reminders) ? state.reminders : []).filter(
       (item) => item.userId !== userId
     );
+    if (state.broadcastReads && typeof state.broadcastReads === 'object') {
+      delete state.broadcastReads[`u:${userId}`];
+    }
     return true;
   });
-}
-
-function cleanPushText(value, maxLength) {
-  if (typeof value !== 'string') {
-    return null;
-  }
-  const clean = value.replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ').trim();
-  if (!clean) {
-    return null;
-  }
-  return clean.slice(0, maxLength);
-}
-
-function mapPushSubscriptionRow(row) {
-  return {
-    id: row.id,
-    userId: row.user_id ?? row.userId,
-    endpoint: row.endpoint,
-    keys: {
-      p256dh: row.p256dh ?? row.keys?.p256dh ?? '',
-      auth: row.auth ?? row.keys?.auth ?? '',
-    },
-    deviceLabel: row.device_label ?? row.deviceLabel ?? null,
-    createdAt:
-      row.created_at instanceof Date
-        ? row.created_at.toISOString()
-        : (row.created_at ?? row.createdAt),
-    updatedAt:
-      row.updated_at instanceof Date
-        ? row.updated_at.toISOString()
-        : (row.updated_at ?? row.updatedAt),
-  };
-}
-
-export function getPushDeliveryStatus() {
-  const publicKey = String(process.env.VAPID_PUBLIC_KEY || '').trim();
-  const privateKey = String(process.env.VAPID_PRIVATE_KEY || '').trim();
-  const subject = String(process.env.VAPID_SUBJECT || '').trim() || null;
-  const configured = Boolean(publicKey && privateKey);
-  return {
-    configured,
-    provider: configured ? 'web-push-vapid' : 'unconfigured',
-    publicKey: configured ? publicKey : null,
-    hasPrivateKey: Boolean(privateKey),
-    subject,
-  };
-}
-
-export async function upsertPushSubscription({
-  userId,
-  endpoint,
-  keys,
-  deviceLabel = null,
-  userAgent = null,
-  accessToken = null,
-} = {}) {
-  const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
-  if (!cleanUserId) {
-    throw new HttpError(401, 'Authentication required', 'Unauthorized');
-  }
-
-  const rawEndpoint = typeof endpoint === 'string' ? endpoint.trim() : '';
-  if (!rawEndpoint || rawEndpoint.length > 1000) {
-    throw new HttpError(400, 'Valid push subscription endpoint is required');
-  }
-  const parsedUrl = await assertSafeExternalUrl(rawEndpoint);
-  if (parsedUrl.protocol !== 'https:') {
-    throw new HttpError(400, 'Push subscription endpoint must use HTTPS');
-  }
-  const cleanEndpoint = parsedUrl.toString();
-
-  if (!keys || typeof keys !== 'object' || Array.isArray(keys)) {
-    throw new HttpError(400, 'Push subscription keys are required');
-  }
-  const p256dh = typeof keys.p256dh === 'string' ? keys.p256dh.trim() : '';
-  const auth = typeof keys.auth === 'string' ? keys.auth.trim() : '';
-  if (p256dh.length < 16 || p256dh.length > 256 || !BASE64_KEY_RE.test(p256dh)) {
-    throw new HttpError(400, 'Valid keys.p256dh is required');
-  }
-  if (auth.length < 8 || auth.length > 128 || !BASE64_KEY_RE.test(auth)) {
-    throw new HttpError(400, 'Valid keys.auth is required');
-  }
-
-  const cleanDeviceLabel = cleanPushText(deviceLabel, 120);
-  const cleanUserAgent = cleanPushText(userAgent, 255);
-  const nowIso = new Date().toISOString();
-
-  let saved;
-  if (isSupabaseRestEnabled() && accessToken) {
-    const existingRows = await supabaseRestRequest('push_subscriptions', {
-      method: 'GET',
-      query: {
-        user_id: `eq.${cleanUserId}`,
-        endpoint: `eq.${cleanEndpoint}`,
-        select: 'id',
-        limit: '1',
-      },
-      accessToken,
-    });
-    const existing = Array.isArray(existingRows) ? existingRows[0] : existingRows;
-    if (existing?.id) {
-      const patched = await supabaseRestRequest('push_subscriptions', {
-        method: 'PATCH',
-        query: {
-          id: `eq.${existing.id}`,
-          user_id: `eq.${cleanUserId}`,
-        },
-        body: {
-          p256dh,
-          auth,
-          ...(cleanDeviceLabel !== null ? { device_label: cleanDeviceLabel } : {}),
-          ...(cleanUserAgent !== null ? { user_agent: cleanUserAgent } : {}),
-          updated_at: nowIso,
-        },
-        accessToken,
-        prefer: 'return=representation',
-      });
-      saved = mapPushSubscriptionRow(Array.isArray(patched) ? patched[0] : patched);
-    } else {
-      const inserted = await supabaseRestRequest('push_subscriptions', {
-        method: 'POST',
-        body: {
-          user_id: cleanUserId,
-          endpoint: cleanEndpoint,
-          p256dh,
-          auth,
-          device_label: cleanDeviceLabel,
-          user_agent: cleanUserAgent,
-          updated_at: nowIso,
-        },
-        accessToken,
-        prefer: 'return=representation',
-      });
-      saved = mapPushSubscriptionRow(Array.isArray(inserted) ? inserted[0] : inserted);
-    }
-  } else if (env.hasDatabaseUrl) {
-    const res = await query(
-      `INSERT INTO movie.push_subscriptions (
-         user_id, endpoint, p256dh, auth, device_label, user_agent, updated_at
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, now())
-       ON CONFLICT (user_id, endpoint)
-       DO UPDATE SET
-         p256dh = EXCLUDED.p256dh,
-         auth = EXCLUDED.auth,
-         device_label = COALESCE(EXCLUDED.device_label, movie.push_subscriptions.device_label),
-         user_agent = COALESCE(EXCLUDED.user_agent, movie.push_subscriptions.user_agent),
-         updated_at = now()
-       RETURNING id, user_id, endpoint, p256dh, auth, device_label, user_agent, created_at, updated_at`,
-      [cleanUserId, cleanEndpoint, p256dh, auth, cleanDeviceLabel, cleanUserAgent]
-    );
-    saved = mapPushSubscriptionRow(res.rows[0]);
-  } else {
-    saved = await pushSubscriptionsStore.mutate((state) => {
-      if (!Array.isArray(state.subscriptions)) {
-        state.subscriptions = [];
-      }
-      const existing = state.subscriptions.find(
-        (item) => item.userId === cleanUserId && item.endpoint === cleanEndpoint
-      );
-      if (existing) {
-        existing.p256dh = p256dh;
-        existing.auth = auth;
-        if (cleanDeviceLabel !== null) existing.deviceLabel = cleanDeviceLabel;
-        if (cleanUserAgent !== null) existing.userAgent = cleanUserAgent;
-        existing.updatedAt = nowIso;
-        return mapPushSubscriptionRow(existing);
-      }
-
-      const created = {
-        id: crypto.randomUUID(),
-        userId: cleanUserId,
-        endpoint: cleanEndpoint,
-        p256dh,
-        auth,
-        deviceLabel: cleanDeviceLabel,
-        userAgent: cleanUserAgent,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-      state.subscriptions.unshift(created);
-
-      const userItems = state.subscriptions.filter((item) => item.userId === cleanUserId);
-      if (userItems.length > MAX_PUSH_SUBSCRIPTIONS_PER_USER) {
-        const overflowIds = new Set(
-          userItems.slice(MAX_PUSH_SUBSCRIPTIONS_PER_USER).map((item) => item.id)
-        );
-        state.subscriptions = state.subscriptions.filter((item) => !overflowIds.has(item.id));
-      }
-
-      return mapPushSubscriptionRow(created);
-    });
-  }
-
-  return {
-    ...saved,
-    delivery: getPushDeliveryStatus(),
-  };
-}
-
-export async function deletePushSubscription({
-  userId,
-  endpoint,
-  accessToken = null,
-} = {}) {
-  const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
-  if (!cleanUserId) {
-    throw new HttpError(401, 'Authentication required', 'Unauthorized');
-  }
-  const cleanEndpoint = typeof endpoint === 'string' ? endpoint.trim() : '';
-  if (!cleanEndpoint || cleanEndpoint.length > 1000) {
-    throw new HttpError(400, 'endpoint is required');
-  }
-
-  if (isSupabaseRestEnabled() && accessToken) {
-    const deleted = await supabaseRestRequest('push_subscriptions', {
-      method: 'DELETE',
-      query: {
-        user_id: `eq.${cleanUserId}`,
-        endpoint: `eq.${cleanEndpoint}`,
-      },
-      accessToken,
-      prefer: 'return=representation',
-    });
-    const removedCount = Array.isArray(deleted) ? deleted.length : deleted ? 1 : 0;
-    return { deleted: true, removedCount };
-  }
-
-  if (env.hasDatabaseUrl) {
-    const res = await query(
-      `DELETE FROM movie.push_subscriptions
-       WHERE user_id = $1 AND endpoint = $2`,
-      [cleanUserId, cleanEndpoint]
-    );
-    return { deleted: true, removedCount: res.rowCount ?? 0 };
-  }
-
-  const removedCount = await pushSubscriptionsStore.mutate((state) => {
-    const list = Array.isArray(state.subscriptions) ? state.subscriptions : [];
-    const before = list.length;
-    state.subscriptions = list.filter(
-      (item) => !(item.userId === cleanUserId && item.endpoint === cleanEndpoint)
-    );
-    return before - state.subscriptions.length;
-  });
-  return { deleted: true, removedCount };
-}
-
-export async function listUserPushSubscriptions(userId, { accessToken = null } = {}) {
-  const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
-  if (!cleanUserId) {
-    return [];
-  }
-
-  if (isSupabaseRestEnabled() && accessToken) {
-    const rows = await supabaseRestRequest('push_subscriptions', {
-      method: 'GET',
-      query: {
-        user_id: `eq.${cleanUserId}`,
-        select: 'id,user_id,endpoint,p256dh,auth,device_label,created_at,updated_at',
-        order: 'updated_at.desc',
-        limit: String(MAX_PUSH_SUBSCRIPTIONS_PER_USER),
-      },
-      accessToken,
-    });
-    return (Array.isArray(rows) ? rows : []).map(mapPushSubscriptionRow);
-  }
-
-  if (env.hasDatabaseUrl) {
-    const res = await query(
-      `SELECT id, user_id, endpoint, p256dh, auth, device_label, created_at, updated_at
-       FROM movie.push_subscriptions
-       WHERE user_id = $1
-       ORDER BY updated_at DESC
-       LIMIT $2`,
-      [cleanUserId, MAX_PUSH_SUBSCRIPTIONS_PER_USER]
-    );
-    return res.rows.map(mapPushSubscriptionRow);
-  }
-
-  const state = await pushSubscriptionsStore.read();
-  const list = Array.isArray(state.subscriptions) ? state.subscriptions : [];
-  return list
-    .filter((item) => item.userId === cleanUserId)
-    .sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0))
-    .slice(0, MAX_PUSH_SUBSCRIPTIONS_PER_USER)
-    .map(mapPushSubscriptionRow);
+  await purgeUserPushSubscriptions({ userId });
 }

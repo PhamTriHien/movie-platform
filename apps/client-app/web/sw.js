@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'movie-platform-v4';
+const CACHE_VERSION = 'movie-platform-v5';
 const APP_SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 const ACTIVE_CACHES = new Set([APP_SHELL_CACHE, RUNTIME_CACHE]);
@@ -9,7 +9,6 @@ const PRECACHE_URLS = [
   './offline.html',
   './manifest.json',
   './favicon.png',
-  './vendor/hls.min.js',
 ];
 
 const NETWORK_FIRST_PATHS = new Set([
@@ -104,6 +103,59 @@ function offlineResponse() {
   });
 }
 
+async function hasBootableAppShell() {
+  const bootstrap = await caches.match('./flutter_bootstrap.js');
+  if (!bootstrap) {
+    return false;
+  }
+  const [dartJs, dartMjs] = await Promise.all([
+    caches.match('./main.dart.js'),
+    caches.match('./main.dart.mjs'),
+  ]);
+  if (dartJs) {
+    return true;
+  }
+  if (dartMjs) {
+    const dartWasm = await caches.match('./main.dart.wasm');
+    return Boolean(dartWasm);
+  }
+  return false;
+}
+
+async function resolveOfflineNavigation() {
+  const cachedShell = await caches.match('./index.html');
+  if (cachedShell && (await hasBootableAppShell())) {
+    return cachedShell;
+  }
+  const offlinePage = await caches.match('./offline.html');
+  if (offlinePage) {
+    return offlinePage;
+  }
+  return cachedShell || offlineResponse();
+}
+
+function normalizeNotificationRoute(rawRoute) {
+  if (typeof rawRoute !== 'string') {
+    return '/';
+  }
+  const trimmed = rawRoute.trim();
+  if (!trimmed) {
+    return '/';
+  }
+  if (trimmed.startsWith('/')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed, self.location.origin);
+    if (parsed.origin === self.location.origin) {
+      return `${parsed.pathname}${parsed.search}${parsed.hash}` || '/';
+    }
+  } catch {
+    return '/';
+  }
+  return '/';
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(APP_SHELL_CACHE).then((cache) =>
@@ -162,19 +214,15 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
+          if (response.status >= 500) {
+            return resolveOfflineNavigation();
+          }
           if (url.pathname === '/' || url.pathname === '/index.html') {
             cacheIfValid(APP_SHELL_CACHE, './index.html', response);
           }
           return response;
         })
-        .catch(async () => {
-          const offlinePage = await caches.match('./offline.html');
-          if (offlinePage) {
-            return offlinePage;
-          }
-          const cached = await caches.match('./index.html');
-          return cached || offlineResponse();
-        })
+        .catch(() => resolveOfflineNavigation())
     );
     return;
   }
@@ -182,7 +230,13 @@ self.addEventListener('fetch', (event) => {
   if (isNetworkFirstAppEntry(url.pathname)) {
     event.respondWith(
       fetch(request)
-        .then((response) => {
+        .then(async (response) => {
+          if (response.status >= 500) {
+            const cached = await caches.match(request);
+            if (cached) {
+              return cached;
+            }
+          }
           cacheIfValid(RUNTIME_CACHE, request, response);
           return response;
         })
@@ -209,4 +263,121 @@ self.addEventListener('fetch', (event) => {
       })
     );
   }
+});
+
+self.addEventListener('push', (event) => {
+  let title = 'Rạp Phim Trực Tuyến';
+  let body = '';
+  let route = '/';
+  let icon = './icons/Icon-192.png';
+  let badge = './favicon.png';
+  let tag;
+  let extraData = {};
+
+  if (event.data) {
+    let parsed = null;
+    try {
+      parsed = event.data.json();
+    } catch {
+      parsed = null;
+    }
+    if (parsed && typeof parsed === 'object') {
+      if (typeof parsed.title === 'string' && parsed.title.trim()) {
+        title = parsed.title.trim();
+      }
+      if (typeof parsed.body === 'string') {
+        body = parsed.body.trim();
+      }
+      if (typeof parsed.route === 'string' && parsed.route.trim()) {
+        route = normalizeNotificationRoute(parsed.route);
+      } else if (
+        parsed.data &&
+        typeof parsed.data === 'object' &&
+        typeof parsed.data.route === 'string'
+      ) {
+        route = normalizeNotificationRoute(parsed.data.route);
+      }
+      if (typeof parsed.icon === 'string' && parsed.icon.trim()) {
+        icon = parsed.icon.trim();
+      }
+      if (typeof parsed.badge === 'string' && parsed.badge.trim()) {
+        badge = parsed.badge.trim();
+      }
+      if (typeof parsed.tag === 'string' && parsed.tag.trim()) {
+        tag = parsed.tag.trim();
+      }
+      if (parsed.data && typeof parsed.data === 'object') {
+        extraData = parsed.data;
+      }
+    } else {
+      try {
+        const text = event.data.text();
+        if (typeof text === 'string' && text.trim()) {
+          body = text.trim();
+        }
+      } catch {
+        // Ignore unreadable push payload.
+      }
+    }
+  }
+
+  const options = {
+    body,
+    icon,
+    badge,
+    data: {
+      ...extraData,
+      route,
+    },
+  };
+  if (tag) {
+    options.tag = tag;
+  }
+
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const notificationData =
+    event.notification &&
+    event.notification.data &&
+    typeof event.notification.data === 'object'
+      ? event.notification.data
+      : {};
+  const route = normalizeNotificationRoute(notificationData.route);
+  const targetUrl = new URL(route, self.location.origin).href;
+
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then(async (windowClients) => {
+        const sameOriginClients = windowClients.filter((client) => {
+          try {
+            return new URL(client.url).origin === self.location.origin;
+          } catch {
+            return false;
+          }
+        });
+        const targetClient =
+          sameOriginClients.find((client) => client.focused) ||
+          sameOriginClients[0];
+        if (targetClient) {
+          if ('focus' in targetClient) {
+            await targetClient.focus().catch(() => undefined);
+          }
+          if (
+            targetClient.url !== targetUrl &&
+            typeof targetClient.navigate === 'function'
+          ) {
+            await targetClient.navigate(targetUrl).catch(() => undefined);
+          }
+          return targetClient;
+        }
+        if (typeof self.clients.openWindow === 'function') {
+          return self.clients.openWindow(targetUrl);
+        }
+        return undefined;
+      })
+  );
 });

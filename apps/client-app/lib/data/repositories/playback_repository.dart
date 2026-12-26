@@ -933,7 +933,8 @@ class PlaybackRepository {
     );
   }
 
-  Future<({String deviceId, String command, int delivered})> sendRemoteCommand({
+  Future<({String deviceId, String command, int delivered, String? commandId})>
+      sendRemoteCommand({
     required String deviceId,
     required String command,
     num? value,
@@ -958,10 +959,14 @@ class PlaybackRepository {
         : Map<String, dynamic>.from(json as Map);
     final delivered = (map['delivered'] as num?)?.toInt() ??
         (map['delivered'] == true ? 1 : 0);
+    final rawCommandId = map['commandId']?.toString().trim();
     return (
       deviceId: map['deviceId']?.toString() ?? cleanDeviceId,
       command: map['command']?.toString() ?? cleanCommand,
       delivered: delivered,
+      commandId: (rawCommandId != null && rawCommandId.isNotEmpty)
+          ? rawCommandId
+          : null,
     );
   }
 
@@ -1121,23 +1126,54 @@ class PlaybackRepository {
     return SubtitleAutoSyncResult.fromJson(map);
   }
 
+  String _resolveMomentProfileId(String? profileId) {
+    final trimmed = profileId?.trim();
+    return (trimmed != null && trimmed.isNotEmpty) ? trimmed : _activeProfileId;
+  }
+
   Future<List<TimestampMoment>> listTimestampMoments({
     String? episodeId,
     String? titleSlug,
+    String? profileId,
   }) async {
     final db = _localDb;
     if (db == null) return const <TimestampMoment>[];
     return db.listTimestampMoments(
       episodeId: episodeId,
       titleSlug: titleSlug,
+      profileId: _resolveMomentProfileId(profileId),
     );
   }
 
-  Future<void> saveTimestampMoment(TimestampMoment moment) async {
-    await _localDb?.upsertTimestampMoment(moment);
+  Future<void> saveTimestampMoment(
+    TimestampMoment moment, {
+    String? profileId,
+  }) async {
+    await _localDb?.upsertTimestampMoment(
+      moment,
+      profileId: _resolveMomentProfileId(profileId),
+    );
   }
 
-  Future<void> deleteTimestampMoment(String id) async {
-    await _localDb?.deleteTimestampMoment(id);
+  Future<void> deleteTimestampMoment(
+    String id, {
+    String? profileId,
+  }) async {
+    await _localDb?.deleteTimestampMoment(
+      id,
+      profileId: _resolveMomentProfileId(profileId),
+    );
+  }
+
+  Future<String?> getTimestampMomentThumbnailPath(
+    String id, {
+    String? profileId,
+  }) async {
+    final db = _localDb;
+    if (db == null) return null;
+    return db.getTimestampMomentThumbnailPath(
+      id,
+      profileId: _resolveMomentProfileId(profileId),
+    );
   }
 }

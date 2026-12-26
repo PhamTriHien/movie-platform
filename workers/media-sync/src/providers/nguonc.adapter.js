@@ -232,6 +232,10 @@ export function normalizeNguonCDetail(rawDetail) {
       imdbId: movie.imdb?.id ?? null,
       quality: movie.quality ?? null,
       lang: movie.language ?? null,
+      episodeCurrent:
+        typeof movie.current_episode === 'string' && movie.current_episode.trim()
+          ? movie.current_episode.trim()
+          : null,
     },
     externalSource: 'nguonc',
     externalId: String(movie.id || titleSlug),
@@ -246,6 +250,7 @@ async function fetchJson(url) {
     signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
   });
   if (!response.ok) {
+    response.body?.cancel?.().catch(() => {});
     throw new Error(`NguonC request failed (${response.status}) for ${url}`);
   }
   return response.json();

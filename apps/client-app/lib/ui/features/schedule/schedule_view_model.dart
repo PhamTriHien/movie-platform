@@ -87,6 +87,7 @@ class ScheduleViewModel extends ChangeNotifier {
       _selectedYear = null;
       _selectedMonthKey = null;
       notifyListeners();
+      unawaited(load());
     }
   }
 
@@ -152,13 +153,17 @@ class ScheduleViewModel extends ChangeNotifier {
     notifyListeners();
 
     final remindersFuture = _fetchRemindedSlugsQuietly();
+    final kids = isKidsMode;
     try {
-      final res = await catalogRepository.fetchReleaseSchedule();
+      final res = await catalogRepository.fetchReleaseSchedule(isKids: kids);
       if (_disposed || epoch != _loadEpoch) return;
       UpcomingCatalogResponse? fallback;
       if (res.upcomingGroups.isEmpty) {
         try {
-          fallback = await catalogRepository.fetchUpcomingCatalog(limit: 60);
+          fallback = await catalogRepository.fetchUpcomingCatalog(
+            limit: 60,
+            isKids: kids,
+          );
         } catch (_) {}
       }
       final fetchedReminders = await remindersFuture;

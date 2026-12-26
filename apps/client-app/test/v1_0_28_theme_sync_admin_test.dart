@@ -29,10 +29,12 @@ import 'package:movie_client_app/domain/ports/auth_session_port.dart';
 import 'package:movie_client_app/ui/core/app_shell.dart';
 import 'package:movie_client_app/ui/core/app_theme.dart';
 import 'package:movie_client_app/ui/features/account/account_screen.dart';
+import 'package:movie_client_app/ui/features/account/account_view_model.dart';
 import 'package:movie_client_app/ui/features/admin/admin_screen.dart';
 import 'package:movie_client_app/ui/features/admin/admin_view_model.dart';
 import 'package:movie_client_app/ui/features/notifications/notifications_screen.dart';
 import 'package:movie_client_app/ui/features/schedule/schedule_screen.dart';
+import 'package:movie_client_app/ui/features/schedule/schedule_view_model.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -727,10 +729,12 @@ void main() {
     test('RealtimeEventsService streams SSE frames over IO and notifies sync/notifications',
         () async {
       String? seenQueryToken;
+      String? seenAuthHeader;
       String? seenAcceptHeader;
 
       final sseClient = MockClient.streaming((request, _) async {
         seenQueryToken = request.url.queryParameters['access_token'];
+        seenAuthHeader = request.headers['Authorization'];
         seenAcceptHeader = request.headers['Accept'];
         final ssePayload = [
           'event: connected\ndata: {"ok":true}\n\n',
@@ -772,7 +776,8 @@ void main() {
       service.start();
       await Future<void>.delayed(const Duration(milliseconds: 600));
 
-      expect(seenQueryToken, 'sse-jwt-999');
+      expect(seenQueryToken, isNull);
+      expect(seenAuthHeader, 'Bearer sse-jwt-999');
       expect(seenAcceptHeader, 'text/event-stream');
       expect(received.any((e) => e.type == 'connected'), isTrue);
       expect(
@@ -1194,6 +1199,171 @@ void main() {
       expect(fromHttpBlock.httpMetrics.p95Ms, 95);
       expect(fromHttpBlock.httpRouteMetrics, hasLength(1));
       expect(fromHttpBlock.httpRouteMetrics.single.route, 'GET /v1/search');
+    });
+
+    test('AccountViewModel verifies Kids PIN before createProfile so wrong PIN leaves no orphan profile',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('acct_kids_pin_');
+      final db = LocalOfflineDb(
+        databaseFactoryOverride: databaseFactoryFfi,
+        databasePathOverride: p.join(tempDir.path, 'vault.db'),
+      );
+      addTearDown(() async {
+        await db.close();
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final store = _MemSecureStore();
+      final profileRepo = ProfileRepository(localDb: db, secureStore: store);
+      await profileRepo.load();
+      await profileRepo.setKidsPin('1234');
+      final kidsProfile = await profileRepo.createProfile(
+        name: 'Bé Na',
+        isKids: true,
+      );
+      await profileRepo.switchProfile(kidsProfile.id);
+      expect(profileRepo.activeProfile.isKids, isTrue);
+
+      final settingsRepo = SettingsRepository(localDb: db);
+      await settingsRepo.load();
+      final auth = _TestAuthSession(signedIn: false);
+      final api = ApiClient(
+        baseUrl: 'http://localhost:4000',
+        httpClient: MockClient((_) async => http.Response('{}', 200)),
+      );
+      final vm = AccountViewModel(
+        authSession: auth,
+        billingRepository: BillingRepository(apiClient: api, authSession: auth),
+        settingsRepository: settingsRepo,
+        profileRepository: profileRepo,
+      );
+      addTearDown(vm.dispose);
+
+      final countBefore = profileRepo.profiles.length;
+      final wrongPinErr = await vm.createViewerProfile(
+        name: 'Hồ Sơ Người Lớn',
+        isKids: false,
+        avatarColorHex: 0xFFEAB308,
+        pin: '9999',
+      );
+      expect(wrongPinErr, isNotNull);
+      expect(profileRepo.profiles.length, countBefore);
+      expect(profileRepo.activeProfile.id, kidsProfile.id);
+
+      final okErr = await vm.createViewerProfile(
+        name: 'Hồ Sơ Người Lớn',
+        isKids: false,
+        avatarColorHex: 0xFFEAB308,
+        kidsPin: '1234',
+      );
+      expect(okErr, isNull);
+      expect(profileRepo.profiles.length, countBefore + 1);
+      expect(profileRepo.activeProfile.name, 'Hồ Sơ Người Lớn');
+      expect(profileRepo.activeProfile.isKids, isFalse);
+    });
+
+    test('ScheduleViewModel passes isKids: true to both fetchReleaseSchedule and fetchUpcomingCatalog',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('sched_vm_kids_');
+      final db = LocalOfflineDb(
+        databaseFactoryOverride: databaseFactoryFfi,
+        databasePathOverride: p.join(tempDir.path, 'vault.db'),
+      );
+      addTearDown(() async {
+        await db.close();
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final profileRepo = ProfileRepository(
+        localDb: db,
+        secureStore: _MemSecureStore(),
+      );
+      await profileRepo.load();
+      final kids = await profileRepo.createProfile(name: 'Bé Bi', isKids: true);
+      await profileRepo.switchProfile(kids.id);
+
+      final requestedUris = <Uri>[];
+      final mockClient = MockClient((request) async {
+        requestedUris.add(request.url);
+        if (request.url.path == '/v1/catalog/schedule') {
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({
+              'days': const [],
+              'upcomingTotal': 0,
+              'upcomingGroups': const [],
+            })),
+            200,
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (request.url.path == '/v1/catalog/upcoming') {
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({
+              'total': 1,
+              'groups': [
+                {
+                  'key': '2027-01',
+                  'year': 2027,
+                  'month': 1,
+                  'label': 'Tháng 1/2027',
+                  'count': 1,
+                  'items': [
+                    {
+                      'id': 'kids-up-1',
+                      'slug': 'doraemon-movie-2027',
+                      'type': 'movie',
+                      'title': 'Doraemon Movie 2027',
+                      'genres': [
+                        {'id': 'g1', 'slug': 'hoat-hinh', 'name': 'Hoạt Hình'},
+                      ],
+                    },
+                  ],
+                },
+              ],
+              'availableYears': [2027],
+              'availableMonths': [
+                {
+                  'key': '2027-01',
+                  'year': 2027,
+                  'month': 1,
+                  'label': 'Tháng 1/2027',
+                  'count': 1,
+                },
+              ],
+            })),
+            200,
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        return http.Response('Not Found', 404);
+      });
+
+      final api = ApiClient(
+        baseUrl: 'http://localhost:4000',
+        httpClient: mockClient,
+      );
+      final vm = ScheduleViewModel(
+        catalogRepository: CatalogRepository(apiClient: api),
+        profileRepository: profileRepo,
+      );
+      addTearDown(vm.dispose);
+
+      await vm.load();
+
+      final scheduleReq = requestedUris.firstWhere(
+        (u) => u.path == '/v1/catalog/schedule',
+      );
+      final upcomingReq = requestedUris.firstWhere(
+        (u) => u.path == '/v1/catalog/upcoming',
+      );
+      expect(scheduleReq.queryParameters['kids'], '1');
+      expect(upcomingReq.queryParameters['kids'], '1');
+      expect(vm.upcomingTotal, 1);
+      expect(vm.upcomingGroups.single.items.single.slug, 'doraemon-movie-2027');
     });
   });
 }

@@ -1699,50 +1699,65 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
   Future<void> previewAiDubVoice([AiDubVoiceProfile? voice]) async {
     if (_disposed || isPreviewingAiDubVoice) return;
     final targetVoice = voice ?? aiDubVoice;
+    final previewEpoch = ++_aiDubPlaybackEpoch;
+    final expectedEpisodeId = currentEpisode?.id ?? offlineRecord?.episodeId;
     isPreviewingAiDubVoice = true;
     onUserInteraction();
     _notifyStateChanged();
-    await _aiDubbingEngine.prime();
-    if (_disposed) return;
+
+    void finishPreview({bool showError = false}) {
+      if (_disposed || previewEpoch != _aiDubPlaybackEpoch) return;
+      isPreviewingAiDubVoice = false;
+      _activeSpokenVoice = null;
+      if (showError) {
+        _showPlayerNotice('Không thể phát mẫu giọng lúc này.');
+      }
+      _notifyStateChanged();
+    }
+
+    try {
+      await _aiDubbingEngine.prime();
+    } catch (_) {
+      finishPreview(showError: true);
+      return;
+    }
+    if (_disposed || previewEpoch != _aiDubPlaybackEpoch) return;
+    final activeEpisodeId = currentEpisode?.id ?? offlineRecord?.episodeId;
+    if (activeEpisodeId != expectedEpisodeId) {
+      finishPreview();
+      return;
+    }
     final serverRate = _computeNeuralServerRate(targetVoice);
     final url = _playbackRepository.buildAiDubTtsUrl(
       'Xin chào, đây là giọng đọc lồng tiếng tự nhiên.',
       voice: targetVoice.id,
       rate: serverRate,
     );
-    final previewEpoch = ++_aiDubPlaybackEpoch;
     _isAiDubSpeaking = false;
     _activeSpokenCueKey = null;
     _activeSpokenVoice = targetVoice;
     aiDubActiveCueText = null;
     aiDubActiveSpeakerNotifier.value = null;
     unawaited(
-      _aiDubbingEngine.playUrl(
-        url,
-        rate: serverRate,
-        preservePitch: targetVoice.preservePitch,
-        volume: aiDubVolume,
-        onCompleted: () {
-          if (_disposed || previewEpoch != _aiDubPlaybackEpoch) return;
-          isPreviewingAiDubVoice = false;
-          _activeSpokenVoice = null;
-          _notifyStateChanged();
-        },
-        onError: () {
-          if (_disposed || previewEpoch != _aiDubPlaybackEpoch) return;
-          isPreviewingAiDubVoice = false;
-          _activeSpokenVoice = null;
-          _showPlayerNotice('Không thể phát mẫu giọng lúc này.');
-          _notifyStateChanged();
-        },
-        onAutoplayBlocked: () {
-          if (_disposed || previewEpoch != _aiDubPlaybackEpoch) return;
-          isPreviewingAiDubVoice = false;
-          _activeSpokenVoice = null;
-          aiDubAutoplayBlocked = true;
-          _notifyStateChanged();
-        },
-      ),
+      _aiDubbingEngine
+          .playUrl(
+            url,
+            rate: serverRate,
+            preservePitch: targetVoice.preservePitch,
+            volume: aiDubVolume,
+            onCompleted: () => finishPreview(),
+            onError: () => finishPreview(showError: true),
+            onAutoplayBlocked: () {
+              if (_disposed || previewEpoch != _aiDubPlaybackEpoch) return;
+              isPreviewingAiDubVoice = false;
+              _activeSpokenVoice = null;
+              aiDubAutoplayBlocked = true;
+              _notifyStateChanged();
+            },
+          )
+          .catchError((_) {
+        finishPreview(showError: true);
+      }),
     );
   }
 

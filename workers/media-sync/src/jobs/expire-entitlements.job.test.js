@@ -197,6 +197,7 @@ test('runExpireEntitlementsJob returns zeros when DATABASE_URL is not configured
       expiredDownloads: 0,
       purgedLeases: 0,
       expiredRentals: 0,
+      expiredPendingRentals: 0,
       expiredAdRewardTokens: 0,
       expiredPendingTransactions: 0,
       releasedVouchers: 0,
@@ -216,9 +217,17 @@ test('runExpireEntitlementsJob executes subscription, offline download, lease, r
     if (sql.includes('movie.user_subscriptions')) return 'UPDATE 3';
     if (sql.includes('movie.offline_downloads')) return 'UPDATE 2';
     if (sql.includes('movie.playback_leases')) return 'DELETE 5';
+    if (sql.includes('movie.title_rentals') && sql.includes("status = 'pending'")) {
+      return {
+        columns: ['id', 'order_code'],
+        rows: [['rent-pending-1', '100003']],
+        tag: 'UPDATE 1',
+      };
+    }
     if (sql.includes('movie.title_rentals')) return 'UPDATE 4';
     if (sql.includes('movie.ad_reward_tokens')) return 'UPDATE 6';
     if (sql.includes('UPDATE movie.payment_transactions')) {
+      assert.ok(sql.includes("status = 'canceled'"), 'Must use canceled directly without 23514 error');
       return {
         columns: ['id', 'order_code'],
         rows: [
@@ -231,7 +240,7 @@ test('runExpireEntitlementsJob executes subscription, offline download, lease, r
     if (sql.includes('DELETE FROM movie.voucher_redemptions')) {
       return {
         columns: ['release_count'],
-        rows: [['2']],
+        rows: [['3']],
         tag: 'UPDATE 1',
       };
     }
@@ -250,10 +259,13 @@ test('runExpireEntitlementsJob executes subscription, offline download, lease, r
       expiredDownloads: 2,
       purgedLeases: 5,
       expiredRentals: 4,
+      expiredPendingRentals: 1,
       expiredAdRewardTokens: 6,
       expiredPendingTransactions: 2,
-      releasedVouchers: 2,
+      releasedVouchers: 3,
     });
+    assert.ok(seenSql.some((s) => s.includes('BEGIN')));
+    assert.ok(seenSql.some((s) => s.includes('COMMIT')));
     assert.ok(startupParamsList.length > 0);
     assert.equal(startupParamsList[0].options, '-c search_path=movie,extensions,public');
     assert.ok(seenSql.some((s) => s.includes('UPDATE movie.user_subscriptions')));
@@ -270,9 +282,14 @@ test('runExpireEntitlementsJob executes subscription, offline download, lease, r
   }
 });
 
-test('runExpireEntitlementsJob handles missing older tables (42P01) and payment_transactions check constraint fallback (23514)', async () => {
+test('runExpireEntitlementsJob handles missing older tables (42P01) inside transaction and avoids pg DeprecationWarning on pooler onConnect', async () => {
   const originalDbUrl = config.databaseUrl;
   const seenSql = [];
+  const warnings = [];
+  const onWarning = (w) => {
+    if (w?.name === 'DeprecationWarning') warnings.push(w.message);
+  };
+  process.on('warning', onWarning);
   const { server, port } = await startMockPgServer((sql) => {
     seenSql.push(sql);
     if (sql.includes('SET search_path')) return 'SET';
@@ -284,9 +301,6 @@ test('runExpireEntitlementsJob handles missing older tables (42P01) and payment_
     }
     if (sql.includes('movie.ad_reward_tokens')) {
       return { error: { code: '42P01', message: 'relation "movie.ad_reward_tokens" does not exist' } };
-    }
-    if (sql.includes('UPDATE movie.payment_transactions') && sql.includes("status = 'expired'")) {
-      return { error: { code: '23514', message: 'payment_transactions_status_check violated' } };
     }
     if (sql.includes('UPDATE movie.payment_transactions') && sql.includes("status = 'canceled'")) {
       return {
@@ -302,7 +316,8 @@ test('runExpireEntitlementsJob handles missing older tables (42P01) and payment_
   });
 
   await closePool();
-  config.databaseUrl = `postgres://test:test@127.0.0.1:${port}/test?sslmode=disable`;
+  // Add ?options= to exercise the pooler onConnect path (supportsStartupSearchPathOption === false)
+  config.databaseUrl = `postgres://test:test@127.0.0.1:${port}/test?sslmode=disable&options=`;
 
   try {
     const summary = await runExpireEntitlementsJob();
@@ -311,14 +326,19 @@ test('runExpireEntitlementsJob handles missing older tables (42P01) and payment_
       expiredDownloads: 0,
       purgedLeases: 1,
       expiredRentals: 0,
+      expiredPendingRentals: 0,
       expiredAdRewardTokens: 0,
       expiredPendingTransactions: 1,
       releasedVouchers: 1,
     });
+    assert.ok(seenSql.some((s) => s.includes('SET search_path TO movie, extensions, public')));
     assert.ok(
       seenSql.some((s) => s.includes('UPDATE movie.payment_transactions') && s.includes("status = 'canceled'"))
     );
+    assert.equal(seenSql.some((s) => s.includes("status = 'expired'") && s.includes('payment_transactions')), false);
+    assert.equal(warnings.length, 0);
   } finally {
+    process.off('warning', onWarning);
     await closePool();
     config.databaseUrl = originalDbUrl;
     await new Promise((resolve) => server.close(resolve));

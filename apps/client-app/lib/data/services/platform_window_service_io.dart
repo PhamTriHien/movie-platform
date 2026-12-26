@@ -9,12 +9,15 @@ import '../../domain/ports/window_control_port.dart';
 class PlatformWindowService implements WindowControlPort {
   PlatformWindowService({
     MethodChannel? channel,
+    this._registerCallbackHandler = true,
     @visibleForTesting bool? isWindowsOverride,
     @visibleForTesting bool? isAndroidOverride,
   })  : _channel = channel ?? _defaultChannel,
         _isWindows = isWindowsOverride ?? Platform.isWindows,
         _isAndroid = isAndroidOverride ?? Platform.isAndroid {
-    _ensureHandlerRegistered();
+    if (_registerCallbackHandler) {
+      _ensureHandlerRegistered();
+    }
   }
 
   static const MethodChannel _defaultChannel = MethodChannel(
@@ -22,6 +25,7 @@ class PlatformWindowService implements WindowControlPort {
   );
 
   final MethodChannel _channel;
+  final bool _registerCallbackHandler;
   final bool _isWindows;
   final bool _isAndroid;
   final ValueNotifier<bool> _isInPictureInPicture = ValueNotifier<bool>(false);
@@ -30,8 +34,11 @@ class PlatformWindowService implements WindowControlPort {
   bool _handlerRegistered = false;
   bool _disposed = false;
 
+  bool get _isDesktop =>
+      _isWindows || (!_isAndroid && (Platform.isLinux || Platform.isMacOS));
+
   void _ensureHandlerRegistered() {
-    if (_handlerRegistered || _disposed) return;
+    if (!_registerCallbackHandler || _handlerRegistered || _disposed) return;
     try {
       _channel.setMethodCallHandler(_handleNativeCall);
       _handlerRegistered = true;
@@ -87,7 +94,7 @@ class PlatformWindowService implements WindowControlPort {
 
   @override
   Future<void> setAlwaysOnTop(bool enabled) async {
-    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) return;
+    if (!_isDesktop) return;
     _ensureHandlerRegistered();
     try {
       await _channel.invokeMethod<void>('setAlwaysOnTop', {
@@ -102,7 +109,7 @@ class PlatformWindowService implements WindowControlPort {
 
   @override
   Future<void> setFullscreen(bool enabled) async {
-    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) return;
+    if (!_isDesktop) return;
     _ensureHandlerRegistered();
     try {
       await _channel.invokeMethod<void>('setFullscreen', {
@@ -159,7 +166,7 @@ class PlatformWindowService implements WindowControlPort {
     String? title,
     String? subtitle,
   }) async {
-    if (!Platform.isAndroid && !Platform.isWindows) return false;
+    if (!_isAndroid && !_isWindows) return false;
     _ensureHandlerRegistered();
     try {
       final args = _buildOptionalPipArgs(
@@ -182,7 +189,7 @@ class PlatformWindowService implements WindowControlPort {
 
   @override
   Future<bool> exitPictureInPicture() async {
-    if (!Platform.isAndroid && !Platform.isWindows) return false;
+    if (!_isAndroid && !_isWindows) return false;
     _ensureHandlerRegistered();
     try {
       final exited = await _channel.invokeMethod<bool>(
@@ -198,7 +205,7 @@ class PlatformWindowService implements WindowControlPort {
 
   @override
   Future<bool> startWindowDrag() async {
-    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
+    if (!_isDesktop) {
       return false;
     }
     _ensureHandlerRegistered();
@@ -222,7 +229,7 @@ class PlatformWindowService implements WindowControlPort {
     String? title,
     String? subtitle,
   }) async {
-    if (!Platform.isAndroid && !Platform.isWindows) return false;
+    if (!_isAndroid && !_isWindows) return false;
     _ensureHandlerRegistered();
     try {
       final args = <String, Object?>{
@@ -259,10 +266,7 @@ class PlatformWindowService implements WindowControlPort {
     bool canGoNext = false,
     bool canGoPrevious = false,
   }) async {
-    if (!Platform.isAndroid &&
-        !Platform.isWindows &&
-        !Platform.isLinux &&
-        !Platform.isMacOS) {
+    if (!_isAndroid && !_isDesktop) {
       return false;
     }
     _ensureHandlerRegistered();
@@ -322,11 +326,11 @@ class PlatformWindowService implements WindowControlPort {
 
   @override
   Future<void> setScreenBrightness(double brightness) async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid || brightness.isNaN) return;
     _ensureHandlerRegistered();
     try {
       await _channel.invokeMethod<void>('setScreenBrightness', {
-        'brightness': brightness.clamp(0.0, 1.0),
+        'brightness': brightness < 0 ? -1.0 : brightness.clamp(0.0, 1.0),
       });
     } on MissingPluginException {
       // Ignore if native handler is unavailable.
@@ -337,7 +341,7 @@ class PlatformWindowService implements WindowControlPort {
 
   @override
   Future<void> setKeepScreenOn(bool enabled) async {
-    if (!Platform.isAndroid && !Platform.isWindows) return;
+    if (!_isAndroid && !_isWindows) return;
     _ensureHandlerRegistered();
     try {
       await _channel.invokeMethod<void>('setKeepScreenOn', {
@@ -380,6 +384,7 @@ class PlatformWindowService implements WindowControlPort {
     String? episodeTitle,
     int? seasonNumber,
     int? episodeNumber,
+    String posterAspectRatio = '16:9',
   }) async {
     if (!_isAndroid) return false;
     final cleanProviderId = internalProviderId.trim();
@@ -391,6 +396,7 @@ class PlatformWindowService implements WindowControlPort {
       return false;
     }
     _ensureHandlerRegistered();
+    final cleanPosterAspectRatio = posterAspectRatio.trim();
     final args = <String, Object?>{
       'internalProviderId': cleanProviderId,
       'title': cleanTitle,
@@ -400,6 +406,8 @@ class PlatformWindowService implements WindowControlPort {
       'durationMillis': durationMillis < 0 ? 0 : durationMillis,
       'watchNextType': watchNextType,
       'contentType': contentType,
+      'posterAspectRatio':
+          cleanPosterAspectRatio.isEmpty ? '16:9' : cleanPosterAspectRatio,
       'description': ?description,
       'posterArtUri': ?posterArtUri,
       'episodeTitle': ?episodeTitle,
@@ -476,6 +484,23 @@ class PlatformWindowService implements WindowControlPort {
         'content': content,
       });
       return saved ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> attachChildProcessToJob(int pid) async {
+    if (!_isWindows || pid <= 0) return false;
+    _ensureHandlerRegistered();
+    try {
+      final attached = await _channel.invokeMethod<bool>(
+        'attachChildProcessToJob',
+        {'pid': pid},
+      );
+      return attached ?? false;
     } on MissingPluginException {
       return false;
     } on PlatformException {

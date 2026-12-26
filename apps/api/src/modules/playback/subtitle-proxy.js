@@ -113,6 +113,7 @@ function extractSubtitleFromZipBuffer(zipBuf) {
   const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
   const entryCount = zipBuf.readUInt16LE(eocdOffset + 10);
   const candidates = [];
+  let sawOversizedSubtitle = false;
   let cursor = cdOffset;
 
   for (let idx = 0; idx < entryCount && cursor + 46 <= zipBuf.length; idx += 1) {
@@ -136,7 +137,8 @@ function extractSubtitleFromZipBuffer(zipBuf) {
       continue;
     }
     if (uncompressedSize > MAX_SUBTITLE_BYTES) {
-      throw new HttpError(413, 'Subtitle file exceeds size limit');
+      sawOversizedSubtitle = true;
+      continue;
     }
     const formatPriority = lowerName.endsWith('.vtt')
       ? 3
@@ -152,48 +154,71 @@ function extractSubtitleFromZipBuffer(zipBuf) {
   }
 
   if (candidates.length === 0) {
+    if (sawOversizedSubtitle) {
+      throw new HttpError(413, 'Subtitle file exceeds size limit');
+    }
     throw new HttpError(422, 'No subtitle files found in archive');
   }
 
   candidates.sort((a, b) => b.formatPriority - a.formatPriority);
-  const best = candidates[0];
-  if (
-    best.localHeaderOffset + 30 > zipBuf.length ||
-    zipBuf.readUInt32LE(best.localHeaderOffset) !== 0x04034b50
-  ) {
-    throw new HttpError(502, 'Corrupted zip subtitle header', 'Bad Gateway');
-  }
-  const localNameLen = zipBuf.readUInt16LE(best.localHeaderOffset + 26);
-  const localExtraLen = zipBuf.readUInt16LE(best.localHeaderOffset + 28);
-  const dataStart = best.localHeaderOffset + 30 + localNameLen + localExtraLen;
-  const dataEnd = dataStart + best.compressedSize;
-  if (dataEnd > zipBuf.length) {
-    throw new HttpError(502, 'Truncated zip subtitle payload', 'Bad Gateway');
+  let lastExtractError = null;
+  for (const best of candidates) {
+    if (
+      best.localHeaderOffset + 30 > zipBuf.length ||
+      zipBuf.readUInt32LE(best.localHeaderOffset) !== 0x04034b50
+    ) {
+      lastExtractError = new HttpError(502, 'Corrupted zip subtitle header', 'Bad Gateway');
+      continue;
+    }
+    const localNameLen = zipBuf.readUInt16LE(best.localHeaderOffset + 26);
+    const localExtraLen = zipBuf.readUInt16LE(best.localHeaderOffset + 28);
+    const dataStart = best.localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + best.compressedSize;
+    if (dataEnd > zipBuf.length) {
+      lastExtractError = new HttpError(502, 'Truncated zip subtitle payload', 'Bad Gateway');
+      continue;
+    }
+
+    const slice = zipBuf.subarray(dataStart, dataEnd);
+    if (best.compressionMethod === 0) {
+      if (slice.byteLength > MAX_SUBTITLE_BYTES) {
+        sawOversizedSubtitle = true;
+        continue;
+      }
+      return slice;
+    }
+    if (best.compressionMethod === 8) {
+      try {
+        const inflated = inflateRawSync(slice, { maxOutputLength: MAX_SUBTITLE_BYTES + 1 });
+        if (inflated.byteLength > MAX_SUBTITLE_BYTES) {
+          sawOversizedSubtitle = true;
+          continue;
+        }
+        return inflated;
+      } catch (err) {
+        if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
+          sawOversizedSubtitle = true;
+          continue;
+        }
+        lastExtractError = new HttpError(
+          502,
+          'Failed to decompress zipped subtitle payload',
+          'Bad Gateway'
+        );
+        continue;
+      }
+    }
+    lastExtractError = new HttpError(
+      502,
+      'Unsupported zip compression method for subtitle',
+      'Bad Gateway'
+    );
   }
 
-  const slice = zipBuf.subarray(dataStart, dataEnd);
-  if (best.compressionMethod === 0) {
-    if (slice.byteLength > MAX_SUBTITLE_BYTES) {
-      throw new HttpError(413, 'Subtitle file exceeds size limit');
-    }
-    return slice;
+  if (sawOversizedSubtitle) {
+    throw new HttpError(413, 'Subtitle file exceeds size limit');
   }
-  if (best.compressionMethod === 8) {
-    try {
-      const inflated = inflateRawSync(slice, { maxOutputLength: MAX_SUBTITLE_BYTES + 1 });
-      if (inflated.byteLength > MAX_SUBTITLE_BYTES) {
-        throw new HttpError(413, 'Subtitle file exceeds size limit');
-      }
-      return inflated;
-    } catch (err) {
-      if (err instanceof HttpError) throw err;
-      if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
-        throw new HttpError(413, 'Subtitle file exceeds size limit');
-      }
-      throw new HttpError(502, 'Failed to decompress zipped subtitle payload', 'Bad Gateway');
-    }
-  }
-  throw new HttpError(502, 'Unsupported zip compression method for subtitle', 'Bad Gateway');
+  throw lastExtractError || new HttpError(502, 'Failed to extract zipped subtitle payload', 'Bad Gateway');
 }
 
 async function fetchSingleSubtitlePayload(rawUrl, extraHeaders = {}) {
@@ -203,9 +228,11 @@ async function fetchSingleSubtitlePayload(rawUrl, extraHeaders = {}) {
     timeoutMs: UPSTREAM_TIMEOUT_MS,
   });
   if (response.status === 404) {
+    response.body?.cancel?.().catch(() => {});
     throw new HttpError(404, 'Subtitle file not found');
   }
   if (!response.ok) {
+    response.body?.cancel?.().catch(() => {});
     throw new HttpError(502, `Subtitle upstream returned HTTP ${response.status}`, 'Bad Gateway');
   }
 
@@ -330,7 +357,7 @@ export function buildSignedSubtitleUrl({
 
 async function convertAndMaybeTranslateToVtt(
   rawText,
-  { translateToVi = false, context = {}, shiftSeconds = 0 } = {}
+  { translateToVi = false, context = {}, shiftSeconds = 0, preloadedUserGlossary = undefined } = {}
 ) {
   const baseVtt = srtToWebVtt(rawText);
   const rawCues = parseWebVttCues(baseVtt);
@@ -355,7 +382,16 @@ async function convertAndMaybeTranslateToVtt(
       ? context.storyBible
       : createEpisodeStoryBible();
   let userGlossaryApplied = Boolean(context?._userGlossaryApplied);
-  if (!userGlossaryApplied && typeof context?.titleSlug === 'string' && context.titleSlug.trim()) {
+  if (!userGlossaryApplied && preloadedUserGlossary !== undefined) {
+    if (preloadedUserGlossary?.entries?.length > 0) {
+      applyUserGlossaryToStoryBible(storyBible, preloadedUserGlossary);
+    }
+    userGlossaryApplied = true;
+  } else if (
+    !userGlossaryApplied &&
+    typeof context?.titleSlug === 'string' &&
+    context.titleSlug.trim()
+  ) {
     const userGlossary = await loadUserStoryBibleGlossary(context.titleSlug);
     if (userGlossary.entries.length > 0) {
       applyUserGlossaryToStoryBible(storyBible, userGlossary);
@@ -484,6 +520,7 @@ export async function serveSignedSubtitleVtt(token, { shiftSeconds } = {}) {
         const { vtt, partialFailure } = await convertAndMaybeTranslateToVtt(rawText, {
           translateToVi,
           context,
+          preloadedUserGlossary: userGlossary,
         });
         if (!partialFailure) {
           vttCache.set(cacheKey, vtt, VTT_CACHE_TTL_MS);

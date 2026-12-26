@@ -8,18 +8,25 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:movie_client_app/data/repositories/catalog_repository.dart';
 import 'package:movie_client_app/data/repositories/playback_repository.dart';
+import 'package:movie_client_app/data/repositories/profile_repository.dart';
 import 'package:movie_client_app/data/repositories/review_repository.dart';
+import 'package:movie_client_app/data/repositories/settings_repository.dart';
 import 'package:movie_client_app/data/repositories/shorts_repository.dart';
 import 'package:movie_client_app/data/services/api_client.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
+import 'package:movie_client_app/data/services/secure_key_value_store_interface.dart';
 import 'package:movie_client_app/domain/models/auth_models.dart';
+import 'package:movie_client_app/domain/models/playback_models.dart';
 import 'package:movie_client_app/domain/models/short_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
+import 'package:movie_client_app/domain/models/viewer_profile.dart';
 import 'package:movie_client_app/domain/ports/auth_session_port.dart';
 import 'package:movie_client_app/player/ai_dubbing_engine.dart';
+import 'package:movie_client_app/player/ai_dubbing_models.dart';
 import 'package:movie_client_app/player/app_player_engine.dart';
 import 'package:movie_client_app/ui/core/app_theme.dart';
 import 'package:movie_client_app/ui/features/shorts/shorts_screen.dart';
+import 'package:movie_client_app/ui/features/shorts/shorts_sheets.dart';
 import 'package:movie_client_app/ui/features/shorts/shorts_view_model.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -122,11 +129,33 @@ class _TestAuthSession extends ChangeNotifier implements AuthSessionPort {
   Future<void> updateApiBaseUrl(String baseUrl) async {}
 }
 
+class _InMemorySecureStore implements SecureKeyValueStore {
+  final Map<String, String> _data = <String, String>{};
+
+  @override
+  Future<void> delete({required String key}) async {
+    _data.remove(key);
+  }
+
+  @override
+  Future<String?> read({required String key}) async => _data[key];
+
+  @override
+  Future<void> write({required String key, required String? value}) async {
+    if (value == null) {
+      _data.remove(key);
+    } else {
+      _data[key] = value;
+    }
+  }
+}
+
 class _FakePlayerEngine implements AppPlayerEngine {
   final _controller = StreamController<PlayerSnapshot>.broadcast();
   PlayerSnapshot _snapshot = const PlayerSnapshot();
   final List<PlayerMediaSource> loadedSources = [];
   final List<double> volumeChanges = [];
+  final List<Duration> seekPositions = [];
   int playCalls = 0;
   int pauseCalls = 0;
   int initializeCalls = 0;
@@ -187,6 +216,7 @@ class _FakePlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> seekTo(Duration position) async {
+    seekPositions.add(position);
     emit(_snapshot.copyWith(position: position));
   }
 
@@ -253,14 +283,21 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
   int stopCalls = 0;
   int releaseCalls = 0;
   int disposeCalls = 0;
+  final List<String> callLog = [];
   final List<String> playedUrls = [];
   final List<String> prefetchedUrls = [];
+  Future<void> Function()? onPrime;
+  Future<void> Function()? onPlayUrl;
   VoidCallback? lastOnPlaybackStarted;
   VoidCallback? lastOnCompleted;
 
   @override
   Future<void> prime() async {
     primeCalls += 1;
+    callLog.add('prime');
+    if (onPrime != null) {
+      await onPrime!();
+    }
   }
 
   @override
@@ -275,6 +312,10 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
     VoidCallback? onPlaybackStarted,
     bool Function()? shouldStartPlayback,
   }) async {
+    callLog.add('playUrl');
+    if (onPlayUrl != null) {
+      await onPlayUrl!();
+    }
     if (shouldStartPlayback != null && !shouldStartPlayback()) {
       onCompleted?.call();
       return;
@@ -308,6 +349,7 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
   @override
   Future<void> stop() async {
     stopCalls += 1;
+    callLog.add('stop');
   }
 
   @override
@@ -824,6 +866,470 @@ void main() {
         expect(vm.standbyLoadedIndex, isNull);
       },
     );
+
+    test(
+      'flushes final watch position on swipe/deactivate/background/completion/dispose, scopes per profile, and resumes via openHistoryEntry',
+      () async {
+        final auth = _TestAuthSession();
+        addTearDown(auth.dispose);
+
+        final apiClient = ApiClient(
+          baseUrlProvider: () => auth.apiBaseUrl,
+          tokenProvider: auth.getValidAccessToken,
+          httpClient: MockClient((request) async {
+            if (request.url.path == '/v1/shorts/feed') {
+              return _jsonResponse({
+                'tab': 'drama',
+                'page': 1,
+                'limit': 12,
+                'hasMore': false,
+                'items': [
+                  _sampleShortJson(
+                    shortId: 's1',
+                    titleSlug: 'phim-1',
+                    episodeId: 'ep-1',
+                    episodeTotal: 1,
+                    title: 'Ngắn Một',
+                    streamUrl: 'https://cdn.example.com/s1.m3u8',
+                  ),
+                  _sampleShortJson(
+                    shortId: 's2',
+                    titleSlug: 'phim-2',
+                    episodeId: 'ep-2',
+                    episodeTotal: 1,
+                    title: 'Ngắn Hai',
+                    streamUrl: 'https://cdn.example.com/s2.m3u8',
+                  ),
+                ],
+              });
+            }
+            if (request.url.path == '/v1/shorts/s-archived/stream') {
+              return _jsonResponse({
+                'shortId': 's-archived',
+                'episodeId': 'ep-arch',
+                'titleSlug': 'phim-cu',
+                'episodeNumber': 1,
+                'episodeTotal': 1,
+                'episodeLabel': 'Tập 1',
+                'streamUrl': 'https://cdn.example.com/s-archived.m3u8',
+                'streamType': 'hls',
+                'headers': const {},
+                'durationSeconds': 100,
+                'aspectRatio': 0.5625,
+                'isVertical': true,
+                'nextEpisodeShortId': null,
+              });
+            }
+            return _jsonResponse({});
+          }),
+        );
+
+        final localDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: inMemoryDatabasePath,
+        );
+        final profileRepo = ProfileRepository(
+          localDb: localDb,
+          secureStore: _InMemorySecureStore(),
+        );
+        await profileRepo.load();
+        final secondProfile = await profileRepo.createProfile(
+          name: 'Hồ sơ phụ',
+          isKids: false,
+        );
+
+        final shortsRepo = ShortsRepository(
+          apiClient: apiClient,
+          authSession: auth,
+        );
+        final catalogRepo = CatalogRepository(
+          apiClient: apiClient,
+          localDb: localDb,
+          activeProfileIdProvider: () => profileRepo.activeProfileId,
+          authSession: auth,
+        );
+        final playbackRepo = PlaybackRepository(
+          apiClient: apiClient,
+          authSession: auth,
+          activeProfileIdProvider: () => profileRepo.activeProfileId,
+        );
+        final reviewRepo = ReviewRepository(
+          apiClient: apiClient,
+          authSession: auth,
+        );
+
+        late _FakePlayerEngine fakeEngine;
+        final vm = ShortsViewModel(
+          shortsRepository: shortsRepo,
+          catalogRepository: catalogRepo,
+          playbackRepository: playbackRepo,
+          reviewRepository: reviewRepo,
+          authSession: auth,
+          playerEngineFactory: () => fakeEngine = _FakePlayerEngine(),
+          profileRepository: profileRepo,
+          localDb: localDb,
+          aiDubbingEngineFactory: _FakeAiDubbingEngine.new,
+          pageLoadDebounce: Duration.zero,
+          isWebOverride: false,
+          enableStandbyEngineOverride: false,
+        );
+
+        await vm.setTabActive(true);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        fakeEngine.emit(
+          fakeEngine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 2),
+            duration: const Duration(seconds: 90),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        fakeEngine.emit(
+          fakeEngine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 47),
+            duration: const Duration(seconds: 90),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        vm.onPageChanged(1);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        final defaultAfterSwipe = await localDb.listShortWatchHistory(
+          profileId: ViewerProfile.defaultProfileId,
+        );
+        final s1Entry = defaultAfterSwipe.firstWhere((e) => e.shortId == 's1');
+        expect(s1Entry.positionSeconds, 47);
+        expect(s1Entry.durationSeconds, 90);
+
+        fakeEngine.emit(
+          fakeEngine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 31),
+            duration: const Duration(seconds: 90),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await vm.setTabActive(false);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        var defaultHistory = await localDb.listShortWatchHistory(
+          profileId: ViewerProfile.defaultProfileId,
+        );
+        expect(
+          defaultHistory.firstWhere((e) => e.shortId == 's2').positionSeconds,
+          31,
+        );
+
+        await vm.setTabActive(true);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        fakeEngine.emit(
+          fakeEngine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 54),
+            duration: const Duration(seconds: 90),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await vm.handleAppBackgrounded();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        defaultHistory = await localDb.listShortWatchHistory(
+          profileId: ViewerProfile.defaultProfileId,
+        );
+        expect(
+          defaultHistory.firstWhere((e) => e.shortId == 's2').positionSeconds,
+          54,
+        );
+
+        await vm.handleAppResumed();
+        fakeEngine.emit(
+          fakeEngine.currentSnapshot.copyWith(
+            status: PlayerStatus.completed,
+            position: const Duration(seconds: 90),
+            duration: const Duration(seconds: 90),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        defaultHistory = await localDb.listShortWatchHistory(
+          profileId: ViewerProfile.defaultProfileId,
+        );
+        expect(
+          defaultHistory.firstWhere((e) => e.shortId == 's2').positionSeconds,
+          90,
+        );
+
+        fakeEngine.seekPositions.clear();
+        final targetIdx = await vm.openHistoryEntry(s1Entry);
+        expect(targetIdx, 0);
+        vm.onPageChanged(targetIdx!);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(fakeEngine.seekPositions, contains(const Duration(seconds: 47)));
+
+        fakeEngine.seekPositions.clear();
+        final archivedIdx = await vm.openHistoryEntry(
+          ShortWatchHistoryEntry(
+            shortId: 's-archived',
+            title: 'Phim Cũ',
+            watchedAt: DateTime.now().toUtc(),
+            positionSeconds: 63,
+            durationSeconds: 100,
+          ),
+        );
+        expect(archivedIdx, isNotNull);
+        vm.onPageChanged(archivedIdx!);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(fakeEngine.seekPositions, contains(const Duration(seconds: 63)));
+
+        fakeEngine.seekPositions.clear();
+        final nearEndIdx = await vm.openHistoryEntry(
+          ShortWatchHistoryEntry(
+            shortId: 's2',
+            title: 'Ngắn Hai',
+            watchedAt: DateTime.now().toUtc(),
+            positionSeconds: 88,
+            durationSeconds: 90,
+          ),
+        );
+        vm.onPageChanged(nearEndIdx!);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(fakeEngine.seekPositions, isEmpty);
+
+        await profileRepo.switchProfile(secondProfile.id);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(vm.recentWatchedShorts, isEmpty);
+
+        fakeEngine.emit(
+          fakeEngine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 19),
+            duration: const Duration(seconds: 90),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        vm.dispose();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        final secondProfileHistory = await localDb.listShortWatchHistory(
+          profileId: secondProfile.id,
+        );
+        expect(secondProfileHistory, hasLength(1));
+        expect(secondProfileHistory.single.shortId, 's2');
+        expect(secondProfileHistory.single.positionSeconds, 19);
+
+        final preservedDefaultHistory = await localDb.listShortWatchHistory(
+          profileId: ViewerProfile.defaultProfileId,
+        );
+        expect(
+          preservedDefaultHistory
+              .firstWhere((e) => e.shortId == 's1')
+              .positionSeconds,
+          47,
+        );
+      },
+    );
+
+    test(
+      'isBufferingNotifier only fires on buffering state transitions',
+      () async {
+        final auth = _TestAuthSession();
+        addTearDown(auth.dispose);
+
+        final apiClient = ApiClient(
+          baseUrlProvider: () => auth.apiBaseUrl,
+          tokenProvider: auth.getValidAccessToken,
+          httpClient: MockClient((request) async {
+            if (request.url.path == '/v1/shorts/feed') {
+              return _jsonResponse({
+                'tab': 'drama',
+                'page': 1,
+                'limit': 12,
+                'hasMore': false,
+                'items': [_sampleShortJson(shortId: 's-buf')],
+              });
+            }
+            return _jsonResponse({});
+          }),
+        );
+
+        late _FakePlayerEngine fakeEngine;
+        final vm = ShortsViewModel(
+          shortsRepository: ShortsRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          catalogRepository: CatalogRepository(apiClient: apiClient),
+          playbackRepository: PlaybackRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          reviewRepository: ReviewRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          authSession: auth,
+          playerEngineFactory: () => fakeEngine = _FakePlayerEngine(),
+          pageLoadDebounce: Duration.zero,
+          isWebOverride: false,
+          enableStandbyEngineOverride: false,
+        );
+        addTearDown(vm.dispose);
+
+        await vm.setTabActive(true);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        final transitions = <bool>[];
+        vm.isBufferingNotifier.addListener(() {
+          transitions.add(vm.isBufferingNotifier.value);
+        });
+
+        for (var i = 1; i <= 10; i++) {
+          fakeEngine.emit(
+            fakeEngine.currentSnapshot.copyWith(
+              status: PlayerStatus.playing,
+              position: Duration(milliseconds: i * 16),
+            ),
+          );
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(transitions, isEmpty);
+
+        fakeEngine.emit(
+          fakeEngine.currentSnapshot.copyWith(status: PlayerStatus.buffering),
+        );
+        fakeEngine.emit(
+          fakeEngine.currentSnapshot.copyWith(status: PlayerStatus.loading),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(transitions, [true]);
+
+        fakeEngine.emit(
+          fakeEngine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 1),
+          ),
+        );
+        fakeEngine.emit(
+          fakeEngine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 2),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(transitions, [true, false]);
+      },
+    );
+
+    test(
+      'previewAiVoice stops active dubbing before prime, cancels on multi-speaker/settings change, and resets on error',
+      () async {
+        final auth = _TestAuthSession();
+        addTearDown(auth.dispose);
+
+        final apiClient = ApiClient(
+          baseUrlProvider: () => auth.apiBaseUrl,
+          tokenProvider: auth.getValidAccessToken,
+          httpClient: MockClient((request) async {
+            if (request.url.path == '/v1/shorts/feed') {
+              return _jsonResponse({
+                'tab': 'drama',
+                'page': 1,
+                'limit': 12,
+                'hasMore': false,
+                'items': [_sampleShortJson(shortId: 's-ai')],
+              });
+            }
+            if (request.url.path == '/v1/playback/subtitles/auto-generate') {
+              return _jsonResponse({
+                'jobId': 'job-preview-1',
+                'status': 'done',
+                'language': 'vi',
+                'revision': 1,
+                'cueCount': 1,
+                'processedSeconds': 90,
+                'durationSeconds': 90,
+                'cues': [
+                  {
+                    'index': 0,
+                    'startSeconds': 0.0,
+                    'endSeconds': 5.0,
+                    'text': 'Xin chào!',
+                  },
+                ],
+              });
+            }
+            return _jsonResponse({});
+          }),
+        );
+
+        final localDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: inMemoryDatabasePath,
+        );
+        final settingsRepo = SettingsRepository(localDb: localDb);
+        final fakeDub = _FakeAiDubbingEngine();
+        final vm = ShortsViewModel(
+          shortsRepository: ShortsRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          catalogRepository: CatalogRepository(apiClient: apiClient),
+          playbackRepository: PlaybackRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          reviewRepository: ReviewRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          authSession: auth,
+          playerEngineFactory: _FakePlayerEngine.new,
+          settingsRepository: settingsRepo,
+          aiDubbingEngineFactory: () => fakeDub,
+          pageLoadDebounce: Duration.zero,
+          isWebOverride: false,
+          enableStandbyEngineOverride: false,
+        );
+        addTearDown(vm.dispose);
+
+        await vm.setTabActive(true);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await vm.toggleAiSubtitlesAndDubbing();
+        expect(fakeDub.playedUrls, hasLength(1));
+
+        fakeDub.callLog.clear();
+        var primeGate = Completer<void>();
+        fakeDub.onPrime = () => primeGate.future;
+        final previewFuture = vm.previewAiVoice(AiDubVoiceProfile.male);
+        await Future<void>.delayed(Duration.zero);
+        expect(fakeDub.callLog, ['stop', 'prime']);
+        expect(vm.isPreviewingVoice, isTrue);
+
+        await vm.setMultiSpeakerDubbing(false);
+        expect(vm.isPreviewingVoice, isFalse);
+        primeGate.complete();
+        await previewFuture;
+        expect(fakeDub.playedUrls, hasLength(1));
+
+        primeGate = Completer<void>();
+        fakeDub.onPrime = () => primeGate.future;
+        final previewFuture2 = vm.previewAiVoice(AiDubVoiceProfile.female);
+        await Future<void>.delayed(Duration.zero);
+        expect(vm.isPreviewingVoice, isTrue);
+        await settingsRepo.update(
+          settingsRepo.current.copyWith(shortsAutoAdvance: true),
+        );
+        expect(vm.isPreviewingVoice, isFalse);
+        primeGate.complete();
+        await previewFuture2;
+        expect(fakeDub.playedUrls, hasLength(1));
+
+        fakeDub.onPrime = null;
+        fakeDub.onPlayUrl = () async => throw StateError('audio fail');
+        await vm.previewAiVoice(AiDubVoiceProfile.male);
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(vm.isPreviewingVoice, isFalse);
+      },
+    );
   });
 
   group('ShortsScreen widget interactions', () {
@@ -1028,6 +1534,381 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('Clip Hành Động Đỉnh Cao'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'comments _loadMoreComments preserves comment submitted while page 2 is in flight, increments total for top-level only, and keeps paginating across shifted page 2',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final auth = _TestAuthSession();
+        addTearDown(auth.dispose);
+
+        final page2Gate = Completer<http.Response>();
+        var page2Requested = false;
+        var page3Requested = false;
+
+        List<Map<String, dynamic>> buildCommentRange(int start, int count) {
+          return List.generate(count, (idx) {
+            final n = start + idx;
+            return {
+              'id': 'c-$n',
+              'titleSlug': 'phim-ngan-1',
+              'episodeId': 'ep-1',
+              'authorName': 'Người xem $n',
+              'comment': 'Bình luận số $n',
+              'likeCount': 0,
+              'isLikedByMe': false,
+              'createdAt': '2026-12-20T00:00:00Z',
+              'updatedAt': '2026-12-20T00:00:00Z',
+            };
+          });
+        }
+
+        final apiClient = ApiClient(
+          baseUrlProvider: () => auth.apiBaseUrl,
+          tokenProvider: auth.getValidAccessToken,
+          httpClient: MockClient((request) async {
+            if (request.url.path.endsWith('/comments') &&
+                request.method == 'GET') {
+              final page = int.tryParse(
+                    request.url.queryParameters['page'] ?? '1',
+                  ) ??
+                  1;
+              if (page == 1) {
+                return _jsonResponse({
+                  'titleSlug': 'phim-ngan-1',
+                  'episodeId': 'ep-1',
+                  'summary': {'count': 40, 'ratedCount': 0},
+                  'comments': buildCommentRange(1, 20),
+                  'page': 1,
+                  'limit': 20,
+                  'total': 40,
+                });
+              }
+              if (page == 2) {
+                page2Requested = true;
+                return page2Gate.future;
+              }
+              if (page == 3) {
+                page3Requested = true;
+                return _jsonResponse({
+                  'titleSlug': 'phim-ngan-1',
+                  'episodeId': 'ep-1',
+                  'summary': {'count': 42, 'ratedCount': 0},
+                  'comments': buildCommentRange(21, 5),
+                  'page': 3,
+                  'limit': 20,
+                  'total': 41,
+                });
+              }
+            }
+            if (request.url.path.endsWith('/comments') &&
+                request.method == 'POST') {
+              final body = jsonDecode(request.body) as Map<String, dynamic>;
+              final parentId = body['parentId']?.toString();
+              final text = body['comment']?.toString() ?? '';
+              return _jsonResponse({
+                'summary': {
+                  'count': parentId == null ? 42 : 41,
+                  'ratedCount': 0,
+                },
+                'comment': {
+                  'id': parentId == null ? 'c-new-top' : 'c-new-reply',
+                  'titleSlug': 'phim-ngan-1',
+                  'episodeId': 'ep-1',
+                  'parentId': parentId,
+                  'authorName': 'tester',
+                  'comment': text,
+                  'likeCount': 0,
+                  'isLikedByMe': false,
+                  'createdAt': '2026-12-20T01:00:00Z',
+                  'updatedAt': '2026-12-20T01:00:00Z',
+                },
+              });
+            }
+            return _jsonResponse({});
+          }),
+        );
+
+        final vm = ShortsViewModel(
+          shortsRepository: ShortsRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          catalogRepository: CatalogRepository(apiClient: apiClient),
+          playbackRepository: PlaybackRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          reviewRepository: ReviewRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          authSession: auth,
+          playerEngineFactory: _FakePlayerEngine.new,
+          isWebOverride: false,
+          enableStandbyEngineOverride: false,
+        );
+        addTearDown(vm.dispose);
+
+        final item = ShortVideoItem.fromJson(
+          _sampleShortJson(shortId: 'd1', episodeId: 'ep-1'),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Center(
+                  child: FilledButton(
+                    onPressed: () => unawaited(
+                      showShortsCommentsSheet(
+                        context: context,
+                        viewModel: vm,
+                        item: item,
+                      ),
+                    ),
+                    child: const Text('Mở bình luận'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Mở bình luận'));
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 30)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Bình luận (40)'), findsOneWidget);
+
+        final listFinder = find.byType(ListView);
+        await tester.drag(listFinder, const Offset(0, -5000));
+        await tester.pump();
+        await tester.drag(listFinder, const Offset(0, -5000));
+        await tester.pump();
+        expect(page2Requested, isTrue);
+
+        await tester.drag(listFinder, const Offset(0, 6000));
+        await tester.pump();
+        await tester.drag(listFinder, const Offset(0, 6000));
+        await tester.pump();
+
+        await tester.tap(find.text('Trả lời').first);
+        await tester.pump();
+        await tester.enterText(
+          find.byType(TextField),
+          'Trả lời khi đang tải trang 2',
+        );
+        await tester.tap(find.byTooltip('Gửi bình luận'));
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        expect(find.text('Bình luận (40)'), findsOneWidget);
+        expect(find.text('Trả lời khi đang tải trang 2'), findsOneWidget);
+
+        await tester.enterText(
+          find.byType(TextField),
+          'Bình luận mới trong lúc tải trang 2',
+        );
+        await tester.tap(find.byTooltip('Gửi bình luận'));
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        expect(find.text('Bình luận (41)'), findsOneWidget);
+        expect(
+          find.text('Bình luận mới trong lúc tải trang 2'),
+          findsOneWidget,
+        );
+
+        page2Gate.complete(
+          _jsonResponse({
+            'titleSlug': 'phim-ngan-1',
+            'episodeId': 'ep-1',
+            'summary': {'count': 40, 'ratedCount': 0},
+            'comments': buildCommentRange(1, 20),
+            'page': 2,
+            'limit': 20,
+            'total': 40,
+          }),
+        );
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 30)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Bình luận (41)'), findsOneWidget);
+        expect(
+          find.text('Bình luận mới trong lúc tải trang 2'),
+          findsOneWidget,
+        );
+        expect(find.text('Trả lời khi đang tải trang 2'), findsOneWidget);
+
+        await tester.drag(listFinder, const Offset(0, -6000));
+        await tester.pump();
+        await tester.drag(listFinder, const Offset(0, -6000));
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 30)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(page3Requested, isTrue);
+        expect(find.text('Bình luận số 21'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'auto-pauses on top-level modal overlay, resumes on dismiss, and clears heart bursts on page swipe',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final auth = _TestAuthSession();
+        addTearDown(auth.dispose);
+
+        final apiClient = ApiClient(
+          baseUrlProvider: () => auth.apiBaseUrl,
+          tokenProvider: auth.getValidAccessToken,
+          httpClient: MockClient((request) async {
+            if (request.url.path == '/v1/shorts/feed') {
+              return _jsonResponse({
+                'tab': 'drama',
+                'page': 1,
+                'limit': 12,
+                'hasMore': false,
+                'items': [
+                  _sampleShortJson(shortId: 'm1', title: 'Ngắn Modal 1'),
+                  _sampleShortJson(
+                    shortId: 'm2',
+                    titleSlug: 'phim-ngan-2',
+                    episodeId: 'ep-2',
+                    title: 'Ngắn Modal 2',
+                  ),
+                ],
+              });
+            }
+            if (request.url.path == '/v1/shorts/m1/like') {
+              return _jsonResponse({
+                'shortId': 'm1',
+                'liked': true,
+                'likeCount': 13,
+              });
+            }
+            return _jsonResponse({});
+          }),
+        );
+
+        final engines = <_FakePlayerEngine>[];
+        final activeSignal = ValueNotifier<bool>(true);
+        addTearDown(activeSignal.dispose);
+        late BuildContext hostContext;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: Builder(
+              builder: (context) {
+                hostContext = context;
+                return Scaffold(
+                  body: ShortsScreen(
+                    shortsRepository: ShortsRepository(
+                      apiClient: apiClient,
+                      authSession: auth,
+                    ),
+                    catalogRepository: CatalogRepository(apiClient: apiClient),
+                    playbackRepository: PlaybackRepository(
+                      apiClient: apiClient,
+                      authSession: auth,
+                    ),
+                    reviewRepository: ReviewRepository(
+                      apiClient: apiClient,
+                      authSession: auth,
+                    ),
+                    authSession: auth,
+                    playerEngineFactory: () {
+                      final engine = _FakePlayerEngine();
+                      engines.add(engine);
+                      return engine;
+                    },
+                    isTabActiveListenable: activeSignal,
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pumpAndSettle();
+        final activeEngine = engines.first;
+        expect(activeEngine.currentSnapshot.status, PlayerStatus.playing);
+
+        final pausesBefore = activeEngine.pauseCalls;
+        unawaited(
+          showDialog<void>(
+            context: hostContext,
+            builder: (dialogContext) => AlertDialog(
+              title: const Text('Hộp thoại hệ thống'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Đóng hộp thoại'),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(activeEngine.pauseCalls, greaterThan(pausesBefore));
+        expect(activeEngine.currentSnapshot.status, PlayerStatus.paused);
+
+        final playsBefore = activeEngine.playCalls;
+        await tester.tap(find.text('Đóng hộp thoại'));
+        await tester.pumpAndSettle();
+        expect(activeEngine.playCalls, greaterThan(playsBefore));
+        expect(activeEngine.currentSnapshot.status, PlayerStatus.playing);
+
+        final stageCenter = tester.getCenter(find.byKey(const ValueKey('shorts-feed')));
+        await tester.tapAt(stageCenter);
+        await tester.pump(const Duration(milliseconds: 60));
+        await tester.tapAt(stageCenter);
+        await tester.pump(const Duration(milliseconds: 40));
+        final largeHeartsBeforeSwipe = tester
+            .widgetList<Icon>(find.byIcon(Icons.favorite_rounded))
+            .where((icon) => icon.size == 88)
+            .length;
+        expect(largeHeartsBeforeSwipe, 1);
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text('Ngắn Modal 2'), findsOneWidget);
+        final largeHeartsAfterSwipe = tester
+            .widgetList<Icon>(find.byIcon(Icons.favorite_rounded))
+            .where((icon) => icon.size == 88)
+            .length;
+        expect(largeHeartsAfterSwipe, 0);
       },
     );
   });

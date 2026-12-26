@@ -7,21 +7,28 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:movie_client_app/data/repositories/catalog_repository.dart';
+import 'package:movie_client_app/data/repositories/commercial_repository.dart';
 import 'package:movie_client_app/data/repositories/offline_repository.dart';
 import 'package:movie_client_app/data/repositories/playback_repository.dart';
+import 'package:movie_client_app/data/repositories/settings_repository.dart';
 import 'package:movie_client_app/data/services/api_client.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
+import 'package:movie_client_app/data/services/web_push_service.dart';
+import 'package:movie_client_app/domain/models/app_settings.dart';
 import 'package:movie_client_app/domain/models/auth_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/domain/ports/auth_session_port.dart';
 import 'package:movie_client_app/domain/ports/window_control_port.dart';
+import 'package:movie_client_app/main.dart' show isWebOAuthCallbackUri;
 import 'package:movie_client_app/offline/desktop_offline_vault.dart';
 import 'package:movie_client_app/player/ai_dubbing_engine.dart';
 import 'package:movie_client_app/player/android_media3_offline_bridge.dart';
 import 'package:movie_client_app/player/app_player_engine.dart';
+import 'package:movie_client_app/ui/app_router.dart';
 import 'package:movie_client_app/ui/core/app_theme.dart';
 import 'package:movie_client_app/ui/core/fade_in_network_image.dart';
 import 'package:movie_client_app/ui/core/title_card.dart';
+import 'package:movie_client_app/ui/features/notifications/notifications_screen.dart';
 import 'package:movie_client_app/ui/features/watch/watch_screen.dart';
 import 'package:movie_client_app/ui/features/watch/watch_view_model.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -263,8 +270,12 @@ class _PerfTestWindowControl implements WindowControlPort {
     String? episodeTitle,
     int? seasonNumber,
     int? episodeNumber,
+    String posterAspectRatio = '16:9',
   }) async =>
       false;
+
+  @override
+  Future<bool> attachChildProcessToJob(int pid) async => false;
 
   @override
   Future<bool> removeWatchNextProgram(String internalProviderId) async => false;
@@ -647,4 +658,389 @@ void main() {
       expect(find.byType(BackdropFilter), findsNothing);
     },
   );
+
+  group('Wave 3 deep links, Web OAuth guard & NotificationsScreen 2.0', () {
+    test(
+      'normalizeDeepLinkUri handles web+movieplatform://, /open?url=..., https://..., Web /downloads & OAuth path guard',
+      () {
+        expect(
+          normalizeDeepLinkUri(Uri.parse('web+movieplatform://title/mai')),
+          '/title/mai',
+        );
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse('web+movieplatform://watch/mai?episodeId=ep-2'),
+          ),
+          '/watch/mai?episodeId=ep-2',
+        );
+        expect(
+          normalizeDeepLinkUri(Uri.parse('web+movieplatform://party/abc123')),
+          '/party/ABC123',
+        );
+
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse('/open?url=web%2Bmovieplatform%3A%2F%2Ftitle%2Fmai'),
+          ),
+          '/title/mai',
+        );
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse(
+              '/open?url=https%3A%2F%2Fapp.movie.vn%2Fwatch%2Fmai%3FepisodeId%3Dep-1',
+            ),
+          ),
+          '/watch/mai?episodeId=ep-1',
+        );
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse('/open?url=https%3A%2F%2Fapp.movie.vn%2Fparty%2Fabc123'),
+          ),
+          '/party/ABC123',
+        );
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse('/open?url=https%3A%2F%2Fapp.movie.vn%2Fhandoff%2Fh-9'),
+          ),
+          '/handoff/h-9',
+        );
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse('/open?url=https%3A%2F%2Fexample.com%2Farticle%2F1'),
+          ),
+          '/search?q=https%3A%2F%2Fexample.com%2Farticle%2F1',
+        );
+
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse('https://app.movie.vn/title/dao-hai-tac'),
+          ),
+          '/title/dao-hai-tac',
+        );
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse('https://app.movie.vn/watch/mai?episodeId=ep-3'),
+          ),
+          '/watch/mai?episodeId=ep-3',
+        );
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse('https://app.movie.vn/party?code=abc123'),
+          ),
+          '/party/ABC123',
+        );
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse('https://app.movie.vn/handoff/h-42'),
+          ),
+          '/handoff/h-42',
+        );
+        expect(
+          normalizeDeepLinkUri(Uri.parse('https://example.com/unrelated/page')),
+          isNull,
+        );
+
+        expect(
+          normalizeDeepLinkUri(Uri.parse('/downloads'), isWeb: true),
+          '/library?tab=0',
+        );
+        expect(
+          normalizeDeepLinkUri(Uri.parse('/downloads'), isWeb: false),
+          '/library?tab=3',
+        );
+        expect(
+          normalizeDeepLinkUri(
+            Uri.parse('web+movieplatform://downloads'),
+            isWeb: true,
+          ),
+          '/library?tab=0',
+        );
+
+        expect(
+          resolveSearchInitialQuery({
+            'q': '   ',
+            'title': 'Mai 2026',
+            'url': 'https://example.com',
+          }),
+          'Mai 2026',
+        );
+        expect(
+          resolveSearchInitialQuery({
+            'q': '',
+            'title': '',
+            'url': 'https://example.com/review',
+          }),
+          'https://example.com/review',
+        );
+
+        expect(
+          isWebOAuthCallbackUri(
+            Uri.parse('https://app.movie.vn/party?code=ABC123'),
+          ),
+          isFalse,
+        );
+        expect(
+          isWebOAuthCallbackUri(
+            Uri.parse('https://app.movie.vn/?code=oauth-code'),
+          ),
+          isTrue,
+        );
+        expect(
+          isWebOAuthCallbackUri(
+            Uri.parse('https://app.movie.vn/auth/callback?code=oauth-code'),
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      'NotificationsScreen supports system filter, optimistic read revert on error, intuitive mute switch, Quiet Hours validation & Web Push toggle',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final auth = _PerfTestAuthSession();
+        addTearDown(auth.dispose);
+
+        var savedPushCount = 0;
+        var deletedPushCount = 0;
+        final apiClient = ApiClient(
+          baseUrlProvider: () => auth.apiBaseUrl,
+          tokenProvider: auth.getValidAccessToken,
+          httpClient: MockClient((request) async {
+            if (request.url.path == '/v1/notifications' &&
+                request.method == 'GET') {
+              return http.Response.bytes(
+                utf8.encode(
+                  jsonEncode({
+                    'items': [
+                      {
+                        'id': 'notif-sys',
+                        'title': 'Bảo trì hệ thống',
+                        'body': 'Hệ thống sẽ nâng cấp lúc 02:00.',
+                        'category': 'system',
+                        'isRead': false,
+                        'createdAt': '2026-12-26T10:00:00.000Z',
+                      },
+                      {
+                        'id': 'notif-ep',
+                        'title': 'Có tập mới',
+                        'body': 'Tập 10 đã phát hành.',
+                        'category': 'episode_update',
+                        'isRead': false,
+                        'createdAt': '2026-12-26T09:00:00.000Z',
+                      },
+                    ],
+                    'unreadCount': 2,
+                  }),
+                ),
+                200,
+                headers: const {
+                  'content-type': 'application/json; charset=utf-8',
+                },
+              );
+            }
+            if (request.url.path == '/v1/notifications/notif-sys/read' &&
+                request.method == 'PATCH') {
+              return http.Response.bytes(
+                utf8.encode(jsonEncode({'message': 'Không thể cập nhật trạng thái đọc'})),
+                500,
+                headers: const {
+                  'content-type': 'application/json; charset=utf-8',
+                },
+              );
+            }
+            if (request.url.path == '/v1/notifications/push-config' &&
+                request.method == 'GET') {
+              return http.Response.bytes(
+                utf8.encode(
+                  jsonEncode({
+                    'enabled': true,
+                    'publicKey': 'BEl-test-vapid-public-key',
+                  }),
+                ),
+                200,
+                headers: const {
+                  'content-type': 'application/json; charset=utf-8',
+                },
+              );
+            }
+            if (request.url.path == '/v1/notifications/push-subscription' &&
+                request.method == 'POST') {
+              savedPushCount += 1;
+              return http.Response('{}', 200);
+            }
+            if (request.url.path == '/v1/notifications/push-subscription' &&
+                request.method == 'DELETE') {
+              deletedPushCount += 1;
+              return http.Response('{}', 200);
+            }
+            return http.Response('{}', 200);
+          }),
+        );
+        final localDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: inMemoryDatabasePath,
+        );
+        final settingsRepo = _InMemorySettingsRepository(localDb: localDb);
+        addTearDown(settingsRepo.dispose);
+        final commercialRepo = CommercialRepository(
+          apiClient: apiClient,
+          authSession: auth,
+        );
+        final pushService = _FakeWebPushService();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: NotificationsScreen(
+              commercialRepository: commercialRepo,
+              settingsRepository: settingsRepo,
+              webPushService: pushService,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Thông báo (2)'), findsOneWidget);
+        await tester.drag(find.byType(ListView).first, const Offset(-400, 0));
+        await tester.pumpAndSettle();
+        expect(find.widgetWithText(ChoiceChip, 'Hệ thống'), findsOneWidget);
+
+        await tester.tap(find.widgetWithText(ChoiceChip, 'Hệ thống'));
+        await tester.pumpAndSettle();
+        expect(find.text('Bảo trì hệ thống'), findsOneWidget);
+        expect(find.text('Có tập mới'), findsNothing);
+
+        await tester.tap(find.text('Bảo trì hệ thống'));
+        await tester.pumpAndSettle();
+        expect(find.text('Thông báo (2)'), findsOneWidget);
+        expect(find.byType(SnackBar), findsOneWidget);
+
+        await tester.tap(find.byIcon(Icons.tune_rounded));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Thông báo đẩy trình duyệt'), findsOneWidget);
+        expect(find.text('Chưa bật'), findsOneWidget);
+        expect(find.text('Nhận thông báo theo nhóm'), findsOneWidget);
+
+        await tester.tap(find.widgetWithText(SwitchListTile, 'Thông báo đẩy trình duyệt'));
+        await tester.pumpAndSettle();
+        expect(savedPushCount, 1);
+        expect(find.text('Đang bật trên trình duyệt này'), findsOneWidget);
+
+        await tester.tap(find.widgetWithText(SwitchListTile, 'Thông báo đẩy trình duyệt'));
+        await tester.pumpAndSettle();
+        expect(deletedPushCount, 1);
+        expect(find.text('Chưa bật'), findsOneWidget);
+
+        final sysSwitchFinder = find.widgetWithText(SwitchListTile, 'Hệ thống');
+        expect(tester.widget<SwitchListTile>(sysSwitchFinder).value, isTrue);
+        await tester.ensureVisible(sysSwitchFinder);
+        await tester.tap(sysSwitchFinder);
+        await tester.pumpAndSettle();
+        expect(settingsRepo.current.mutedNotificationTypes, contains('system'));
+        expect(tester.widget<SwitchListTile>(sysSwitchFinder).value, isFalse);
+        expect(find.text('Đã tắt nhóm này'), findsOneWidget);
+
+        await tester.tap(sysSwitchFinder);
+        await tester.pumpAndSettle();
+        expect(settingsRepo.current.mutedNotificationTypes, isNot(contains('system')));
+        expect(tester.widget<SwitchListTile>(sysSwitchFinder).value, isTrue);
+
+        final quietSwitchFinder = find.widgetWithText(SwitchListTile, 'Giờ yên tĩnh');
+        await tester.ensureVisible(quietSwitchFinder);
+        await tester.tap(quietSwitchFinder);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey<String>('quiet-hours-start-22')), findsOneWidget);
+        expect(find.byKey(const ValueKey<String>('quiet-hours-end-7')), findsOneWidget);
+
+        await settingsRepo.update(
+          settingsRepo.current.copyWith(
+            quietHoursStartHour: 7,
+            quietHoursEndHour: 8,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('quiet-hours-start-7')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('quiet-hours-end-8')),
+          findsOneWidget,
+        );
+
+        final startDropdown =
+            find.byKey(const ValueKey<String>('quiet-hours-start-7'));
+        await tester.ensureVisible(startDropdown);
+        await tester.tap(startDropdown);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('08:00').last);
+        await tester.pumpAndSettle();
+        expect(settingsRepo.current.quietHoursStartHour, 8);
+        expect(settingsRepo.current.quietHoursEndHour, 9);
+        expect(
+          find.text('Giờ bắt đầu và kết thúc cần khác nhau'),
+          findsOneWidget,
+        );
+      },
+    );
+  });
+}
+
+class _InMemorySettingsRepository extends SettingsRepository {
+  _InMemorySettingsRepository({required super.localDb});
+
+  AppSettings _state = const AppSettings();
+
+  @override
+  AppSettings get current => _state;
+
+  @override
+  Future<void> load() async {
+    notifyListeners();
+  }
+
+  @override
+  Future<void> update(AppSettings next) async {
+    _state = next;
+    notifyListeners();
+  }
+}
+
+class _FakeWebPushService extends WebPushService {
+  String _permission = 'default';
+  WebPushSubscriptionData? _subscription;
+
+  @override
+  bool get isSupported => true;
+
+  @override
+  Future<String> getPermissionState() async => _permission;
+
+  @override
+  Future<WebPushSubscriptionData?> getCurrentSubscription() async =>
+      _subscription;
+
+  @override
+  Future<WebPushSubscriptionData?> subscribe(String vapidPublicKeyBase64Url) async {
+    _permission = 'granted';
+    _subscription = const WebPushSubscriptionData(
+      endpoint: 'https://push.example.org/sub/wave3',
+      p256dh: 'p256dh-wave3',
+      auth: 'auth-wave3',
+    );
+    return _subscription;
+  }
+
+  @override
+  Future<String?> unsubscribe() async {
+    final prev = _subscription?.endpoint;
+    _subscription = null;
+    return prev;
+  }
 }

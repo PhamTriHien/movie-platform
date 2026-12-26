@@ -58,11 +58,12 @@ import {
   signHlsProxyToken,
   verifyEmbedFrameToken,
 } from './playback-token.service.js';
-import { getSkipMarkers } from './skip-markers.service.js';
+import { detectAutoSkipMarkers, getSkipMarkers } from './skip-markers.service.js';
 import { resolveSubtitlesForEpisode } from './subtitle.service.js';
-import { getCachedTrickplayUrl } from './trickplay.service.js';
+import { getCachedTrickplayUrlAsync } from './trickplay.service.js';
 
 const SUBTITLE_STARTUP_WAIT_MS = 250;
+const AUTO_SKIP_FALLBACK_TIMEOUT_MS = 350;
 const PREWARM_COOLDOWN_MS = 15_000;
 const MAX_PREWARM_COOLDOWN_ENTRIES = 500;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -577,13 +578,13 @@ export async function createLivePlaybackSession({
   const trickplaySourceUrl = !isEmbedSession
     ? matchedRawSource?.manifestUrl || activeSource.directManifestUrl || null
     : null;
-  const trickplayUrl = trickplaySourceUrl
-    ? getCachedTrickplayUrl({
+  const trickplayPromise = trickplaySourceUrl
+    ? getCachedTrickplayUrlAsync({
         episodeId,
         streamUrl: trickplaySourceUrl,
         apiPublicUrl: resolvedApiPublicUrl,
-      })
-    : null;
+      }).catch(() => null)
+    : Promise.resolve(null);
   const skipMarkersPromise = effectiveSlug
     ? getSkipMarkers({ titleSlug: effectiveSlug, episodeNumber: epNum }).catch(() => null)
     : Promise.resolve(null);
@@ -596,7 +597,7 @@ export async function createLivePlaybackSession({
         context,
         apiPublicUrl: resolvedApiPublicUrl,
       }).catch(() => []);
-  const [subtitles, skipMarkers] = await Promise.all([
+  const [subtitles, initialSkipMarkers, trickplayUrl] = await Promise.all([
     !subtitlePromise
       ? Promise.resolve([])
       : Promise.race([
@@ -610,7 +611,54 @@ export async function createLivePlaybackSession({
           }
         }),
     skipMarkersPromise,
+    trickplayPromise,
   ]);
+
+  let skipMarkers = initialSkipMarkers;
+  if (!skipMarkers) {
+    const titleSeoMeta =
+      titleMeta?.seoMeta && typeof titleMeta.seoMeta === 'object'
+        ? titleMeta.seoMeta
+        : titleMeta?.seo_meta && typeof titleMeta.seo_meta === 'object'
+          ? titleMeta.seo_meta
+          : null;
+    const autoSkipMalId =
+      titleMeta?.malId ||
+      titleMeta?.mal_id ||
+      titleSeoMeta?.malId ||
+      titleSeoMeta?.mal_id ||
+      resolvedEpisode?.malId ||
+      resolvedEpisode?.mal_id ||
+      context?.malId ||
+      null;
+    const autoSkipCues = Array.isArray(resolvedEpisode?.cues)
+      ? resolvedEpisode.cues
+      : Array.isArray(context?.cues)
+        ? context.cues
+        : null;
+    if (autoSkipMalId || (autoSkipCues && autoSkipCues.length >= 4)) {
+      let autoSkipTimer = null;
+      skipMarkers = await Promise.race([
+        detectAutoSkipMarkers({
+          episodeId,
+          malId: autoSkipMalId,
+          episodeNumber: epNum,
+          durationSeconds: Number(
+            resolvedEpisode?.durationSeconds ?? savedProgress?.durationSeconds ?? 0
+          ),
+          cues: autoSkipCues,
+        }).catch(() => null),
+        new Promise((resolve) => {
+          autoSkipTimer = setTimeout(() => resolve(null), AUTO_SKIP_FALLBACK_TIMEOUT_MS);
+          autoSkipTimer.unref?.();
+        }),
+      ]).finally(() => {
+        if (autoSkipTimer) {
+          clearTimeout(autoSkipTimer);
+        }
+      });
+    }
+  }
 
   return {
     sessionId,
@@ -777,13 +825,14 @@ export async function getLiveEpisodeSubtitles(
     throw new HttpError(400, 'episodeId is required');
   }
 
-  if (env.hasDatabaseUrl) {
+  const trimmedId = episodeId.trim();
+  if (env.hasDatabaseUrl && UUID_RE.test(trimmedId)) {
     const dbSubs = await query(
       `SELECT id, language_code, label, format, url, is_default
        FROM movie.subtitle_tracks
        WHERE episode_id = $1
        ORDER BY is_default DESC, label ASC`,
-      [episodeId]
+      [trimmedId]
     );
     if (dbSubs.rowCount > 0) {
       return dbSubs.rows.map((row) => ({

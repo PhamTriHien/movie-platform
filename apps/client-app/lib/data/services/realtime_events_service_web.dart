@@ -11,9 +11,15 @@ typedef RealtimeSseFrameCallback = void Function(
 });
 
 class RealtimeSseConnection {
-  RealtimeSseConnection({required this._close});
+  RealtimeSseConnection({
+    required this._close,
+    required this._isClosed,
+  });
 
   final Future<void> Function() _close;
+  final bool Function() _isClosed;
+
+  bool get isClosed => _isClosed();
 
   Future<void> close() => _close();
 }
@@ -26,6 +32,8 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
   required RealtimeSseFrameCallback onEvent,
   required void Function(Object? error) onDisconnected,
   http.Client Function()? httpClientFactory,
+  void Function(Future<void> Function() abort)? onRegisterAbort,
+  Duration connectTimeout = const Duration(seconds: 15),
 }) async {
   var closed = false;
   web.EventSource? source;
@@ -48,6 +56,8 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
       } catch (_) {}
     }
   }
+
+  onRegisterAbort?.call(closeConnection);
 
   try {
     final es = web.EventSource(uri.toString());
@@ -110,5 +120,8 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
     }
   }
 
-  return RealtimeSseConnection(close: closeConnection);
+  return RealtimeSseConnection(
+    close: closeConnection,
+    isClosed: () => closed,
+  );
 }

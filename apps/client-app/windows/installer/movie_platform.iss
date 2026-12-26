@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "1.0.31"
+  #define AppVersion "1.0.32"
 #endif
 
 #define AppName "Rạp Phim Trực Tuyến"
@@ -51,6 +51,8 @@ Root: HKCU; Subkey: "Software\Classes\movieplatform"; ValueType: string; ValueNa
 Root: HKCU; Subkey: "Software\Classes\movieplatform"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\movieplatform\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"",0"
 Root: HKCU; Subkey: "Software\Classes\movieplatform\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
+Root: HKCU; Subkey: "Software\MoviePlatform\WindowState"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\MoviePlatform"; Flags: dontcreatekey uninsdeletekeyifempty
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

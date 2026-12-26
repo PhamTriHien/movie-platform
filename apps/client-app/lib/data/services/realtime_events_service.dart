@@ -42,6 +42,7 @@ class RealtimeEventsService {
     this.deviceIdProvider,
     this.deviceNameProvider,
     this.platformProvider,
+    this.isWebOverride,
   });
 
   static const Duration initialReconnectDelay = Duration(seconds: 3);
@@ -67,11 +68,16 @@ class RealtimeEventsService {
   final Future<String> Function()? deviceIdProvider;
   final String Function()? deviceNameProvider;
   final String Function()? platformProvider;
+  @visibleForTesting
+  final bool? isWebOverride;
+
+  bool get _isWeb => isWebOverride ?? kIsWeb;
 
   final StreamController<RealtimeEvent> _eventsController =
       StreamController<RealtimeEvent>.broadcast();
 
   RealtimeSseConnection? _connection;
+  Future<void> Function()? _inFlightAbort;
   Timer? _reconnectTimer;
   Timer? _syncDebounceTimer;
   Duration _reconnectDelay = initialReconnectDelay;
@@ -132,6 +138,7 @@ class RealtimeEventsService {
     final nextUserId = _authSession.currentUserId?.trim();
     final nextBaseUrl = _normalizeBaseUrl(_authSession.apiBaseUrl);
     if (_connection != null &&
+        !_connection!.isClosed &&
         nextUserId == _connectedUserId &&
         nextBaseUrl == _connectedBaseUrl) {
       return;
@@ -196,12 +203,14 @@ class RealtimeEventsService {
     }
 
     final ticket = ticketResult.ticket;
+    if (ticket == null && _isWeb) {
+      // Never expose bearer JWTs in browser EventSource URLs; retry ticket minting.
+      _scheduleReconnect(epoch);
+      return;
+    }
     final replayEventId = _lastEventId;
     final queryParams = <String, String>{
-      if (ticket != null)
-        'ticket': ticket
-      else
-        'access_token': cleanToken,
+      'ticket': ?ticket,
       if (deviceMeta.deviceId != null) 'deviceId': deviceMeta.deviceId!,
       if (deviceMeta.deviceName != null) 'deviceName': deviceMeta.deviceName!,
       if (deviceMeta.platform != null) 'platform': deviceMeta.platform!,
@@ -209,7 +218,7 @@ class RealtimeEventsService {
         'lastEventId': replayEventId,
     };
     final uri = Uri.parse('$baseUrl/v1/events/stream').replace(
-      queryParameters: queryParams,
+      queryParameters: queryParams.isEmpty ? null : queryParams,
     );
 
     final conn = await openRealtimeSseConnection(
@@ -217,6 +226,13 @@ class RealtimeEventsService {
       accessToken: ticket != null ? '' : cleanToken,
       lastEventId: replayEventId,
       httpClientFactory: httpClientFactory,
+      onRegisterAbort: (abort) {
+        if (_disposed || !_started || epoch != _connectEpoch) {
+          unawaited(abort());
+          return;
+        }
+        _inFlightAbort = abort;
+      },
       onConnected: () {
         if (_disposed || epoch != _connectEpoch) return;
         _connected = true;
@@ -236,8 +252,14 @@ class RealtimeEventsService {
       },
     );
 
+    if (epoch == _connectEpoch) {
+      _inFlightAbort = null;
+    }
     if (_disposed || !_started || epoch != _connectEpoch) {
       await conn.close();
+      return;
+    }
+    if (conn.isClosed) {
       return;
     }
     _connection = conn;
@@ -273,6 +295,13 @@ class RealtimeEventsService {
     _reconnectTimer = null;
     _syncDebounceTimer?.cancel();
     _syncDebounceTimer = null;
+    final abort = _inFlightAbort;
+    _inFlightAbort = null;
+    if (abort != null) {
+      try {
+        await abort();
+      } catch (_) {}
+    }
     final active = _connection;
     _connection = null;
     if (active != null) {

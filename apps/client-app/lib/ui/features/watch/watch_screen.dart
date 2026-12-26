@@ -52,6 +52,7 @@ import 'watch_view_model.dart';
 part 'watch_overlay_panels.dart';
 part 'watch_hub_sections.dart';
 part 'watch_cinema_chrome.dart';
+part 'watch_cinema_scrubber.dart';
 
 final RegExp _cleanServerLabelPattern = RegExp(
   r'^Máy chủ \d+(?:\s*·\s*(?:Vietsub|Thuyết minh|Lồng tiếng))?$',
@@ -609,7 +610,10 @@ class _WatchScreenState extends State<WatchScreen> {
           ),
         );
         if (confirmed == true && mounted) {
-          await _viewModel.captureAndSaveMoment(note: noteController.text);
+          await _viewModel.captureAndSaveMoment(
+            note: noteController.text,
+            positionSeconds: posSec,
+          );
         }
       });
     } finally {
@@ -654,46 +658,50 @@ class _WatchScreenState extends State<WatchScreen> {
             (', / .', 'Lùi / tiến từng khung hình khi tạm dừng'),
             ('I / O', 'Đặt điểm A / điểm B cho vòng lặp A-B'),
             ('Esc', 'Đóng bảng nổi / thoát toàn màn hình'),
-            ('?', 'Mở bảng phím tắt'),
+            ('? / Ctrl+/', 'Mở bảng phím tắt'),
           ];
 
           return AlertDialog(
             title: const Text('Phím tắt trình phát'),
             content: SizedBox(
               width: 380,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (final item in shortcuts)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 5),
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: AppTheme.surfaceElevated,
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(color: AppTheme.borderSubtle),
-                            ),
-                            child: Text(
-                              item.$1,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
-                                color: AppTheme.primary,
-                                fontSize: 12,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final item in shortcuts)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 5),
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppTheme.surfaceElevated,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(
+                                  color: AppTheme.borderSubtle,
+                                ),
+                              ),
+                              child: Text(
+                                item.$1,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: AppTheme.primary,
+                                  fontSize: 12,
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(child: Text(item.$2)),
-                        ],
+                            const SizedBox(width: 12),
+                            Expanded(child: Text(item.$2)),
+                          ],
+                        ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
             actions: [
@@ -1250,6 +1258,39 @@ class _WatchScreenState extends State<WatchScreen> {
     unawaited(_viewModel.adjustVolumeByDelta(delta));
   }
 
+  String? _resolveAudioOnlyPosterUrl({int maxWidth = 420}) {
+    final rawPoster = _viewModel.offlineRecord?.posterUrl ??
+        _viewModel.detail?.posterUrl ??
+        _viewModel.detail?.backdropUrl;
+    if (rawPoster == null || rawPoster.trim().isEmpty) return null;
+    return resolveDisplayImageUrl(
+      rawPoster,
+      apiBaseUrl: widget.authSession.apiBaseUrl,
+      maxWidth: maxWidth,
+    );
+  }
+
+  Widget _buildAudioOnlyOverlay({bool compact = false}) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _viewModel.audioEqController.audioOnlyNotifier,
+      builder: (context, isAudioOnly, _) {
+        if (!isAudioOnly) {
+          return const SizedBox.shrink();
+        }
+        return Positioned.fill(
+          child: _AudioOnlyBackdrop(
+            posterUrl: _resolveAudioOnlyPosterUrl(
+              maxWidth: compact ? 240 : 420,
+            ),
+            title: _primaryTitle(),
+            subtitle: _secondarySubtitle(),
+            compact: compact,
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildPictureInPictureView(BuildContext context) {
     final videoSurface = RepaintBoundary(
       child: _viewModel.playerEngine.buildVideoView(
@@ -1261,7 +1302,13 @@ class _WatchScreenState extends State<WatchScreen> {
     if (!PlatformInfo.isDesktop) {
       return ColoredBox(
         color: Colors.black,
-        child: videoSurface,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            videoSurface,
+            _buildAudioOnlyOverlay(compact: true),
+          ],
+        ),
       );
     }
 
@@ -1278,6 +1325,7 @@ class _WatchScreenState extends State<WatchScreen> {
           fit: StackFit.expand,
           children: [
             videoSurface,
+            _buildAudioOnlyOverlay(compact: true),
             Positioned.fill(
               child: GestureDetector(
                 behavior: HitTestBehavior.translucent,
@@ -1379,35 +1427,7 @@ class _WatchScreenState extends State<WatchScreen> {
                               subtitleStyle: _viewModel.subtitleStyle,
                             ),
                           ),
-                          ValueListenableBuilder<bool>(
-                            valueListenable:
-                                _viewModel.audioEqController.audioOnlyNotifier,
-                            builder: (context, isAudioOnly, _) {
-                              if (!isAudioOnly) {
-                                return const SizedBox.shrink();
-                              }
-                              final rawPoster =
-                                  _viewModel.offlineRecord?.posterUrl ??
-                                      _viewModel.detail?.posterUrl ??
-                                      _viewModel.detail?.backdropUrl;
-                              final posterUrl =
-                                  (rawPoster != null && rawPoster.trim().isNotEmpty)
-                                      ? resolveDisplayImageUrl(
-                                          rawPoster,
-                                          apiBaseUrl:
-                                              widget.authSession.apiBaseUrl,
-                                          maxWidth: 420,
-                                        )
-                                      : null;
-                              return Positioned.fill(
-                                child: _AudioOnlyBackdrop(
-                                  posterUrl: posterUrl,
-                                  title: _primaryTitle(),
-                                  subtitle: _secondarySubtitle(),
-                                ),
-                              );
-                            },
-                          ),
+                          _buildAudioOnlyOverlay(),
                           if (capabilities.supportsSubtitles)
                             Positioned.fill(
                               child: IgnorePointer(
@@ -2470,6 +2490,31 @@ class _WatchScreenState extends State<WatchScreen> {
       return KeyEventResult.ignored;
     }
 
+    final keyboard = HardwareKeyboard.instance;
+    final isCtrlPressed = keyboard.isControlPressed;
+    final isMetaPressed = keyboard.isMetaPressed;
+    final isAltPressed = keyboard.isAltPressed;
+    final isShiftPressed = keyboard.isShiftPressed;
+    if (!isRepeat &&
+        !_isModalDialogOpen &&
+        (isCtrlPressed || isMetaPressed) &&
+        !isAltPressed &&
+        key == LogicalKeyboardKey.slash) {
+      _showShortcutsDialog();
+      return KeyEventResult.handled;
+    }
+    if (!isRepeat &&
+        !_isModalDialogOpen &&
+        _activePanel == _WatchOverlayPanel.none &&
+        !isMetaPressed &&
+        event.character == '?') {
+      _showShortcutsDialog();
+      return KeyEventResult.handled;
+    }
+    if (isCtrlPressed || isMetaPressed || isAltPressed) {
+      return KeyEventResult.ignored;
+    }
+
     if (_viewModel.areControlsVisible) {
       _viewModel.onUserInteraction();
     }
@@ -2645,7 +2690,9 @@ class _WatchScreenState extends State<WatchScreen> {
       return KeyEventResult.ignored;
     }
 
-    if (isRepeat || _activePanel != _WatchOverlayPanel.none) {
+    if (isRepeat ||
+        _activePanel != _WatchOverlayPanel.none ||
+        _isModalDialogOpen) {
       return KeyEventResult.ignored;
     }
 
@@ -2675,8 +2722,9 @@ class _WatchScreenState extends State<WatchScreen> {
       }
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.slash &&
-        HardwareKeyboard.instance.isShiftPressed) {
+    if (event.character == '?' ||
+        key == LogicalKeyboardKey.question ||
+        (key == LogicalKeyboardKey.slash && isShiftPressed)) {
       _showShortcutsDialog();
       return KeyEventResult.handled;
     }

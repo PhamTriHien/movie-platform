@@ -316,6 +316,7 @@ class HomeViewModel extends ChangeNotifier {
   bool isRefreshing = false;
   bool isLoadingLatest = false;
   bool isSavingTasteGenres = false;
+  bool _isEditingTasteGenres = false;
   String? errorMessage;
   String? latestErrorMessage;
   HomeCatalogResponse? catalog;
@@ -343,14 +344,29 @@ class HomeViewModel extends ChangeNotifier {
   List<HomeRail> get extraRails => _cachedExtraRails;
   List<HomeRail> get visibleExtraRails => _cachedVisibleExtraRails;
 
+  bool get canEditTasteGenres => _settingsRepository != null;
+  List<String> get currentTasteGenres =>
+      _settingsRepository?.current.tasteGenres ?? const <String>[];
+  bool get isEditingTasteGenres => _isEditingTasteGenres;
+
   bool get shouldShowTastePicker {
     final repo = _settingsRepository;
-    if (repo == null || !_hasLoadedInitialActivity) return false;
+    if (repo == null) return false;
+    if (_isEditingTasteGenres) return true;
+    if (!_hasLoadedInitialActivity) return false;
     final settings = repo.current;
     return watchHistory.isEmpty &&
         continueWatching.isEmpty &&
         settings.tasteGenres.isEmpty &&
         !settings.tastePickerDismissed;
+  }
+
+  void openTasteEditor() {
+    if (_settingsRepository == null || _disposed || _isEditingTasteGenres) {
+      return;
+    }
+    _isEditingTasteGenres = true;
+    notifyListeners();
   }
 
   void selectMoodFilter(String moodKey) {
@@ -373,9 +389,14 @@ class HomeViewModel extends ChangeNotifier {
     isSavingTasteGenres = true;
     notifyListeners();
     try {
+      _isEditingTasteGenres = false;
       _lastTasteGenres = cleaned;
+      _lastTastePickerDismissed = false;
       await repo.update(
-        repo.current.copyWith(tasteGenres: cleaned),
+        repo.current.copyWith(
+          tasteGenres: cleaned,
+          tastePickerDismissed: false,
+        ),
       );
       if (_disposed) return;
       await _loadRecommendations();
@@ -390,10 +411,17 @@ class HomeViewModel extends ChangeNotifier {
   Future<void> dismissTastePicker() async {
     final repo = _settingsRepository;
     if (repo == null || _disposed) return;
-    _lastTastePickerDismissed = true;
-    await repo.update(
-      repo.current.copyWith(tastePickerDismissed: true),
-    );
+    final wasEditing = _isEditingTasteGenres;
+    _isEditingTasteGenres = false;
+    if (repo.current.tasteGenres.isEmpty && !repo.current.tastePickerDismissed) {
+      _lastTastePickerDismissed = true;
+      await repo.update(
+        repo.current.copyWith(tastePickerDismissed: true),
+      );
+    } else if (wasEditing && !_disposed) {
+      notifyListeners();
+      return;
+    }
     if (!_disposed) {
       notifyListeners();
     }

@@ -37,11 +37,20 @@ import {
   verifyEmbedFrameToken,
   verifyHlsProxyToken,
 } from './playback-token.service.js';
+import { billingLocalStore } from '../billing/vouchers.service.js';
+import { resolveEpisodeStreamForSync } from './asr-subtitle.service.js';
+import {
+  _setPlaybackDbQueryForTests,
+  createDbPlaybackSession,
+  resolveUserEntitlement,
+} from './playback-db.js';
+import { playbackRouter } from './playback.routes.js';
 import {
   buildPlaybackCapabilities,
   clearLiveLeasesForUser,
   createPlaybackSession,
   getCdnHealthSummary,
+  getLiveEpisodeSubtitles,
   listActivePlaybackSessions,
   proxyHlsRequest,
   releasePlaybackSession,
@@ -56,11 +65,12 @@ import {
 import { resetRateLimitersForTests } from '../../common/security.middleware.js';
 import {
   MAX_PLAYLIST_BYTES,
+  MAX_SINGLE_SEGMENT_BYTES,
   clearHlsPrewarmCache,
   getOrFetchPlaylist,
   getOrFetchSegment,
 } from './hls-prewarm.cache.js';
-import { submitSkipMarkers } from './skip-markers.service.js';
+import { clearAutoSkipCache, submitSkipMarkers } from './skip-markers.service.js';
 import { saveStoryBibleGlossary } from './story-bible-store.service.js';
 import { clearSubtitleCaches, storeCustomVtt } from './subtitle.service.js';
 
@@ -2466,5 +2476,335 @@ test('v1.0.31 CDN health EMA/LRU/decay, manifest probing, multi-server ranking, 
     env.supabaseRestEnabled = originalSupabaseRest;
     env.playbackSigningSecret = originalSecret;
     env.phimApiBaseUrl = originalBase;
+  }
+});
+
+test('v1.0.32 Playback DB/Routes/HLS: canceled-but-paid subscription, rented movie full resolution + headers_json probe + AniSkip fallback, VALID_PLATFORMS, live UUID guards, Story Bible RBAC, and bounded HLS proxy', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'playback-v1032-'));
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalDataDir = env.dataDir;
+  const originalSecret = env.playbackSigningSecret;
+  const originalSupabaseRest = env.supabaseRestEnabled;
+  const originalRedisUrl = env.redisUrl;
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.playbackSigningSecret = 'test-signing-secret-v1032';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  clearCdnHealthForTests();
+  clearAutoSkipCache();
+  clearHlsPrewarmCache();
+
+  try {
+    // 1. resolveUserEntitlement honors status='canceled' with active current_period_end
+    let entitlementSql = '';
+    _setPlaybackDbQueryForTests(async (sql) => {
+      if (sql.includes('FROM movie.user_subscriptions')) {
+        entitlementSql = sql;
+        return {
+          rowCount: 1,
+          rows: [
+            {
+              subscription_id: 'sub-canceled-paid',
+              plan_code: 'premium_monthly',
+              plan_name: 'Premium',
+              max_concurrent_streams: 4,
+              max_resolution: '4k',
+            },
+          ],
+        };
+      }
+      return { rowCount: 0, rows: [] };
+    });
+    const canceledEnt = await resolveUserEntitlement('00000000-0000-4000-8000-000000000010');
+    assert.equal(canceledEnt.hasPaidSubscription, true);
+    assert.equal(canceledEnt.maxResolution, '4k');
+    assert.equal(canceledEnt.maxConcurrentStreams, 4);
+    assert.ok(entitlementSql.includes("'canceled'"));
+    assert.ok(entitlementSql.includes('current_period_end IS NULL OR s.current_period_end > now()'));
+
+    // 2. createDbPlaybackSession: rented movie (title_type='movie', free user) gets hasRental=true & 4k, forwards per-asset headers_json, and populates AniSkip fallback
+    const userId = '00000000-0000-4000-8000-000000000020';
+    const episodeId = '00000000-0000-4000-8000-000000000021';
+    await billingLocalStore.mutate((state) => {
+      state.rentals = [
+        {
+          id: 'rental-1',
+          userId,
+          titleSlug: 'rented-4k-movie',
+          status: 'active',
+          expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        },
+      ];
+    });
+
+    const redisStore = new Map();
+    const redisZSets = new Map();
+    setRedisClientForTests({
+      isReady: true,
+      async get(key) {
+        return redisStore.get(key) ?? null;
+      },
+      async set(key, val) {
+        redisStore.set(key, val);
+        return 'OK';
+      },
+      async eval(_script, _numKeys, zkey, skey, _dkey, _nowMs, expMs, sid, _max, _ttl, payload) {
+        redisStore.set(skey, payload);
+        const set = redisZSets.get(zkey) || new Set();
+        set.add(sid);
+        redisZSets.set(zkey, set);
+        return [1, set.size];
+      },
+      async zrange(zkey) {
+        return Array.from(redisZSets.get(zkey) || []);
+      },
+      async mget(...keys) {
+        return keys.map((k) => redisStore.get(k) ?? null);
+      },
+    });
+    env.redisUrl = 'redis://127.0.0.1:6379';
+
+    const probedHeadersByUrl = new Map();
+    globalThis.fetch = async (url, init) => {
+      const strUrl = String(url);
+      if (strUrl.startsWith('https://api.aniskip.com/v2/skip-times/38000/1')) {
+        return jsonResponse({
+          found: true,
+          results: [{ skipType: 'op', interval: { startTime: 25, endTime: 115 } }],
+        });
+      }
+      if (strUrl.startsWith('https://protected-a.example/') || strUrl.startsWith('https://protected-b.example/')) {
+        probedHeadersByUrl.set(strUrl, init?.headers || {});
+        return new Response('#EXTM3U\n', {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    _setPlaybackDbQueryForTests(async (sql) => {
+      if (sql.includes('FROM movie.episodes e')) {
+        return {
+          rowCount: 1,
+          rows: [
+            {
+              id: episodeId,
+              episode_slug: 'full',
+              episode_title: 'Full',
+              title_id: '00000000-0000-4000-8000-000000000022',
+              episode_number: 1,
+              title_slug: 'rented-4k-movie',
+              title_name: 'Rented 4K Movie',
+              original_title: 'Rented 4K Movie',
+              release_year: 2025,
+              seo_meta: { malId: 38000 },
+              poster_url: null,
+              title_type: 'movie',
+              is_free_preview: true,
+              duration_seconds: 5400,
+              intro_start_seconds: null,
+              intro_end_seconds: null,
+              outro_start_seconds: null,
+            },
+          ],
+        };
+      }
+      if (sql.includes('FROM movie.media_assets')) {
+        return {
+          rowCount: 2,
+          rows: [
+            {
+              id: 'asset-a',
+              provider_type: 'external_hls',
+              provider_name: 'Server A',
+              manifest_url: 'https://protected-a.example/master.m3u8',
+              drm_protected: false,
+              drm_license_url: null,
+              drm_key_id: null,
+              max_resolution: '4k',
+              audio_language: 'vi',
+              headers_json: { Referer: 'https://ref-a.example/' },
+            },
+            {
+              id: 'asset-b',
+              provider_type: 'external_hls',
+              provider_name: 'Server B',
+              manifest_url: 'https://protected-b.example/master.m3u8',
+              drm_protected: false,
+              drm_license_url: null,
+              drm_key_id: null,
+              max_resolution: '1080p',
+              audio_language: 'vi',
+              headers_json: { Referer: 'https://ref-b.example/' },
+            },
+          ],
+        };
+      }
+      if (sql.includes('FROM movie.user_subscriptions')) {
+        return { rowCount: 0, rows: [] };
+      }
+      if (sql.includes('FROM movie.plans')) {
+        return {
+          rowCount: 1,
+          rows: [{ code: 'free', name: 'Miễn phí', max_concurrent_streams: 1, max_resolution: '720p' }],
+        };
+      }
+      if (sql.includes('FROM movie.user_devices')) {
+        return { rowCount: 0, rows: [] };
+      }
+      if (sql.includes('INSERT INTO movie.user_devices')) {
+        return { rowCount: 1, rows: [{ id: 'dev-uuid-1' }] };
+      }
+      if (sql.includes('FROM movie.subtitle_tracks')) {
+        return {
+          rowCount: 1,
+          rows: [
+            {
+              id: 'sub-1',
+              language_code: 'vi',
+              label: 'Tiếng Việt',
+              format: 'vtt',
+              url: 'https://cdn.example/sub.vtt',
+              is_default: true,
+            },
+          ],
+        };
+      }
+      return { rowCount: 0, rows: [] };
+    });
+
+    const dbSession = await createDbPlaybackSession({
+      user: { id: userId, role: 'viewer' },
+      episodeId,
+      deviceFingerprint: 'device-rental-4k',
+      platform: 'web',
+      deviceName: 'Web',
+    });
+    assert.equal(dbSession.entitlement.hasRental, true);
+    assert.equal(dbSession.maxResolution, '4k');
+    assert.equal(dbSession.entitlement.maxResolution, '4k');
+    assert.equal(probedHeadersByUrl.get('https://protected-a.example/master.m3u8')?.Referer, 'https://ref-a.example/');
+    assert.equal(probedHeadersByUrl.get('https://protected-b.example/master.m3u8')?.Referer, 'https://ref-b.example/');
+    assert.deepEqual(dbSession.skipMarkers, {
+      introStartSeconds: 25,
+      introEndSeconds: 115,
+      outroStartSeconds: null,
+      source: 'aniskip',
+    });
+
+    // 3. VALID_PLATFORMS accepts ios, desktop, tv, android_tv (fails with 404 Episode not found, not 400 Invalid platform)
+    for (const plat of ['ios', 'desktop', 'tv', 'android_tv']) {
+      await assert.rejects(
+        () =>
+          createPlaybackSession({
+            user: null,
+            episodeId: 'nonexistent-live-ep-id',
+            deviceFingerprint: 'device-plat-check',
+            platform: plat,
+          }),
+        (err) => err instanceof HttpError && err.statusCode === 404
+      );
+    }
+
+    // 4. Non-UUID live slugs do not crash with Postgres 22P02 when env.hasDatabaseUrl=true
+    env.hasDatabaseUrl = true;
+    await assert.rejects(
+      () => getLiveEpisodeSubtitles('ophim:non-uuid-slug:1'),
+      (err) => err instanceof HttpError && err.statusCode === 404
+    );
+    await assert.rejects(
+      () => resolveEpisodeStreamForSync({ episodeId: 'ophim:non-uuid-slug:1' }),
+      (err) => err instanceof HttpError && err.statusCode === 404
+    );
+    env.hasDatabaseUrl = false;
+
+    // 5. PUT /story-bible/:titleSlug requires admin/moderator role (403 for viewer, 200 for admin)
+    const storyBiblePutLayer = playbackRouter.stack.find(
+      (layer) => layer.route?.path === '/story-bible/:titleSlug' && layer.route.methods.put
+    );
+    assert.ok(storyBiblePutLayer, 'Expected PUT /story-bible/:titleSlug route');
+    const putHandler = storyBiblePutLayer.route.stack[storyBiblePutLayer.route.stack.length - 1].handle;
+    await assert.rejects(
+      () =>
+        putHandler(
+          {
+            user: { id: 'viewer-1', role: 'viewer' },
+            params: { titleSlug: 'rbac-title' },
+            body: { entries: [{ source: 'Naruto', target: 'Naruto' }] },
+          },
+          { json: () => {} }
+        ),
+      (err) => err instanceof HttpError && err.statusCode === 403
+    );
+    let savedByAdmin = null;
+    await putHandler(
+      {
+        user: { id: 'admin-1', role: 'admin' },
+        params: { titleSlug: 'rbac-title' },
+        body: { entries: [{ source: 'Naruto', target: 'Naruto', note: 'Main' }] },
+      },
+      {
+        json(payload) {
+          savedByAdmin = payload;
+        },
+      }
+    );
+    assert.equal(savedByAdmin?.titleSlug, 'rbac-title');
+    assert.equal(savedByAdmin?.entries?.length, 1);
+
+    // 6. HLS proxy cancels body on 502 and caps buffered response at MAX_SINGLE_SEGMENT_BYTES (413)
+    let cancelled502Body = false;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('fail-502')) {
+        return {
+          ok: false,
+          status: 502,
+          headers: new Headers(),
+          body: {
+            cancel: async () => {
+              cancelled502Body = true;
+            },
+          },
+        };
+      }
+      return new Response(Buffer.alloc(16), {
+        status: 200,
+        headers: {
+          'content-type': 'video/mp2t',
+          'content-length': String(MAX_SINGLE_SEGMENT_BYTES + 1024),
+        },
+      });
+    };
+    const failTok = signHlsProxyToken({ url: 'https://cdn.example/fail-502.ts', sessionId: 's1', episodeId: 'e1' });
+    await assert.rejects(
+      () => proxyHlsRequest({ token: failTok, stream: false }),
+      (err) => err instanceof HttpError && err.statusCode === 502
+    );
+    assert.equal(cancelled502Body, true);
+
+    const bigTok = signHlsProxyToken({ url: 'https://cdn.example/huge-seg.ts', sessionId: 's2', episodeId: 'e2' });
+    await assert.rejects(
+      () => proxyHlsRequest({ token: bigTok, stream: false }),
+      (err) => err instanceof HttpError && err.statusCode === 413
+    );
+  } finally {
+    _setPlaybackDbQueryForTests(null);
+    setRedisClientForTests(null);
+    clearCdnHealthForTests();
+    clearAutoSkipCache();
+    clearHlsPrewarmCache();
+    globalThis.fetch = originalFetch;
+    dns.lookup = originalLookup;
+    env.hasDatabaseUrl = originalHasDb;
+    env.dataDir = originalDataDir;
+    env.playbackSigningSecret = originalSecret;
+    env.supabaseRestEnabled = originalSupabaseRest;
+    env.redisUrl = originalRedisUrl;
+    await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

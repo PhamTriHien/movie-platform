@@ -19,6 +19,7 @@ import 'package:movie_client_app/domain/models/auth_models.dart';
 import 'package:movie_client_app/domain/models/playback_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/domain/ports/auth_session_port.dart';
+import 'package:movie_client_app/ui/features/watch/watch_handoff_remote_controller.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -507,7 +508,10 @@ sheet-zero.webp#xywh=0,0,0,90
         final clearedQuiet = updated.copyWith(clearQuietHours: true);
         expect(clearedQuiet.quietHoursStartHour, isNull);
         expect(clearedQuiet.quietHoursEndHour, isNull);
-        expect(clearedQuiet.toJson().containsKey('quietHoursStartHour'), isFalse);
+        expect(clearedQuiet.toJson().containsKey('quietHoursStartHour'), isTrue);
+        expect(clearedQuiet.toJson()['quietHoursStartHour'], isNull);
+        expect(clearedQuiet.toJson().containsKey('quietHoursEndHour'), isTrue);
+        expect(clearedQuiet.toJson()['quietHoursEndHour'], isNull);
 
         final sanitized = AppSettings.fromJson({
           'bingeCountdownSeconds': 99,
@@ -1121,7 +1125,7 @@ sheet-zero.webp#xywh=0,0,0,90
       },
     );
 
-    test('falls back to access_token when POST /v1/events/ticket returns 404', () async {
+    test('falls back to Authorization header without query access_token when POST /v1/events/ticket returns 404', () async {
       http.BaseRequest? seenStreamReq;
       final mockClient = MockClient.streaming((request, _) async {
         if (request.url.path == '/v1/events/ticket') {
@@ -1156,8 +1160,8 @@ sheet-zero.webp#xywh=0,0,0,90
 
       expect(seenStreamReq, isNotNull);
       expect(
-        seenStreamReq!.url.queryParameters['access_token'],
-        'legacy-jwt-token',
+        seenStreamReq!.url.queryParameters.containsKey('access_token'),
+        isFalse,
       );
       expect(seenStreamReq!.headers['Authorization'], 'Bearer legacy-jwt-token');
     });
@@ -1538,5 +1542,242 @@ sheet-zero.webp#xywh=0,0,0,90
       expect(event.reconnectDelaySeconds, 2);
       expect(repo.isConnected, isFalse);
     });
+  });
+
+  group('WatchHandoffRemoteController v1.0.32 hardening', () {
+    test(
+      'coalesces forced broadcastSelfPlaybackState with 300ms trailing debounce and single-flight dirty tracking',
+      () async {
+        final sentBodies = <Map<String, dynamic>>[];
+        Completer<void>? gateFirstPost;
+        var concurrentPosts = 0;
+        var maxConcurrentPosts = 0;
+
+        final mockHttp = MockClient((request) async {
+          if (request.method == 'POST' &&
+              request.url.path.endsWith('/playback-state')) {
+            concurrentPosts += 1;
+            if (concurrentPosts > maxConcurrentPosts) {
+              maxConcurrentPosts = concurrentPosts;
+            }
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            sentBodies.add(body);
+            final gate = gateFirstPost;
+            if (gate != null && !gate.isCompleted) {
+              await gate.future;
+            }
+            concurrentPosts -= 1;
+            return _jsonResp({'delivered': 1});
+          }
+          return _jsonResp({});
+        });
+
+        final auth = _TestAuthSession(isSignedIn: true);
+        final api = ApiClient(
+          baseUrl: 'http://127.0.0.1:4000',
+          httpClient: mockHttp,
+          tokenProvider: auth.getValidAccessToken,
+        );
+        final repo = PlaybackRepository(
+          apiClient: api,
+          authSession: auth,
+          httpClient: mockHttp,
+        );
+        final controller = WatchHandoffRemoteController(
+          playbackRepository: repo,
+          authSession: auth,
+        );
+        addTearDown(() {
+          controller.dispose();
+          repo.dispose();
+        });
+
+        // Rapid burst of 10 forced volume changes should coalesce to 1 trailing POST
+        for (var v = 10; v <= 100; v += 10) {
+          controller.broadcastSelfPlaybackState(
+            state: DevicePlaybackState(
+              titleSlug: 'movie-a',
+              episodeId: 'ep-1',
+              positionSeconds: 45,
+              durationSeconds: 600,
+              isPlaying: true,
+              volume: v.toDouble(),
+            ),
+            force: true,
+          );
+        }
+        expect(sentBodies, isEmpty);
+
+        await Future<void>.delayed(const Duration(milliseconds: 380));
+        expect(sentBodies, hasLength(1));
+        expect(sentBodies.single['volume'], 100.0);
+
+        // Trigger an in-flight POST and issue another forced update while busy
+        gateFirstPost = Completer<void>();
+        controller.broadcastSelfPlaybackState(
+          state: const DevicePlaybackState(
+            titleSlug: 'movie-a',
+            episodeId: 'ep-1',
+            positionSeconds: 60,
+            durationSeconds: 600,
+            isPlaying: true,
+            volume: 60.0,
+          ),
+          force: true,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 360));
+        expect(sentBodies, hasLength(2));
+        expect(sentBodies.last['volume'], 60.0);
+
+        // While POST #2 is still in flight, fire forced update -> must stay single-flight
+        controller.broadcastSelfPlaybackState(
+          state: const DevicePlaybackState(
+            titleSlug: 'movie-a',
+            episodeId: 'ep-1',
+            positionSeconds: 75,
+            durationSeconds: 600,
+            isPlaying: true,
+            volume: 35.0,
+          ),
+          force: true,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(sentBodies, hasLength(2));
+        expect(maxConcurrentPosts, 1);
+
+        // Release in-flight POST -> pending dirty state dispatches after debounce
+        gateFirstPost.complete();
+        await Future<void>.delayed(const Duration(milliseconds: 420));
+        expect(sentBodies, hasLength(3));
+        expect(sentBodies.last['volume'], 35.0);
+        expect(sentBodies.last['positionSeconds'], 75.0);
+        expect(maxConcurrentPosts, 1);
+      },
+    );
+
+    test(
+      'uses 0..100 volume scale, correlates commandId ACKs ignoring stale ACKs, and marks missing target offline on loadDevices',
+      () async {
+        var commandCounter = 0;
+        var onlineDevicesPayload = <Map<String, dynamic>>[
+          {
+            'deviceId': 'fp-tv-target',
+            'deviceName': 'TV Phòng Khách',
+            'platform': 'android_tv',
+            'isOnline': true,
+          },
+        ];
+
+        final mockHttp = MockClient((request) async {
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/devices/fp-tv-target/remote-command') {
+            commandCounter += 1;
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            return _jsonResp({
+              'deviceId': 'fp-tv-target',
+              'command': body['command'],
+              'delivered': 1,
+              'commandId': 'cmd-$commandCounter',
+            });
+          }
+          if (request.method == 'GET' && request.url.path == '/v1/devices/online') {
+            return _jsonResp({'items': onlineDevicesPayload});
+          }
+          return _jsonResp({});
+        });
+
+        final auth = _TestAuthSession(isSignedIn: true);
+        final api = ApiClient(
+          baseUrl: 'http://127.0.0.1:4000',
+          httpClient: mockHttp,
+          tokenProvider: auth.getValidAccessToken,
+        );
+        final repo = PlaybackRepository(
+          apiClient: api,
+          authSession: auth,
+          httpClient: mockHttp,
+        );
+        final realtime = RealtimeEventsService(
+          authSession: auth,
+          enableRealtimeEvents: false,
+        );
+        final controller = WatchHandoffRemoteController(
+          playbackRepository: repo,
+          authSession: auth,
+          realtimeEventsService: realtime,
+        );
+        addTearDown(() {
+          controller.dispose();
+          realtime.dispose();
+          repo.dispose();
+        });
+
+        controller.selectRemoteTarget(
+          const OnlineDevice(
+            deviceId: 'fp-tv-target',
+            deviceName: 'TV Phòng Khách',
+            platform: 'android_tv',
+            isOnline: true,
+            playbackState: DevicePlaybackState(
+              positionSeconds: 100,
+              durationSeconds: 600,
+              isPlaying: true,
+              volume: 50,
+            ),
+          ),
+        );
+
+        // Volume 1.0 must remain 1.0% (NOT 100.0%)
+        final volOk = await controller.sendRemoteCommand(
+          command: 'volume',
+          value: 1,
+        );
+        expect(volOk, isTrue);
+        expect(controller.activeTargetPlaybackState?.volume, 1.0);
+
+        // Send two consecutive seeks -> cmd-2 then cmd-3
+        await controller.sendRemoteCommand(command: 'seek', value: 120);
+        await controller.sendRemoteCommand(command: 'seek', value: 260);
+        expect(controller.activeTargetPlaybackState?.positionSeconds, 260.0);
+
+        // Stale ACK for cmd-2 must be ignored
+        realtime.handleRawEvent(
+          'remote_command_ack',
+          jsonEncode({
+            'deviceId': 'fp-tv-target',
+            'command': 'seek',
+            'commandId': 'cmd-2',
+            'ok': true,
+            'positionSeconds': 120.0,
+            'isPlaying': true,
+          }),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(controller.activeTargetPlaybackState?.positionSeconds, 260.0);
+        expect(controller.lastCommandAck, isNull);
+
+        // Matching ACK for cmd-3 is accepted
+        realtime.handleRawEvent(
+          'remote_command_ack',
+          jsonEncode({
+            'deviceId': 'fp-tv-target',
+            'command': 'seek',
+            'commandId': 'cmd-3',
+            'ok': true,
+            'positionSeconds': 261.0,
+            'isPlaying': true,
+          }),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(controller.activeTargetPlaybackState?.positionSeconds, 261.0);
+        expect(controller.lastCommandAck?.commandId, 'cmd-3');
+
+        // Target disappears from online devices -> marked offline cleanly
+        onlineDevicesPayload = const [];
+        await controller.loadDevices();
+        expect(controller.activeRemoteTarget, isNotNull);
+        expect(controller.activeRemoteTarget!.isOnline, isFalse);
+      },
+    );
   });
 }

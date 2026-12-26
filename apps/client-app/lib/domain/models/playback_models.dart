@@ -1392,12 +1392,14 @@ class RemoteControlCommand {
   const RemoteControlCommand({
     required this.command,
     this.value,
+    this.commandId,
     this.senderDeviceId,
     this.senderDeviceName,
   });
 
   final String command;
   final num? value;
+  final String? commandId;
   final String? senderDeviceId;
   final String? senderDeviceName;
 
@@ -1414,6 +1416,7 @@ class RemoteControlCommand {
     return RemoteControlCommand(
       command: json['command']?.toString().trim().toLowerCase() ?? '',
       value: parsedValue,
+      commandId: _cleanOpt(json['commandId']),
       senderDeviceId: _cleanOpt(json['senderDeviceId']),
       senderDeviceName: _cleanOpt(json['senderDeviceName']),
     );
@@ -1422,6 +1425,7 @@ class RemoteControlCommand {
   Map<String, dynamic> toJson() => {
         'command': command,
         if (value != null) 'value': value,
+        if (commandId != null) 'commandId': commandId,
         if (senderDeviceId != null) 'senderDeviceId': senderDeviceId,
         if (senderDeviceName != null) 'senderDeviceName': senderDeviceName,
       };

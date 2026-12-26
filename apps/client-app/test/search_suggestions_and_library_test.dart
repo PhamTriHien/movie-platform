@@ -17,6 +17,7 @@ import 'package:movie_client_app/data/services/api_client.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
 import 'package:movie_client_app/domain/models/auth_models.dart';
 import 'package:movie_client_app/domain/models/offline_models.dart';
+import 'package:movie_client_app/domain/models/playback_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/domain/ports/auth_session_port.dart';
 import 'package:movie_client_app/offline/desktop_offline_vault.dart';
@@ -984,6 +985,102 @@ void main() {
         await tester.tap(find.byIcon(Icons.visibility_rounded));
         await tester.pumpAndSettle();
         expect(find.text('Phim Ngắn Chia Sẻ'), findsOneWidget);
+      },
+    );
+  });
+
+  group('LibraryViewModel saved moments filtering & snapshot cleanup', () {
+    test(
+      'filters saved moments with history search query and removes PNG snapshot file on delete',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp('lib_moments_');
+        final db = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: p.join(tempDir.path, 'vault.db'),
+        );
+        addTearDown(() async {
+          await db.close();
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final thumbFile = File(p.join(tempDir.path, 'moment_a.png'));
+        await thumbFile.writeAsBytes(const <int>[137, 80, 78, 71, 13, 10, 26, 10]);
+        expect(await thumbFile.exists(), isTrue);
+
+        final auth = _TestAuthSession(signedIn: false);
+        addTearDown(auth.dispose);
+        final apiClient = ApiClient(
+          baseUrl: 'http://localhost:4000',
+          httpClient: MockClient((_) async => _json({})),
+        );
+        final playbackRepo = PlaybackRepository(
+          apiClient: apiClient,
+          authSession: auth,
+          localDb: db,
+        );
+        final catalogRepo = CatalogRepository(
+          apiClient: apiClient,
+          localDb: db,
+          authSession: auth,
+        );
+        final offlineRepo = OfflineRepository(
+          apiClient: apiClient,
+          authSession: auth,
+          localDb: db,
+          desktopVault: DesktopOfflineVault(
+            vaultRootProvider: () async => tempDir,
+          ),
+          androidBridge: AndroidMedia3OfflineBridge(),
+        );
+
+        await playbackRepo.saveTimestampMoment(
+          TimestampMoment(
+            id: 'mom-a',
+            episodeId: 'ep-1',
+            titleSlug: 'dao-hai-tac',
+            titleName: 'Đảo Hải Tặc',
+            episodeLabel: 'Tập 10',
+            positionSeconds: 120,
+            note: 'Cảnh chiến đấu đỉnh cao',
+            thumbnailPath: thumbFile.path,
+            createdAt: DateTime.utc(2026, 12, 26, 10, 0),
+          ),
+        );
+        await playbackRepo.saveTimestampMoment(
+          TimestampMoment(
+            id: 'mom-b',
+            episodeId: 'ep-2',
+            titleSlug: 'tham-tu-lung-danh',
+            titleName: 'Thám Tử Lừng Danh',
+            episodeLabel: 'Tập 5',
+            positionSeconds: 300,
+            note: 'Phá án bất ngờ',
+            createdAt: DateTime.utc(2026, 12, 26, 11, 0),
+          ),
+        );
+
+        final vm = LibraryViewModel(
+          catalogRepository: catalogRepo,
+          offlineRepository: offlineRepo,
+          authSession: auth,
+          playbackRepository: playbackRepo,
+        );
+        addTearDown(vm.dispose);
+
+        await vm.load(force: true);
+        expect(vm.savedMoments, hasLength(2));
+
+        vm.setHistorySearchQuery('hai tac');
+        expect(vm.filteredSavedMoments, hasLength(1));
+        expect(vm.filteredSavedMoments.single.id, 'mom-a');
+
+        await vm.deleteTimestampMoment('mom-a');
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(vm.savedMoments, hasLength(1));
+        expect(vm.savedMoments.single.id, 'mom-b');
+        expect(await thumbFile.exists(), isFalse);
       },
     );
   });

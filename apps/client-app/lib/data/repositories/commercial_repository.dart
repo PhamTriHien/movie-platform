@@ -501,6 +501,67 @@ class CommercialRepository {
     activityBus?.notifyNotificationsChanged();
   }
 
+  Future<({bool enabled, String? publicKey, String? subject})>
+      fetchPushConfig() async {
+    final json = await _apiClient.getJson('/v1/notifications/push-config');
+    final map = json is Map<String, dynamic>
+        ? json
+        : (json is Map
+            ? Map<String, dynamic>.from(json)
+            : const <String, dynamic>{});
+    final rawKey = map['publicKey']?.toString().trim();
+    final rawSubject = map['subject']?.toString().trim();
+    final enabled = map['enabled'] == true || map['configured'] == true;
+    return (
+      enabled: enabled,
+      publicKey: (rawKey != null && rawKey.isNotEmpty) ? rawKey : null,
+      subject: (rawSubject != null && rawSubject.isNotEmpty)
+          ? rawSubject
+          : null,
+    );
+  }
+
+  Future<void> savePushSubscription({
+    required String endpoint,
+    required String p256dh,
+    required String auth,
+    String? deviceLabel,
+    String? userAgent,
+  }) async {
+    final cleanEndpoint = endpoint.trim();
+    final cleanP256dh = p256dh.trim();
+    final cleanAuth = auth.trim();
+    if (cleanEndpoint.isEmpty || cleanP256dh.isEmpty || cleanAuth.isEmpty) {
+      throw ArgumentError('Thông tin đăng ký thông báo đẩy không hợp lệ.');
+    }
+    final cleanLabel = deviceLabel?.trim();
+    final cleanUserAgent = userAgent?.trim();
+    await _apiClient.postJson(
+      '/v1/notifications/push-subscription',
+      body: {
+        'endpoint': cleanEndpoint,
+        'keys': {
+          'p256dh': cleanP256dh,
+          'auth': cleanAuth,
+        },
+        if (cleanLabel != null && cleanLabel.isNotEmpty)
+          'deviceLabel': cleanLabel,
+        if (cleanUserAgent != null && cleanUserAgent.isNotEmpty)
+          'userAgent': cleanUserAgent,
+      },
+    );
+  }
+
+  Future<void> deletePushSubscription(String endpoint) async {
+    final cleanEndpoint = endpoint.trim();
+    if (cleanEndpoint.isEmpty) return;
+    await _apiClient.deleteJson(
+      '/v1/notifications/push-subscription',
+      queryParameters: {'endpoint': cleanEndpoint},
+      body: {'endpoint': cleanEndpoint},
+    );
+  }
+
   Future<int> syncReminderAlerts() async {
     final fingerprint = await _authSession.getOrCreateDeviceFingerprint();
     final json = await _apiClient.postJson(

@@ -22,8 +22,11 @@ import 'package:movie_client_app/data/repositories/watch_party_repository.dart';
 import 'package:movie_client_app/data/services/api_client.dart';
 import 'package:movie_client_app/data/services/auth_service.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
+import 'package:movie_client_app/data/services/realtime_events_service.dart';
 import 'package:movie_client_app/data/services/secure_key_value_store.dart';
+import 'package:movie_client_app/domain/models/app_settings.dart';
 import 'package:movie_client_app/domain/models/auth_models.dart';
+import 'package:movie_client_app/domain/models/playback_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/domain/ports/auth_session_port.dart';
 import 'package:movie_client_app/domain/ports/window_control_port.dart';
@@ -388,6 +391,7 @@ class _FakeWindowControl implements WindowControlPort {
     String? episodeTitle,
     int? seasonNumber,
     int? episodeNumber,
+    String posterAspectRatio = '16:9',
   }) async =>
       false;
 
@@ -416,6 +420,9 @@ class _FakeWindowControl implements WindowControlPort {
 
   @override
   Future<void> setScreenBrightness(double brightness) async {}
+
+  @override
+  Future<bool> attachChildProcessToJob(int pid) async => false;
 }
 
 http.Response _json(Object payload, [int status = 200]) {
@@ -1268,4 +1275,387 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });
+
+  test('AppSettings.toJson explicitly preserves null keys for quiet hours and optional tracks', () {
+    const configured = AppSettings(
+      quietHoursStartHour: 22,
+      quietHoursEndHour: 7,
+      preferredAudioLanguage: 'vi',
+      preferredSubtitleLanguage: 'en',
+      aiDubVoice: 'tram_am',
+    );
+    final cleared = configured.copyWith(clearQuietHours: true);
+    final clearedJson = cleared.toJson();
+    expect(clearedJson.containsKey('quietHoursStartHour'), isTrue);
+    expect(clearedJson['quietHoursStartHour'], isNull);
+    expect(clearedJson.containsKey('quietHoursEndHour'), isTrue);
+    expect(clearedJson['quietHoursEndHour'], isNull);
+
+    final defaultsJson = const AppSettings().toJson();
+    for (final key in const [
+      'quietHoursStartHour',
+      'quietHoursEndHour',
+      'preferredAudioLanguage',
+      'preferredSubtitleLanguage',
+      'aiDubVoice',
+    ]) {
+      expect(defaultsJson.containsKey(key), isTrue);
+      expect(defaultsJson[key], isNull);
+    }
+  });
+
+  test('Wave 2 repositories: remote commandId, profile moments, watchHistoryPaused sync, backup sync, push APIs & AuthRepository ApiClient reuse', () async {
+    final tempDir = await Directory.systemTemp.createTemp('wave2_repo_hardening_');
+    final localDb = LocalOfflineDb(
+      databaseFactoryOverride: databaseFactoryFfi,
+      databasePathOverride: p.join(tempDir.path, 'wave2.db'),
+    );
+    addTearDown(() async {
+      await localDb.close();
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final capturedRequests = <({String method, String path, String? query, Map<String, dynamic>? body})>[];
+    final mockClient = MockClient((request) async {
+      Map<String, dynamic>? body;
+      if (request.body.trim().isNotEmpty) {
+        final decoded = jsonDecode(request.body);
+        if (decoded is Map) body = Map<String, dynamic>.from(decoded);
+      }
+      capturedRequests.add((
+        method: request.method,
+        path: request.url.path,
+        query: request.url.query.isEmpty ? null : request.url.query,
+        body: body,
+      ));
+      if (request.url.path.endsWith('/remote-command')) {
+        return _json({
+          'commandId': 'cmd-uuid-99',
+          'deviceId': 'tv-1',
+          'command': 'pause',
+          'delivered': 1,
+        });
+      }
+      if (request.url.path == '/v1/notifications/push-config') {
+        return _json({
+          'enabled': true,
+          'publicKey': 'BEl-test-vapid-key',
+          'subject': 'mailto:ops@movie.local',
+        });
+      }
+      if (request.url.path == '/v1/activity/sync/bootstrap') {
+        return _json({
+          'syncedAt': '2026-12-26T20:00:00.000Z',
+          'profiles': const [],
+          'watchProgress': const [],
+          'watchlist': const [],
+          'collections': const [],
+        });
+      }
+      return _json({'ok': true});
+    });
+
+    final apiClient = ApiClient(
+      baseUrl: 'https://api.example.com',
+      httpClient: mockClient,
+    );
+    final authSession = _TestAuthSession(signedIn: true);
+    final secureStore = _InMemorySecureStore();
+
+    // 1. RemoteControlCommand & PlaybackRepository commandId + active profile moments
+    final parsedCmd = RemoteControlCommand.fromJson({
+      'commandId': 'cmd-from-sse',
+      'command': 'seek',
+      'value': 120,
+    });
+    expect(parsedCmd.commandId, 'cmd-from-sse');
+    expect(parsedCmd.toJson()['commandId'], 'cmd-from-sse');
+
+    var activeProfile = 'default';
+    final playbackRepo = PlaybackRepository(
+      apiClient: apiClient,
+      authSession: authSession,
+      localDb: localDb,
+      activeProfileIdProvider: () => activeProfile,
+    );
+    addTearDown(playbackRepo.dispose);
+    final remoteRes = await playbackRepo.sendRemoteCommand(
+      deviceId: 'tv-1',
+      command: 'pause',
+    );
+    expect(remoteRes.delivered, 1);
+    expect(remoteRes.commandId, 'cmd-uuid-99');
+
+    final thumbFile = File(p.join(tempDir.path, 'moment_signout.png'));
+    await thumbFile.writeAsBytes(const [137, 80, 78, 71]);
+    await playbackRepo.saveTimestampMoment(
+      TimestampMoment(
+        id: 'm-default',
+        episodeId: 'ep-1',
+        titleSlug: 'film-1',
+        titleName: 'Film 1',
+        positionSeconds: 45,
+        thumbnailPath: thumbFile.path,
+        createdAt: DateTime.utc(2026, 12, 26, 15, 0),
+      ),
+    );
+    activeProfile = 'kids';
+    expect(await playbackRepo.listTimestampMoments(), isEmpty);
+    activeProfile = 'default';
+    expect(
+      await playbackRepo.getTimestampMomentThumbnailPath('m-default'),
+      thumbFile.path,
+    );
+
+    // 2. CatalogRepository.setWatchHistoryPaused updates settingsUpdatedAtKey & pushes PUT /v1/activity/settings
+    final catalogRepo = CatalogRepository(
+      apiClient: apiClient,
+      localDb: localDb,
+      activeProfileIdProvider: () => 'default',
+      authSession: authSession,
+    );
+    await catalogRepo.setWatchHistoryPaused(true);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(
+      await localDb.getSetting(SettingsRepository.settingsUpdatedAtKey),
+      isNotNull,
+    );
+    final pausedPut = capturedRequests.firstWhere(
+      (r) => r.method == 'PUT' && r.path == '/v1/activity/settings',
+    );
+    expect(
+      (pausedPut.body?['watchHistoryPausedByProfile'] as Map)['default'],
+      isTrue,
+    );
+
+    // 3. CommercialRepository Web Push APIs
+    final commercialRepo = CommercialRepository(
+      apiClient: apiClient,
+      authSession: authSession,
+    );
+    final pushCfg = await commercialRepo.fetchPushConfig();
+    expect(pushCfg.enabled, isTrue);
+    expect(pushCfg.publicKey, 'BEl-test-vapid-key');
+    expect(pushCfg.subject, 'mailto:ops@movie.local');
+    await commercialRepo.savePushSubscription(
+      endpoint: 'https://push.example.org/sub/1',
+      p256dh: 'p256dh-key',
+      auth: 'auth-secret',
+      userAgent: 'TestUA/1.0',
+    );
+    final pushPost = capturedRequests.firstWhere(
+      (r) => r.method == 'POST' && r.path == '/v1/notifications/push-subscription',
+    );
+    expect(pushPost.body?['endpoint'], 'https://push.example.org/sub/1');
+    expect((pushPost.body?['keys'] as Map)['p256dh'], 'p256dh-key');
+    await commercialRepo.deletePushSubscription('https://push.example.org/sub/1');
+    expect(
+      capturedRequests.any(
+        (r) =>
+            r.method == 'DELETE' &&
+            r.path == '/v1/notifications/push-subscription',
+      ),
+      isTrue,
+    );
+
+    // 4. UserSyncRepository importUserBackupJson triggers cloud sync & signOut cleans PNG artifacts
+    final profileRepo = ProfileRepository(
+      localDb: localDb,
+      secureStore: secureStore,
+      apiClient: apiClient,
+      authSession: authSession,
+    );
+    await profileRepo.load();
+    final settingsRepo = SettingsRepository(
+      localDb: localDb,
+      apiClient: apiClient,
+      authSession: authSession,
+    );
+    await settingsRepo.load();
+    final coinRepo = CoinRepository(
+      apiClient: apiClient,
+      authSession: authSession,
+    );
+    var clearArtifactsCallbackCalled = false;
+    final userSyncRepo = UserSyncRepository(
+      apiClient: apiClient,
+      authSession: authSession,
+      localDb: localDb,
+      secureStore: secureStore,
+      profileRepository: profileRepo,
+      settingsRepository: settingsRepo,
+      coinRepository: coinRepo,
+      onClearLocalArtifacts: () async {
+        clearArtifactsCallbackCalled = true;
+      },
+    );
+    settingsRepo.attachOnBackupImported(
+      () => userSyncRepo.syncNow(forceResync: true),
+    );
+
+    await userSyncRepo.importUserBackupJson(
+      jsonEncode({
+        'version': 2,
+        'settings': {'playbackSpeed': 1.75},
+      }),
+    );
+    await userSyncRepo.inFlightSync;
+    expect(
+      capturedRequests.any(
+        (r) => r.method == 'POST' && r.path == '/v1/activity/sync/bootstrap',
+      ),
+      isTrue,
+    );
+
+    await userSyncRepo.clearLocalUserDataOnSignOut();
+    expect(clearArtifactsCallbackCalled, isTrue);
+    expect(await thumbFile.exists(), isFalse);
+    expect(await localDb.listTimestampMoments(), isEmpty);
+
+    // 5. AuthRepository.attachApiClient reuses shared ApiClient
+    final authService = AuthService(secureStorage: secureStore, httpClient: mockClient);
+    final authRepo = AuthRepository(
+      authService: authService,
+      secureStore: secureStore,
+      defaultApiBaseUrl: 'https://api.example.com',
+    );
+    addTearDown(authRepo.dispose);
+    authRepo.attachApiClient(apiClient);
+    await authRepo.deleteAccount();
+    expect(
+      capturedRequests.any((r) => r.method == 'DELETE' && r.path == '/v1/auth/me'),
+      isTrue,
+    );
+  });
+
+  test('RealtimeEventsService avoids access_token URL fallback, guards dead connections, and aborts in-flight connects', () async {
+    // 1. IO fallback when /v1/events/ticket fails: uses Authorization header, NEVER ?access_token=
+    final ioRequests = <http.BaseRequest>[];
+    var failFirstStream = true;
+    final ioClient = MockClient.streaming((request, _) async {
+      if (request.url.path == '/v1/events/ticket') {
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+      }
+      if (request.url.path == '/v1/events/stream') {
+        ioRequests.add(request);
+        if (failFirstStream) {
+          failFirstStream = false;
+          return http.StreamedResponse(const Stream<List<int>>.empty(), 500);
+        }
+        final controller = StreamController<List<int>>();
+        controller.add(utf8.encode('event: connected\ndata: {"ok":true}\n\n'));
+        return http.StreamedResponse(
+          controller.stream,
+          200,
+          headers: const {'content-type': 'text/event-stream'},
+        );
+      }
+      return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+    });
+
+    final authSession = _TestAuthSession(signedIn: true);
+    final ioService = RealtimeEventsService(
+      authSession: authSession,
+      enableRealtimeEvents: true,
+      httpClientFactory: () => ioClient,
+      isWebOverride: false,
+    );
+    addTearDown(ioService.dispose);
+
+    ioService.start();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(ioRequests, hasLength(1));
+    expect(ioRequests.first.url.queryParameters.containsKey('access_token'), isFalse);
+    expect(ioRequests.first.headers['Authorization'], 'Bearer jwt-hardening-token');
+    expect(ioService.isConnected, isFalse);
+
+    // Dead-connection guard: auth listener notification MUST trigger reconnect instead of being blocked by dead _connection
+    authSession.notifyListeners();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(ioRequests.length, greaterThanOrEqualTo(2));
+    expect(ioService.isConnected, isTrue);
+
+    // 2. Web mode when /v1/events/ticket fails: NEVER opens /v1/events/stream with JWT query param
+    var webStreamOpened = false;
+    var webTicketAttempts = 0;
+    final webClient = MockClient.streaming((request, _) async {
+      if (request.url.path == '/v1/events/ticket') {
+        webTicketAttempts += 1;
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 503);
+      }
+      if (request.url.path == '/v1/events/stream') {
+        webStreamOpened = true;
+      }
+      return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+    });
+    final webService = RealtimeEventsService(
+      authSession: authSession,
+      enableRealtimeEvents: true,
+      httpClientFactory: () => webClient,
+      isWebOverride: true,
+    );
+    addTearDown(webService.dispose);
+
+    webService.start();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(webTicketAttempts, greaterThanOrEqualTo(1));
+    expect(webStreamOpened, isFalse);
+
+    // 3. In-flight client.send(request) abort closes client immediately when stop() is called
+    var abortClosed = false;
+    final hangingCompleter = Completer<http.StreamedResponse>();
+    final abortClient = _AbortableMockHttpClient(
+      onSend: (request) {
+        if (request.url.path == '/v1/events/ticket') {
+          return Future.value(
+            http.StreamedResponse(
+              Stream<List<int>>.value(
+                utf8.encode(jsonEncode({'ticket': 'hang-ticket'})),
+              ),
+              200,
+            ),
+          );
+        }
+        return hangingCompleter.future;
+      },
+      onClose: () {
+        abortClosed = true;
+        if (!hangingCompleter.isCompleted) {
+          hangingCompleter.completeError(StateError('aborted'));
+        }
+      },
+    );
+    final abortService = RealtimeEventsService(
+      authSession: authSession,
+      enableRealtimeEvents: true,
+      httpClientFactory: () => abortClient,
+      isWebOverride: false,
+    );
+    addTearDown(abortService.dispose);
+    abortService.start();
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    await abortService.stop();
+    expect(abortClosed, isTrue);
+  });
+}
+
+class _AbortableMockHttpClient extends http.BaseClient {
+  _AbortableMockHttpClient({
+    required this.onSend,
+    required this.onClose,
+  });
+
+  final Future<http.StreamedResponse> Function(http.BaseRequest request) onSend;
+  final VoidCallback onClose;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) => onSend(request);
+
+  @override
+  void close() {
+    onClose();
+    super.close();
+  }
 }

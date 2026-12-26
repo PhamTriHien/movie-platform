@@ -73,6 +73,8 @@ BLOCKED_HOSTNAMES = {
     'metadata.goog',
 }
 ATTR_RE = re.compile(r'([A-Z0-9-]+)=("([^"]*)"|[^,\s]*)')
+_HEADER_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
+_HEADER_KEY_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 MAX_SEGMENT_FETCH_BYTES = 16 * 1024 * 1024
 PNG_MAGIC = b'\x89PNG'
 PNG_IEND = b'IEND'
@@ -88,11 +90,16 @@ def sanitize_headers(raw_headers):
     for key, value in raw_headers.items():
         if not isinstance(key, str) or not isinstance(value, str):
             continue
-        if key.lower() in FORBIDDEN_HEADERS:
+        if _HEADER_CTRL_RE.search(key):
             continue
-        safe_val = value.replace('\r', '').replace('\n', '').strip()
+        clean_key = key.strip()
+        if not clean_key or not _HEADER_KEY_RE.match(clean_key):
+            continue
+        if clean_key.lower() in FORBIDDEN_HEADERS:
+            continue
+        safe_val = _HEADER_CTRL_RE.sub('', value).strip()
         if safe_val:
-            clean[key] = safe_val
+            clean[clean_key] = safe_val
     return clean
 
 
@@ -266,6 +273,11 @@ def safe_fetch_bytes(raw_url, headers, timeout_sec=15.0, retries=2, byterange=No
                 if len(data) > max_bytes:
                     raise ValueError('Segment exceeds size limit')
                 return data, resp.geturl()
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if (exc.code != 429 and not (500 <= exc.code < 600)) or attempt >= retries - 1:
+                raise
+            time.sleep(0.3 * (attempt + 1))
         except _RETRY_ERRORS as exc:
             last_exc = exc
             if attempt < retries - 1:

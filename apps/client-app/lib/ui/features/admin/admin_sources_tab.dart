@@ -282,7 +282,8 @@ extension _AdminSourcesTab on _AdminScreenState {
       return const Center(child: CircularProgressIndicator());
     }
 
-    final primary = Theme.of(context).colorScheme.primary;
+    final colorScheme = Theme.of(context).colorScheme;
+    final primary = colorScheme.primary;
     final datasets = _viewModel.datasetsStatus;
     final filteredSources = _viewModel.sources
         .where(
@@ -306,6 +307,15 @@ extension _AdminSourcesTab on _AdminScreenState {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
+                      if (_viewModel.sourcesError != null) ...[
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: Text(
+                            _viewModel.sourcesError!,
+                            style: TextStyle(color: colorScheme.error),
+                          ),
+                        ),
+                      ],
                       Text(
                         'Nguồn danh mục phim (${_viewModel.sources.length})',
                         style: Theme.of(context)
@@ -377,7 +387,7 @@ extension _AdminSourcesTab on _AdminScreenState {
                                 ? Icons.check_circle
                                 : Icons.pause_circle,
                             color: source.available
-                                ? Colors.greenAccent
+                                ? AppTheme.success
                                 : AppTheme.textSecondary,
                           ),
                           title: Text(

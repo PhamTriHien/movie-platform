@@ -6,6 +6,8 @@ import '../../domain/models/user_collection.dart';
 import '../../domain/models/viewer_profile.dart';
 
 abstract class LocalOfflineStore {
+  static const int maxShortWatchHistoryPerProfile = 100;
+
   Future<void> upsertDownload(LocalOfflineRecord record);
 
   Future<List<LocalOfflineRecord>> listDownloads();
@@ -219,19 +221,43 @@ abstract class LocalOfflineStore {
     String? episodeId,
     String? titleSlug,
     int limit = 100,
+    String profileId = ViewerProfile.defaultProfileId,
   });
 
-  Future<void> upsertTimestampMoment(TimestampMoment moment);
+  Future<void> upsertTimestampMoment(
+    TimestampMoment moment, {
+    String profileId = ViewerProfile.defaultProfileId,
+  });
 
-  Future<void> deleteTimestampMoment(String id);
+  Future<void> deleteTimestampMoment(
+    String id, {
+    String profileId = ViewerProfile.defaultProfileId,
+  });
+
+  Future<String?> getTimestampMomentThumbnailPath(
+    String id, {
+    String profileId = ViewerProfile.defaultProfileId,
+  });
+
+  Future<List<String>> listMomentThumbnailPaths({
+    String? profileId,
+  });
+
+  Future<void> deleteMomentThumbnailFiles(Iterable<String> paths);
 
   Future<List<ShortWatchHistoryEntry>> listShortWatchHistory({
     int limit = 60,
+    String profileId = ViewerProfile.defaultProfileId,
   });
 
-  Future<void> upsertShortWatchHistory(ShortWatchHistoryEntry entry);
+  Future<void> upsertShortWatchHistory(
+    ShortWatchHistoryEntry entry, {
+    String profileId = ViewerProfile.defaultProfileId,
+  });
 
-  Future<void> clearShortWatchHistory();
+  Future<void> clearShortWatchHistory({
+    String profileId = ViewerProfile.defaultProfileId,
+  });
 
   Future<void> close();
 }

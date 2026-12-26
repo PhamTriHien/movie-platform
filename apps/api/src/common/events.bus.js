@@ -7,10 +7,13 @@ const KEEPALIVE_INTERVAL_MS = 25_000;
 const MAX_HISTORY_PER_USER = 50;
 const MAX_HISTORY_USERS = 2000;
 const SSE_REDIS_CHANNEL_PREFIX = 'sse:user:';
+const SSE_SYSTEM_BROADCAST_CHANNEL = 'sse:system:broadcast';
 const SSE_PRESENCE_REDIS_PREFIX = 'sse:presence:';
 const SSE_PRESENCE_TTL_SECONDS = 90;
 const MAX_PLAYBACK_STATE_USERS = 2000;
 const INSTANCE_ID = crypto.randomUUID();
+const CONTROL_DISCONNECT_DEVICE = '__disconnect_device';
+const CONTROL_SYSTEM_BROADCAST = '__system_broadcast';
 
 const streamsByUser = new Map();
 const eventHistoryByUser = new Map();
@@ -18,7 +21,7 @@ const playbackStateByUser = new Map();
 const subscribedRedisChannels = new Set();
 const attachedSubClients = new WeakSet();
 
-let nextEventId = 0;
+let nextEventId = Date.now() * 1000;
 let redisPubClient = null;
 let redisSubClient = null;
 let testRedisPubSub = null;
@@ -104,7 +107,8 @@ function recordUserHistoryEvent(
   targetDeviceId = null,
   excludeDeviceIds = null
 ) {
-  nextEventId += 1;
+  const floorId = Date.now() * 1000;
+  nextEventId = nextEventId >= floorId ? nextEventId + 1 : floorId;
   const id = nextEventId;
   const safeType = sanitizeEventType(eventType);
 
@@ -282,7 +286,43 @@ function syncDevicePresenceToRedis(userId, deviceId) {
     return;
   }
   if (typeof pub.hdel === 'function') {
-    Promise.resolve(pub.hdel(key, connField, getPresencePlaybackField(deviceId))).catch(() => {});
+    const pbField = getPresencePlaybackField(deviceId);
+    const suffix = `:${deviceId}`;
+    Promise.resolve(pub.hdel(key, connField))
+      .then(async () => {
+        if (typeof pub.hgetall === 'function') {
+          const remaining = await pub.hgetall(key);
+          const nowMs = Date.now();
+          const hasOtherLiveConn = Object.entries(remaining || {}).some(([field, rawVal]) => {
+            if (!field.startsWith('conn:') || !field.endsWith(suffix)) {
+              return false;
+            }
+            try {
+              const parsed = JSON.parse(String(rawVal));
+              const expiresAtMs = Number(parsed?.expiresAtMs || 0);
+              return !(expiresAtMs > 0 && expiresAtMs <= nowMs);
+            } catch {
+              return false;
+            }
+          });
+          if (!hasOtherLiveConn) {
+            await pub.hdel(key, pbField);
+          }
+          return;
+        }
+        if (typeof pub.hkeys === 'function') {
+          const fields = await pub.hkeys(key);
+          const hasOtherConn = (Array.isArray(fields) ? fields : []).some(
+            (field) => field.startsWith('conn:') && field.endsWith(suffix)
+          );
+          if (!hasOtherConn) {
+            await pub.hdel(key, pbField);
+          }
+          return;
+        }
+        await pub.hdel(key, pbField);
+      })
+      .catch(() => {});
   }
 }
 
@@ -368,8 +408,59 @@ function deliverLocalDeviceEvent(userId, targetDeviceId, eventType, payload) {
   return delivered;
 }
 
+function deliverLocalSystemBroadcast(eventType, payload) {
+  if (streamsByUser.size === 0) {
+    return 0;
+  }
+
+  let delivered = 0;
+  for (const [userId, userStreams] of Array.from(streamsByUser.entries())) {
+    const eventId = recordUserHistoryEvent(userId, eventType, payload, null);
+    const frame = formatSseFrame(eventType, payload, eventId);
+    for (const record of Array.from(userStreams)) {
+      if (writeFrameSafe(record, frame)) {
+        delivered += 1;
+      }
+    }
+  }
+  return delivered;
+}
+
+function disconnectLocalUserDeviceStreams(cleanUserId, targetIds) {
+  const userStreams = streamsByUser.get(cleanUserId);
+  let disconnected = 0;
+  if (userStreams && userStreams.size > 0) {
+    for (const record of Array.from(userStreams)) {
+      if (!record.deviceId || !targetIds.has(record.deviceId)) {
+        continue;
+      }
+      record.unsubscribe();
+      if (record.res && !record.res.writableEnded && !record.res.destroyed) {
+        try {
+          record.res.end();
+        } catch {
+          // Ignore already-closed stream errors during forced disconnect
+        }
+      }
+      disconnected += 1;
+    }
+  }
+
+  for (const targetId of targetIds) {
+    setLocalDevicePlaybackState(cleanUserId, targetId, null);
+    syncDevicePresenceToRedis(cleanUserId, targetId);
+  }
+
+  return disconnected;
+}
+
 function handleRedisPubSubMessage(channel, rawMessage) {
-  if (typeof channel !== 'string' || !channel.startsWith(SSE_REDIS_CHANNEL_PREFIX)) {
+  if (typeof channel !== 'string') {
+    return;
+  }
+  const isSystemChannel = channel === SSE_SYSTEM_BROADCAST_CHANNEL;
+  const isUserChannel = channel.startsWith(SSE_REDIS_CHANNEL_PREFIX);
+  if (!isSystemChannel && !isUserChannel) {
     return;
   }
   let parsed;
@@ -384,6 +475,28 @@ function handleRedisPubSubMessage(channel, rawMessage) {
   if (parsed.instanceId === INSTANCE_ID) {
     return;
   }
+
+  if (
+    isSystemChannel ||
+    parsed.control === CONTROL_SYSTEM_BROADCAST ||
+    parsed.eventType === CONTROL_SYSTEM_BROADCAST
+  ) {
+    const innerEventType =
+      typeof parsed.broadcastEventType === 'string' && parsed.broadcastEventType.trim()
+        ? parsed.broadcastEventType
+        : typeof parsed.payload?.eventType === 'string' && parsed.payload.eventType.trim()
+          ? parsed.payload.eventType
+          : 'notification';
+    const innerPayload =
+      parsed.broadcastEventType !== undefined
+        ? parsed.payload
+        : parsed.payload && typeof parsed.payload === 'object' && 'payload' in parsed.payload
+          ? parsed.payload.payload
+          : parsed.payload;
+    deliverLocalSystemBroadcast(innerEventType, innerPayload ?? {});
+    return;
+  }
+
   const userId =
     typeof parsed.userId === 'string' && parsed.userId.trim()
       ? parsed.userId.trim()
@@ -391,6 +504,26 @@ function handleRedisPubSubMessage(channel, rawMessage) {
   if (!userId) {
     return;
   }
+
+  if (parsed.control === CONTROL_DISCONNECT_DEVICE || parsed.eventType === CONTROL_DISCONNECT_DEVICE) {
+    const rawIds = Array.isArray(parsed.payload?.deviceIds)
+      ? parsed.payload.deviceIds
+      : Array.isArray(parsed.deviceIds)
+        ? parsed.deviceIds
+        : [];
+    const targetIds = new Set();
+    for (const candidate of rawIds) {
+      const clean = sanitizeMetaString(candidate, 128);
+      if (clean) {
+        targetIds.add(clean);
+      }
+    }
+    if (targetIds.size > 0) {
+      disconnectLocalUserDeviceStreams(userId, targetIds);
+    }
+    return;
+  }
+
   const targetDeviceId = sanitizeMetaString(parsed.targetDeviceId, 128);
   if (targetDeviceId) {
     deliverLocalDeviceEvent(userId, targetDeviceId, parsed.eventType, parsed.payload);
@@ -431,7 +564,18 @@ function ensureRedisPubSub() {
       enableReadyCheck: true,
     });
     redisSubClient.on('error', () => {});
+    redisSubClient.on('ready', () => {
+      for (const ch of subscribedRedisChannels) {
+        Promise.resolve(redisSubClient.subscribe(ch)).catch(() => {});
+      }
+    });
     attachSubMessageListener(redisSubClient);
+    if (!subscribedRedisChannels.has(SSE_SYSTEM_BROADCAST_CHANNEL)) {
+      subscribedRedisChannels.add(SSE_SYSTEM_BROADCAST_CHANNEL);
+      Promise.resolve(redisSubClient.subscribe(SSE_SYSTEM_BROADCAST_CHANNEL)).catch(() => {
+        subscribedRedisChannels.delete(SSE_SYSTEM_BROADCAST_CHANNEL);
+      });
+    }
   }
   return { pub: redisPubClient, sub: redisSubClient };
 }
@@ -481,6 +625,21 @@ function publishToRedis(userId, targetDeviceId, eventType, payload, excludeDevic
   }
   const envelope = JSON.stringify(envelopeObj);
   Promise.resolve(clients.pub.publish(channel, envelope)).catch(() => {});
+}
+
+function publishSystemBroadcastToRedis(eventType, payload) {
+  const clients = ensureRedisPubSub();
+  if (!clients?.pub || typeof clients.pub.publish !== 'function') {
+    return;
+  }
+  const envelope = JSON.stringify({
+    instanceId: INSTANCE_ID,
+    control: CONTROL_SYSTEM_BROADCAST,
+    eventType: CONTROL_SYSTEM_BROADCAST,
+    broadcastEventType: sanitizeEventType(eventType),
+    payload: payload ?? {},
+  });
+  Promise.resolve(clients.pub.publish(SSE_SYSTEM_BROADCAST_CHANNEL, envelope)).catch(() => {});
 }
 
 export function _setRedisPubSubForTests(clients) {
@@ -698,30 +857,10 @@ export function disconnectUserDeviceStreams(userId, deviceIds) {
     return { disconnected: 0 };
   }
 
-  const userStreams = streamsByUser.get(cleanUserId);
-  let disconnected = 0;
-  if (userStreams && userStreams.size > 0) {
-    for (const record of Array.from(userStreams)) {
-      if (!record.deviceId || !targetIds.has(record.deviceId)) {
-        continue;
-      }
-      record.unsubscribe();
-      if (record.res && !record.res.writableEnded && !record.res.destroyed) {
-        try {
-          record.res.end();
-        } catch {
-          // Ignore already-closed stream errors during forced disconnect
-        }
-      }
-      disconnected += 1;
-    }
-  }
-
-  for (const targetId of targetIds) {
-    setLocalDevicePlaybackState(cleanUserId, targetId, null);
-    syncDevicePresenceToRedis(cleanUserId, targetId);
-  }
-
+  const disconnected = disconnectLocalUserDeviceStreams(cleanUserId, targetIds);
+  publishToRedis(cleanUserId, null, CONTROL_DISCONNECT_DEVICE, {
+    deviceIds: Array.from(targetIds),
+  });
   return { disconnected };
 }
 
@@ -892,20 +1031,8 @@ export async function listOnlineDevicesAsync(userId) {
 }
 
 export function broadcastSystemEvent(eventType, payload) {
-  if (streamsByUser.size === 0) {
-    return 0;
-  }
-
-  let delivered = 0;
-  for (const [userId, userStreams] of Array.from(streamsByUser.entries())) {
-    const eventId = recordUserHistoryEvent(userId, eventType, payload, null);
-    const frame = formatSseFrame(eventType, payload, eventId);
-    for (const record of Array.from(userStreams)) {
-      if (writeFrameSafe(record, frame)) {
-        delivered += 1;
-      }
-    }
-  }
+  const delivered = deliverLocalSystemBroadcast(eventType, payload);
+  publishSystemBroadcastToRedis(eventType, payload);
   return delivered;
 }
 
@@ -942,7 +1069,7 @@ export async function closeAllSseConnections() {
   streamsByUser.clear();
   eventHistoryByUser.clear();
   playbackStateByUser.clear();
-  nextEventId = 0;
+  nextEventId = Math.max(nextEventId, Date.now() * 1000);
 
   const activeChannels = Array.from(subscribedRedisChannels);
   subscribedRedisChannels.clear();

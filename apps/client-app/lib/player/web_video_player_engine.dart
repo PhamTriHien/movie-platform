@@ -60,6 +60,10 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   PlayerSnapshot _snapshot = const PlayerSnapshot();
   bool _disposed = false;
 
+  final int _instanceId = ++_viewSeq;
+  String get _containerId => 'mp-web-player-container-$_instanceId';
+  String get _cueStyleElementId => 'mp-web-cue-style-$_instanceId';
+
   String? _viewType;
   web.HTMLDivElement? _container;
   web.HTMLVideoElement? _videoElement;
@@ -94,6 +98,9 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     14000.0,
   ];
   bool _videoTrackDisabled = false;
+  bool _hlsAudioOnlyApplied = false;
+  int _savedHlsAutoLevelCapping = -1;
+  String? _savedQualityIdBeforeAudioOnly;
   String _audioEnhancementMode = 'normal';
   List<double> _equalizerGainsDb = const [0.0, 0.0, 0.0, 0.0, 0.0];
   web.AudioContext? _audioContext;
@@ -122,12 +129,12 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> initialize() async {
-    if (_container != null) return;
-    _viewSeq += 1;
-    final viewType = 'movie-web-player-$_viewSeq';
+    if (_disposed || _container != null) return;
+    final viewType = 'movie-web-player-$_instanceId';
     _viewType = viewType;
 
     final container = web.document.createElement('div') as web.HTMLDivElement
+      ..id = _containerId
       ..style.width = '100%'
       ..style.height = '100%'
       ..style.position = 'relative'
@@ -141,7 +148,9 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
     ui_web.platformViewRegistry.registerViewFactory(
       viewType,
-      (int viewId) => container,
+      (int viewId) =>
+          _container ??
+          (web.document.createElement('div') as web.HTMLDivElement),
     );
   }
 
@@ -215,10 +224,16 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     _positionTicker = null;
   }
 
-  void _teardownAudioGraph() {
+  void _detachMediaSourceNode() {
     try {
       _mediaSourceNode?.disconnect();
     } catch (_) {}
+    _mediaSourceNode = null;
+    _audioGraphVideo = null;
+  }
+
+  void _teardownAudioGraph() {
+    _detachMediaSourceNode();
     for (final filter in _eqFilterNodes) {
       try {
         filter.disconnect();
@@ -231,11 +246,9 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
       _gainNode?.disconnect();
     } catch (_) {}
     final ctx = _audioContext;
-    _mediaSourceNode = null;
     _eqFilterNodes = const [];
     _compressorNode = null;
     _gainNode = null;
-    _audioGraphVideo = null;
     _audioContext = null;
     if (ctx != null) {
       try {
@@ -244,44 +257,83 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     }
   }
 
+  bool _ensurePersistentAudioGraph() {
+    final existing = _audioContext;
+    if (existing != null) {
+      if (existing.state != 'closed' &&
+          _eqFilterNodes.isNotEmpty &&
+          _compressorNode != null &&
+          _gainNode != null) {
+        return true;
+      }
+      _teardownAudioGraph();
+    }
+    try {
+      final ctx = web.AudioContext();
+      final filters = <web.BiquadFilterNode>[];
+      for (var i = 0; i < _eqFrequenciesHz.length; i += 1) {
+        final filter = ctx.createBiquadFilter()..type = 'peaking';
+        filter.frequency.value = _eqFrequenciesHz[i];
+        filter.Q.value = 1.2;
+        filter.gain.value = 0.0;
+        if (filters.isNotEmpty) {
+          filters.last.connect(filter);
+        }
+        filters.add(filter);
+      }
+      final compressor = ctx.createDynamicsCompressor();
+      final gain = ctx.createGain();
+      if (filters.isNotEmpty) {
+        filters.last.connect(compressor);
+      }
+      compressor.connect(gain);
+      gain.connect(ctx.destination);
+      _audioContext = ctx;
+      _eqFilterNodes = filters;
+      _compressorNode = compressor;
+      _gainNode = gain;
+      return true;
+    } catch (_) {
+      _teardownAudioGraph();
+      _audioGraphFailed = true;
+      return false;
+    }
+  }
+
   void _applyWebAudioEnhancement() {
     final video = _videoElement;
     if (video == null || _disposed || _audioGraphFailed) return;
     if (_audioEnhancementMode == 'normal' &&
         !_hasActiveEqualizer &&
-        _audioContext == null) {
+        _audioGraphVideo != video) {
       return;
     }
-    try {
-      if (_audioContext == null || _audioGraphVideo != video) {
-        _teardownAudioGraph();
-        final ctx = web.AudioContext();
-        final source = ctx.createMediaElementSource(video);
-        final filters = <web.BiquadFilterNode>[];
-        web.AudioNode prev = source;
-        for (var i = 0; i < _eqFrequenciesHz.length; i += 1) {
-          final filter = ctx.createBiquadFilter()
-            ..type = 'peaking';
-          filter.frequency.value = _eqFrequenciesHz[i];
-          filter.Q.value = 1.2;
-          filter.gain.value = 0.0;
-          prev.connect(filter);
-          prev = filter;
-          filters.add(filter);
-        }
-        final compressor = ctx.createDynamicsCompressor();
-        final gain = ctx.createGain();
-        prev.connect(compressor);
-        compressor.connect(gain);
-        gain.connect(ctx.destination);
-        _audioContext = ctx;
-        _audioGraphVideo = video;
-        _mediaSourceNode = source;
-        _eqFilterNodes = filters;
-        _compressorNode = compressor;
-        _gainNode = gain;
+    if (!_ensurePersistentAudioGraph()) return;
+
+    final ctx = _audioContext!;
+    if (_audioGraphVideo != video || _mediaSourceNode == null) {
+      _detachMediaSourceNode();
+      final web.MediaElementAudioSourceNode source;
+      try {
+        source = ctx.createMediaElementSource(video);
+      } catch (_) {
+        _audioGraphFailed = true;
+        return;
       }
-      final ctx = _audioContext!;
+      _mediaSourceNode = source;
+      _audioGraphVideo = video;
+      try {
+        final web.AudioNode inputNode =
+            _eqFilterNodes.isNotEmpty ? _eqFilterNodes.first : _compressorNode!;
+        source.connect(inputNode);
+      } catch (_) {
+        try {
+          source.connect(ctx.destination);
+        } catch (_) {}
+      }
+    }
+
+    try {
       final compressor = _compressorNode!;
       final gain = _gainNode!;
       final now = ctx.currentTime;
@@ -319,20 +371,23 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
           compressor.ratio.setValueAtTime(1.0, now);
           gain.gain.setValueAtTime(1.0, now);
       }
-      if (ctx.state == 'suspended') {
+    } catch (_) {}
+
+    if (ctx.state == 'suspended') {
+      try {
         unawaited(ctx.resume().toDart.catchError((_) => null));
-      }
-    } catch (_) {
-      _teardownAudioGraph();
-      _audioGraphFailed = true;
+      } catch (_) {}
     }
   }
 
   void _clearMediaElements() {
     _stopPositionTicker();
     _cancelRecoveryResetTimer();
-    _teardownAudioGraph();
+    _detachMediaSourceNode();
     _audioGraphFailed = false;
+    _hlsAudioOnlyApplied = false;
+    _savedHlsAutoLevelCapping = -1;
+    _savedQualityIdBeforeAudioOnly = null;
     for (final cleanup in _listenerCleanups) {
       cleanup();
     }
@@ -819,6 +874,9 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
         if (_disposed) return;
         _syncHlsLevels(hls);
         _syncHlsAudioTracks(hls);
+        if (_videoTrackDisabled) {
+          _applyHlsAudioOnlyMode();
+        }
         _syncActiveSubtitleSelection();
         if (_autoPlay) {
           unawaited(video.play().toDart.catchError((_) => null));
@@ -1009,10 +1067,127 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     }
   }
 
+  int? _findAudioOnlyHlsLevelIndex(JSObject hls) {
+    try {
+      final levelsAny = hls.getProperty('levels'.toJS);
+      if (levelsAny == null || !levelsAny.isA<JSArray>()) return null;
+      final levels = levelsAny as JSArray;
+      if (levels.length == 0) return null;
+
+      int? bestAudioOnlyIdx;
+      int? bestAudioOnlyBitrate;
+      int? lowestVideoIdx;
+      int? lowestVideoBitrate;
+      int? lowestVideoHeight;
+
+      for (var i = 0; i < levels.length; i += 1) {
+        final raw = levels[i];
+        if (raw == null || !raw.isA<JSObject>()) continue;
+        final lvl = raw as JSObject;
+        final height =
+            (lvl.getProperty('height'.toJS) as JSNumber?)?.toDartInt ?? 0;
+        final width =
+            (lvl.getProperty('width'.toJS) as JSNumber?)?.toDartInt ?? 0;
+        final bitrate =
+            (lvl.getProperty('bitrate'.toJS) as JSNumber?)?.toDartInt ?? 0;
+        final videoCodec =
+            (lvl.getProperty('videoCodec'.toJS) as JSString?)?.toDart.trim();
+        final hasVideoCodec = videoCodec != null && videoCodec.isNotEmpty;
+
+        if (height <= 0 && width <= 0 && !hasVideoCodec) {
+          final isBetterAudio = bestAudioOnlyIdx == null ||
+              (bitrate > 0 &&
+                  (bestAudioOnlyBitrate == null ||
+                      bestAudioOnlyBitrate <= 0 ||
+                      bitrate < bestAudioOnlyBitrate));
+          if (isBetterAudio) {
+            bestAudioOnlyIdx = i;
+            bestAudioOnlyBitrate = bitrate;
+          }
+          continue;
+        }
+
+        final isBetterFallback = lowestVideoIdx == null ||
+            (bitrate > 0 && lowestVideoBitrate != null && lowestVideoBitrate > 0
+                ? bitrate < lowestVideoBitrate
+                : (height > 0 &&
+                        lowestVideoHeight != null &&
+                        lowestVideoHeight > 0
+                    ? height < lowestVideoHeight
+                    : (bitrate > 0 &&
+                        (lowestVideoBitrate == null ||
+                            lowestVideoBitrate <= 0))));
+        if (isBetterFallback) {
+          lowestVideoIdx = i;
+          lowestVideoBitrate = bitrate;
+          lowestVideoHeight = height;
+        }
+      }
+
+      return bestAudioOnlyIdx ?? lowestVideoIdx;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _applyHlsAudioOnlyMode() {
+    final hls = _hlsInstance;
+    if (hls == null || _disposed || !_videoTrackDisabled) return;
+    final targetIdx = _findAudioOnlyHlsLevelIndex(hls);
+    if (targetIdx == null) return;
+    try {
+      if (!_hlsAudioOnlyApplied) {
+        _savedHlsAutoLevelCapping =
+            (hls.getProperty('autoLevelCapping'.toJS) as JSNumber?)?.toDartInt ??
+                -1;
+        _savedQualityIdBeforeAudioOnly ??= _snapshot.selectedQualityId;
+      }
+      hls.setProperty('autoLevelCapping'.toJS, targetIdx.toJS);
+      hls.setProperty('nextLevel'.toJS, targetIdx.toJS);
+      _hlsAudioOnlyApplied = true;
+    } catch (_) {}
+  }
+
+  void _restoreHlsFromAudioOnlyMode() {
+    final hls = _hlsInstance;
+    final wasApplied = _hlsAudioOnlyApplied;
+    final savedCapping = _savedHlsAutoLevelCapping;
+    final savedQualityId = _savedQualityIdBeforeAudioOnly;
+    _hlsAudioOnlyApplied = false;
+    _savedHlsAutoLevelCapping = -1;
+    _savedQualityIdBeforeAudioOnly = null;
+    if (hls == null) return;
+    if (!wasApplied) {
+      if (savedQualityId != null) {
+        try {
+          final restoreLevel = savedQualityId == 'auto'
+              ? -1
+              : (_qualityLevelIndexById[savedQualityId] ?? -1);
+          hls.setProperty('currentLevel'.toJS, restoreLevel.toJS);
+        } catch (_) {}
+      }
+      return;
+    }
+    try {
+      hls.setProperty('autoLevelCapping'.toJS, savedCapping.toJS);
+      final targetQuality = savedQualityId ?? _snapshot.selectedQualityId;
+      final restoreLevel = targetQuality == 'auto'
+          ? -1
+          : (_qualityLevelIndexById[targetQuality] ?? -1);
+      hls.setProperty('nextLevel'.toJS, restoreLevel.toJS);
+      hls.setProperty('currentLevel'.toJS, restoreLevel.toJS);
+    } catch (_) {}
+  }
+
   @override
   Future<void> setVideoTrackDisabled(bool disabled) async {
     _videoTrackDisabled = disabled;
     _applyVideoTrackDisabled();
+    if (disabled) {
+      _applyHlsAudioOnlyMode();
+    } else {
+      _restoreHlsFromAudioOnlyMode();
+    }
   }
 
   @override
@@ -1032,7 +1207,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   @override
   Future<Uint8List?> captureFrame() async {
     final video = _videoElement;
-    if (video == null || _disposed) return null;
+    if (video == null || _disposed || _videoTrackDisabled) return null;
     try {
       final rawW = video.videoWidth;
       final rawH = video.videoHeight;
@@ -1249,6 +1424,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> setSubtitleStyle(SubtitleStyleConfig style) async {
+    if (_disposed) return;
     _subtitleBottomOffset = style.bottomOffset.clamp(0.0, 120.0).toDouble();
     final fontSizePx = style.fontSize.clamp(12.0, 48.0).round();
     final rgbHex = (style.colorHex & 0x00FFFFFF)
@@ -1287,7 +1463,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
       ),
     };
     final css = '''
-video::cue {
+#$_containerId video::cue {
   font-family: $fontFamilyCss;
   font-size: ${fontSizePx}px;
   font-weight: $weight;
@@ -1298,11 +1474,11 @@ video::cue {
 }
 ''';
     try {
-      var styleEl =
-          web.document.getElementById('mp-web-cue-style') as web.HTMLStyleElement?;
+      var styleEl = web.document.getElementById(_cueStyleElementId)
+          as web.HTMLStyleElement?;
       if (styleEl == null) {
         styleEl = web.document.createElement('style') as web.HTMLStyleElement
-          ..id = 'mp-web-cue-style';
+          ..id = _cueStyleElementId;
         web.document.head?.appendChild(styleEl);
       }
       styleEl.textContent = css;
@@ -1334,6 +1510,11 @@ video::cue {
 
   @override
   Future<void> selectVideoQuality(String qualityId) async {
+    if (_videoTrackDisabled) {
+      _savedQualityIdBeforeAudioOnly = qualityId;
+      _emit(_snapshot.copyWith(selectedQualityId: qualityId));
+      return;
+    }
     final hls = _hlsInstance;
     if (hls != null) {
       if (qualityId == 'auto') {
@@ -1567,6 +1748,10 @@ video::cue {
     _stopPositionTicker();
     _cancelRecoveryResetTimer();
     _clearMediaElements();
+    _teardownAudioGraph();
+    try {
+      web.document.getElementById(_cueStyleElementId)?.remove();
+    } catch (_) {}
     _container = null;
     await _snapshotController.close();
   }

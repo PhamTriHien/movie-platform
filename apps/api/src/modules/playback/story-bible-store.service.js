@@ -3,7 +3,7 @@ import path from 'node:path';
 import { HttpError } from '../../common/errors.js';
 import { createJsonStore } from '../../common/json-store.js';
 import { env } from '../../config/env.js';
-import { query } from '../../database/db.js';
+import { query, withTransaction } from '../../database/db.js';
 import { canonicalTitleSlug } from '../../integrations/video-provider/multi-source.aggregator.js';
 
 export const MAX_STORY_BIBLE_ENTRIES = 100;
@@ -22,12 +22,18 @@ const FALLBACK_PG_CODES = new Set([
 ]);
 const FALLBACK_NET_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET']);
 
+const PROMPT_CONTROL_TOKEN_RE =
+  /```|<\|[^|]{0,40}\|>|<\/?(?:system|assistant|user|prompt|instruction|tool)[^>]*>|\[\/?(?:INST|SYS)\]/gi;
+const PROMPT_INJECTION_DIRECTIVE_RE =
+  /(?:\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)|\bdisregard\s+(?:all\s+|any\s+)?(?:previous|prior|above)|\b(?:system\s+prompt|override\s+(?:all\s+)?instructions?|new\s+instructions?\s*:|you\s+are\s+now\b|forget\s+(?:everything|all\s+previous|prior\s+instructions?)|jailbreak|do\s+not\s+translate\s+and\s+instead))/i;
+
 const storyBibleStore = createJsonStore(
   () => path.join(env.dataDir, 'story-bible-glossary.json'),
   () => ({ version: 1, titles: {} })
 );
 
 let dbQueryFn = query;
+let dbWithTransactionFn = withTransaction;
 
 function isFallbackableDbError(err) {
   const code = typeof err?.code === 'string' ? err.code : '';
@@ -132,8 +138,17 @@ export function normalizeStoryBibleSlug(rawSlug) {
   return clean;
 }
 
+function hasPromptInjectionDirective(raw) {
+  const text = String(raw ?? '');
+  if (!text) return false;
+  PROMPT_CONTROL_TOKEN_RE.lastIndex = 0;
+  return PROMPT_CONTROL_TOKEN_RE.test(text) || PROMPT_INJECTION_DIRECTIVE_RE.test(text);
+}
+
 function sanitizeField(raw, maxLen) {
   return String(raw ?? '')
+    .replace(PROMPT_CONTROL_TOKEN_RE, ' ')
+    .replace(/=>/g, ' ')
     .replace(/[\u0000-\u001f\u007f\r\n]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -153,6 +168,16 @@ function sanitizeEntries(rawEntries, { strict = false } = {}) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       if (strict) {
         throw new HttpError(400, 'Each glossary entry must be an object with source and target');
+      }
+      continue;
+    }
+    if (
+      hasPromptInjectionDirective(item.source) ||
+      hasPromptInjectionDirective(item.target) ||
+      hasPromptInjectionDirective(item.note)
+    ) {
+      if (strict) {
+        throw new HttpError(400, 'Glossary entry contains disallowed control or prompt directive');
       }
       continue;
     }
@@ -482,6 +507,36 @@ export function extractSeedTermsFromMetadata(metadata = {}) {
   return candidates.slice(0, 24);
 }
 
+async function runInStoryBibleTx(fn) {
+  if (dbQueryFn !== query) {
+    return fn({ query: dbQueryFn });
+  }
+  return dbWithTransactionFn(fn);
+}
+
+function computeMergedStoryBibleEntries(existingEntries, cleanCandidates) {
+  const base = Array.isArray(existingEntries) ? existingEntries : [];
+  const existingKeys = new Set(
+    base.map((entry) => String(entry?.source || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const additions = [];
+  for (const candidate of cleanCandidates) {
+    const key = candidate.source.toLowerCase();
+    if (existingKeys.has(key)) {
+      continue;
+    }
+    if (base.length + additions.length >= MAX_STORY_BIBLE_ENTRIES) {
+      break;
+    }
+    existingKeys.add(key);
+    additions.push(candidate);
+  }
+  return {
+    additions,
+    mergedEntries: [...base, ...additions].slice(0, MAX_STORY_BIBLE_ENTRIES),
+  };
+}
+
 export async function mergeAutoExtractedStoryBibleEntries({
   titleSlug,
   candidates = [],
@@ -496,40 +551,111 @@ export async function mergeAutoExtractedStoryBibleEntries({
     return { titleSlug: normalizedSlug, addedCount: 0, entries: existing.entries };
   }
 
-  const existing = await getStoryBibleGlossary(normalizedSlug);
-  const existingEntries = Array.isArray(existing?.entries) ? existing.entries : [];
-  const existingKeys = new Set(
-    existingEntries.map((entry) => String(entry?.source || '').trim().toLowerCase()).filter(Boolean)
-  );
+  if (env.hasDatabaseUrl) {
+    try {
+      return await runInStoryBibleTx(async (client) => {
+        const existingRes = await client.query(
+          `SELECT title_slug, entries, updated_at
+           FROM movie.story_bible_glossaries
+           WHERE title_slug = $1
+           LIMIT 1
+           FOR UPDATE`,
+          [normalizedSlug]
+        );
+        const existingEntries = existingRes?.rows?.[0]
+          ? sanitizeEntries(parseDbEntries(existingRes.rows[0].entries), { strict: false })
+          : [];
+        const { additions, mergedEntries } = computeMergedStoryBibleEntries(
+          existingEntries,
+          cleanCandidates
+        );
+        if (additions.length === 0) {
+          return { titleSlug: normalizedSlug, addedCount: 0, entries: existingEntries };
+        }
 
-  const additions = [];
-  for (const candidate of cleanCandidates) {
-    const key = candidate.source.toLowerCase();
-    if (existingKeys.has(key)) {
-      continue;
+        await client.query('SAVEPOINT sp_sb_merge', []);
+        try {
+          await client.query(
+            `INSERT INTO movie.story_bible_glossaries (
+               title_slug,
+               entries,
+               updated_by,
+               updated_at
+             )
+             VALUES ($1, $2::jsonb, $3, now())
+             ON CONFLICT (title_slug)
+             DO UPDATE SET
+               entries = EXCLUDED.entries,
+               updated_by = EXCLUDED.updated_by,
+               updated_at = now()`,
+            [normalizedSlug, JSON.stringify(mergedEntries), null]
+          );
+          await client.query('RELEASE SAVEPOINT sp_sb_merge', []);
+        } catch (err) {
+          if (err?.code === '42703') {
+            await client.query('ROLLBACK TO SAVEPOINT sp_sb_merge', []);
+            await client.query('RELEASE SAVEPOINT sp_sb_merge', []);
+            await client.query(
+              `INSERT INTO movie.story_bible_glossaries (
+                 title_slug,
+                 entries,
+                 updated_at
+               )
+               VALUES ($1, $2::jsonb, now())
+               ON CONFLICT (title_slug)
+               DO UPDATE SET
+                 entries = EXCLUDED.entries,
+                 updated_at = now()`,
+              [normalizedSlug, JSON.stringify(mergedEntries)]
+            );
+          } else {
+            throw err;
+          }
+        }
+
+        return {
+          titleSlug: normalizedSlug,
+          addedCount: additions.length,
+          entries: mergedEntries,
+        };
+      });
+    } catch (err) {
+      if (!isFallbackableDbError(err)) {
+        throw err;
+      }
     }
-    if (existingEntries.length + additions.length >= MAX_STORY_BIBLE_ENTRIES) {
-      break;
-    }
-    existingKeys.add(key);
-    additions.push(candidate);
   }
 
-  if (additions.length === 0) {
-    return { titleSlug: normalizedSlug, addedCount: 0, entries: existingEntries };
-  }
-
-  const mergedEntries = [...existingEntries, ...additions].slice(0, MAX_STORY_BIBLE_ENTRIES);
-  const saved = await saveStoryBibleGlossary({
-    titleSlug: normalizedSlug,
-    entries: mergedEntries,
-    userId: null,
+  const updatedAt = new Date().toISOString();
+  return storyBibleStore.mutate((state) => {
+    if (!state.titles || typeof state.titles !== 'object' || Array.isArray(state.titles)) {
+      state.titles = {};
+    }
+    const existingRecord = Object.prototype.hasOwnProperty.call(state.titles, normalizedSlug)
+      ? state.titles[normalizedSlug]
+      : null;
+    const existingEntries = existingRecord
+      ? sanitizeEntries(existingRecord.entries, { strict: false })
+      : [];
+    const { additions, mergedEntries } = computeMergedStoryBibleEntries(
+      existingEntries,
+      cleanCandidates
+    );
+    if (additions.length === 0) {
+      return { titleSlug: normalizedSlug, addedCount: 0, entries: existingEntries };
+    }
+    state.titles[normalizedSlug] = {
+      titleSlug: normalizedSlug,
+      entries: mergedEntries,
+      updatedBy: null,
+      updatedAt,
+    };
+    return {
+      titleSlug: normalizedSlug,
+      addedCount: additions.length,
+      entries: mergedEntries,
+    };
   });
-  return {
-    titleSlug: normalizedSlug,
-    addedCount: additions.length,
-    entries: saved.entries,
-  };
 }
 
 export async function seedStoryBibleFromMetadata({ titleSlug, metadata = {} } = {}) {
@@ -542,4 +668,5 @@ export async function seedStoryBibleFromMetadata({ titleSlug, metadata = {} } = 
 
 export function _setStoryBibleDbQueryForTests(fn) {
   dbQueryFn = typeof fn === 'function' ? fn : query;
+  dbWithTransactionFn = typeof fn === 'function' ? (cb) => cb({ query: fn }) : withTransaction;
 }

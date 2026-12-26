@@ -28,6 +28,7 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.roundToInt
 
 class MainActivity : FlutterActivity() {
@@ -54,6 +55,7 @@ class MainActivity : FlutterActivity() {
     private var pendingSaveJsonResult: MethodChannel.Result? = null
     private var pendingSaveJsonContent: String? = null
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private var offlineManager: Media3OfflineManager? = null
     private var dubAudioManager: Media3DubAudioManager? = null
     private var media3PlayerFactory: Media3PlayerFactory? = null
     private var isPlaybackActive: Boolean = false
@@ -83,6 +85,18 @@ class MainActivity : FlutterActivity() {
     private fun extractDeepLink(intent: Intent?): String? {
         val data = intent?.dataString?.trim() ?: return null
         return if (data.lowercase().startsWith("movieplatform://")) data else null
+    }
+
+    private fun runIoTask(onRejected: () -> Unit, task: () -> Unit) {
+        if (ioExecutor.isShutdown) {
+            onRejected()
+            return
+        }
+        try {
+            ioExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            onRejected()
+        }
     }
 
     private fun extractEnabledArg(call: MethodCall): Boolean {
@@ -284,21 +298,23 @@ class MainActivity : FlutterActivity() {
             context = applicationContext,
             messenger = messenger,
         )
-        val offlineManager = Media3OfflineManager(
+        media3PlayerFactory?.release()
+        offlineManager?.dispose()
+        val createdOfflineManager = Media3OfflineManager(
             context = applicationContext,
             messenger = messenger,
             secureStorage = secureStorage,
         )
+        offlineManager = createdOfflineManager
         dubAudioManager?.release()
         dubAudioManager = Media3DubAudioManager(
             context = applicationContext,
             messenger = messenger,
         )
 
-        media3PlayerFactory?.release()
         val playerFactory = Media3PlayerFactory(
             messenger = messenger,
-            offlineManager = offlineManager,
+            offlineManager = createdOfflineManager,
         )
         media3PlayerFactory = playerFactory
         flutterEngine.platformViewsController.registry.registerViewFactory(
@@ -447,6 +463,7 @@ class MainActivity : FlutterActivity() {
                         val brightness =
                             (call.argument<Number>("brightness"))?.toFloat() ?: -1f
                         runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
                             val attrs = window.attributes
                             attrs.screenBrightness = if (brightness < 0f) {
                                 WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -461,6 +478,7 @@ class MainActivity : FlutterActivity() {
                         val enabled = extractEnabledArg(call)
                         isPlaybackActive = enabled
                         runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
                             if (enabled) {
                                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             } else {
@@ -509,8 +527,9 @@ class MainActivity : FlutterActivity() {
                         val episodeTitle = call.argument<String>("episodeTitle")
                         val seasonNumber = (call.argument<Number>("seasonNumber"))?.toInt()
                         val episodeNumber = (call.argument<Number>("episodeNumber"))?.toInt()
+                        val posterAspectRatio = call.argument<String>("posterAspectRatio")
 
-                        ioExecutor.execute {
+                        runIoTask(onRejected = { result.success(false) }) {
                             val synced = AndroidTvWatchNextManager.syncProgram(
                                 context = applicationContext,
                                 internalProviderId = internalProviderId,
@@ -525,19 +544,28 @@ class MainActivity : FlutterActivity() {
                                 episodeTitle = episodeTitle,
                                 seasonNumber = seasonNumber,
                                 episodeNumber = episodeNumber,
+                                posterAspectRatio = posterAspectRatio,
                             )
-                            runOnUiThread { result.success(synced) }
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    result.success(synced)
+                                }
+                            }
                         }
                     }
                     "removeWatchNextProgram" -> {
                         val internalProviderId = (call.arguments as? String)?.trim()
                             ?: call.argument<String>("internalProviderId")?.trim().orEmpty()
-                        ioExecutor.execute {
+                        runIoTask(onRejected = { result.success(false) }) {
                             val removed = AndroidTvWatchNextManager.removeProgram(
                                 context = applicationContext,
                                 internalProviderId = internalProviderId,
                             )
-                            runOnUiThread { result.success(removed) }
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    result.success(removed)
+                                }
+                            }
                         }
                     }
                     "shareText" -> {
@@ -603,7 +631,7 @@ class MainActivity : FlutterActivity() {
         }
         Media3PlaybackService.setMediaCommandListener { command ->
             runOnUiThread {
-                if (!isDestroyed) {
+                if (!isFinishing && !isDestroyed) {
                     windowControlsChannel?.invokeMethod("onMediaCommand", command)
                 }
             }
@@ -664,9 +692,13 @@ class MainActivity : FlutterActivity() {
             if (pending != null) {
                 val targetUri = if (resultCode == Activity.RESULT_OK) data?.data else null
                 if (targetUri != null && content != null) {
-                    ioExecutor.execute {
+                    runIoTask(onRejected = { pending.success(false) }) {
                         val written = writeUtf8Document(targetUri, content)
-                        runOnUiThread { pending.success(written) }
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                pending.success(written)
+                            }
+                        }
                     }
                 } else {
                     pending.success(false)
@@ -721,6 +753,8 @@ class MainActivity : FlutterActivity() {
         Media3PlaybackService.setMediaCommandListener(null)
         media3PlayerFactory?.release()
         media3PlayerFactory = null
+        offlineManager?.dispose()
+        offlineManager = null
         dubAudioManager?.release()
         dubAudioManager = null
         pendingVoiceSearchResult?.success(null)

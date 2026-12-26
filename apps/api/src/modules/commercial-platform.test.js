@@ -536,7 +536,10 @@ test('ads RPC eventType stays q25, VAST SSRF is blocked, and title reminders + b
       userId: 'user-broadcast-1',
       accessToken: 'user-jwt',
     });
-    assert.equal(notificationsQuery, '(user_id.eq.user-broadcast-1,user_id.is.null)');
+    assert.equal(
+      notificationsQuery,
+      '(user_id.eq.user-broadcast-1,and(user_id.is.null,device_fingerprint.is.null))',
+    );
     assert.equal(cloudNotifs.items[0].id, 'n-broadcast');
 
     env.supabaseRestEnabled = false;

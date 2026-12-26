@@ -534,6 +534,14 @@ playbackRouter.get('/story-bible/:titleSlug', optionalAuth, async (req, res) => 
 });
 
 playbackRouter.put('/story-bible/:titleSlug', requireAuth, async (req, res) => {
+  const role = String(req.user?.role || '').trim().toLowerCase();
+  if (role !== 'admin' && role !== 'moderator' && req.user?.isAdmin !== true) {
+    throw new HttpError(
+      403,
+      'Admin or moderator role required to modify global Story Bible glossary',
+      'Forbidden'
+    );
+  }
   const body = req.body || {};
   const result = await saveStoryBibleGlossary({
     titleSlug: req.params.titleSlug,

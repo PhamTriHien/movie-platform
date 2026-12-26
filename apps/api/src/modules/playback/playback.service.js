@@ -40,7 +40,17 @@ export {
   serveSignedEmbedFrame,
 };
 
-const VALID_PLATFORMS = new Set(['android', 'windows', 'macos', 'linux', 'web']);
+const VALID_PLATFORMS = new Set([
+  'android',
+  'ios',
+  'windows',
+  'macos',
+  'linux',
+  'desktop',
+  'web',
+  'tv',
+  'android_tv',
+]);
 
 export async function createPlaybackSession({
   user,

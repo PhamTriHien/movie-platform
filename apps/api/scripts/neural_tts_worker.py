@@ -134,6 +134,7 @@ def compute_balanced_tempo(text, raw_dur, safe_rate, max_duration=None):
 
 _WRITE_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
+_ESPEAK_LOCK = threading.Lock()
 _CANCEL_LOCK = threading.Lock()
 _CANCELLED_IDS = OrderedDict()
 _MAX_CANCELLED_IDS = 2000
@@ -533,10 +534,13 @@ def _synthesize_piper(req, safe_rate, max_duration=None, req_id=None):
         raise _RequestCancelled()
     sample_rate = int(voice.config.sample_rate)
     chunks = []
-    for chunk in voice.synthesize(text, cfg):
+    with _ESPEAK_LOCK:
         if _is_cancelled(req_id):
             raise _RequestCancelled()
-        chunks.append(chunk.audio_float_array)
+        for chunk in voice.synthesize(text, cfg):
+            if _is_cancelled(req_id):
+                raise _RequestCancelled()
+            chunks.append(chunk.audio_float_array)
     pcm = _trim_and_join_chunks(chunks, sample_rate)
     if pcm.size == 0:
         raise RuntimeError('Piper synthesized empty audio')

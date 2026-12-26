@@ -24,6 +24,29 @@ import {
   useSupabaseCloud,
 } from './activity.store.js';
 
+const FORBIDDEN_SETTING_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function mergeSettingsObjects(baseSettings, incomingSettings) {
+  const merged =
+    baseSettings && typeof baseSettings === 'object' && !Array.isArray(baseSettings)
+      ? { ...baseSettings }
+      : {};
+  if (
+    !incomingSettings ||
+    typeof incomingSettings !== 'object' ||
+    Array.isArray(incomingSettings)
+  ) {
+    return merged;
+  }
+  for (const [key, value] of Object.entries(incomingSettings)) {
+    if (FORBIDDEN_SETTING_KEYS.has(key) || value === undefined) {
+      continue;
+    }
+    merged[key] = value;
+  }
+  return merged;
+}
+
 function sortProfilesList(profiles) {
   return [...profiles].sort((a, b) => {
     if (a.profileId === 'default') return -1;
@@ -476,7 +499,9 @@ export async function updateUserAppSettings({
     throw new HttpError(400, 'settings must be a JSON object');
   }
   const nextSettings =
-    settings !== undefined ? { ...current.settings, ...settings } : { ...current.settings };
+    settings !== undefined
+      ? mergeSettingsObjects(current.settings, settings)
+      : { ...current.settings };
   if (watchHistoryPausedByProfile !== undefined) {
     nextSettings.watchHistoryPausedByProfile = normalizeWatchHistoryPausedMap(
       watchHistoryPausedByProfile

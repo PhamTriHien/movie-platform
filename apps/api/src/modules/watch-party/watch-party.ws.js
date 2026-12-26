@@ -229,6 +229,11 @@ export function attachWatchPartyWebSocketServer(httpServer, options = {}) {
       ? hasValidHostToken
       : !hasExistingHost && !room.hostClientClaimed && room.clients.size === 0 && requestedHost;
     if (isHost) {
+      for (const other of room.clients.values()) {
+        if (other.isHost) {
+          other.isHost = false;
+        }
+      }
       room.hostClientClaimed = true;
     }
     const displayName = rawName
@@ -564,7 +569,8 @@ export function attachWatchPartyWebSocketServer(httpServer, options = {}) {
       room.clients.delete(clientId);
       room.updatedAtMs = Date.now();
 
-      if (wasHost && room.clients.size > 0) {
+      const hasRemainingHost = Array.from(room.clients.values()).some((c) => c.isHost);
+      if (wasHost && !hasRemainingHost && room.clients.size > 0) {
         const nextHost = room.clients.values().next().value;
         if (nextHost) {
           nextHost.isHost = true;

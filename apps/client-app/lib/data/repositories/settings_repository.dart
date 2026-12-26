@@ -17,6 +17,7 @@ class SettingsRepository extends ChangeNotifier {
     this._apiClient,
     this._authSession,
     this.activityBus,
+    this._onBackupImported,
   });
 
   static const settingsKey = 'app_settings_v1';
@@ -27,7 +28,12 @@ class SettingsRepository extends ChangeNotifier {
   final ApiClient? _apiClient;
   final AuthSessionPort? _authSession;
   final UserActivityBus? activityBus;
+  Future<void> Function()? _onBackupImported;
   AppSettings _current = const AppSettings();
+
+  void attachOnBackupImported(Future<void> Function() callback) {
+    _onBackupImported = callback;
+  }
 
   bool get _canSyncRemote =>
       _apiClient != null && (_authSession?.isSignedIn ?? false);
@@ -86,7 +92,10 @@ class SettingsRepository extends ChangeNotifier {
     return const JsonEncoder.withIndent('  ').convert(payload);
   }
 
-  Future<int> importUserBackupJson(String rawJson) async {
+  Future<int> importUserBackupJson(
+    String rawJson, {
+    bool syncToCloud = true,
+  }) async {
     final trimmed = rawJson.trim();
     if (trimmed.isEmpty) {
       throw const FormatException('Dữ liệu sao lưu trống.');
@@ -101,6 +110,14 @@ class SettingsRepository extends ChangeNotifier {
     final importedCount = await _localDb.importBackupPayload(payload);
     await load();
     activityBus?.notifyAllSynced();
+    if (syncToCloud && (_authSession?.isSignedIn ?? false)) {
+      final onImported = _onBackupImported;
+      if (onImported != null) {
+        unawaited(onImported());
+      } else if (_canSyncRemote) {
+        unawaited(_syncRemoteSettings(_current, _activeProfileId));
+      }
+    }
     return importedCount;
   }
 

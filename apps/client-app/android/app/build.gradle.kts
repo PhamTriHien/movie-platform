@@ -1,6 +1,7 @@
 import java.io.File
 import java.io.FileInputStream
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
@@ -33,6 +34,20 @@ val hasReleaseSigning = releaseStoreFile != null &&
     !releaseStorePassword.isNullOrEmpty() &&
     !releaseKeyAlias.isNullOrEmpty() &&
     !releaseKeyPassword.isNullOrEmpty()
+val requireReleaseSigning = (project.findProperty("requireReleaseSigning") as? String)
+    ?.trim()
+    ?.equals("true", ignoreCase = true) == true
+val isReleaseTaskRequested = gradle.startParameter.taskNames.any { task ->
+    task.contains("Release", ignoreCase = true)
+}
+if (requireReleaseSigning && isReleaseTaskRequested && !hasReleaseSigning) {
+    throw GradleException(
+        "Release signing is required (-PrequireReleaseSigning=true), " +
+            "but keystore configuration (storeFile/ANDROID_KEYSTORE_PATH, " +
+            "storePassword/ANDROID_KEYSTORE_PASSWORD, keyAlias/ANDROID_KEY_ALIAS, " +
+            "keyPassword/ANDROID_KEY_PASSWORD) is missing or the keystore file does not exist.",
+    )
+}
 
 android {
     namespace = "com.movieplatform.movie_client_app"

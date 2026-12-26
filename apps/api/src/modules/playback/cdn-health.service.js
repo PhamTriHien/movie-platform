@@ -354,24 +354,31 @@ export async function rankPlaybackCandidates(
     return [];
   }
 
-  const playableUrls = [];
+  const playableTargets = [];
   const seenUrls = new Set();
   for (const item of candidates) {
     const isEmbed = Boolean(item?.isEmbed) || item?.streamType === 'embed';
     const url = typeof item?.manifestUrl === 'string' ? item.manifestUrl.trim() : '';
     if (!isEmbed && extractCdnOrigin(url) && !seenUrls.has(url)) {
       seenUrls.add(url);
-      playableUrls.push(url);
+      const candidateHeaders =
+        item?.headers && typeof item.headers === 'object'
+          ? { ...headers, ...item.headers }
+          : headers;
+      playableTargets.push({ url, headers: candidateHeaders });
     }
   }
 
   const probeResults = new Map();
-  if (enableProbe && playableUrls.length > 1) {
-    const targets = playableUrls.slice(0, MAX_PROBED_CANDIDATES);
+  if (enableProbe && playableTargets.length > 1) {
+    const targets = playableTargets.slice(0, MAX_PROBED_CANDIDATES);
     const settled = await Promise.all(
-      targets.map(async (url) => {
-        const res = await probeManifestHealth(url, { headers, timeoutMs: probeTimeoutMs });
-        return [url, res];
+      targets.map(async (target) => {
+        const res = await probeManifestHealth(target.url, {
+          headers: target.headers,
+          timeoutMs: probeTimeoutMs,
+        });
+        return [target.url, res];
       })
     );
     for (const [url, res] of settled) {

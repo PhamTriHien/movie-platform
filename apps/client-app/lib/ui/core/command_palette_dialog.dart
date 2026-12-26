@@ -24,6 +24,7 @@ Future<void> showCommandPaletteDialog({
   ProfileRepository? profileRepository,
   SettingsRepository? settingsRepository,
   void Function(String route)? onNavigate,
+  VoidCallback? onOpenShortcuts,
 }) {
   return showGeneralDialog<void>(
     context: context,
@@ -39,6 +40,7 @@ Future<void> showCommandPaletteDialog({
         profileRepository: profileRepository ?? ProfileRepository.global,
         settingsRepository: settingsRepository,
         onNavigate: onNavigate,
+        onOpenShortcuts: onOpenShortcuts,
       );
     },
   );
@@ -84,6 +86,7 @@ class _CommandPaletteDialog extends StatefulWidget {
     this.profileRepository,
     this.settingsRepository,
     this.onNavigate,
+    this.onOpenShortcuts,
   });
 
   final BuildContext hostContext;
@@ -91,6 +94,7 @@ class _CommandPaletteDialog extends StatefulWidget {
   final ProfileRepository? profileRepository;
   final SettingsRepository? settingsRepository;
   final void Function(String route)? onNavigate;
+  final VoidCallback? onOpenShortcuts;
 
   @override
   State<_CommandPaletteDialog> createState() => _CommandPaletteDialogState();
@@ -251,6 +255,11 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
   void _openKeyboardShortcuts() {
     if (_closing) return;
     _closePalette();
+    final customOpenShortcuts = widget.onOpenShortcuts;
+    if (customOpenShortcuts != null) {
+      customOpenShortcuts();
+      return;
+    }
     if (widget.hostContext.mounted) {
       unawaited(showKeyboardShortcutsDialog(widget.hostContext));
     }
@@ -400,15 +409,16 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
         keywords: const ['library', 'thu vien', 'da luu', 'lich su'],
         onExecute: () => _navigateAndClose('/library'),
       ),
-      _PaletteEntry(
-        id: 'nav:/library?tab=downloads',
-        section: _PaletteSection.navigation,
-        label: 'Đã tải xuống',
-        subtitle: 'Xem phim ngoại tuyến trên thiết bị',
-        icon: Icons.download_done_rounded,
-        keywords: const ['downloads', 'tai xuong', 'ngoai tuyen', 'offline'],
-        onExecute: () => _navigateAndClose('/library?tab=downloads'),
-      ),
+      if (!kIsWeb)
+        _PaletteEntry(
+          id: 'nav:/library?tab=downloads',
+          section: _PaletteSection.navigation,
+          label: 'Đã tải xuống',
+          subtitle: 'Xem phim ngoại tuyến trên thiết bị',
+          icon: Icons.download_done_rounded,
+          keywords: const ['downloads', 'tai xuong', 'ngoai tuyen', 'offline'],
+          onExecute: () => _navigateAndClose('/library?tab=downloads'),
+        ),
       _PaletteEntry(
         id: 'nav:/account',
         section: _PaletteSection.navigation,

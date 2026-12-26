@@ -19,6 +19,7 @@ class HomeTastePicker extends StatefulWidget {
     super.key,
     required this.onSaveGenres,
     required this.onDismiss,
+    this.initialGenres = const <String>[],
     this.isKidsMode = false,
     this.isSaving = false,
   });
@@ -50,6 +51,7 @@ class HomeTastePicker extends StatefulWidget {
 
   final ValueChanged<List<String>> onSaveGenres;
   final VoidCallback onDismiss;
+  final List<String> initialGenres;
   final bool isKidsMode;
   final bool isSaving;
 
@@ -59,6 +61,33 @@ class HomeTastePicker extends StatefulWidget {
 
 class _HomeTastePickerState extends State<HomeTastePicker> {
   final List<String> _selectedSlugs = <String>[];
+
+  @override
+  void initState() {
+    super.initState();
+    _seedInitialSelection();
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeTastePicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isKidsMode != widget.isKidsMode ||
+        oldWidget.initialGenres != widget.initialGenres) {
+      _seedInitialSelection();
+    }
+  }
+
+  void _seedInitialSelection() {
+    final availableSlugs = _availableOptions.map((o) => o.slug).toSet();
+    final seeded = widget.initialGenres
+        .map((g) => g.trim().toLowerCase())
+        .where(availableSlugs.contains)
+        .toSet()
+        .take(HomeTastePicker.maxSelection);
+    _selectedSlugs
+      ..clear()
+      ..addAll(seeded);
+  }
 
   List<HomeTasteGenreOption> get _availableOptions {
     if (!widget.isKidsMode) return HomeTastePicker.options;
@@ -88,6 +117,7 @@ class _HomeTastePickerState extends State<HomeTastePicker> {
     final colorScheme = Theme.of(context).colorScheme;
     final available = _availableOptions;
     final selectedCount = _selectedSlugs.length;
+    final reachedLimit = selectedCount >= HomeTastePicker.maxSelection;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
@@ -128,7 +158,7 @@ class _HomeTastePickerState extends State<HomeTastePicker> {
               ],
             ),
             const Text(
-              'Chọn 3 thể loại yêu thích để cá nhân hóa mục Dành cho bạn.',
+              'Chọn tối đa 3 thể loại yêu thích để cá nhân hóa mục Dành cho bạn.',
               style: TextStyle(
                 fontSize: 12.5,
                 color: AppTheme.textSecondary,
@@ -143,7 +173,9 @@ class _HomeTastePickerState extends State<HomeTastePicker> {
                   FilterChip(
                     label: Text(option.label),
                     selected: _selectedSlugs.contains(option.slug),
-                    onSelected: widget.isSaving
+                    onSelected: (widget.isSaving ||
+                            (reachedLimit &&
+                                !_selectedSlugs.contains(option.slug)))
                         ? null
                         : (_) => _toggleSlug(option.slug),
                   ),

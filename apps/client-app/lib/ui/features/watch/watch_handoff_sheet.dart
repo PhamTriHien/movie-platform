@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../../domain/models/playback_models.dart';
@@ -35,6 +37,8 @@ class _WatchHandoffSheetState extends State<WatchHandoffSheet> {
   String? _sendingDeviceId;
   double? _draggingSeekSeconds;
   double? _draggingVolumePercent;
+  int _seekCommitToken = 0;
+  int _volumeCommitToken = 0;
 
   WatchHandoffRemoteController get _remoteController =>
       widget.viewModel.handoffRemoteController;
@@ -77,6 +81,8 @@ class _WatchHandoffSheetState extends State<WatchHandoffSheet> {
   }
 
   void _openRemoteForDevice(OnlineDevice device) {
+    _seekCommitToken += 1;
+    _volumeCommitToken += 1;
     setState(() {
       _draggingSeekSeconds = null;
       _draggingVolumePercent = null;
@@ -85,6 +91,8 @@ class _WatchHandoffSheetState extends State<WatchHandoffSheet> {
   }
 
   void _returnToDevicePicker() {
+    _seekCommitToken += 1;
+    _volumeCommitToken += 1;
     setState(() {
       _draggingSeekSeconds = null;
       _draggingVolumePercent = null;
@@ -609,7 +617,9 @@ class _WatchHandoffSheetState extends State<WatchHandoffSheet> {
                         ),
                         const SizedBox(width: 6),
                         Text(
-                          'Điều khiển từ xa · ${_platformLabel(target.platform)}',
+                          target.isOnline
+                              ? 'Điều khiển từ xa · ${_platformLabel(target.platform)}'
+                              : 'Ngoại tuyến · ${_platformLabel(target.platform)}',
                           style: const TextStyle(
                             fontSize: 11.5,
                             color: AppTheme.textSecondary,
@@ -721,13 +731,26 @@ class _WatchHandoffSheetState extends State<WatchHandoffSheet> {
                   min: 0.0,
                   max: hasDuration ? rawDuration : 1.0,
                   onChanged: hasDuration
-                      ? (value) =>
-                          setState(() => _draggingSeekSeconds = value)
+                      ? (value) {
+                          _seekCommitToken += 1;
+                          setState(() => _draggingSeekSeconds = value);
+                        }
                       : null,
                   onChangeEnd: hasDuration
                       ? (value) {
-                          setState(() => _draggingSeekSeconds = null);
-                          _sendRemoteCommand('seek', value: value.round());
+                          final targetSec = value.round();
+                          final token = ++_seekCommitToken;
+                          setState(
+                            () => _draggingSeekSeconds = targetSec.toDouble(),
+                          );
+                          unawaited(
+                            _sendRemoteCommand('seek', value: targetSec)
+                                .whenComplete(() {
+                              if (mounted && _seekCommitToken == token) {
+                                setState(() => _draggingSeekSeconds = null);
+                              }
+                            }),
+                          );
                         }
                       : null,
                 ),
@@ -826,12 +849,24 @@ class _WatchHandoffSheetState extends State<WatchHandoffSheet> {
                     min: 0,
                     max: 100,
                     divisions: 20,
-                    onChanged: (value) =>
-                        setState(() => _draggingVolumePercent = value),
+                    onChanged: (value) {
+                      _volumeCommitToken += 1;
+                      setState(() => _draggingVolumePercent = value);
+                    },
                     onChangeEnd: (value) {
                       final snapped = (value / 5).round() * 5;
-                      setState(() => _draggingVolumePercent = null);
-                      _sendRemoteCommand('volume', value: snapped);
+                      final token = ++_volumeCommitToken;
+                      setState(
+                        () => _draggingVolumePercent = snapped.toDouble(),
+                      );
+                      unawaited(
+                        _sendRemoteCommand('volume', value: snapped)
+                            .whenComplete(() {
+                          if (mounted && _volumeCommitToken == token) {
+                            setState(() => _draggingVolumePercent = null);
+                          }
+                        }),
+                      );
                     },
                   ),
                 ),

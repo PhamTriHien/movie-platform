@@ -76,6 +76,8 @@ class Media3OfflineManager(
     private val httpDataSourceFactory: DefaultHttpDataSource.Factory
         get() = Media3DownloadService.getHttpDataSourceFactory()
 
+    private val methodChannel = MethodChannel(messenger, "com.movieplatform/media3_offline")
+    private val eventChannel = EventChannel(messenger, "com.movieplatform/media3_offline_events")
     private val offlineStreamKeysByUri = ConcurrentHashMap<String, List<StreamKey>>()
     private var eventSink: EventChannel.EventSink? = null
     private var isTickerRunning = false
@@ -136,7 +138,7 @@ class Media3OfflineManager(
         }
     }
 
-    private val downloadManager: DownloadManager by lazy {
+    private val downloadManagerLazy = lazy {
         Media3DownloadService.ensureNotificationChannel(context)
         Media3DownloadService.getDownloadManager(context).apply {
             addListener(downloadManagerListener)
@@ -144,6 +146,9 @@ class Media3OfflineManager(
             executor.execute { preloadOfflineStreamKeys(this) }
         }
     }
+
+    private val downloadManager: DownloadManager
+        get() = downloadManagerLazy.value
 
     private fun preloadOfflineStreamKeys(manager: DownloadManager) {
         try {
@@ -160,23 +165,35 @@ class Media3OfflineManager(
     }
 
     init {
-        MethodChannel(messenger, "com.movieplatform/media3_offline")
-            .setMethodCallHandler(this)
-        EventChannel(messenger, "com.movieplatform/media3_offline_events")
-            .setStreamHandler(object : EventChannel.StreamHandler {
-                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                    eventSink = events
-                    if (downloadManager.currentDownloads.isNotEmpty()) {
-                        ensureTickerStarted()
-                    }
+        methodChannel.setMethodCallHandler(this)
+        eventChannel.setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                eventSink = events
+                if (downloadManager.currentDownloads.isNotEmpty()) {
+                    ensureTickerStarted()
                 }
+            }
 
-                override fun onCancel(arguments: Any?) {
-                    eventSink = null
-                    isTickerRunning = false
-                    mainHandler.removeCallbacks(progressTicker)
-                }
-            })
+            override fun onCancel(arguments: Any?) {
+                eventSink = null
+                isTickerRunning = false
+                mainHandler.removeCallbacks(progressTicker)
+            }
+        })
+    }
+
+    fun dispose() {
+        eventSink = null
+        isTickerRunning = false
+        mainHandler.removeCallbacks(progressTicker)
+        methodChannel.setMethodCallHandler(null)
+        eventChannel.setStreamHandler(null)
+        if (downloadManagerLazy.isInitialized()) {
+            try {
+                downloadManagerLazy.value.removeListener(downloadManagerListener)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun invokeSecureStorage(method: String, args: Map<String, Any?>): String? {
@@ -705,38 +722,85 @@ class Media3OfflineManager(
             .setRenderersFactory(DefaultRenderersFactory(context))
             .create(mediaItem)
         val latch = CountDownLatch(1)
-        var prepareFailure: IOException? = null
-        mainHandler.post {
-            helper.prepare(object : DownloadHelper.Callback {
-                override fun onPrepared(helper: DownloadHelper, tracksInfoAvailable: Boolean) {
-                    latch.countDown()
-                }
+        val released = AtomicBoolean(false)
+        val prepareFailure = AtomicReference<Throwable?>(null)
+        val formatRef = AtomicReference<Format?>(null)
 
-                override fun onPrepareError(helper: DownloadHelper, e: IOException) {
-                    prepareFailure = e
-                    latch.countDown()
-                }
-            })
-        }
-        latch.await()
-        try {
-            prepareFailure?.let { throw it }
-            for (periodIndex in 0 until helper.periodCount) {
-                val trackGroups = helper.getTrackGroups(periodIndex)
-                for (g in 0 until trackGroups.length) {
-                    val group = trackGroups[g]
-                    for (t in 0 until group.length) {
-                        val format = group.getFormat(t)
-                        if (format.drmInitData != null) {
-                            return format
-                        }
-                    }
+        fun releaseOnce() {
+            if (released.compareAndSet(false, true)) {
+                try {
+                    helper.release()
+                } catch (_: Exception) {
                 }
             }
-            return null
-        } finally {
-            mainHandler.post { helper.release() }
         }
+
+        mainHandler.post {
+            if (released.get()) {
+                latch.countDown()
+                return@post
+            }
+            try {
+                helper.prepare(object : DownloadHelper.Callback {
+                    override fun onPrepared(
+                        preparedHelper: DownloadHelper,
+                        tracksInfoAvailable: Boolean,
+                    ) {
+                        try {
+                            if (tracksInfoAvailable) {
+                                outer@ for (periodIndex in 0 until preparedHelper.periodCount) {
+                                    val trackGroups = preparedHelper.getTrackGroups(periodIndex)
+                                    for (g in 0 until trackGroups.length) {
+                                        val group = trackGroups[g]
+                                        for (t in 0 until group.length) {
+                                            val format = group.getFormat(t)
+                                            if (format.drmInitData != null) {
+                                                formatRef.set(format)
+                                                break@outer
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            prepareFailure.set(e)
+                        } finally {
+                            releaseOnce()
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onPrepareError(preparedHelper: DownloadHelper, e: IOException) {
+                        prepareFailure.set(e)
+                        releaseOnce()
+                        latch.countDown()
+                    }
+                })
+            } catch (e: Exception) {
+                prepareFailure.set(e)
+                releaseOnce()
+                latch.countDown()
+            }
+        }
+
+        val completed = try {
+            latch.await(15L, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            mainHandler.post { releaseOnce() }
+            throw IOException("Quá trình chuẩn bị DRM bị gián đoạn.", e)
+        }
+        if (!completed) {
+            mainHandler.post { releaseOnce() }
+            throw IOException("Hết thời gian chờ chuẩn bị thông tin DRM (15 giây).")
+        }
+        prepareFailure.get()?.let { failure ->
+            if (failure is IOException) {
+                throw failure
+            }
+            throw IOException(failure.message ?: "Không thể chuẩn bị thông tin DRM.", failure)
+        }
+        return formatRef.get()
     }
 
     private fun handleListDownloads(result: MethodChannel.Result) {

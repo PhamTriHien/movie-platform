@@ -9,10 +9,13 @@ import 'package:web/web.dart' as web;
 import '../../domain/ports/window_control_port.dart';
 
 class PlatformWindowService implements WindowControlPort {
-  PlatformWindowService() {
-    _registerBrowserListeners();
+  PlatformWindowService({this._registerCallbackHandler = true}) {
+    if (_registerCallbackHandler) {
+      _registerBrowserListeners();
+    }
   }
 
+  final bool _registerCallbackHandler;
   final ValueNotifier<bool> _isInPictureInPicture = ValueNotifier<bool>(false);
   final StreamController<String> _mediaCommandsController =
       StreamController<String>.broadcast();
@@ -67,7 +70,7 @@ class PlatformWindowService implements WindowControlPort {
   }
 
   void _ensureMediaSessionHandlers() {
-    if (_mediaSessionBound || _disposed) return;
+    if (!_registerCallbackHandler || _mediaSessionBound || _disposed) return;
     try {
       final navObj = web.window.navigator as JSObject;
       if (!navObj.hasProperty('mediaSession'.toJS).toDart) return;
@@ -75,6 +78,7 @@ class PlatformWindowService implements WindowControlPort {
       final actions = <String, String>{
         'play': 'play',
         'pause': 'pause',
+        'stop': 'stop',
         'seekbackward': 'seekBackward',
         'seekforward': 'seekForward',
       };
@@ -86,6 +90,25 @@ class PlatformWindowService implements WindowControlPort {
           );
         } catch (_) {}
       }
+      try {
+        session.setActionHandler(
+          'seekto',
+          ((JSAny? details) {
+            if (details == null || details.isUndefinedOrNull) return;
+            try {
+              if (!details.isA<JSObject>()) return;
+              final detailsObj = details as JSObject;
+              final rawSeekTime =
+                  detailsObj.getProperty<JSAny?>('seekTime'.toJS);
+              if (rawSeekTime == null || rawSeekTime.isUndefinedOrNull) return;
+              if (!rawSeekTime.isA<JSNumber>()) return;
+              final seekTime = (rawSeekTime as JSNumber).toDartDouble;
+              if (!seekTime.isFinite || seekTime < 0) return;
+              _emitMediaCommand('seek:${seekTime.toStringAsFixed(3)}');
+            } catch (_) {}
+          }).toJS,
+        );
+      } catch (_) {}
       _mediaSessionBound = true;
     } catch (_) {}
   }
@@ -105,11 +128,14 @@ class PlatformWindowService implements WindowControlPort {
       final doc = web.document;
       if (enabled) {
         if (doc.fullscreenElement == null) {
-          doc.documentElement?.requestFullscreen();
+          final promise = doc.documentElement?.requestFullscreen();
+          if (promise != null) {
+            await promise.toDart.catchError((_) => null);
+          }
         }
       } else {
         if (doc.fullscreenElement != null) {
-          doc.exitFullscreen();
+          await doc.exitFullscreen().toDart.catchError((_) => null);
         }
       }
     } catch (_) {
@@ -207,8 +233,20 @@ class PlatformWindowService implements WindowControlPort {
     try {
       final navObj = web.window.navigator as JSObject;
       if (!navObj.hasProperty('mediaSession'.toJS).toDart) return false;
-      _ensureMediaSessionHandlers();
       final session = web.window.navigator.mediaSession;
+      final cleanTitle = title.trim();
+      if (cleanTitle.isEmpty) {
+        session.metadata = null;
+        session.playbackState = 'none';
+        try {
+          session.setActionHandler('nexttrack', null);
+        } catch (_) {}
+        try {
+          session.setActionHandler('previoustrack', null);
+        } catch (_) {}
+        return true;
+      }
+      _ensureMediaSessionHandlers();
       final trimmedArtwork = artworkUrl?.trim();
       final artwork = (trimmedArtwork != null && trimmedArtwork.isNotEmpty)
           ? <web.MediaImage>[web.MediaImage(src: trimmedArtwork)].toJS
@@ -219,7 +257,7 @@ class PlatformWindowService implements WindowControlPort {
       final resolvedAlbum = album?.trim() ?? '';
       session.metadata = web.MediaMetadata(
         web.MediaMetadataInit(
-          title: title,
+          title: cleanTitle,
           artist: resolvedArtist,
           album: resolvedAlbum,
           artwork: artwork,
@@ -358,6 +396,7 @@ class PlatformWindowService implements WindowControlPort {
     String? episodeTitle,
     int? seasonNumber,
     int? episodeNumber,
+    String posterAspectRatio = '16:9',
   }) async =>
       false;
 
@@ -368,8 +407,34 @@ class PlatformWindowService implements WindowControlPort {
   Future<bool> shareText({
     required String text,
     String? subject,
-  }) async =>
-      false;
+  }) async {
+    final cleanText = text.trim();
+    if (cleanText.isEmpty) return false;
+    try {
+      final navObj = web.window.navigator as JSObject;
+      if (!navObj.hasProperty('share'.toJS).toDart) return false;
+      final shareProp = navObj.getProperty<JSAny?>('share'.toJS);
+      if (shareProp == null || !shareProp.isA<JSFunction>()) return false;
+      final cleanSubject = subject?.trim();
+      final data = (cleanSubject != null && cleanSubject.isNotEmpty)
+          ? web.ShareData(text: cleanText, title: cleanSubject)
+          : web.ShareData(text: cleanText);
+      if (navObj.hasProperty('canShare'.toJS).toDart) {
+        final canShareProp = navObj.getProperty<JSAny?>('canShare'.toJS);
+        if (canShareProp != null && canShareProp.isA<JSFunction>()) {
+          try {
+            if (!web.window.navigator.canShare(data)) {
+              return false;
+            }
+          } catch (_) {}
+        }
+      }
+      await web.window.navigator.share(data).toDart;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 
   @override
   Future<bool> saveJsonDocument({
@@ -377,6 +442,9 @@ class PlatformWindowService implements WindowControlPort {
     required String content,
   }) async =>
       false;
+
+  @override
+  Future<bool> attachChildProcessToJob(int pid) async => false;
 
   void dispose() {
     if (_disposed) return;

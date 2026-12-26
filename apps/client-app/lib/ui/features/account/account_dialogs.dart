@@ -187,13 +187,26 @@ extension _AccountDialogs on _AccountScreenState {
                   ),
                   FilledButton(
                     onPressed: () async {
+                      final isKids = maxMaturity == ViewerProfile.maturityKids;
+                      String? kidsPin;
+                      if ((_viewModel.activeViewerProfile?.isKids ?? false) &&
+                          !isKids &&
+                          _viewModel.hasKidsPin) {
+                        kidsPin = await _promptPinDialog(
+                          title: 'Nhập mã PIN phụ huynh',
+                          subtitle:
+                              'Cần xác thực mã PIN phụ huynh để tạo hồ sơ mới ngoài chế độ trẻ em.',
+                        );
+                        if (kidsPin == null || !dialogContext.mounted) return;
+                      }
                       final rawPin = pinController.text.trim();
                       final error = await _viewModel.createViewerProfile(
                         name: nameController.text,
-                        isKids: maxMaturity == ViewerProfile.maturityKids,
+                        isKids: isKids,
                         avatarColorHex: selectedColor,
                         maxMaturity: maxMaturity,
                         pin: rawPin.isEmpty ? null : rawPin,
+                        kidsPin: kidsPin,
                       );
                       if (!dialogContext.mounted) return;
                       if (error != null) {
@@ -335,12 +348,41 @@ extension _AccountDialogs on _AccountScreenState {
                           children: [
                             OutlinedButton.icon(
                               onPressed: () async {
+                                String? currentPin;
+                                if (hasProfilePin) {
+                                  currentPin = await _promptPinDialog(
+                                    title: 'Xác thực mã PIN hiện tại',
+                                    subtitle:
+                                        'Nhập mã PIN 4 chữ số hiện tại của hồ sơ "${target.name}" trước khi đổi.',
+                                    confirmLabel: 'Tiếp tục',
+                                  );
+                                  if (currentPin == null ||
+                                      !dialogContext.mounted) {
+                                    return;
+                                  }
+                                } else if ((_viewModel
+                                            .activeViewerProfile?.isKids ??
+                                        false) &&
+                                    !target.isKids &&
+                                    _viewModel.hasKidsPin) {
+                                  currentPin = await _promptPinDialog(
+                                    title: 'Nhập mã PIN phụ huynh',
+                                    subtitle:
+                                        'Cần xác thực mã PIN phụ huynh để đặt khóa cho hồ sơ "${target.name}".',
+                                    confirmLabel: 'Tiếp tục',
+                                  );
+                                  if (currentPin == null ||
+                                      !dialogContext.mounted) {
+                                    return;
+                                  }
+                                }
                                 final newPin = await _promptPinDialog(
                                   title: hasProfilePin
                                       ? 'Đổi mã PIN hồ sơ'
                                       : 'Đặt mã PIN hồ sơ',
-                                  subtitle:
-                                      'Nhập 4 chữ số để khóa khi chuyển vào hồ sơ "${target.name}".',
+                                  subtitle: hasProfilePin
+                                      ? 'Nhập mã PIN 4 chữ số mới cho hồ sơ "${target.name}".'
+                                      : 'Nhập 4 chữ số để khóa khi chuyển vào hồ sơ "${target.name}".',
                                   confirmLabel: 'Lưu PIN',
                                 );
                                 if (newPin == null || !dialogContext.mounted) {
@@ -349,6 +391,7 @@ extension _AccountDialogs on _AccountScreenState {
                                 final err = await _viewModel.setViewerProfilePin(
                                   target.id,
                                   newPin,
+                                  currentPin: currentPin,
                                 );
                                 if (!dialogContext.mounted) return;
                                 if (err != null) {
@@ -928,6 +971,125 @@ extension _AccountDialogs on _AccountScreenState {
     } finally {
       confirmController.dispose();
     }
+  }
+
+  Future<void> _openEditTasteGenresDialog() async {
+    final isKids = _viewModel.activeViewerProfile?.isKids ?? false;
+    final availableOptions = isKids
+        ? HomeTastePicker.options
+            .where(
+              (option) => isKidsSafeGenre(
+                Genre(id: option.slug, slug: option.slug, name: option.label),
+              ),
+            )
+            .toList(growable: false)
+        : HomeTastePicker.options;
+    final availableSlugs = availableOptions.map((o) => o.slug).toSet();
+    final selected = _viewModel.settings.tasteGenres
+        .map((g) => g.trim().toLowerCase())
+        .where(availableSlugs.contains)
+        .take(HomeTastePicker.maxSelection)
+        .toList();
+    final messenger = ScaffoldMessenger.of(context);
+    var isSaving = false;
+
+    await showAppDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (dialogContext, setDialogState) {
+            final reachedLimit =
+                selected.length >= HomeTastePicker.maxSelection;
+            final primary = Theme.of(dialogContext).colorScheme.primary;
+            return AlertDialog(
+              title: const Text('Chỉnh sửa gu phim'),
+              content: SizedBox(
+                width: 420,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Chọn tối đa 3 thể loại yêu thích để cá nhân hóa mục Dành cho bạn.',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final option in availableOptions)
+                            FilterChip(
+                              label: Text(option.label),
+                              selected: selected.contains(option.slug),
+                              onSelected: (isSaving ||
+                                      (reachedLimit &&
+                                          !selected.contains(option.slug)))
+                                  ? null
+                                  : (_) {
+                                      setDialogState(() {
+                                        if (selected.contains(option.slug)) {
+                                          selected.remove(option.slug);
+                                        } else if (selected.length <
+                                            HomeTastePicker.maxSelection) {
+                                          selected.add(option.slug);
+                                        }
+                                      });
+                                    },
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        'Đã chọn ${selected.length}/${HomeTastePicker.maxSelection}',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: reachedLimit ? primary : AppTheme.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: isSaving
+                      ? null
+                      : () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Hủy'),
+                ),
+                FilledButton(
+                  onPressed: isSaving
+                      ? null
+                      : () async {
+                          setDialogState(() => isSaving = true);
+                          await _viewModel.updateSettings(
+                            _viewModel.settings.copyWith(
+                              tasteGenres: List<String>.unmodifiable(selected),
+                              tastePickerDismissed: selected.isEmpty,
+                            ),
+                          );
+                          if (!dialogContext.mounted) return;
+                          Navigator.of(dialogContext).pop();
+                          messenger.showSnackBar(
+                            const SnackBar(
+                              content: Text('Đã cập nhật gu phim yêu thích.'),
+                            ),
+                          );
+                        },
+                  child: Text(isSaving ? 'Đang lưu...' : 'Lưu gu phim'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
   }
 
   Future<void> _openPasteBackupDialog() async {

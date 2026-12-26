@@ -279,9 +279,9 @@ export async function authorizeOfflineDownload({
        FROM movie.user_subscriptions s
        JOIN movie.plans p ON p.id = s.plan_id
        WHERE s.user_id = $1
-         AND s.status IN ('active', 'grace_period')
-         AND s.current_period_end > now()
-       ORDER BY s.current_period_end DESC
+         AND s.status IN ('active', 'grace_period', 'canceled')
+         AND (s.current_period_end IS NULL OR s.current_period_end > now())
+       ORDER BY s.current_period_end DESC NULLS LAST
        LIMIT 1`,
       [userId]
     );
@@ -362,9 +362,12 @@ export async function authorizeOfflineDownload({
     }
 
     const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
-    const subEnd = new Date(sub.current_period_end);
     const sevenDaysFromNow = new Date(Date.now() + sevenDaysMs);
-    const licenseExpiresAt = subEnd < sevenDaysFromNow ? subEnd : sevenDaysFromNow;
+    const subEnd = sub.current_period_end ? new Date(sub.current_period_end) : null;
+    const licenseExpiresAt =
+      subEnd && !Number.isNaN(subEnd.getTime()) && subEnd < sevenDaysFromNow
+        ? subEnd
+        : sevenDaysFromNow;
 
     const downloadResult = await client.query(
       `INSERT INTO movie.offline_downloads (

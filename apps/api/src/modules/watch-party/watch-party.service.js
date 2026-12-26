@@ -200,6 +200,7 @@ export function isAllowedWatchPartyReaction(emoji) {
 }
 
 export function getWatchPartyRoom(rawCode) {
+  pruneExpiredRooms();
   const code = normalizeRoomCode(rawCode);
   const room = rooms.get(code);
   if (!room) {
@@ -209,6 +210,7 @@ export function getWatchPartyRoom(rawCode) {
 }
 
 export function getInternalWatchPartyRoom(rawCode) {
+  pruneExpiredRooms();
   const code = normalizeRoomCode(rawCode);
   return rooms.get(code) || null;
 }

@@ -1,8 +1,36 @@
 part of 'library_screen.dart';
 
 extension _LibraryHistoryTab on _LibraryScreenState {
+  void _handleDeleteSavedMoment(TimestampMoment moment) {
+    final displayTitle = moment.titleName.trim().isNotEmpty
+        ? moment.titleName.trim()
+        : moment.titleSlug;
+    _viewModel.stageDeleteTimestampMoment(moment);
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    final controller = messenger.showSnackBar(
+      SnackBar(
+        content: Text('Đã xóa khoảnh khắc "$displayTitle".'),
+        duration: const Duration(seconds: 5),
+        action: SnackBarAction(
+          label: 'Hoàn tác',
+          onPressed: () {
+            _viewModel.undoDeleteTimestampMoment(moment.id);
+          },
+        ),
+      ),
+    );
+    unawaited(
+      controller.closed.then((reason) {
+        if (reason != SnackBarClosedReason.action) {
+          unawaited(_viewModel.commitDeleteTimestampMoment(moment.id));
+        }
+      }),
+    );
+  }
+
   Widget _buildSavedMomentsStrip() {
-    final moments = _viewModel.savedMoments;
+    final moments = _viewModel.filteredSavedMoments;
     if (moments.isEmpty) return const SizedBox.shrink();
     final scheme = Theme.of(context).colorScheme;
     final primary = scheme.primary;
@@ -63,109 +91,120 @@ extension _LibraryHistoryTab on _LibraryScreenState {
 
     return SizedBox(
       width: 248,
-      child: Card(
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () async {
-            await context.push(
-              buildWatchRoute(
-                moment.titleSlug,
-                episodeId: moment.episodeId,
-                resumeSeconds: moment.positionSeconds,
-              ),
-            );
-            if (mounted) _viewModel.load();
-          },
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        displayTitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 13.5,
-                        ),
-                      ),
+      child: FocusTraversalGroup(
+        child: Card(
+          clipBehavior: Clip.antiAlias,
+          child: Stack(
+            children: [
+              TvFocusable(
+                borderRadius: BorderRadius.circular(12),
+                focusBorderColor: primary,
+                ensureVisibleAlignment: 0.35,
+                semanticLabel: '$displayTitle · $timestampText',
+                onTap: () async {
+                  await context.push(
+                    buildWatchRoute(
+                      moment.titleSlug,
+                      episodeId: moment.episodeId,
+                      resumeSeconds: moment.positionSeconds,
                     ),
-                    IconButton(
-                      tooltip: 'Xóa khoảnh khắc',
-                      visualDensity: VisualDensity.compact,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(
-                        minWidth: 28,
-                        minHeight: 28,
-                      ),
-                      iconSize: 17,
-                      onPressed: () =>
-                          _viewModel.deleteTimestampMoment(moment.id),
-                      icon: Icon(
-                        Icons.delete_outline,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: primary.withValues(alpha: 0.16),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        timestampText,
-                        style: AppTheme.tabularFigures.copyWith(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: primary,
-                        ),
-                      ),
-                    ),
-                    if (episodeLabel != null && episodeLabel.isNotEmpty) ...[
-                      const SizedBox(width: 6),
-                      Expanded(
+                  );
+                  if (mounted) _viewModel.load();
+                },
+                builder: (_, _, _) => Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(right: 28),
                         child: Text(
-                          episodeLabel,
+                          displayTitle,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: scheme.onSurfaceVariant,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 13.5,
                           ),
                         ),
                       ),
-                    ],
-                  ],
-                ),
-                if (note != null && note.isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Expanded(
-                    child: Text(
-                      note,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: scheme.onSurfaceVariant,
-                        height: 1.25,
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: primary.withValues(alpha: 0.16),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              timestampText,
+                              style: AppTheme.tabularFigures.copyWith(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: primary,
+                              ),
+                            ),
+                          ),
+                          if (episodeLabel != null &&
+                              episodeLabel.isNotEmpty) ...[
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                episodeLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
-                    ),
+                      if (note != null && note.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Expanded(
+                          child: Text(
+                            note,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: scheme.onSurfaceVariant,
+                              height: 1.25,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
-                ],
-              ],
-            ),
+                ),
+              ),
+              Positioned(
+                top: 2,
+                right: 2,
+                child: IconButton(
+                  tooltip: 'Xóa khoảnh khắc',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  iconSize: 17,
+                  onPressed: () => _handleDeleteSavedMoment(moment),
+                  icon: Icon(
+                    Icons.delete_outline,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -190,7 +229,8 @@ extension _LibraryHistoryTab on _LibraryScreenState {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (allItems.isNotEmpty) ...[
+                  if (allItems.isNotEmpty ||
+                      _viewModel.savedMoments.isNotEmpty) ...[
                     ValueListenableBuilder<TextEditingValue>(
                       valueListenable: _historySearchController,
                       builder: (context, value, _) => TvTextFieldEscape(
@@ -201,7 +241,7 @@ extension _LibraryHistoryTab on _LibraryScreenState {
                           onChanged: _viewModel.setHistorySearchQuery,
                           decoration: InputDecoration(
                             isDense: true,
-                            hintText: 'Lọc lịch sử theo tên phim...',
+                            hintText: 'Lọc lịch sử & khoảnh khắc theo tên phim...',
                             prefixIcon: const Icon(Icons.search, size: 18),
                             suffixIcon: value.text.isNotEmpty
                                 ? IconButton(
@@ -414,8 +454,8 @@ extension _LibraryHistoryTab on _LibraryScreenState {
                                                                   'Đã xem xong',
                                                                   style:
                                                                       TextStyle(
-                                                                    color: Colors
-                                                                        .greenAccent,
+                                                                    color: AppTheme
+                                                                        .success,
                                                                     fontSize:
                                                                         11,
                                                                     fontWeight:

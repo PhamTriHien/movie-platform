@@ -36,7 +36,9 @@ billingRouter.get('/subscription', requireAuth, async (req, res) => {
 });
 
 billingRouter.post('/subscriptions/cancel', requireAuth, async (req, res) => {
-  const status = await cancelUserSubscription(req.user.id);
+  const status = await cancelUserSubscription(req.user.id, {
+    accessToken: req.accessToken ?? null,
+  });
   res.json(status);
 });
 
@@ -123,6 +125,7 @@ billingRouter.post('/rentals/:slug/checkout', requireAuth, async (req, res) => {
     voucherCode: body.voucherCode ?? null,
     returnUrl: body.returnUrl,
     cancelUrl: body.cancelUrl,
+    accessToken: req.accessToken ?? null,
   });
   res.json(result);
 });
@@ -152,6 +155,7 @@ billingRouter.post('/checkout/payos', requireAuth, async (req, res) => {
     voucherCode: body.voucherCode ?? null,
     returnUrl: body.returnUrl,
     cancelUrl: body.cancelUrl,
+    accessToken: req.accessToken ?? null,
   });
   res.json(result);
 });

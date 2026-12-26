@@ -85,7 +85,7 @@ async function startWorker() {
         case 'expire-entitlements':
           return runExpireEntitlementsJob();
         case 'check-episode-drops':
-          return runCheckEpisodeDropsJob();
+          return runCheckEpisodeDropsJob({ redisClient: sharedJobRedis });
         default:
           throw new Error(`Unknown job name: ${job.name}`);
       }

@@ -33,7 +33,7 @@ export function setActivePlansLoader(loader) {
 
 export function generateOrderCode() {
   const timePart = Math.floor(Date.now() / 1000);
-  const randPart = crypto.randomInt(100, 999);
+  const randPart = crypto.randomInt(10000, 99999);
   return Number(`${timePart}${randPart}`);
 }
 

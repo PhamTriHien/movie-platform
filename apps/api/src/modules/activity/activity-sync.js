@@ -29,6 +29,7 @@ import {
 import {
   deleteViewerProfile,
   listViewerProfiles,
+  mergeSettingsObjects,
   updateUserAppSettings,
   upsertViewerProfile,
 } from './activity-profiles.js';
@@ -431,8 +432,8 @@ export async function syncUserBootstrap({
   const localSettingsNewer = localSettingsTs > cloudSettingsTs || !cloud.appSettings.updatedAt;
 
   const mergedSettingsObj = localSettingsNewer
-    ? { ...cloud.appSettings.settings, ...localSettingsObj }
-    : { ...localSettingsObj, ...cloud.appSettings.settings };
+    ? mergeSettingsObjects(cloud.appSettings.settings, localSettingsObj)
+    : mergeSettingsObjects(localSettingsObj, cloud.appSettings.settings);
 
   let mergedKidsPinHash = cloud.appSettings.kidsPinHash;
   if (kidsPinHash !== undefined) {

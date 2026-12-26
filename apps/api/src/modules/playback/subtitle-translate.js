@@ -283,18 +283,39 @@ async function fetchGoogleTranslateBatch(joinedText, sourceLang = 'auto') {
 
   const task = (async () => {
     let lastError = null;
+    const triedIndices = new Set();
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const nowBeforeAttempt = Date.now();
-      const bothDefaultCooled =
-        nowBeforeAttempt < gtxCooldownUntilMs && nowBeforeAttempt < clients5CooldownUntilMs;
-      if (!defaultMode || bothDefaultCooled) {
+      let chosenIdx = -1;
+      if (defaultMode) {
+        for (let i = 0; i < candidates.length; i += 1) {
+          if (!triedIndices.has(i) && !isTranslateCandidateCooled(candidates[i], nowBeforeAttempt)) {
+            chosenIdx = i;
+            break;
+          }
+        }
+        if (chosenIdx === -1) {
+          for (let i = 0; i < candidates.length; i += 1) {
+            if (!isTranslateCandidateCooled(candidates[i], nowBeforeAttempt)) {
+              chosenIdx = i;
+              break;
+            }
+          }
+        }
+      }
+      const allDefaultCooled = defaultMode && chosenIdx === -1;
+      if (!defaultMode || allDefaultCooled) {
         const remainingCooldown = google429CooldownUntilMs - Date.now();
         if (remainingCooldown > 0) {
           await sleepMs(remainingCooldown);
         }
       }
+      if (chosenIdx === -1) {
+        chosenIdx = attempt % candidates.length;
+      }
+      triedIndices.add(chosenIdx);
 
-      const candidate = candidates[attempt % candidates.length];
+      const candidate = candidates[chosenIdx];
       const endpointUrl = new URL(candidate.url);
       if (candidate.isDict) {
         endpointUrl.searchParams.set('client', 'dict-chrome-ex');
@@ -319,6 +340,7 @@ async function fetchGoogleTranslateBatch(joinedText, sourceLang = 'auto') {
         });
 
         if (response.status === 429 || response.status >= 500) {
+          response.body?.cancel?.().catch(() => {});
           lastError = new HttpError(
             502,
             `Translation service returned HTTP ${response.status}`,
@@ -337,8 +359,12 @@ async function fetchGoogleTranslateBatch(joinedText, sourceLang = 'auto') {
                 clients5CooldownUntilMs = Math.max(clients5CooldownUntilMs, now + 60_000);
               }
             }
-            const nextCandidate = attempt < 2 ? candidates[(attempt + 1) % candidates.length] : null;
-            if (nextCandidate && !isTranslateCandidateCooled(nextCandidate, now)) {
+            const hasUncooledAlternate =
+              attempt < 2 &&
+              candidates.some(
+                (cand, idx) => !triedIndices.has(idx) && !isTranslateCandidateCooled(cand, now)
+              );
+            if (hasUncooledAlternate) {
               continue;
             }
           }
@@ -357,6 +383,7 @@ async function fetchGoogleTranslateBatch(joinedText, sourceLang = 'auto') {
         }
 
         if (!response.ok) {
+          response.body?.cancel?.().catch(() => {});
           throw new HttpError(
             502,
             `Translation service returned HTTP ${response.status}`,

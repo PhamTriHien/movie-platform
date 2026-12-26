@@ -235,6 +235,10 @@ export function normalizePhimApiDetail(rawDetail, cdnBase = DEFAULT_CDN_BASE) {
       imdbId: movie.imdb?.id ?? null,
       quality: movie.quality ?? null,
       lang: movie.lang ?? null,
+      episodeCurrent:
+        typeof movie.episode_current === 'string' && movie.episode_current.trim()
+          ? movie.episode_current.trim()
+          : null,
     },
     externalSource: 'phimapi',
     externalId: String(movie._id || titleSlug),
@@ -249,6 +253,7 @@ async function fetchJson(url) {
     signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
   });
   if (!response.ok) {
+    response.body?.cancel?.().catch(() => {});
     throw new Error(`PhimAPI request failed (${response.status}) for ${url}`);
   }
   return response.json();

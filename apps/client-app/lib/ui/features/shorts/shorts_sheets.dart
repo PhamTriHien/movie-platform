@@ -305,6 +305,7 @@ class _ShortsCommentsSheetContentState
   final ScrollController _scrollController = ScrollController();
   final Set<String> _revealedSpoilerIds = <String>{};
   final Set<String> _deletingCommentIds = <String>{};
+  final Set<String> _deletedCommentIds = <String>{};
   EpisodeCommentsResponse? _response;
   EpisodeCommentItem? _replyingTo;
   bool _isSpoiler = false;
@@ -312,6 +313,7 @@ class _ShortsCommentsSheetContentState
   bool _isLoadingMore = false;
   bool _hasMore = false;
   int _page = 1;
+  int _loadEpoch = 0;
   bool _isSubmitting = false;
   String? _error;
   String? _loadMoreError;
@@ -352,6 +354,8 @@ class _ShortsCommentsSheetContentState
   }
 
   Future<void> _loadComments() async {
+    final epoch = ++_loadEpoch;
+    _deletedCommentIds.clear();
     setState(() {
       _isLoading = true;
       _isLoadingMore = false;
@@ -367,15 +371,15 @@ class _ShortsCommentsSheetContentState
         page: 1,
         limit: _commentsPageLimit,
       );
-      if (!mounted) return;
+      if (!mounted || epoch != _loadEpoch) return;
       setState(() {
         _response = res;
         _page = res.page;
-        _hasMore = res.comments.length < res.total;
+        _hasMore = res.comments.isNotEmpty && res.comments.length < res.total;
         _isLoading = false;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || epoch != _loadEpoch) return;
       setState(() {
         _isLoading = false;
         _error = 'Không thể tải bình luận lúc này.';
@@ -384,8 +388,8 @@ class _ShortsCommentsSheetContentState
   }
 
   Future<void> _loadMoreComments() async {
-    final current = _response;
-    if (_isLoading || _isLoadingMore || !_hasMore || current == null) return;
+    if (_isLoading || _isLoadingMore || !_hasMore || _response == null) return;
+    final epoch = _loadEpoch;
     final nextPage = _page + 1;
     setState(() {
       _isLoadingMore = true;
@@ -398,28 +402,45 @@ class _ShortsCommentsSheetContentState
         page: nextPage,
         limit: _commentsPageLimit,
       );
-      if (!mounted) return;
-      final existingIds = current.comments.map((c) => c.id).toSet();
+      if (!mounted || epoch != _loadEpoch) return;
+      final latest = _response;
+      if (latest == null) {
+        setState(() => _isLoadingMore = false);
+        return;
+      }
+      final existingIds = latest.comments.map((c) => c.id).toSet();
       final appended = res.comments
-          .where((c) => c.id.isNotEmpty && existingIds.add(c.id))
+          .where(
+            (c) =>
+                c.id.isNotEmpty &&
+                !_deletedCommentIds.contains(c.id) &&
+                existingIds.add(c.id),
+          )
           .toList(growable: false);
       final merged = <EpisodeCommentItem>[
-        ...current.comments,
+        ...latest.comments,
         ...appended,
       ];
-      final nextTotal = math.max(res.total, merged.length);
+      final nextTotal =
+          math.max(math.max(res.total, latest.total), merged.length);
+      final nextSummary = latest.summary.count >= res.summary.count
+          ? latest.summary
+          : res.summary;
       setState(() {
-        _response = res.copyWith(
+        _response = latest.copyWith(
+          summary: nextSummary,
           comments: merged,
           page: res.page,
           total: nextTotal,
         );
         _page = res.page;
-        _hasMore = appended.isNotEmpty && merged.length < nextTotal;
+        _hasMore =
+            res.comments.length >= _commentsPageLimit &&
+            merged.length < nextTotal;
         _isLoadingMore = false;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || epoch != _loadEpoch) return;
       setState(() {
         _isLoadingMore = false;
         _loadMoreError = 'Không thể tải thêm bình luận.';
@@ -496,7 +517,6 @@ class _ShortsCommentsSheetContentState
               comments: attached
                   ? updatedComments
                   : [created.comment, ...current.comments],
-              total: current.total + 1,
             );
           } else {
             _response = current.copyWith(
@@ -626,6 +646,7 @@ class _ShortsCommentsSheetContentState
       nextList.add(item);
     }
     if (!removedAny) return;
+    _deletedCommentIds.add(commentId);
     final nextTotal =
         removedTopLevel ? math.max(0, current.total - 1) : current.total;
     final nextSummary = EpisodeCommentsSummary(

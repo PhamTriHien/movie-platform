@@ -1,9 +1,11 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:movie_client_app/data/repositories/profile_repository.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
 import 'package:movie_client_app/data/services/secure_key_value_store.dart';
+import 'package:movie_client_app/domain/models/app_settings.dart';
 import 'package:movie_client_app/domain/models/offline_models.dart';
 import 'package:movie_client_app/domain/models/playback_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
@@ -695,7 +697,7 @@ void main() {
         );
 
         final payload = await sourceDb.exportBackupPayload();
-        expect(payload['version'], 1);
+        expect(payload['version'], 2);
         expect(payload['exportedAt'], isA<String>());
         expect((payload['settings'] as Map)['themeMode'], 'oled');
         expect(payload['watchlist'], hasLength(1));
@@ -1010,6 +1012,422 @@ void main() {
 
         expect(await memDb.listTimestampMoments(episodeId: 'ep-mem'), hasLength(1));
         expect(await memDb.listShortWatchHistory(), hasLength(1));
+      },
+    );
+
+    test(
+      'migrates v10 to v11 with profile_id isolation, 100-row shorts cap, privacy cleanup, and Backup v2/v1 compatibility',
+      () async {
+        final v10Db = await databaseFactoryFfi.openDatabase(
+          dbPath,
+          options: OpenDatabaseOptions(
+            version: 10,
+            onCreate: (db, version) async {
+              await db.execute('''
+                CREATE TABLE offline_downloads (
+                  id TEXT PRIMARY KEY,
+                  episode_id TEXT NOT NULL,
+                  title_slug TEXT NOT NULL,
+                  title_name TEXT NOT NULL,
+                  episode_title TEXT NOT NULL,
+                  poster_url TEXT,
+                  local_manifest_path TEXT NOT NULL,
+                  drm_mode TEXT NOT NULL,
+                  license_expires_at TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  progress_percent INTEGER NOT NULL DEFAULT 0,
+                  stream_type TEXT NOT NULL DEFAULT 'hls',
+                  drm_license_url TEXT,
+                  drm_token TEXT,
+                  offline_key_set_id TEXT,
+                  local_subtitle_path TEXT,
+                  subtitle_language TEXT,
+                  subtitle_label TEXT,
+                  created_at TEXT NOT NULL
+                )
+              ''');
+              await db.execute(
+                'CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+              );
+              await db.execute('''
+                CREATE TABLE viewer_profiles (
+                  id TEXT PRIMARY KEY,
+                  name TEXT NOT NULL,
+                  avatar_color_hex INTEGER NOT NULL,
+                  is_kids INTEGER NOT NULL DEFAULT 0,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT,
+                  pin_hash TEXT,
+                  max_maturity TEXT NOT NULL DEFAULT 'adult'
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE local_watch_progress (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  episode_id TEXT NOT NULL,
+                  title_id TEXT NOT NULL,
+                  title_slug TEXT NOT NULL,
+                  episode_slug TEXT NOT NULL,
+                  title_name TEXT NOT NULL,
+                  episode_title TEXT NOT NULL,
+                  poster_url TEXT,
+                  backdrop_url TEXT,
+                  poster_aspect TEXT,
+                  position_seconds INTEGER NOT NULL,
+                  duration_seconds INTEGER NOT NULL,
+                  completed INTEGER NOT NULL DEFAULT 0,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, episode_id)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE local_watchlist (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  title_id TEXT NOT NULL,
+                  slug TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  saved_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, title_id)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE local_search_history (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  query TEXT NOT NULL,
+                  searched_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, query)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE sync_tombstones (
+                  entity_type TEXT NOT NULL,
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  entity_id TEXT NOT NULL,
+                  deleted_at TEXT NOT NULL,
+                  PRIMARY KEY (entity_type, profile_id, entity_id)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE user_collections (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  id TEXT NOT NULL,
+                  name TEXT NOT NULL,
+                  title_slugs_json TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, id)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE timestamp_moments (
+                  id TEXT PRIMARY KEY,
+                  episode_id TEXT NOT NULL,
+                  title_slug TEXT NOT NULL,
+                  title_name TEXT NOT NULL,
+                  episode_title TEXT,
+                  position_seconds INTEGER NOT NULL,
+                  note TEXT,
+                  thumbnail_path TEXT,
+                  created_at TEXT NOT NULL
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE shorts_watch_history (
+                  short_id TEXT PRIMARY KEY,
+                  title TEXT NOT NULL,
+                  poster_url TEXT,
+                  position_seconds INTEGER NOT NULL DEFAULT 0,
+                  duration_seconds INTEGER NOT NULL DEFAULT 0,
+                  watched_at TEXT NOT NULL
+                )
+              ''');
+            },
+          ),
+        );
+        await v10Db.insert('timestamp_moments', {
+          'id': 'legacy-mom',
+          'episode_id': 'ep-legacy',
+          'title_slug': 'legacy-film',
+          'title_name': 'Legacy Film',
+          'position_seconds': 55,
+          'thumbnail_path': '/local/legacy.png',
+          'created_at': '2026-12-26T08:00:00.000Z',
+        });
+        await v10Db.insert('shorts_watch_history', {
+          'short_id': 'shared-short',
+          'title': 'Legacy Short',
+          'position_seconds': 10,
+          'duration_seconds': 30,
+          'watched_at': '2026-12-26T08:01:00.000Z',
+        });
+        await v10Db.close();
+
+        final db = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: dbPath,
+        );
+        addTearDown(db.close);
+
+        final defaultMoments = await db.listTimestampMoments();
+        expect(defaultMoments.map((m) => m.id), ['legacy-mom']);
+        expect(
+          await db.getTimestampMomentThumbnailPath('legacy-mom'),
+          '/local/legacy.png',
+        );
+
+        await db.upsertTimestampMoment(
+          TimestampMoment(
+            id: 'kids-mom',
+            episodeId: 'ep-kids',
+            titleSlug: 'doraemon',
+            titleName: 'Doraemon',
+            positionSeconds: 90,
+            thumbnailPath: '/local/kids.png',
+            createdAt: DateTime.utc(2026, 12, 26, 9, 0),
+          ),
+          profileId: 'kids',
+        );
+        expect(
+          (await db.listTimestampMoments()).map((m) => m.id),
+          ['legacy-mom'],
+        );
+        expect(
+          (await db.listTimestampMoments(profileId: 'kids')).map((m) => m.id),
+          ['kids-mom'],
+        );
+        await db.deleteTimestampMoment('kids-mom', profileId: 'default');
+        expect(await db.listTimestampMoments(profileId: 'kids'), hasLength(1));
+
+        await db.upsertShortWatchHistory(
+          ShortWatchHistoryEntry(
+            shortId: 'shared-short',
+            title: 'Kids Short',
+            watchedAt: DateTime.utc(2026, 12, 26, 9, 10),
+            positionSeconds: 20,
+            durationSeconds: 30,
+          ),
+          profileId: 'kids',
+        );
+        expect(
+          (await db.listShortWatchHistory()).single.title,
+          'Legacy Short',
+        );
+        expect(
+          (await db.listShortWatchHistory(profileId: 'kids')).single.title,
+          'Kids Short',
+        );
+
+        // Verify 100-row cap per profile without evicting other profiles
+        for (var i = 0; i < 110; i++) {
+          await db.upsertShortWatchHistory(
+            ShortWatchHistoryEntry(
+              shortId: 'cap-short-${i.toString().padLeft(3, '0')}',
+              title: 'Short $i',
+              watchedAt: DateTime.utc(2026, 12, 26, 10).add(Duration(seconds: i)),
+            ),
+          );
+        }
+        final cappedDefault = await db.listShortWatchHistory(limit: 200);
+        expect(cappedDefault, hasLength(100));
+        expect(cappedDefault.first.shortId, 'cap-short-109');
+        expect(cappedDefault.last.shortId, 'cap-short-010');
+        expect(await db.listShortWatchHistory(profileId: 'kids'), hasLength(1));
+
+        // Backup v2 export omits thumbnailPath & preserves moments + shorts
+        await db.setSetting(
+          'app_settings_v1',
+          jsonEncode(
+            const AppSettings(
+              playbackSpeed: 1.5,
+              quietHoursStartHour: null,
+              quietHoursEndHour: null,
+            ).toJson(),
+          ),
+        );
+        final backupV2 = await db.exportBackupPayload();
+        expect(backupV2['version'], 2);
+        final exportedMoments = backupV2['timestampMoments'] as List;
+        expect(exportedMoments, hasLength(2));
+        for (final entry in exportedMoments) {
+          expect((entry as Map).containsKey('thumbnailPath'), isFalse);
+        }
+        expect(backupV2['shortsWatchHistory'], hasLength(101));
+
+        // Backup import sanitizes settings (preserving explicit null quiet hours) & restores v2 + v1
+        final restoredDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: p.join(tempDir.path, 'restored_v11.db'),
+        );
+        addTearDown(restoredDb.close);
+        await restoredDb.setSetting(
+          'app_settings_v1',
+          jsonEncode(
+            const AppSettings(
+              quietHoursStartHour: 22,
+              quietHoursEndHour: 7,
+            ).toJson(),
+          ),
+        );
+        await restoredDb.importBackupPayload({
+          ...backupV2,
+          'settings': {
+            ...(backupV2['settings'] as Map<String, dynamic>),
+            'quietHoursStartHour': null,
+            'quietHoursEndHour': null,
+            'unknownMaliciousKey': 'drop-me',
+          },
+        });
+        final restoredSettingsRaw = await restoredDb.getSetting('app_settings_v1');
+        final restoredSettingsMap =
+            jsonDecode(restoredSettingsRaw!) as Map<String, dynamic>;
+        expect(restoredSettingsMap.containsKey('unknownMaliciousKey'), isFalse);
+        expect(restoredSettingsMap.containsKey('quietHoursStartHour'), isTrue);
+        expect(restoredSettingsMap['quietHoursStartHour'], isNull);
+        expect(restoredSettingsMap['quietHoursEndHour'], isNull);
+        expect(restoredSettingsMap['playbackSpeed'], 1.5);
+        expect(
+          (await restoredDb.listTimestampMoments(profileId: 'kids')).single.thumbnailPath,
+          isNull,
+        );
+        expect(await restoredDb.listShortWatchHistory(limit: 200), hasLength(100));
+        expect(await restoredDb.listShortWatchHistory(profileId: 'kids'), hasLength(1));
+
+        // v1 backup remains accepted
+        final v1Imported = await restoredDb.importBackupPayload({
+          'version': 1,
+          'settings': {'playbackSpeed': 1.25},
+        });
+        expect(v1Imported, 1);
+
+        // clearAllWatchHistory clears shorts for that profile only
+        await db.clearAllWatchHistory(profileId: 'default');
+        expect(await db.listShortWatchHistory(profileId: 'default'), isEmpty);
+        expect(await db.listShortWatchHistory(profileId: 'kids'), hasLength(1));
+
+        // clearUserSyncData clears BOTH timestamp_moments and shorts_watch_history
+        await db.clearUserSyncData();
+        expect(await db.listTimestampMoments(profileId: 'default'), isEmpty);
+        expect(await db.listTimestampMoments(profileId: 'kids'), isEmpty);
+        expect(await db.listShortWatchHistory(profileId: 'kids'), isEmpty);
+
+        await db.close();
+        final rawDb = await databaseFactoryFfi.openDatabase(dbPath);
+        addTearDown(rawDb.close);
+        final idxRows = await rawDb.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_timestamp_moments_profile_title', 'idx_shorts_watch_history_profile_watched')",
+        );
+        expect(idxRows, hasLength(2));
+      },
+    );
+
+    test(
+      'ProfileRepository enforces currentPin on PIN change/clear and profile PIN + cleanup on deleteProfile',
+      () async {
+        final db = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: dbPath,
+        );
+        addTearDown(db.close);
+        final pinStore = _InMemoryProfilePinStore();
+        final repo = ProfileRepository(localDb: db, secureStore: pinStore);
+        await repo.load();
+
+        final lockedProfile = await repo.createProfile(
+          name: 'Riêng tư',
+          isKids: false,
+          pin: '1234',
+        );
+        final kidsProfile = await repo.createProfile(
+          name: 'Thiếu nhi',
+          isKids: true,
+        );
+        final unlockedAdult = await repo.createProfile(
+          name: 'Khách',
+          isKids: false,
+        );
+        await repo.setKidsPin('9999');
+
+        // Changing or clearing existing PIN MUST require matching currentPin
+        await expectLater(
+          repo.setProfilePin(lockedProfile.id, '5678'),
+          throwsStateError,
+        );
+        await expectLater(
+          repo.setProfilePin(lockedProfile.id, '5678', currentPin: '0000'),
+          throwsStateError,
+        );
+        await expectLater(
+          repo.setProfilePin(lockedProfile.id, null),
+          throwsStateError,
+        );
+        await expectLater(
+          repo.setProfilePin(lockedProfile.id, '', currentPin: '0000'),
+          throwsStateError,
+        );
+
+        // Changing with valid currentPin succeeds
+        await repo.setProfilePin(lockedProfile.id, '5678', currentPin: '1234');
+        expect(await repo.verifyProfilePin(lockedProfile.id, '5678'), isTrue);
+
+        // From Kids profile, modifying PIN of un-PINned adult profile requires Kids PIN
+        await repo.switchProfile(kidsProfile.id);
+        await expectLater(
+          repo.setProfilePin(unlockedAdult.id, '2468'),
+          throwsStateError,
+        );
+        await repo.setProfilePin(
+          unlockedAdult.id,
+          '2468',
+          currentPin: '9999',
+        );
+        expect(await repo.verifyProfilePin(unlockedAdult.id, '2468'), isTrue);
+        await repo.switchProfile(ViewerProfile.defaultProfileId, pin: '9999');
+
+        // Seed moments (with real temp PNG) and shorts on lockedProfile
+        final thumbFile = File(p.join(tempDir.path, 'locked_moment.png'));
+        await thumbFile.writeAsBytes(const [137, 80, 78, 71]);
+        await db.upsertTimestampMoment(
+          TimestampMoment(
+            id: 'locked-m-1',
+            episodeId: 'ep-1',
+            titleSlug: 'secret-movie',
+            titleName: 'Secret Movie',
+            positionSeconds: 100,
+            thumbnailPath: thumbFile.path,
+            createdAt: DateTime.utc(2026, 12, 26, 12, 0),
+          ),
+          profileId: lockedProfile.id,
+        );
+        await db.upsertShortWatchHistory(
+          ShortWatchHistoryEntry(
+            shortId: 'locked-sh-1',
+            title: 'Locked Short',
+            watchedAt: DateTime.utc(2026, 12, 26, 12, 1),
+          ),
+          profileId: lockedProfile.id,
+        );
+
+        // deleteProfile requires matching PIN when target.hasPin
+        await expectLater(
+          repo.deleteProfile(lockedProfile.id),
+          throwsStateError,
+        );
+        await expectLater(
+          repo.deleteProfile(lockedProfile.id, pin: '0000'),
+          throwsStateError,
+        );
+        await repo.deleteProfile(lockedProfile.id, pin: '5678');
+
+        expect(repo.findProfileById(lockedProfile.id), isNull);
+        expect(
+          await db.listTimestampMoments(profileId: lockedProfile.id),
+          isEmpty,
+        );
+        expect(
+          await db.listShortWatchHistory(profileId: lockedProfile.id),
+          isEmpty,
+        );
+        expect(await thumbFile.exists(), isFalse);
       },
     );
   });

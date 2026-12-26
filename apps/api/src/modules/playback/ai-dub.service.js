@@ -420,6 +420,7 @@ function ensureNeuralTtsWorker() {
           TTS_MODEL_DIR: path.join(env.dataDir, 'tts-models'),
         },
       });
+  proc.stdin?.on('error', () => {});
   neuralWorkerProc = proc;
 
   if (proc.stdout) {
@@ -821,6 +822,7 @@ async function fetchTtsChunkAudio(chunk, lang = 'vi', signal = null) {
           signal: fetchSignal,
         });
         if (!response.ok) {
+          response.body?.cancel?.().catch(() => {});
           lastStatus = response.status;
           if (response.status === 429) {
             googleTts429Streak += 1;
@@ -839,6 +841,7 @@ async function fetchTtsChunkAudio(chunk, lang = 'vi', signal = null) {
         }
         const ct = (response.headers.get('content-type') || '').toLowerCase();
         if (!ct.includes('audio/') && !ct.includes('mpeg') && !ct.includes('octet-stream')) {
+          response.body?.cancel?.().catch(() => {});
           continue;
         }
         const arrayBuf = await response.arrayBuffer();
@@ -1112,6 +1115,7 @@ async function resolveCueSourceVtt({ vttUrl, vttText }) {
     timeoutMs: TTS_TIMEOUT_MS,
   });
   if (!response.ok) {
+    response.body?.cancel?.().catch(() => {});
     throw new HttpError(502, `Subtitle upstream returned HTTP ${response.status}`, 'Bad Gateway');
   }
   const rawBuf = await readBufferWithLimit(response, MAX_DUB_VTT_BYTES);
@@ -1401,11 +1405,22 @@ export async function loadAiDubCues({
   }
 
   if (progressive && cues.length > PROGRESSIVE_DUB_THRESHOLD) {
+    const preRoutedCues = assignMultiSpeakerVoices(cues, { storyBibleEntries });
+    const sourceCacheKey = crypto
+      .createHash('sha1')
+      .update(
+        typeof vttUrl === 'string' && vttUrl.trim()
+          ? `aidub:url:${vttUrl.trim()}`
+          : `aidub:txt:${rawVtt}`
+      )
+      .digest('hex')
+      .slice(0, 24);
     const res = await startProgressiveTranslationJob({
-      cues,
+      cues: preRoutedCues,
       context: context && typeof context === 'object' ? context : {},
       apiPublicUrl,
       startSeconds,
+      sourceCacheKey,
       ownerKey,
     });
     const routed = assignMultiSpeakerVoices(res.cues, { storyBibleEntries });

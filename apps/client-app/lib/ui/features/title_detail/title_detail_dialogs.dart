@@ -356,7 +356,9 @@ extension _TitleDetailDialogs on _TitleDetailScreenState {
             subject: detail.title,
           );
         } else {
-          final fallbackService = PlatformWindowService();
+          final fallbackService = PlatformWindowService(
+            registerCallbackHandler: false,
+          );
           try {
             sharedNatively = await fallbackService.shareText(
               text: shareBody,

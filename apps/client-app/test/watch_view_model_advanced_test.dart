@@ -12,9 +12,14 @@ import 'package:movie_client_app/data/repositories/commercial_repository.dart';
 import 'package:movie_client_app/data/repositories/offline_repository.dart';
 import 'package:movie_client_app/data/repositories/playback_repository.dart';
 import 'package:movie_client_app/data/repositories/review_repository.dart';
+import 'package:movie_client_app/data/repositories/settings_repository.dart';
 import 'package:movie_client_app/data/services/api_client.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
+import 'package:movie_client_app/data/services/realtime_events_service.dart';
 import 'package:movie_client_app/domain/models/auth_models.dart';
+import 'package:movie_client_app/domain/models/commercial_models.dart';
+import 'package:movie_client_app/domain/models/offline_models.dart';
+import 'package:movie_client_app/domain/models/playback_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/domain/ports/auth_session_port.dart';
 import 'package:movie_client_app/domain/ports/window_control_port.dart';
@@ -41,6 +46,8 @@ class _FakePlayerEngine implements AppPlayerEngine {
   final List<double> volumeCalls = [];
   int pauseCalls = 0;
   int playCalls = 0;
+  int captureFrameCalls = 0;
+  Uint8List? fakeFrameBytes;
   bool disposed = false;
 
   void emitSnapshot(PlayerSnapshot next) {
@@ -138,7 +145,10 @@ class _FakePlayerEngine implements AppPlayerEngine {
   Future<void> setEqualizerBands(List<double> gainsDb) async {}
 
   @override
-  Future<Uint8List?> captureFrame() async => null;
+  Future<Uint8List?> captureFrame() async {
+    captureFrameCalls++;
+    return fakeFrameBytes;
+  }
 
   @override
   Future<void> setSubtitleDelay(double delaySeconds) async {
@@ -189,6 +199,8 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
   int releaseCalls = 0;
   int cancelPrefetchCalls = 0;
   bool disposed = false;
+  Future<void> Function()? onPrimeHook;
+  Future<void> Function()? onPlayUrlHook;
   VoidCallback? _onCompleted;
   VoidCallback? _onAutoplayBlocked;
   VoidCallback? _onError;
@@ -216,6 +228,7 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
   @override
   Future<void> prime() async {
     primeCalls++;
+    if (onPrimeHook != null) {await onPrimeHook!();}
   }
 
   @override
@@ -230,6 +243,9 @@ class _FakeAiDubbingEngine implements AiDubbingEngine {
     VoidCallback? onPlaybackStarted,
     bool Function()? shouldStartPlayback,
   }) async {
+    if (onPlayUrlHook != null) {
+      await onPlayUrlHook!();
+    }
     if (shouldStartPlayback != null && !shouldStartPlayback()) {
       onCompleted?.call();
       return;
@@ -297,6 +313,13 @@ class _FakeWindowControl implements WindowControlPort {
   final List<bool> alwaysOnTopCalls = [];
   final List<bool> fullscreenCalls = [];
   final List<double> brightnessCalls = [];
+  final List<Map<String, Object?>> pipStateCalls = [];
+  final List<Map<String, Object?>> mediaMetadataCalls = [];
+  final List<Map<String, Object?>> mediaPositionCalls = [];
+  final List<Map<String, Object?>> watchNextSyncCalls = [];
+  final List<String> watchNextRemoveCalls = [];
+  final StreamController<String> mediaCommandsController =
+      StreamController<String>.broadcast();
   int pipCalls = 0;
   final ValueNotifier<bool> _isInPictureInPicture = ValueNotifier<bool>(false);
 
@@ -304,7 +327,7 @@ class _FakeWindowControl implements WindowControlPort {
   ValueNotifier<bool> get isInPictureInPicture => _isInPictureInPicture;
 
   @override
-  Stream<String> get mediaCommands => const Stream<String>.empty();
+  Stream<String> get mediaCommands => mediaCommandsController.stream;
 
   @override
   Future<bool> enterPictureInPicture({
@@ -346,8 +369,15 @@ class _FakeWindowControl implements WindowControlPort {
     Rect? sourceRect,
     String? title,
     String? subtitle,
-  }) async =>
-      false;
+  }) async {
+    pipStateCalls.add({
+      'isPlaying': isPlaying,
+      'autoEnterEnabled': autoEnterEnabled,
+      'title': title,
+      'subtitle': subtitle,
+    });
+    return true;
+  }
 
   @override
   Future<bool> updateMediaMetadata({
@@ -359,15 +389,30 @@ class _FakeWindowControl implements WindowControlPort {
     required bool isPlaying,
     bool canGoNext = false,
     bool canGoPrevious = false,
-  }) async =>
-      false;
+  }) async {
+    mediaMetadataCalls.add({
+      'title': title,
+      'subtitle': subtitle,
+      'artworkUrl': artworkUrl,
+      'isPlaying': isPlaying,
+      'canGoNext': canGoNext,
+      'canGoPrevious': canGoPrevious,
+    });
+    return true;
+  }
 
   @override
   Future<void> updateMediaPositionState({
     required double durationSeconds,
     required double positionSeconds,
     double playbackRate = 1.0,
-  }) async {}
+  }) async {
+    mediaPositionCalls.add({
+      'durationSeconds': durationSeconds,
+      'positionSeconds': positionSeconds,
+      'playbackRate': playbackRate,
+    });
+  }
 
   @override
   Future<void> syncThemeColor(String hex) async {}
@@ -389,11 +434,33 @@ class _FakeWindowControl implements WindowControlPort {
     String? episodeTitle,
     int? seasonNumber,
     int? episodeNumber,
-  }) async =>
-      false;
+    String posterAspectRatio = '16:9',
+  }) async {
+    watchNextSyncCalls.add({
+      'internalProviderId': internalProviderId,
+      'title': title,
+      'intentUri': intentUri,
+      'posterArtUri': posterArtUri,
+      'lastPlaybackPositionMillis': lastPlaybackPositionMillis,
+      'durationMillis': durationMillis,
+      'watchNextType': watchNextType,
+      'contentType': contentType,
+      'episodeTitle': episodeTitle,
+      'seasonNumber': seasonNumber,
+      'episodeNumber': episodeNumber,
+      'posterAspectRatio': posterAspectRatio,
+    });
+    return true;
+  }
 
   @override
-  Future<bool> removeWatchNextProgram(String internalProviderId) async => false;
+  Future<bool> attachChildProcessToJob(int pid) async => false;
+
+  @override
+  Future<bool> removeWatchNextProgram(String internalProviderId) async {
+    watchNextRemoveCalls.add(internalProviderId);
+    return true;
+  }
 
   @override
   Future<bool> shareText({required String text, String? subject}) async =>
@@ -413,27 +480,33 @@ class _FakeWindowControl implements WindowControlPort {
 }
 
 class _FakeAuthSession extends ChangeNotifier implements AuthSessionPort {
-  _FakeAuthSession({this.token});
+  _FakeAuthSession({
+    this.token,
+    this.signedIn = false,
+    this.deviceFingerprint = 'test-fingerprint',
+  });
 
   final String? token;
+  final bool signedIn;
+  final String deviceFingerprint;
 
   @override
   String get apiBaseUrl => 'http://localhost:4000';
 
   @override
-  String? get currentEmail => null;
+  String? get currentEmail => signedIn ? 'tester@example.com' : null;
 
   @override
   AuthSession? get currentSession => null;
 
   @override
-  String? get currentUserId => null;
+  String? get currentUserId => signedIn ? 'user-1' : null;
 
   @override
   String getDeviceName() => 'Test-Device';
 
   @override
-  Future<String> getOrCreateDeviceFingerprint() async => 'test-fingerprint';
+  Future<String> getOrCreateDeviceFingerprint() async => deviceFingerprint;
 
   @override
   String getPlatformName() => 'windows';
@@ -445,7 +518,7 @@ class _FakeAuthSession extends ChangeNotifier implements AuthSessionPort {
   Future<void> initialize() async {}
 
   @override
-  bool get isSignedIn => false;
+  bool get isSignedIn => signedIn;
 
   @override
   bool get pendingPasswordRecovery => false;
@@ -2527,4 +2600,784 @@ void main() {
       vm.dispose();
     });
   });
+
+  group('WatchViewModel v1.0.32 Wave 3 fixes', () {
+    http.Response jsonResponse(Object body, [int status = 200]) {
+      return http.Response.bytes(
+        utf8.encode(jsonEncode(body)),
+        status,
+        headers: const {'content-type': 'application/json; charset=utf-8'},
+      );
+    }
+
+    Map<String, dynamic> twoEpisodeSeriesJson({
+      String? backdropUrl,
+      String? posterUrl = '/posters/series.jpg',
+    }) =>
+        {
+          'id': 'title-w3',
+          'slug': 'series-w3',
+          'type': 'series',
+          'title': 'Phim Bộ Wave 3',
+          'posterUrl': posterUrl,
+          'backdropUrl': ?backdropUrl,
+          'genres': [],
+          'episodes': [
+            {
+              'id': 'ep-1',
+              'slug': 'tap-1',
+              'episodeNumber': 1,
+              'seasonNumber': 1,
+              'title': 'Khởi đầu',
+              'durationSeconds': 600,
+              'isFreePreview': true,
+              'drmProtected': false,
+            },
+            {
+              'id': 'ep-2',
+              'slug': 'tap-2',
+              'episodeNumber': 2,
+              'seasonNumber': 1,
+              'title': 'Cao trào',
+              'durationSeconds': 600,
+              'isFreePreview': true,
+              'drmProtected': false,
+            },
+          ],
+        };
+
+    Map<String, dynamic> sessionWithMarkersJson(String episodeId) => {
+          'sessionId': 'sess-$episodeId',
+          'episodeId': episodeId,
+          'streamType': 'hls',
+          'manifestUrl': 'http://localhost:4000/v1/playback/hls/$episodeId.m3u8',
+          'directManifestUrl': 'https://cdn.example/$episodeId.m3u8',
+          'maxResolution': '1080p',
+          'resumePositionSeconds': 0,
+          'subtitles': [],
+          'skipMarkers': {
+            'recapStartSeconds': 5,
+            'recapEndSeconds': 20,
+            'introStartSeconds': 30,
+            'introEndSeconds': 90,
+            'outroStartSeconds': 500,
+          },
+          'expiresAt': '2030-01-01T00:00:00.000Z',
+        };
+
+    test(
+      'gates auto-skip during A-B loop & Watch Party guest, suppresses outro on manual seek or !autoNextEnabled, and saves forceCompleted + Smart Downloads on outro auto-advance',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp('w3_autoskip_');
+        final localDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: p.join(tempDir.path, 'vault.db'),
+        );
+        addTearDown(() async {
+          await localDb.close();
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final mockClient = MockClient((request) async {
+          if (request.url.path == '/v1/catalog/titles/series-w3') {
+            return jsonResponse(twoEpisodeSeriesJson());
+          }
+          if (request.url.path == '/v1/playback/session' &&
+              request.method == 'POST') {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            final epId = body['episodeId']?.toString() ?? 'ep-1';
+            return jsonResponse(sessionWithMarkersJson(epId));
+          }
+          return jsonResponse({'ok': true});
+        });
+
+        final apiClient = ApiClient(
+          baseUrl: 'http://localhost:4000',
+          httpClient: mockClient,
+        );
+        final auth = _FakeAuthSession(signedIn: false);
+        final window = _FakeWindowControl();
+        final engine = _FakePlayerEngine();
+        final settingsRepo = SettingsRepository(localDb: localDb);
+        await settingsRepo.load();
+        await settingsRepo.update(
+          settingsRepo.current.copyWith(
+            autoPlayNext: true,
+            autoSkipRecap: true,
+            autoSkipIntro: true,
+            autoSkipOutro: true,
+            bingeCountdownSeconds: 0,
+            smartDownloadsEnabled: true,
+          ),
+        );
+        final spyOffline = _SpyOfflineRepository(
+          apiClient: apiClient,
+          authSession: auth,
+          localDb: localDb,
+        );
+        final vm = WatchViewModel(
+          slug: 'series-w3',
+          catalogRepository: CatalogRepository(apiClient: apiClient),
+          playbackRepository: PlaybackRepository(
+            apiClient: apiClient,
+            authSession: auth,
+            localDb: localDb,
+          ),
+          offlineRepository: spyOffline,
+          authSession: auth,
+          windowControl: window,
+          playerEngine: engine,
+          settingsRepository: settingsRepo,
+        );
+        addTearDown(() async {
+          vm.dispose();
+          await window.mediaCommandsController.close();
+        });
+
+        await vm.initialize();
+        expect(vm.currentEpisode?.id, 'ep-1');
+
+        // 1. A-B loop active blocks recap/intro/outro auto-skip
+        vm.setAbLoopPointA(const Duration(seconds: 5));
+        vm.setAbLoopPointB(const Duration(seconds: 120));
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 10),
+            duration: const Duration(seconds: 600),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(engine.currentSnapshot.position, const Duration(seconds: 10));
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 40),
+            duration: const Duration(seconds: 600),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(engine.currentSnapshot.position, const Duration(seconds: 40));
+        vm.clearAbLoop();
+
+        // 2. Watch Party synced guest blocks auto-skip & completion auto-next
+        vm.watchPartyRoom = const WatchPartyRoom(
+          code: 'ROOM01',
+          titleSlug: 'series-w3',
+          titleName: 'Phim Bộ Wave 3',
+          episodeId: 'ep-1',
+          episodeNumber: 1,
+          hostName: 'Host',
+          participantCount: 2,
+          state: WatchPartyStateSnapshot(
+            episodeId: 'ep-1',
+            playing: true,
+            positionSeconds: 10,
+            playbackRate: 1.0,
+          ),
+          participants: [],
+          messages: [],
+        );
+        vm.watchPartyIsHost = false;
+        vm.watchPartySyncEnabled = true;
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 510),
+            duration: const Duration(seconds: 600),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(vm.currentEpisode?.id, 'ep-1');
+        expect(vm.isAutoNextCountdownActive, isFalse);
+        vm.watchPartyRoom = null;
+
+        // 3. autoNextEnabled == false blocks autoSkipOutro
+        vm.setAutoNextEnabled(false);
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 515),
+            duration: const Duration(seconds: 600),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(vm.currentEpisode?.id, 'ep-1');
+        vm.setAutoNextEnabled(true);
+
+        // 4. Manual seek into outro suppresses autoSkipOutro for current episode
+        await vm.seekTo(const Duration(seconds: 505));
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 520),
+            duration: const Duration(seconds: 600),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(vm.currentEpisode?.id, 'ep-1');
+
+        // 5. Fresh episode play into outro (<95% progress: 510/600 = 85%) auto-advances,
+        // saves outgoing ep-1 with forceCompleted=true, and triggers Smart Downloads
+        await vm.switchEpisode(vm.detail!.allEpisodes.first);
+        expect(vm.currentEpisode?.id, 'ep-1');
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 510),
+            duration: const Duration(seconds: 600),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(vm.currentEpisode?.id, 'ep-2');
+        expect(spyOffline.smartDownloadCalls, hasLength(1));
+        expect(spyOffline.smartDownloadCalls.single.$1, 'ep-1');
+        expect(spyOffline.smartDownloadCalls.single.$2, 'ep-2');
+        final continueItems = await localDb.listContinueWatching();
+        expect(continueItems.where((i) => i.episodeId == 'ep-1'), isEmpty);
+      },
+    );
+
+    test(
+      'handles remote volume 1.0 -> 0.01, passes commandId on ACK, and never ACKs without senderDeviceId or to self',
+      () async {
+        final ackPosts = <({String path, Map<String, dynamic> body})>[];
+        final mockClient = MockClient((request) async {
+          if (request.url.path == '/v1/catalog/titles/series-w3') {
+            return jsonResponse(twoEpisodeSeriesJson());
+          }
+          if (request.url.path == '/v1/playback/session' &&
+              request.method == 'POST') {
+            return jsonResponse(sessionWithMarkersJson('ep-1'));
+          }
+          if (request.method == 'POST' &&
+              request.url.path.endsWith('/remote-ack')) {
+            ackPosts.add((
+              path: request.url.path,
+              body: jsonDecode(request.body) as Map<String, dynamic>,
+            ));
+            return jsonResponse({'ok': true, 'delivered': 1});
+          }
+          return jsonResponse({'ok': true});
+        });
+
+        final apiClient = ApiClient(
+          baseUrl: 'http://localhost:4000',
+          httpClient: mockClient,
+        );
+        final auth = _FakeAuthSession(
+          token: 'jwt-w3',
+          signedIn: true,
+          deviceFingerprint: 'fp-self-player',
+        );
+        final realtime = RealtimeEventsService(
+          authSession: auth,
+          enableRealtimeEvents: false,
+        );
+        final window = _FakeWindowControl();
+        final engine = _FakePlayerEngine();
+        final vm = WatchViewModel(
+          slug: 'series-w3',
+          catalogRepository: CatalogRepository(apiClient: apiClient),
+          playbackRepository: PlaybackRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          offlineRepository: OfflineRepository(
+            apiClient: apiClient,
+            authSession: auth,
+            localDb: LocalOfflineDb(
+              databaseFactoryOverride: databaseFactoryFfi,
+              databasePathOverride: inMemoryDatabasePath,
+            ),
+            desktopVault: DesktopOfflineVault(),
+            androidBridge: AndroidMedia3OfflineBridge(),
+          ),
+          authSession: auth,
+          windowControl: window,
+          playerEngine: engine,
+          realtimeEventsService: realtime,
+        );
+        addTearDown(() async {
+          vm.dispose();
+          realtime.dispose();
+          await window.mediaCommandsController.close();
+        });
+
+        await vm.initialize();
+
+        // Remote volume 1.0 -> 0.01 (NOT 1.0!) and ACK carries commandId
+        realtime.handleRawEvent(
+          'remote_command',
+          jsonEncode({
+            'command': 'volume',
+            'value': 1,
+            'commandId': 'cmd-vol-42',
+            'senderDeviceId': 'fp-phone-remote',
+            'senderDeviceName': 'Phone',
+          }),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(engine.volumeCalls.last, closeTo(0.01, 0.0001));
+        expect(ackPosts, hasLength(1));
+        expect(ackPosts.single.path, '/v1/devices/fp-phone-remote/remote-ack');
+        expect(ackPosts.single.body['commandId'], 'cmd-vol-42');
+        expect(ackPosts.single.body['volume'], 1.0);
+
+        // Command without senderDeviceId or from self must NEVER send ACK
+        realtime.handleRawEvent(
+          'remote_command',
+          jsonEncode({
+            'command': 'pause',
+            'commandId': 'cmd-no-sender',
+          }),
+        );
+        realtime.handleRawEvent(
+          'remote_command',
+          jsonEncode({
+            'command': 'play',
+            'commandId': 'cmd-self-sender',
+            'senderDeviceId': 'fp-self-player',
+          }),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(ackPosts, hasLength(1));
+      },
+    );
+
+    test(
+      'dispose clears SMTC metadata/timeline, stop media command pauses & clears without flicker, and Audio-Only disables PiP autoEnter',
+      () async {
+        final mockClient = MockClient((request) async {
+          if (request.url.path == '/v1/catalog/titles/series-w3') {
+            return jsonResponse(twoEpisodeSeriesJson());
+          }
+          if (request.url.path == '/v1/playback/session' &&
+              request.method == 'POST') {
+            return jsonResponse(sessionWithMarkersJson('ep-1'));
+          }
+          return jsonResponse({'ok': true});
+        });
+
+        final apiClient = ApiClient(
+          baseUrl: 'http://localhost:4000',
+          httpClient: mockClient,
+        );
+        final auth = _FakeAuthSession();
+        final window = _FakeWindowControl();
+        final engine = _FakePlayerEngine();
+        final vm = WatchViewModel(
+          slug: 'series-w3',
+          catalogRepository: CatalogRepository(apiClient: apiClient),
+          playbackRepository: PlaybackRepository(
+            apiClient: apiClient,
+            authSession: auth,
+          ),
+          offlineRepository: OfflineRepository(
+            apiClient: apiClient,
+            authSession: auth,
+            localDb: LocalOfflineDb(
+              databaseFactoryOverride: databaseFactoryFfi,
+              databasePathOverride: inMemoryDatabasePath,
+            ),
+            desktopVault: DesktopOfflineVault(),
+            androidBridge: AndroidMedia3OfflineBridge(),
+          ),
+          authSession: auth,
+          windowControl: window,
+          playerEngine: engine,
+        );
+        addTearDown(() async {
+          await window.mediaCommandsController.close();
+        });
+
+        await vm.initialize();
+        expect(window.pipStateCalls.last['autoEnterEnabled'], isTrue);
+
+        // Audio-Only disables PiP autoEnter immediately
+        await vm.setAudioOnlyMode(true);
+        expect(window.pipStateCalls.last['autoEnterEnabled'], isFalse);
+        await vm.setAudioOnlyMode(false);
+        expect(window.pipStateCalls.last['autoEnterEnabled'], isTrue);
+
+        // 'stop' command pauses and clears metadata/timeline without re-populating on pause snapshot
+        window.mediaMetadataCalls.clear();
+        window.mediaPositionCalls.clear();
+        window.mediaCommandsController.add('stop');
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(engine.pauseCalls, greaterThanOrEqualTo(1));
+        expect(window.mediaMetadataCalls, hasLength(1));
+        expect(window.mediaMetadataCalls.single['title'], '');
+        expect(window.mediaMetadataCalls.single['isPlaying'], isFalse);
+        expect(window.mediaPositionCalls.last['durationSeconds'], 0.0);
+        expect(window.mediaPositionCalls.last['positionSeconds'], 0.0);
+
+        // Resume then dispose -> clears OS media metadata & timeline on exit
+        await engine.play();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        window.mediaMetadataCalls.clear();
+        window.mediaPositionCalls.clear();
+        vm.dispose();
+        expect(window.mediaMetadataCalls.last['title'], '');
+        expect(window.mediaMetadataCalls.last['isPlaying'], isFalse);
+        expect(window.mediaPositionCalls.last['durationSeconds'], 0.0);
+        expect(window.mediaPositionCalls.last['positionSeconds'], 0.0);
+      },
+    );
+
+    test(
+      'Watch Next promotes next episode on series completion (>=95%) with 2:3 posterAspectRatio fallback and offline Watch Next appends offlineId + accurate contentType',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp('w3_watchnext_');
+        final localDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: p.join(tempDir.path, 'vault.db'),
+        );
+        addTearDown(() async {
+          await localDb.close();
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final mockClient = MockClient((request) async {
+          if (request.url.path == '/v1/catalog/titles/series-w3') {
+            return jsonResponse(
+              twoEpisodeSeriesJson(
+                backdropUrl: null,
+                posterUrl: '/posters/portrait.jpg',
+              ),
+            );
+          }
+          if (request.url.path == '/v1/playback/session' &&
+              request.method == 'POST') {
+            return jsonResponse(sessionWithMarkersJson('ep-1'));
+          }
+          return jsonResponse({'ok': true});
+        });
+
+        final apiClient = ApiClient(
+          baseUrl: 'http://localhost:4000',
+          httpClient: mockClient,
+        );
+        final auth = _FakeAuthSession();
+        final window = _FakeWindowControl();
+        final engine = _FakePlayerEngine();
+        final vm = WatchViewModel(
+          slug: 'series-w3',
+          catalogRepository: CatalogRepository(apiClient: apiClient),
+          playbackRepository: PlaybackRepository(
+            apiClient: apiClient,
+            authSession: auth,
+            localDb: localDb,
+          ),
+          offlineRepository: OfflineRepository(
+            apiClient: apiClient,
+            authSession: auth,
+            localDb: localDb,
+            desktopVault: DesktopOfflineVault(),
+            androidBridge: AndroidMedia3OfflineBridge(),
+          ),
+          authSession: auth,
+          windowControl: window,
+          playerEngine: engine,
+        );
+
+        await vm.initialize();
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 120),
+            duration: const Duration(seconds: 600),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await vm.flushProgressBeforeExit();
+        expect(window.watchNextSyncCalls, isNotEmpty);
+        expect(window.watchNextSyncCalls.last['watchNextType'], 'continue');
+        expect(window.watchNextSyncCalls.last['contentType'], 'tv_episode');
+        expect(window.watchNextSyncCalls.last['posterAspectRatio'], '2:3');
+
+        // >= 95% completion on series episode with next episode promotes ep-2 with type 'next'
+        window.watchNextSyncCalls.clear();
+        window.watchNextRemoveCalls.clear();
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 580),
+            duration: const Duration(seconds: 600),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await vm.flushProgressBeforeExit();
+        expect(window.watchNextRemoveCalls, isEmpty);
+        expect(window.watchNextSyncCalls, hasLength(1));
+        final promoted = window.watchNextSyncCalls.single;
+        expect(promoted['watchNextType'], 'next');
+        expect(promoted['lastPlaybackPositionMillis'], 0);
+        expect(promoted['contentType'], 'tv_episode');
+        expect(promoted['posterAspectRatio'], '2:3');
+        expect(promoted['intentUri'], contains('episodeId=ep-2'));
+        vm.dispose();
+        await window.mediaCommandsController.close();
+
+        // Offline series episode -> Watch Next includes &offlineId= and contentType 'tv_episode'
+        final manifestPath = p.join(tempDir.path, 'offline.m3u8');
+        await File(manifestPath).writeAsString('#EXTM3U\n');
+        await localDb.upsertDownload(
+          LocalOfflineRecord(
+            id: 'off-series-1',
+            episodeId: 'ep-3',
+            titleSlug: 'offline-anime',
+            titleName: 'Offline Anime',
+            episodeTitle: 'Tập 3',
+            posterUrl: '/posters/anime.jpg',
+            localManifestPath: manifestPath,
+            drmMode: OfflineDrmMode.desktopAes256,
+            licenseExpiresAt: DateTime.utc(2030, 1, 1),
+            status: OfflineDownloadStatus.active,
+            progressPercent: 100,
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        );
+        await localDb.upsertDownload(
+          LocalOfflineRecord(
+            id: 'off-movie-1',
+            episodeId: 'movie-full',
+            titleSlug: 'offline-movie',
+            titleName: 'Offline Movie',
+            episodeTitle: 'Full',
+            posterUrl: '/posters/movie.jpg',
+            localManifestPath: manifestPath,
+            drmMode: OfflineDrmMode.desktopAes256,
+            licenseExpiresAt: DateTime.utc(2030, 1, 1),
+            status: OfflineDownloadStatus.active,
+            progressPercent: 100,
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        );
+
+        final offWindow = _FakeWindowControl();
+        final offEngine = _FakePlayerEngine();
+        final offSeriesVm = WatchViewModel(
+          slug: 'offline-anime',
+          offlineId: 'off-series-1',
+          catalogRepository: CatalogRepository(apiClient: apiClient),
+          playbackRepository: PlaybackRepository(
+            apiClient: apiClient,
+            authSession: auth,
+            localDb: localDb,
+          ),
+          offlineRepository: _SpyOfflineRepository(
+            apiClient: apiClient,
+            authSession: auth,
+            localDb: localDb,
+            preparedUri: manifestPath,
+          ),
+          authSession: auth,
+          windowControl: offWindow,
+          playerEngine: offEngine,
+        );
+        await offSeriesVm.initialize();
+        offEngine.emitSnapshot(
+          offEngine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 90),
+            duration: const Duration(seconds: 600),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await offSeriesVm.flushProgressBeforeExit();
+        expect(offWindow.watchNextSyncCalls, isNotEmpty);
+        final offSeriesCall = offWindow.watchNextSyncCalls.last;
+        expect(offSeriesCall['intentUri'], contains('&offlineId=off-series-1'));
+        expect(offSeriesCall['contentType'], 'tv_episode');
+        expect(offSeriesCall['posterAspectRatio'], '2:3');
+        offSeriesVm.dispose();
+
+        offWindow.watchNextSyncCalls.clear();
+        final offMovieEngine = _FakePlayerEngine();
+        final offMovieVm = WatchViewModel(
+          slug: 'offline-movie',
+          offlineId: 'off-movie-1',
+          catalogRepository: CatalogRepository(apiClient: apiClient),
+          playbackRepository: PlaybackRepository(
+            apiClient: apiClient,
+            authSession: auth,
+            localDb: localDb,
+          ),
+          offlineRepository: _SpyOfflineRepository(
+            apiClient: apiClient,
+            authSession: auth,
+            localDb: localDb,
+            preparedUri: manifestPath,
+          ),
+          authSession: auth,
+          windowControl: offWindow,
+          playerEngine: offMovieEngine,
+        );
+        await offMovieVm.initialize();
+        offMovieEngine.emitSnapshot(
+          offMovieEngine.currentSnapshot.copyWith(
+            status: PlayerStatus.playing,
+            position: const Duration(seconds: 90),
+            duration: const Duration(seconds: 600),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await offMovieVm.flushProgressBeforeExit();
+        expect(offWindow.watchNextSyncCalls, isNotEmpty);
+        final offMovieCall = offWindow.watchNextSyncCalls.last;
+        expect(offMovieCall['intentUri'], contains('&offlineId=off-movie-1'));
+        expect(offMovieCall['contentType'], 'movie');
+        offMovieVm.dispose();
+        await offWindow.mediaCommandsController.close();
+      },
+    );
+
+    test(
+      'moments deleteMoment cleans up disk file via DB lookup, frozen positionSeconds is respected, and previewAiDubVoice resets cleanly on prime error',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp('w3_moments_');
+        final localDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: p.join(tempDir.path, 'vault.db'),
+        );
+        addTearDown(() async {
+          await localDb.close();
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final mockClient = MockClient((request) async {
+          if (request.url.path == '/v1/catalog/titles/series-w3') {
+            return jsonResponse(twoEpisodeSeriesJson());
+          }
+          if (request.url.path == '/v1/playback/session' &&
+              request.method == 'POST') {
+            return jsonResponse(sessionWithMarkersJson('ep-1'));
+          }
+          return jsonResponse({'ok': true});
+        });
+
+        final apiClient = ApiClient(
+          baseUrl: 'http://localhost:4000',
+          httpClient: mockClient,
+        );
+        final auth = _FakeAuthSession();
+        final window = _FakeWindowControl();
+        final engine = _FakePlayerEngine();
+        final dubEngine = _FakeAiDubbingEngine()
+          ..onPrimeHook = () async {
+            throw StateError('Audio device unavailable');
+          };
+        final playbackRepo = PlaybackRepository(
+          apiClient: apiClient,
+          authSession: auth,
+          localDb: localDb,
+        );
+        final vm = WatchViewModel(
+          slug: 'series-w3',
+          catalogRepository: CatalogRepository(apiClient: apiClient),
+          playbackRepository: playbackRepo,
+          offlineRepository: OfflineRepository(
+            apiClient: apiClient,
+            authSession: auth,
+            localDb: localDb,
+            desktopVault: DesktopOfflineVault(),
+            androidBridge: AndroidMedia3OfflineBridge(),
+          ),
+          authSession: auth,
+          windowControl: window,
+          playerEngine: engine,
+          aiDubbingEngine: dubEngine,
+        );
+        addTearDown(() async {
+          vm.dispose();
+          await window.mediaCommandsController.close();
+        });
+
+        await vm.initialize();
+        engine.emitSnapshot(
+          engine.currentSnapshot.copyWith(position: const Duration(seconds: 99)),
+        );
+
+        // Frozen timestamp overrides moved player position
+        final saved = await vm.captureAndSaveMoment(
+          note: 'Cảnh đẹp',
+          positionSeconds: 42,
+        );
+        expect(saved, isNotNull);
+        expect(saved!.positionSeconds, 42);
+
+        // Unloaded moment deleted via deleteMoment still removes thumbnail file from disk via DB lookup
+        final orphanFile = File(p.join(tempDir.path, 'unloaded_moment.png'));
+        await orphanFile.writeAsBytes(const [137, 80, 78, 71]);
+        expect(await orphanFile.exists(), isTrue);
+        await playbackRepo.saveTimestampMoment(
+          TimestampMoment(
+            id: 'm-unloaded',
+            episodeId: 'ep-other',
+            titleSlug: 'series-w3',
+            titleName: 'Phim Bộ Wave 3',
+            positionSeconds: 15,
+            thumbnailPath: orphanFile.path,
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        );
+        await vm.momentsController.deleteMoment('m-unloaded');
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(await orphanFile.exists(), isFalse);
+
+        // previewAiDubVoice resets isPreviewingAiDubVoice cleanly when prime() throws
+        await vm.previewAiDubVoice();
+        expect(vm.isPreviewingAiDubVoice, isFalse);
+        expect(dubEngine.playedUrls, isEmpty);
+      },
+    );
+  });
+}
+
+class _SpyOfflineRepository extends OfflineRepository {
+  _SpyOfflineRepository({
+    required super.apiClient,
+    required super.authSession,
+    required super.localDb,
+    this.preparedUri,
+  }) : super(
+          desktopVault: DesktopOfflineVault(),
+          androidBridge: AndroidMedia3OfflineBridge(),
+        );
+
+  final String? preparedUri;
+  final List<(String, String?)> smartDownloadCalls = [];
+
+  @override
+  Future<bool> handleSmartDownloadOnCompleted({
+    required String completedEpisodeId,
+    EpisodeItem? nextEpisode,
+    TitleDetail? titleDetail,
+    String? subtitleUrl,
+    String? subtitleLanguage,
+    String? subtitleLabel,
+  }) async {
+    smartDownloadCalls.add((completedEpisodeId, nextEpisode?.id));
+    return true;
+  }
+
+  @override
+  Future<PreparedOfflinePlayback> prepareOfflinePlayback(
+    LocalOfflineRecord record,
+  ) async {
+    if (preparedUri != null) {
+      return PreparedOfflinePlayback(
+        uri: preparedUri!,
+        streamType: record.streamType,
+      );
+    }
+    return super.prepareOfflinePlayback(record);
+  }
 }

@@ -237,7 +237,7 @@ extension _AccountAuthCard on _AccountScreenState {
                     const SizedBox(height: 12),
                     Text(
                       _viewModel.infoMessage!,
-                      style: const TextStyle(color: Colors.greenAccent),
+                      style: const TextStyle(color: AppTheme.success),
                     ),
                   ],
                   if (_viewModel.unconfirmedEmail != null) ...[

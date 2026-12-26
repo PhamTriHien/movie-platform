@@ -33,8 +33,12 @@ class AuthRepository extends ChangeNotifier implements AuthSessionPort {
 
   final AuthService _authService;
   final SecureKeyValueStore _secureStore;
-  final ApiClient? _apiClient;
+  ApiClient? _apiClient;
   final http.Client? _httpClient;
+
+  void attachApiClient(ApiClient client) {
+    _apiClient = client;
+  }
   final OAuthRelayClient _relayClient;
   final bool _ownsRelayClient;
   String _apiBaseUrl;
@@ -131,16 +135,22 @@ class AuthRepository extends ChangeNotifier implements AuthSessionPort {
 
   @override
   Future<void> deleteAccount() async {
-    final client = _apiClient ??
-        ApiClient(
-          baseUrlProvider: () => _apiBaseUrl,
-          tokenProvider: getValidAccessToken,
-          httpClient: _httpClient,
-        );
-    await client.deleteJson(
-      '/v1/auth/me',
-      body: const {'confirm': true},
-    );
+    final attached = _apiClient;
+    http.Client? tempHttpClient;
+    try {
+      final client = attached ??
+          ApiClient(
+            baseUrlProvider: () => _apiBaseUrl,
+            tokenProvider: getValidAccessToken,
+            httpClient: _httpClient ?? (tempHttpClient = http.Client()),
+          );
+      await client.deleteJson(
+        '/v1/auth/me',
+        body: const {'confirm': true},
+      );
+    } finally {
+      tempHttpClient?.close();
+    }
     await signOut();
   }
 

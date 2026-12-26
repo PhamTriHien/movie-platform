@@ -9,6 +9,7 @@ import {
 import {
   buildProxiedHlsUrl,
   normalizeExternalHlsAsset,
+  sanitizeUpstreamHeaders,
 } from '../../integrations/video-provider/external-hls.provider.js';
 import { canonicalTitleSlug } from '../../integrations/video-provider/multi-source.aggregator.js';
 import { sanitizePlaybackSources } from '../../integrations/video-provider/source-normalizer.js';
@@ -42,14 +43,21 @@ import {
   signHlsProxyToken,
   verifyDrmToken,
 } from './playback-token.service.js';
-import { getSkipMarkers } from './skip-markers.service.js';
+import { detectAutoSkipMarkers, getSkipMarkers } from './skip-markers.service.js';
 import { resolveSubtitlesForEpisode } from './subtitle.service.js';
-import { getCachedTrickplayUrl } from './trickplay.service.js';
+import { getCachedTrickplayUrlAsync } from './trickplay.service.js';
 
 const SUBTITLE_STARTUP_WAIT_MS = 250;
+const AUTO_SKIP_FALLBACK_TIMEOUT_MS = 350;
+
+let dbQueryFn = query;
+
+export function _setPlaybackDbQueryForTests(fn) {
+  dbQueryFn = typeof fn === 'function' ? fn : query;
+}
 
 export async function resolveUserEntitlement(userId) {
-  const subResult = await query(
+  const subResult = await dbQueryFn(
     `SELECT
        s.id AS subscription_id,
        p.code AS plan_code,
@@ -59,9 +67,9 @@ export async function resolveUserEntitlement(userId) {
      FROM movie.user_subscriptions s
      JOIN movie.plans p ON p.id = s.plan_id
      WHERE s.user_id = $1
-       AND s.status IN ('active', 'grace_period')
-       AND s.current_period_end > now()
-     ORDER BY s.current_period_end DESC
+       AND s.status IN ('active', 'grace_period', 'canceled')
+       AND (s.current_period_end IS NULL OR s.current_period_end > now())
+     ORDER BY s.current_period_end DESC NULLS LAST
      LIMIT 1`,
     [userId]
   );
@@ -77,7 +85,7 @@ export async function resolveUserEntitlement(userId) {
     };
   }
 
-  const freePlanResult = await query(
+  const freePlanResult = await dbQueryFn(
     `SELECT code, name, max_concurrent_streams, max_resolution
      FROM movie.plans
      WHERE code = 'free' AND is_active = true
@@ -95,7 +103,7 @@ export async function resolveUserEntitlement(userId) {
 }
 
 export async function ensureActiveDevice({ userId, deviceFingerprint, platform, deviceName }) {
-  const existing = await query(
+  const existing = await dbQueryFn(
     `SELECT id, revoked_at
      FROM movie.user_devices
      WHERE user_id = $1 AND device_fingerprint = $2`,
@@ -111,7 +119,7 @@ export async function ensureActiveDevice({ userId, deviceFingerprint, platform, 
       ? deviceName.trim()
       : `${platform.toUpperCase()} Player`;
 
-  const upserted = await query(
+  const upserted = await dbQueryFn(
     `INSERT INTO movie.user_devices (
        user_id, device_fingerprint, platform, device_name, last_active_at, revoked_at
      )
@@ -145,7 +153,7 @@ export async function createDbPlaybackSession({
   const trimmedFingerprint = deviceFingerprint.trim();
   const resolvedApiPublicUrl = apiPublicUrl || env.apiPublicUrl;
 
-  const epResult = await query(
+  const epResult = await dbQueryFn(
     `SELECT
        e.id,
        e.slug AS episode_slug,
@@ -177,7 +185,7 @@ export async function createDbPlaybackSession({
     throw new HttpError(404, 'Episode not found');
   }
 
-  const assetsResult = await query(
+  const assetsResult = await dbQueryFn(
     `SELECT
        id,
        provider_type,
@@ -210,6 +218,7 @@ export async function createDbPlaybackSession({
       assetsResult.rows.map((row) => ({
         source: row,
         manifestUrl: row.manifest_url,
+        headers: sanitizeUpstreamHeaders(row.headers_json),
         streamType: row.provider_type === 'widevine_cenc' ? 'dash' : 'hls',
         isEmbed: false,
       })),
@@ -268,35 +277,34 @@ export async function createDbPlaybackSession({
   let hasRental = false;
   let unlockedByCoins = false;
 
-  if (!isFreePreview && !entitlement.hasPaidSubscription) {
-    if (user && episode.title_slug) {
-      hasRental = await hasActiveTitleRental(
-        user.id,
-        canonicalTitleSlug(episode.title_slug) || episode.title_slug,
-        { accessToken }
-      );
-    }
-    if (!hasRental) {
-      unlockedByCoins = await hasUnlockedEpisode({
+  if (user && episode.title_slug && !entitlement.hasPaidSubscription) {
+    hasRental = await hasActiveTitleRental(
+      user.id,
+      canonicalTitleSlug(episode.title_slug) || episode.title_slug,
+      { accessToken }
+    ).catch(() => false);
+  }
+
+  if (!isFreePreview && !entitlement.hasPaidSubscription && !hasRental) {
+    unlockedByCoins = await hasUnlockedEpisode({
+      userId: user?.id ?? null,
+      deviceFingerprint: trimmedFingerprint,
+      episodeId,
+      titleSlug: episode.title_slug,
+      episodeNumber: epNum,
+      accessToken,
+    });
+    if (!unlockedByCoins) {
+      const currentBalance = await getWalletBalance({
         userId: user?.id ?? null,
         deviceFingerprint: trimmedFingerprint,
-        episodeId,
-        titleSlug: episode.title_slug,
-        episodeNumber: epNum,
         accessToken,
+      }).catch(() => 0);
+      throw buildEpisodeLockedError({
+        episodeId,
+        episodeNumber: epNum,
+        currentBalance,
       });
-      if (!unlockedByCoins) {
-        const currentBalance = await getWalletBalance({
-          userId: user?.id ?? null,
-          deviceFingerprint: trimmedFingerprint,
-          accessToken,
-        }).catch(() => 0);
-        throw buildEpisodeLockedError({
-          episodeId,
-          episodeNumber: epNum,
-          currentBalance,
-        });
-      }
     }
   }
 
@@ -376,7 +384,7 @@ export async function createDbPlaybackSession({
       !completed && pos >= 5 && (dur <= 0 || pos < dur * WATCH_COMPLETION_RATIO) ? pos : 0;
   }
 
-  const subtitlesResult = await query(
+  const subtitlesResult = await dbQueryFn(
     `SELECT id, language_code, label, format, url, is_default
      FROM movie.subtitle_tracks
      WHERE episode_id = $1
@@ -393,9 +401,10 @@ export async function createDbPlaybackSession({
     isDefault: Boolean(row.is_default),
   }));
 
+  const seoMeta =
+    episode.seo_meta && typeof episode.seo_meta === 'object' ? episode.seo_meta : null;
+
   if (subtitles.length === 0) {
-    const seoMeta =
-      episode.seo_meta && typeof episode.seo_meta === 'object' ? episode.seo_meta : null;
     const dbEpisodeForSubtitles = {
       id: episode.id,
       episodeNumber: epNum,
@@ -510,7 +519,7 @@ export async function createDbPlaybackSession({
           source: 'admin',
         }
       : null;
-  const skipMarkers =
+  let skipMarkers =
     dbSkipMarkers ||
     (episode.title_slug
       ? await getSkipMarkers({
@@ -519,9 +528,34 @@ export async function createDbPlaybackSession({
         }).catch(() => null)
       : null);
 
+  if (!skipMarkers) {
+    const autoSkipMalId = seoMeta?.malId || seoMeta?.mal_id || context?.malId || null;
+    const autoSkipCues = Array.isArray(context?.cues) ? context.cues : null;
+    if (autoSkipMalId || (autoSkipCues && autoSkipCues.length >= 4)) {
+      let autoSkipTimer = null;
+      skipMarkers = await Promise.race([
+        detectAutoSkipMarkers({
+          episodeId,
+          malId: autoSkipMalId,
+          episodeNumber: epNum,
+          durationSeconds: Number(episode.duration_seconds ?? 0),
+          cues: autoSkipCues,
+        }).catch(() => null),
+        new Promise((resolve) => {
+          autoSkipTimer = setTimeout(() => resolve(null), AUTO_SKIP_FALLBACK_TIMEOUT_MS);
+          autoSkipTimer.unref?.();
+        }),
+      ]).finally(() => {
+        if (autoSkipTimer) {
+          clearTimeout(autoSkipTimer);
+        }
+      });
+    }
+  }
+
   const trickplayUrl =
     !isDash && normalizedAsset?.manifestUrl
-      ? getCachedTrickplayUrl({
+      ? await getCachedTrickplayUrlAsync({
           episodeId,
           streamUrl: normalizedAsset.manifestUrl,
           apiPublicUrl: resolvedApiPublicUrl,

@@ -19,10 +19,14 @@ import 'package:movie_client_app/domain/ports/window_control_port.dart';
 import 'package:movie_client_app/offline/desktop_offline_vault.dart';
 import 'package:movie_client_app/player/android_media3_offline_bridge.dart';
 import 'package:movie_client_app/player/app_player_engine.dart';
+import 'package:movie_client_app/core/connectivity_monitor.dart';
+import 'package:movie_client_app/core/platform/platform_info.dart';
+import 'package:movie_client_app/data/services/realtime_events_service.dart';
 import 'package:movie_client_app/ui/core/app_shell.dart';
 import 'package:movie_client_app/ui/core/app_theme.dart';
 import 'package:movie_client_app/ui/core/title_card.dart';
 import 'package:movie_client_app/ui/core/tv_focus_utils.dart';
+import 'package:movie_client_app/ui/features/search/search_screen.dart';
 import 'package:movie_client_app/ui/features/watch/watch_screen.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -224,8 +228,12 @@ class _RemoteTestWindowControl implements WindowControlPort {
     String? episodeTitle,
     int? seasonNumber,
     int? episodeNumber,
+    String posterAspectRatio = '16:9',
   }) async =>
       false;
+
+  @override
+  Future<bool> attachChildProcessToJob(int pid) async => false;
 
   @override
   Future<bool> removeWatchNextProgram(String internalProviderId) async => false;
@@ -957,6 +965,289 @@ void main() {
 
         expect(find.text('HOME_AFTER_WATCH'), findsOneWidget);
         expect(progressFlushCount, lessThanOrEqualTo(1));
+      },
+    );
+  });
+
+  group('Wave 3 TV Search escape, modal guard & overscan', () {
+    testWidgets(
+      'SearchScreen D-Pad Left at cursor 0 escapes to NavigationRail and highlights rail focus',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final auth = _RemoteTestAuthSession();
+        addTearDown(auth.dispose);
+
+        final apiClient = ApiClient(
+          baseUrlProvider: () => auth.apiBaseUrl,
+          tokenProvider: auth.getValidAccessToken,
+          httpClient: MockClient((request) async {
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode({
+                  'items': const [],
+                  'total': 0,
+                  'genres': const [],
+                  'countries': const [],
+                  'trending': const [],
+                }),
+              ),
+              200,
+              headers: const {'content-type': 'application/json; charset=utf-8'},
+            );
+          }),
+        );
+        final catalogRepo = CatalogRepository(
+          apiClient: apiClient,
+          activeProfileIdProvider: () => 'default',
+        );
+
+        final router = GoRouter(
+          initialLocation: '/search',
+          routes: [
+            StatefulShellRoute(
+              navigatorContainerBuilder: (context, navigationShell, children) {
+                return IndexedStack(
+                  index: navigationShell.currentIndex,
+                  children: children,
+                );
+              },
+              builder: (context, _, navigationShell) => AppShell(
+                navigationShell: navigationShell,
+              ),
+              branches: [
+                StatefulShellBranch(
+                  routes: [
+                    GoRoute(
+                      path: '/',
+                      builder: (_, _) => const Scaffold(
+                        body: Center(child: Text('HOME_TAB')),
+                      ),
+                    ),
+                  ],
+                ),
+                StatefulShellBranch(
+                  routes: [
+                    GoRoute(
+                      path: '/shorts',
+                      builder: (_, _) => const Scaffold(
+                        body: Center(child: Text('SHORTS_TAB')),
+                      ),
+                    ),
+                  ],
+                ),
+                StatefulShellBranch(
+                  routes: [
+                    GoRoute(
+                      path: '/search',
+                      builder: (_, _) => SearchScreen(
+                        catalogRepository: catalogRepo,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp.router(
+            theme: AppTheme.dark(),
+            routerConfig: router,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final textFieldFinder = find.byType(TextField);
+        expect(textFieldFinder, findsOneWidget);
+        await tester.enterText(textFieldFinder, 'abc');
+        await tester.pump();
+
+        final editable = tester.widget<TextField>(textFieldFinder);
+        final controller = editable.controller!;
+        final textFocusNode = editable.focusNode!;
+        expect(textFocusNode.hasPrimaryFocus, isTrue);
+
+        controller.selection = const TextSelection.collapsed(offset: 1);
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pump();
+        expect(textFocusNode.hasPrimaryFocus, isTrue);
+
+        controller.selection = const TextSelection.collapsed(offset: 0);
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pump();
+        expect(textFocusNode.hasPrimaryFocus, isFalse);
+
+        final focusedContext = FocusManager.instance.primaryFocus?.context;
+        expect(focusedContext, isNotNull);
+        expect(
+          focusedContext!.findAncestorWidgetOfExactType<NavigationRail>(),
+          isNotNull,
+        );
+      },
+    );
+
+    testWidgets(
+      'GlobalOverlayHost blocks Ctrl+K / ? over open modal dialogs and shares open guard with Shortcuts dialog',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final monitor = ConnectivityMonitor(
+          apiBaseUrlProvider: () => 'http://localhost:4000',
+        );
+        addTearDown(monitor.dispose);
+
+        late BuildContext pageContext;
+        final router = GoRouter(
+          initialLocation: '/',
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (context, _) {
+                pageContext = context;
+                return const Scaffold(
+                  body: Center(child: Text('ROOT_HOME')),
+                );
+              },
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp.router(
+            theme: AppTheme.dark(),
+            routerConfig: router,
+            builder: (context, child) => GlobalOverlayHost(
+              router: router,
+              connectivityMonitor: monitor,
+              child: child ?? const SizedBox.shrink(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        unawaited(
+          showDialog<void>(
+            context: pageContext,
+            builder: (_) => const AlertDialog(title: Text('BLOCKING_MODAL')),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('BLOCKING_MODAL'), findsOneWidget);
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Tìm phim, mở trang hoặc đổi cài đặt...'),
+          findsNothing,
+        );
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.slash);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pumpAndSettle();
+        expect(find.text('Bảng phím tắt'), findsNothing);
+
+        Navigator.of(pageContext, rootNavigator: true).pop();
+        await tester.pumpAndSettle();
+        expect(find.text('BLOCKING_MODAL'), findsNothing);
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Tìm phim, mở trang hoặc đổi cài đặt...'),
+          findsOneWidget,
+        );
+
+        await tester.enterText(find.byType(TextField), 'phim tat');
+        await tester.pumpAndSettle();
+        expect(find.text('Xem bảng phím tắt'), findsOneWidget);
+
+        await tester.tap(find.text('Xem bảng phím tắt'));
+        await tester.pumpAndSettle();
+        expect(find.text('Bảng phím tắt'), findsWidgets);
+        expect(find.text('Lưu danh sách'), findsOneWidget);
+        expect(find.text('Tắt / bật tiếng'), findsOneWidget);
+        expect(find.text('Danh sách tập'), findsOneWidget);
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Tìm phim, mở trang hoặc đổi cài đặt...'),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'GlobalOverlayHost wraps offline banner and realtime notification toast in TvOverscanGuard on Android TV',
+      (tester) async {
+        PlatformInfo.setAndroidTv(true);
+        addTearDown(() => PlatformInfo.setAndroidTv(false));
+
+        final monitor = ConnectivityMonitor(
+          apiBaseUrlProvider: () => 'http://localhost:4000',
+        );
+        addTearDown(monitor.dispose);
+        final auth = _RemoteTestAuthSession();
+        addTearDown(auth.dispose);
+        final realtime = RealtimeEventsService(authSession: auth);
+        addTearDown(realtime.dispose);
+
+        final router = GoRouter(
+          initialLocation: '/',
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (_, _) => const Scaffold(
+                body: Center(child: Text('TV_HOME')),
+              ),
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp.router(
+            theme: AppTheme.dark(),
+            routerConfig: router,
+            builder: (context, child) => GlobalOverlayHost(
+              router: router,
+              connectivityMonitor: monitor,
+              realtimeEventsService: realtime,
+              child: child ?? const SizedBox.shrink(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        monitor.reportNetworkOffline();
+        await tester.pump();
+        expect(find.text('Không có kết nối mạng'), findsOneWidget);
+        expect(
+          find.ancestor(
+            of: find.text('Không có kết nối mạng'),
+            matching: find.byType(TvOverscanGuard),
+          ),
+          findsOneWidget,
+        );
       },
     );
   });

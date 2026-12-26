@@ -98,6 +98,8 @@ class _ShortsScreenState extends State<ShortsScreen>
   AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
   bool _sheetOpen = false;
   bool _isCleanMode = false;
+  bool _isLocalRouteCurrent = true;
+  bool _isTopLevelOverlayActive = false;
 
   @override
   void initState() {
@@ -129,11 +131,51 @@ class _ShortsScreenState extends State<ShortsScreen>
       _viewModel.activeSpeakerLabelNotifier,
     ]);
     widget.isTabActiveListenable?.addListener(_syncActivation);
+    FocusManager.instance.addListener(_handleFocusChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _syncActivation();
       }
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _isLocalRouteCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    _syncTopLevelOverlayState();
+  }
+
+  void _handleFocusChanged() {
+    if (!mounted) return;
+    _syncTopLevelOverlayState();
+  }
+
+  bool _computeIsTopLevelOverlayActive() {
+    if (!mounted || _sheetOpen) return false;
+    if (!_isLocalRouteCurrent) return true;
+    final localNavigator = Navigator.maybeOf(context);
+    final rootNavigator = Navigator.maybeOf(context, rootNavigator: true);
+    if (localNavigator != null &&
+        rootNavigator != null &&
+        !identical(localNavigator, rootNavigator) &&
+        rootNavigator.canPop()) {
+      return true;
+    }
+    return false;
+  }
+
+  void _syncTopLevelOverlayState() {
+    if (!mounted) return;
+    final nextObscured = _computeIsTopLevelOverlayActive();
+    if (_isTopLevelOverlayActive == nextObscured) return;
+    _isTopLevelOverlayActive = nextObscured;
+    unawaited(_viewModel.setRouteObscured(nextObscured));
+    if (!nextObscured &&
+        _lifecycleState == AppLifecycleState.resumed &&
+        (widget.isTabActiveListenable?.value ?? true)) {
+      _requestStageFocusPostFrame();
+    }
   }
 
   @override
@@ -203,6 +245,7 @@ class _ShortsScreenState extends State<ShortsScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.isTabActiveListenable?.removeListener(_syncActivation);
+    FocusManager.instance.removeListener(_handleFocusChanged);
     if (_viewModel.onAutoAdvanceToNextShort == _handleAutoAdvanceToNextShort) {
       _viewModel.onAutoAdvanceToNextShort = null;
     }
@@ -431,6 +474,9 @@ class _ShortsScreenState extends State<ShortsScreen>
   Future<void> _handleSwitchTab(String tab) async {
     if (_viewModel.activeTab == tab && _viewModel.items.isNotEmpty) return;
     _synopsisExpanded = false;
+    if (_heartsNotifier.value.isNotEmpty) {
+      _heartsNotifier.value = const [];
+    }
     await _viewModel.switchTab(tab);
     if (_pageController.hasClients) {
       _pageController.jumpToPage(0);
@@ -488,7 +534,10 @@ class _ShortsScreenState extends State<ShortsScreen>
       );
     } finally {
       _sheetOpen = false;
-      if (mounted && (widget.isTabActiveListenable?.value ?? true)) {
+      _syncTopLevelOverlayState();
+      if (mounted &&
+          !_isTopLevelOverlayActive &&
+          (widget.isTabActiveListenable?.value ?? true)) {
         _stageFocusNode.requestFocus();
       }
     }
@@ -504,7 +553,10 @@ class _ShortsScreenState extends State<ShortsScreen>
       );
     } finally {
       _sheetOpen = false;
-      if (mounted && (widget.isTabActiveListenable?.value ?? true)) {
+      _syncTopLevelOverlayState();
+      if (mounted &&
+          !_isTopLevelOverlayActive &&
+          (widget.isTabActiveListenable?.value ?? true)) {
         _stageFocusNode.requestFocus();
       }
     }
@@ -533,7 +585,10 @@ class _ShortsScreenState extends State<ShortsScreen>
       );
     } finally {
       _sheetOpen = false;
-      if (mounted && (widget.isTabActiveListenable?.value ?? true)) {
+      _syncTopLevelOverlayState();
+      if (mounted &&
+          !_isTopLevelOverlayActive &&
+          (widget.isTabActiveListenable?.value ?? true)) {
         _stageFocusNode.requestFocus();
       }
     }
@@ -550,7 +605,10 @@ class _ShortsScreenState extends State<ShortsScreen>
       );
     } finally {
       _sheetOpen = false;
-      if (mounted && (widget.isTabActiveListenable?.value ?? true)) {
+      _syncTopLevelOverlayState();
+      if (mounted &&
+          !_isTopLevelOverlayActive &&
+          (widget.isTabActiveListenable?.value ?? true)) {
         _stageFocusNode.requestFocus();
       }
     }
@@ -568,7 +626,10 @@ class _ShortsScreenState extends State<ShortsScreen>
       );
     } finally {
       _sheetOpen = false;
-      if (mounted && (widget.isTabActiveListenable?.value ?? true)) {
+      _syncTopLevelOverlayState();
+      if (mounted &&
+          !_isTopLevelOverlayActive &&
+          (widget.isTabActiveListenable?.value ?? true)) {
         _stageFocusNode.requestFocus();
       }
     }
@@ -596,6 +657,8 @@ class _ShortsScreenState extends State<ShortsScreen>
           _pageController.page?.round() ?? _viewModel.currentIndex;
       if (currentPage == targetIndex) {
         _viewModel.onPageChanged(targetIndex);
+      } else if ((targetIndex - currentPage).abs() > 1) {
+        _pageController.jumpToPage(targetIndex);
       } else {
         _goToPage(targetIndex);
       }
@@ -884,7 +947,12 @@ class _ShortsScreenState extends State<ShortsScreen>
       scrollDirection: Axis.vertical,
       allowImplicitScrolling: true,
       itemCount: vm.items.length,
-      onPageChanged: vm.onPageChanged,
+      onPageChanged: (index) {
+        if (_heartsNotifier.value.isNotEmpty) {
+          _heartsNotifier.value = const [];
+        }
+        vm.onPageChanged(index);
+      },
       itemBuilder: (context, index) {
         final item = vm.items[index];
         final isActivePage = index == vm.currentIndex;
@@ -1140,9 +1208,9 @@ class _ShortsScreenState extends State<ShortsScreen>
                 ),
               ),
             if (isActivePage)
-              ValueListenableBuilder<PlayerSnapshot>(
-                valueListenable: vm.playbackSnapshotNotifier,
-                builder: (context, snapshot, _) {
+              ValueListenableBuilder<bool>(
+                valueListenable: vm.isBufferingNotifier,
+                builder: (context, isBuffering, _) {
                   if (vm.itemErrorMessage != null) {
                     return ColoredBox(
                       color: Colors.black54,
@@ -1168,7 +1236,7 @@ class _ShortsScreenState extends State<ShortsScreen>
                       ),
                     );
                   }
-                  if (snapshot.isBuffering && !vm.isUserPaused) {
+                  if (isBuffering && !vm.isUserPaused) {
                     return Center(
                       child: SizedBox(
                         width: 34,

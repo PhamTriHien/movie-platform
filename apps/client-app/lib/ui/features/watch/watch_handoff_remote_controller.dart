@@ -18,6 +18,8 @@ class WatchHandoffRemoteController extends ChangeNotifier {
   }
 
   static const Duration broadcastThrottleInterval = Duration(seconds: 5);
+  static const Duration forcedBroadcastDebounceInterval =
+      Duration(milliseconds: 300);
 
   final PlaybackRepository _playbackRepository;
   final AuthSessionPort _authSession;
@@ -58,7 +60,38 @@ class WatchHandoffRemoteController extends ChangeNotifier {
   DateTime? _lastBroadcastAt;
   String? _lastBroadcastSignature;
   bool _broadcastInFlight = false;
+  Timer? _forcedBroadcastDebounceTimer;
+  DevicePlaybackState? _pendingBroadcastState;
+  String? _pendingBroadcastSignature;
+  bool _pendingBroadcastDirty = false;
+  final Map<String, int> _commandSeqByGroup = <String, int>{};
+  final Map<String, String> _latestCommandIdByGroup = <String, String>{};
+  final Set<String> _supersededCommandIds = <String>{};
   bool _disposed = false;
+
+  String _commandGroupKey(String deviceId, String command) {
+    final group = switch (command.trim().toLowerCase()) {
+      'play' || 'pause' || 'toggle_play' || 'stop' => 'playback',
+      'seek' || 'seek_delta' => 'seek',
+      'volume' => 'volume',
+      'next_episode' || 'prev_episode' => 'episode',
+      final other => other,
+    };
+    return '$deviceId|$group';
+  }
+
+  void _markSupersededCommandId(String commandId) {
+    if (_supersededCommandIds.length >= 200) {
+      _supersededCommandIds.clear();
+    }
+    _supersededCommandIds.add(commandId);
+  }
+
+  void _clearCommandTracking() {
+    _commandSeqByGroup.clear();
+    _latestCommandIdByGroup.clear();
+    _supersededCommandIds.clear();
+  }
 
   DevicePlaybackState? playbackStateForDevice(String deviceId) {
     final clean = deviceId.trim();
@@ -123,6 +156,17 @@ class WatchHandoffRemoteController extends ChangeNotifier {
     if (_disposed) return;
     final deviceId = ack.deviceId.trim();
     if (deviceId.isEmpty) return;
+    final ackCommandId = ack.commandId?.trim();
+    if (ackCommandId != null && ackCommandId.isNotEmpty) {
+      if (_supersededCommandIds.contains(ackCommandId)) {
+        return;
+      }
+      final groupKey = _commandGroupKey(deviceId, ack.command);
+      final latestExpectedId = _latestCommandIdByGroup[groupKey];
+      if (latestExpectedId != null && latestExpectedId != ackCommandId) {
+        return;
+      }
+    }
     final existing = playbackStateForDevice(deviceId);
     if (existing != null ||
         ack.positionSeconds != null ||
@@ -210,6 +254,9 @@ class WatchHandoffRemoteController extends ChangeNotifier {
             );
         if (refreshed != null) {
           _activeRemoteTarget = refreshed;
+        } else {
+          _activeRemoteTarget =
+              _activeRemoteTarget!.copyWith(isOnline: false);
         }
       }
       return _devices;
@@ -233,6 +280,9 @@ class WatchHandoffRemoteController extends ChangeNotifier {
     bool feedbackIsError = false,
   }) {
     if (_disposed) return;
+    if (_activeRemoteTarget?.deviceId != device.deviceId) {
+      _clearCommandTracking();
+    }
     final effectiveState = seedState ??
         playbackStateForDevice(device.deviceId) ??
         device.playbackState;
@@ -247,6 +297,7 @@ class WatchHandoffRemoteController extends ChangeNotifier {
 
   void clearRemoteTarget() {
     if (_disposed) return;
+    _clearCommandTracking();
     _activeRemoteTarget = null;
     _feedbackMessage = null;
     _feedbackIsError = false;
@@ -269,6 +320,15 @@ class WatchHandoffRemoteController extends ChangeNotifier {
     if (_disposed || targetId.isEmpty) return false;
     final cleanCmd = command.trim().toLowerCase();
     if (cleanCmd.isEmpty) return false;
+    final groupKey = _commandGroupKey(targetId, cleanCmd);
+    final reqSeq = (_commandSeqByGroup[groupKey] ?? 0) + 1;
+    _commandSeqByGroup[groupKey] = reqSeq;
+    final previousLatestId = _latestCommandIdByGroup.remove(groupKey);
+    if (previousLatestId != null) {
+      _markSupersededCommandId(previousLatestId);
+    }
+    final previousState = playbackStateForDevice(targetId);
+    _applyOptimisticState(targetId, cleanCmd, value);
     _isSendingCommand = true;
     notifyListeners();
     try {
@@ -278,20 +338,33 @@ class WatchHandoffRemoteController extends ChangeNotifier {
         value: value,
       );
       if (_disposed) return false;
+      final returnedCommandId = res.commandId?.trim();
+      if (returnedCommandId != null && returnedCommandId.isNotEmpty) {
+        if (_commandSeqByGroup[groupKey] == reqSeq) {
+          _latestCommandIdByGroup[groupKey] = returnedCommandId;
+        } else {
+          _markSupersededCommandId(returnedCommandId);
+        }
+      }
       final delivered = res.delivered > 0;
       if (delivered) {
-        _applyOptimisticState(targetId, cleanCmd, value);
         if (_feedbackIsError) {
           _feedbackMessage = null;
           _feedbackIsError = false;
         }
       } else {
+        if (_commandSeqByGroup[groupKey] == reqSeq && previousState != null) {
+          _restoreDevicePlaybackState(targetId, previousState);
+        }
         _feedbackMessage = 'Thiết bị đích hiện đang ngoại tuyến.';
         _feedbackIsError = true;
       }
       return delivered;
     } catch (e) {
       if (!_disposed) {
+        if (_commandSeqByGroup[groupKey] == reqSeq && previousState != null) {
+          _restoreDevicePlaybackState(targetId, previousState);
+        }
         _feedbackMessage = formatUserError(e);
         _feedbackIsError = true;
       }
@@ -301,6 +374,17 @@ class WatchHandoffRemoteController extends ChangeNotifier {
         _isSendingCommand = false;
         notifyListeners();
       }
+    }
+  }
+
+  void _restoreDevicePlaybackState(
+    String deviceId,
+    DevicePlaybackState state,
+  ) {
+    _liveDeviceStates[deviceId] = state;
+    if (_activeRemoteTarget?.deviceId == deviceId) {
+      _activeRemoteTarget =
+          _activeRemoteTarget!.copyWith(playbackState: state);
     }
   }
 
@@ -336,9 +420,9 @@ class WatchHandoffRemoteController extends ChangeNotifier {
         }
       case 'volume':
         if (value != null && value.isFinite) {
-          final raw = value.toDouble();
-          final pct = raw <= 1.0 && raw > 0.0 ? raw * 100.0 : raw;
-          next = current.copyWith(volume: pct.clamp(0.0, 100.0).toDouble());
+          next = current.copyWith(
+            volume: value.toDouble().clamp(0.0, 100.0).toDouble(),
+          );
         }
     }
     if (next != null) {
@@ -363,19 +447,58 @@ class WatchHandoffRemoteController extends ChangeNotifier {
         '${state.titleSlug ?? ''}|${state.episodeId ?? ''}|${state.isPlaying}|$volBucket|$posBucket';
 
     if (!force) {
-      if (_broadcastInFlight) return;
+      if (_broadcastInFlight || _forcedBroadcastDebounceTimer != null) return;
       if (_lastBroadcastAt != null &&
           now.difference(_lastBroadcastAt!) < broadcastThrottleInterval) {
         return;
       }
       if (_lastBroadcastSignature == signature) return;
-    } else if (_lastBroadcastSignature == signature &&
-        _lastBroadcastAt != null &&
-        now.difference(_lastBroadcastAt!).inMilliseconds < 250) {
+      _dispatchNow(state, signature, now);
       return;
     }
 
-    _lastBroadcastAt = now;
+    if (_lastBroadcastSignature == signature &&
+        !_pendingBroadcastDirty &&
+        _forcedBroadcastDebounceTimer == null &&
+        _lastBroadcastAt != null &&
+        now.difference(_lastBroadcastAt!) < forcedBroadcastDebounceInterval) {
+      return;
+    }
+
+    _pendingBroadcastState = state;
+    _pendingBroadcastSignature = signature;
+    _pendingBroadcastDirty = true;
+
+    if (_broadcastInFlight) {
+      _forcedBroadcastDebounceTimer?.cancel();
+      _forcedBroadcastDebounceTimer = null;
+      return;
+    }
+
+    _scheduleForcedBroadcastTimer();
+  }
+
+  void _scheduleForcedBroadcastTimer() {
+    _forcedBroadcastDebounceTimer?.cancel();
+    _forcedBroadcastDebounceTimer = Timer(forcedBroadcastDebounceInterval, () {
+      _forcedBroadcastDebounceTimer = null;
+      if (_disposed || _broadcastInFlight || !_pendingBroadcastDirty) return;
+      final nextState = _pendingBroadcastState;
+      final nextSignature = _pendingBroadcastSignature;
+      _pendingBroadcastDirty = false;
+      _pendingBroadcastState = null;
+      _pendingBroadcastSignature = null;
+      if (nextState == null || nextSignature == null) return;
+      _dispatchNow(nextState, nextSignature, DateTime.now());
+    });
+  }
+
+  void _dispatchNow(
+    DevicePlaybackState state,
+    String signature,
+    DateTime timestamp,
+  ) {
+    _lastBroadcastAt = timestamp;
     _lastBroadcastSignature = signature;
     _broadcastInFlight = true;
     unawaited(_dispatchSelfPlaybackState(state));
@@ -392,12 +515,21 @@ class WatchHandoffRemoteController extends ChangeNotifier {
     } catch (_) {
     } finally {
       _broadcastInFlight = false;
+      if (!_disposed && _pendingBroadcastDirty && _pendingBroadcastState != null) {
+        _scheduleForcedBroadcastTimer();
+      }
     }
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _forcedBroadcastDebounceTimer?.cancel();
+    _forcedBroadcastDebounceTimer = null;
+    _pendingBroadcastDirty = false;
+    _pendingBroadcastState = null;
+    _pendingBroadcastSignature = null;
+    _clearCommandTracking();
     _deviceStatesSub?.cancel();
     _deviceStatesSub = null;
     _commandAcksSub?.cancel();

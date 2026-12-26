@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
@@ -56,6 +58,17 @@ class _RewardsScreenState extends State<RewardsScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
+  Future<void> _handleStartAd() async {
+    final ok = await _viewModel.startRewardedAd();
+    if (!mounted || ok) return;
+    final err = _viewModel.actionErrorMessage;
+    if (err != null && err.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(err)),
+      );
+    }
+  }
+
   Future<void> _handleClaimAd() async {
     final ok = await _viewModel.claimRewardedAd();
     if (!mounted) return;
@@ -109,65 +122,69 @@ class _RewardsScreenState extends State<RewardsScreen> {
       final code = res.resultCode!;
       await showAppDialog<void>(
         context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('Đổi mã ưu đãi thành công'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(res.resultSummary),
-              const SizedBox(height: 12),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: AppTheme.surfaceElevated,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: AppTheme.primary.withValues(alpha: 0.6),
+        builder: (dialogContext) {
+          final themeColors = AppThemeColors.of(dialogContext);
+          final primary = Theme.of(dialogContext).colorScheme.primary;
+          return AlertDialog(
+            title: const Text('Đổi mã ưu đãi thành công'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(res.resultSummary),
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: themeColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: primary.withValues(alpha: 0.6),
+                    ),
                   ),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: SelectableText(
-                        code,
-                        style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          color: AppTheme.primary,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: SelectableText(
+                          code,
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                            color: primary,
+                          ),
                         ),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: 'Sao chép mã',
-                      onPressed: () {
-                        Clipboard.setData(ClipboardData(text: code));
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text('Đã sao chép mã $code.')),
-                        );
-                      },
-                      icon: const Icon(Icons.copy, size: 18),
-                    ),
-                  ],
+                      IconButton(
+                        tooltip: 'Sao chép mã',
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: code));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Đã sao chép mã $code.')),
+                          );
+                        },
+                        icon: const Icon(Icons.copy, size: 18),
+                      ),
+                    ],
+                  ),
                 ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Đóng'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  Navigator.of(dialogContext).pop();
+                  context.push('/plans');
+                },
+                child: const Text('Dùng ở Gói cước'),
               ),
             ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Đóng'),
-            ),
-            FilledButton(
-              onPressed: () {
-                Navigator.of(dialogContext).pop();
-                context.push('/plans');
-              },
-              child: const Text('Dùng ở Gói cước'),
-            ),
-          ],
-        ),
+          );
+        },
       );
       return;
     }
@@ -266,6 +283,10 @@ class _RewardsScreenState extends State<RewardsScreen> {
                 _viewModel.wallet ?? const CoinWalletSummary(balance: 0);
             final policy = wallet.policy;
             final isWide = MediaQuery.sizeOf(context).width >= 820;
+            final primary = Theme.of(context).colorScheme.primary;
+            final textScale = MediaQuery.textScalerOf(context).scale(14.0) / 14.0;
+            final rewardCardExtent =
+                158.0 + math.max(0.0, textScale - 1.0) * 76.0;
 
             body = RefreshIndicator(
               key: const ValueKey('rewards-content'),
@@ -320,7 +341,7 @@ class _RewardsScreenState extends State<RewardsScreen> {
                                   countdownSeconds: countdownSeconds,
                                   isStarting: _viewModel.isStartingAd,
                                   isClaiming: _viewModel.isClaimingAd,
-                                  onStartAd: _viewModel.startRewardedAd,
+                                  onStartAd: _handleStartAd,
                                   onClaimAd: _handleClaimAd,
                                   onCancelAd: _viewModel.cancelRewardedAd,
                                   onOpenSponsor: _openSponsorLink,
@@ -371,7 +392,7 @@ class _RewardsScreenState extends State<RewardsScreen> {
                             crossAxisCount: isWide ? 2 : 1,
                             mainAxisSpacing: 12,
                             crossAxisSpacing: 12,
-                            mainAxisExtent: 158,
+                            mainAxisExtent: rewardCardExtent,
                           ),
                           delegate: SliverChildBuilderDelegate(
                             (context, index) {
@@ -410,9 +431,9 @@ class _RewardsScreenState extends State<RewardsScreen> {
                                   margin: const EdgeInsets.only(bottom: 8),
                                   child: ListTile(
                                     dense: true,
-                                    leading: const Icon(
+                                    leading: Icon(
                                       Icons.card_giftcard,
-                                      color: AppTheme.primary,
+                                      color: primary,
                                     ),
                                     title: Text(
                                       r.resultSummary.isNotEmpty
@@ -487,16 +508,17 @@ class _RewardsScreenState extends State<RewardsScreen> {
                                     leading: CircleAvatar(
                                       radius: 17,
                                       backgroundColor: tx.amount >= 0
-                                          ? Colors.green.withValues(alpha: 0.16)
-                                          : AppTheme.navIndicator,
+                                          ? AppTheme.success
+                                              .withValues(alpha: 0.16)
+                                          : primary.withValues(alpha: 0.16),
                                       child: Icon(
                                         tx.amount >= 0
                                             ? Icons.add_circle_outline
                                             : Icons.remove_circle_outline,
                                         size: 18,
                                         color: tx.amount >= 0
-                                            ? Colors.greenAccent
-                                            : AppTheme.primary,
+                                            ? AppTheme.success
+                                            : primary,
                                       ),
                                     ),
                                     title: Text(
@@ -519,8 +541,8 @@ class _RewardsScreenState extends State<RewardsScreen> {
                                       style: TextStyle(
                                         fontWeight: FontWeight.w800,
                                         color: tx.amount >= 0
-                                            ? Colors.greenAccent
-                                            : AppTheme.primary,
+                                            ? AppTheme.success
+                                            : primary,
                                       ),
                                     ),
                                   ),
@@ -569,18 +591,20 @@ class _BalanceAndCheckInBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final themeColors = AppThemeColors.of(context);
+    final primary = Theme.of(context).colorScheme.primary;
     return Container(
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: [
-            AppTheme.surfaceElevated,
-            AppTheme.primary.withValues(alpha: 0.14),
+            themeColors.surfaceElevated,
+            primary.withValues(alpha: 0.14),
           ],
         ),
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: AppTheme.primary.withValues(alpha: 0.45)),
+        border: Border.all(color: primary.withValues(alpha: 0.45)),
       ),
       padding: const EdgeInsets.all(18),
       child: Column(
@@ -599,40 +623,42 @@ class _BalanceAndCheckInBanner extends StatelessWidget {
                     width: 48,
                     height: 48,
                     decoration: BoxDecoration(
-                      color: AppTheme.navIndicator,
+                      color: primary.withValues(alpha: 0.16),
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(
-                        color: AppTheme.primary.withValues(alpha: 0.5),
+                        color: primary.withValues(alpha: 0.5),
                       ),
                     ),
-                    child: const Icon(
+                    child: Icon(
                       Icons.monetization_on_rounded,
-                      color: AppTheme.primary,
+                      color: primary,
                       size: 28,
                     ),
                   ),
                   const SizedBox(width: 14),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Số dư Xu hiện tại',
-                        style: TextStyle(
-                          color: AppTheme.textSecondary,
-                          fontSize: 12,
+                  Flexible(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Số dư Xu hiện tại',
+                          style: TextStyle(
+                            color: AppTheme.textSecondary,
+                            fontSize: 12,
+                          ),
                         ),
-                      ),
-                      Text(
-                        '${wallet.balance} Xu',
-                        style: Theme.of(context)
-                            .textTheme
-                            .headlineSmall
-                            ?.copyWith(
-                              fontWeight: FontWeight.w800,
-                              color: AppTheme.primary,
-                            ),
-                      ),
-                    ],
+                        Text(
+                          '${wallet.balance} Xu',
+                          style: Theme.of(context)
+                              .textTheme
+                              .headlineSmall
+                              ?.copyWith(
+                                fontWeight: FontWeight.w800,
+                                color: primary,
+                              ),
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -709,21 +735,25 @@ class _StatPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final themeColors = AppThemeColors.of(context);
+    final primary = Theme.of(context).colorScheme.primary;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
-        color: AppTheme.surface.withValues(alpha: 0.72),
+        color: themeColors.surface.withValues(alpha: 0.72),
         borderRadius: BorderRadius.circular(999),
         border: Border.all(color: AppTheme.borderSubtle),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 15, color: AppTheme.primary),
+          Icon(icon, size: 15, color: primary),
           const SizedBox(width: 6),
-          Text(
-            label,
-            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+          Flexible(
+            child: Text(
+              label,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+            ),
           ),
         ],
       ),
@@ -746,8 +776,10 @@ class _VoucherHighlightCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final themeColors = AppThemeColors.of(context);
+    final primary = Theme.of(context).colorScheme.primary;
     return Card(
-      color: AppTheme.surfaceElevated,
+      color: themeColors.surfaceElevated,
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Wrap(
@@ -761,9 +793,9 @@ class _VoucherHighlightCard extends StatelessWidget {
               children: [
                 Text(
                   'Mã giảm giá mới: $code',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontWeight: FontWeight.w800,
-                    color: AppTheme.primary,
+                    color: primary,
                   ),
                 ),
                 const SizedBox(height: 2),
@@ -825,158 +857,182 @@ class _DailyRewardedAdCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final themeColors = AppThemeColors.of(context);
+    final primary = Theme.of(context).colorScheme.primary;
     final remaining = wallet.remainingAdRewardsToday;
+    final startButton = FilledButton.tonalIcon(
+      onPressed: (remaining <= 0 || isStarting) ? null : onStartAd,
+      icon: const Icon(Icons.play_circle_outline, size: 18),
+      label: Text(
+        isStarting
+            ? 'Đang mở...'
+            : remaining <= 0
+                ? 'Hết lượt hôm nay'
+                : 'Xem quảng cáo (+${policy.adRewardCoins} Xu)',
+      ),
+    );
 
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final isCompact = constraints.maxWidth < 460;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: AppTheme.navIndicator,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: const Icon(
-                    Icons.ondemand_video_rounded,
-                    color: AppTheme.primary,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Xem quảng cáo nhận +${policy.adRewardCoins} Xu',
-                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w700,
-                            ),
-                      ),
-                      Text(
-                        'Còn $remaining/${wallet.dailyAdRewardLimit} lượt hôm nay · Xem tối thiểu ${policy.adRewardMinWatchSeconds} giây',
-                        style: const TextStyle(
-                          color: AppTheme.textSecondary,
-                          fontSize: 12.5,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (activeAd == null)
-                  FilledButton.tonalIcon(
-                    onPressed:
-                        (remaining <= 0 || isStarting) ? null : onStartAd,
-                    icon: const Icon(Icons.play_circle_outline, size: 18),
-                    label: Text(
-                      isStarting
-                          ? 'Đang mở...'
-                          : remaining <= 0
-                              ? 'Hết lượt hôm nay'
-                              : 'Xem quảng cáo (+${policy.adRewardCoins} Xu)',
-                    ),
-                  ),
-              ],
-            ),
-            if (activeAd != null) ...[
-              const SizedBox(height: 14),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: AppTheme.surfaceElevated,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: AppTheme.borderSubtle),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                Row(
                   children: [
-                    Row(
-                      children: [
-                        const Icon(
-                          Icons.campaign_outlined,
-                          color: AppTheme.primary,
-                          size: 20,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            activeAd!.adSlot?.title ?? 'Nhà tài trợ đồng hành',
+                    Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        color: primary.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Icon(
+                        Icons.ondemand_video_rounded,
+                        color: primary,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Xem quảng cáo nhận +${policy.adRewardCoins} Xu',
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleMedium
+                                ?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                          ),
+                          Text(
+                            'Còn $remaining/${wallet.dailyAdRewardLimit} lượt hôm nay · Xem tối thiểu ${policy.adRewardMinWatchSeconds} giây',
                             style: const TextStyle(
-                              fontWeight: FontWeight.w700,
-                              fontSize: 14,
+                              color: AppTheme.textSecondary,
+                              fontSize: 12.5,
                             ),
                           ),
-                        ),
-                        if (activeAd!.adSlot?.clickUrl != null &&
-                            activeAd!.adSlot!.clickUrl!.isNotEmpty)
-                          TextButton.icon(
-                            onPressed: () =>
-                                onOpenSponsor(activeAd!.adSlot?.clickUrl),
-                            icon: const Icon(Icons.open_in_new, size: 15),
-                            label: const Text('Tìm hiểu'),
-                          ),
-                      ],
+                        ],
+                      ),
                     ),
-                    const SizedBox(height: 10),
-                    LinearProgressIndicator(
-                      value: activeAd!.minWatchSeconds > 0
-                          ? ((activeAd!.minWatchSeconds - countdownSeconds) /
-                                  activeAd!.minWatchSeconds)
-                              .clamp(0.0, 1.0)
-                          : 1.0,
+                    if (activeAd == null && !isCompact) ...[
+                      const SizedBox(width: 12),
+                      startButton,
+                    ],
+                  ],
+                ),
+                if (activeAd == null && isCompact) ...[
+                  const SizedBox(height: 12),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: startButton,
+                  ),
+                ],
+                if (activeAd != null) ...[
+                  const SizedBox(height: 14),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: themeColors.surfaceElevated,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: AppTheme.borderSubtle),
                     ),
-                    const SizedBox(height: 10),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          countdownSeconds > 0
-                              ? 'Vui lòng chờ ${countdownSeconds}s để nhận Xu'
-                              : 'Đã đủ thời gian! Bạn có thể nhận +${activeAd!.rewardCoins} Xu',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: countdownSeconds > 0
-                                ? AppTheme.textSecondary
-                                : Colors.greenAccent,
-                          ),
-                        ),
                         Row(
-                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            TextButton(
-                              onPressed: isClaiming ? null : onCancelAd,
-                              child: const Text('Đóng'),
+                            Icon(
+                              Icons.campaign_outlined,
+                              color: primary,
+                              size: 20,
                             ),
-                            const SizedBox(width: 6),
-                            FilledButton(
-                              onPressed:
-                                  (countdownSeconds > 0 || isClaiming)
-                                      ? null
-                                      : onClaimAd,
+                            const SizedBox(width: 8),
+                            Expanded(
                               child: Text(
-                                isClaiming
-                                    ? 'Đang nhận...'
-                                    : countdownSeconds > 0
-                                        ? 'Chờ ${countdownSeconds}s'
-                                        : 'Nhận +${activeAd!.rewardCoins} Xu',
+                                activeAd!.adSlot?.title ??
+                                    'Nhà tài trợ đồng hành',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 14,
+                                ),
                               ),
+                            ),
+                            if (activeAd!.adSlot?.clickUrl != null &&
+                                activeAd!.adSlot!.clickUrl!.isNotEmpty)
+                              TextButton.icon(
+                                onPressed: () =>
+                                    onOpenSponsor(activeAd!.adSlot?.clickUrl),
+                                icon: const Icon(Icons.open_in_new, size: 15),
+                                label: const Text('Tìm hiểu'),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        LinearProgressIndicator(
+                          value: activeAd!.minWatchSeconds > 0
+                              ? ((activeAd!.minWatchSeconds -
+                                          countdownSeconds) /
+                                      activeAd!.minWatchSeconds)
+                                  .clamp(0.0, 1.0)
+                              : 1.0,
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                countdownSeconds > 0
+                                    ? 'Vui lòng chờ ${countdownSeconds}s để nhận Xu'
+                                    : 'Đã đủ thời gian! Bạn có thể nhận +${activeAd!.rewardCoins} Xu',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: countdownSeconds > 0
+                                      ? AppTheme.textSecondary
+                                      : AppTheme.success,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                TextButton(
+                                  onPressed: isClaiming ? null : onCancelAd,
+                                  child: const Text('Đóng'),
+                                ),
+                                const SizedBox(width: 6),
+                                FilledButton(
+                                  onPressed:
+                                      (countdownSeconds > 0 || isClaiming)
+                                          ? null
+                                          : onClaimAd,
+                                  child: Text(
+                                    isClaiming
+                                        ? 'Đang nhận...'
+                                        : countdownSeconds > 0
+                                            ? 'Chờ ${countdownSeconds}s'
+                                            : 'Nhận +${activeAd!.rewardCoins} Xu',
+                                  ),
+                                ),
+                              ],
                             ),
                           ],
                         ),
                       ],
                     ),
-                  ],
-                ),
-              ),
-            ],
-          ],
+                  ),
+                ],
+              ],
+            );
+          },
         ),
       ),
     );
@@ -1000,6 +1056,7 @@ class _RewardCatalogCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
     final canAfford = balance >= item.costCoins;
     final isVip = item.rewardType == 'vip_days';
 
@@ -1015,14 +1072,14 @@ class _RewardCatalogCard extends StatelessWidget {
                   width: 36,
                   height: 36,
                   decoration: BoxDecoration(
-                    color: AppTheme.navIndicator,
+                    color: primary.withValues(alpha: 0.16),
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Icon(
                     isVip
                         ? Icons.workspace_premium_rounded
                         : Icons.confirmation_number_outlined,
-                    color: AppTheme.primary,
+                    color: primary,
                     size: 20,
                   ),
                 ),
@@ -1044,13 +1101,13 @@ class _RewardCatalogCard extends StatelessWidget {
                     vertical: 3,
                   ),
                   decoration: BoxDecoration(
-                    color: AppTheme.navIndicator,
+                    color: primary.withValues(alpha: 0.16),
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text(
                     '${item.costCoins} Xu',
-                    style: const TextStyle(
-                      color: AppTheme.primary,
+                    style: TextStyle(
+                      color: primary,
                       fontWeight: FontWeight.w800,
                       fontSize: 12,
                     ),
@@ -1074,33 +1131,41 @@ class _RewardCatalogCard extends StatelessWidget {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                if (isVip && !isSignedIn)
-                  const Text(
-                    'Cần đăng nhập',
-                    style: TextStyle(
-                      color: AppTheme.textSecondary,
-                      fontSize: 11.5,
-                    ),
-                  )
-                else if (!canAfford)
-                  Text(
-                    'Thiếu ${item.costCoins - balance} Xu',
-                    style: const TextStyle(
-                      color: AppTheme.textSecondary,
-                      fontSize: 11.5,
-                    ),
-                  )
-                else
-                  const Text(
-                    'Đủ Xu để đổi',
-                    style: TextStyle(
-                      color: Colors.greenAccent,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                Expanded(
+                  child: isVip && !isSignedIn
+                      ? const Text(
+                          'Cần đăng nhập',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: AppTheme.textSecondary,
+                            fontSize: 11.5,
+                          ),
+                        )
+                      : !canAfford
+                          ? Text(
+                              'Thiếu ${item.costCoins - balance} Xu',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: AppTheme.textSecondary,
+                                fontSize: 11.5,
+                              ),
+                            )
+                          : const Text(
+                              'Đủ Xu để đổi',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: AppTheme.success,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                ),
+                const SizedBox(width: 8),
                 FilledButton.tonal(
-                  onPressed: isRedeeming ? null : onRedeem,
+                  onPressed: (canAfford && !isRedeeming) ? onRedeem : null,
                   child: Text(isRedeeming ? 'Đang đổi...' : 'Đổi ngay'),
                 ),
               ],

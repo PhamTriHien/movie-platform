@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import androidx.tvprovider.media.tv.TvContractCompat
 import androidx.tvprovider.media.tv.WatchNextProgram
 import java.util.Locale
@@ -36,7 +37,9 @@ object AndroidTvWatchNextManager {
         episodeTitle: String? = null,
         seasonNumber: Int? = null,
         episodeNumber: Int? = null,
+        posterAspectRatio: String? = null,
     ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         val appContext = context.applicationContext
         if (!isAndroidTv(appContext)) return false
 
@@ -71,13 +74,16 @@ object AndroidTvWatchNextManager {
             builder.setDescription(it)
         }
 
+        val resolvedPosterAspectRatio = when (posterAspectRatio?.trim()?.lowercase(Locale.ROOT)) {
+            "2:3" -> TvContractCompat.WatchNextPrograms.ASPECT_RATIO_2_3
+            else -> TvContractCompat.WatchNextPrograms.ASPECT_RATIO_16_9
+        }
+
         posterArtUri?.trim()?.takeIf { it.isNotEmpty() }?.let { rawArtwork ->
             val parsedArtwork = runCatching { Uri.parse(rawArtwork) }.getOrNull()
             if (parsedArtwork != null && !parsedArtwork.scheme.isNullOrBlank()) {
                 builder.setPosterArtUri(parsedArtwork)
-                builder.setPosterArtAspectRatio(
-                    TvContractCompat.WatchNextPrograms.ASPECT_RATIO_16_9,
-                )
+                builder.setPosterArtAspectRatio(resolvedPosterAspectRatio)
             }
         }
 
@@ -90,9 +96,9 @@ object AndroidTvWatchNextManager {
 
         if (safeDuration > 0) {
             builder.setDurationMillis(safeDuration)
-        }
-        if (safePosition > 0) {
-            builder.setLastPlaybackPositionMillis(safePosition)
+            if (safePosition > 0) {
+                builder.setLastPlaybackPositionMillis(safePosition)
+            }
         }
 
         if (resolvedProgramType == TvContractCompat.WatchNextPrograms.TYPE_TV_EPISODE) {
@@ -140,6 +146,7 @@ object AndroidTvWatchNextManager {
     }
 
     fun removeProgram(context: Context, internalProviderId: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         val appContext = context.applicationContext
         if (!isAndroidTv(appContext)) return false
 

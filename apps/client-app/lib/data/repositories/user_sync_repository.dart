@@ -28,6 +28,7 @@ class UserSyncRepository extends ChangeNotifier {
     required this._settingsRepository,
     required this._coinRepository,
     this.activityBus,
+    this.onClearLocalArtifacts,
   });
 
   static const keyLastSyncedUserId = 'cloud_sync_last_user_id_v1';
@@ -41,6 +42,7 @@ class UserSyncRepository extends ChangeNotifier {
   final SettingsRepository _settingsRepository;
   final CoinRepository _coinRepository;
   final UserActivityBus? activityBus;
+  final Future<void> Function()? onClearLocalArtifacts;
 
   bool isSyncing = false;
   DateTime? lastSyncedAt;
@@ -157,7 +159,14 @@ class UserSyncRepository extends ChangeNotifier {
       if (lastUserId != null &&
           lastUserId.isNotEmpty &&
           lastUserId != expectedUserId) {
+        final staleThumbs = await _localDb.listMomentThumbnailPaths();
         await _localDb.clearUserSyncData();
+        await _localDb.deleteMomentThumbnailFiles(staleThumbs);
+        if (onClearLocalArtifacts != null) {
+          try {
+            await onClearLocalArtifacts!();
+          } catch (_) {}
+        }
         await _secureStore.delete(key: ProfileRepository.keyKidsPinHash);
         await _secureStore.delete(key: keyLastSyncedAt);
         await _profileRepository.load();
@@ -312,6 +321,19 @@ class UserSyncRepository extends ChangeNotifier {
     }
   }
 
+  Future<int> importUserBackupJson(String rawJson) async {
+    final importedCount = await _settingsRepository.importUserBackupJson(
+      rawJson,
+      syncToCloud: false,
+    );
+    await _profileRepository.load();
+    activityBus?.notifyAllSynced();
+    if (_authSession.isSignedIn) {
+      unawaited(syncNow(forceResync: true));
+    }
+    return importedCount;
+  }
+
   Future<void> clearLocalUserDataOnSignOut() {
     _syncEpoch += 1;
     _pendingResync = false;
@@ -327,7 +349,14 @@ class UserSyncRepository extends ChangeNotifier {
   }
 
   Future<void> _performClearLocalUserData() async {
+    final thumbPaths = await _localDb.listMomentThumbnailPaths();
     await _localDb.clearUserSyncData();
+    await _localDb.deleteMomentThumbnailFiles(thumbPaths);
+    if (onClearLocalArtifacts != null) {
+      try {
+        await onClearLocalArtifacts!();
+      } catch (_) {}
+    }
     await _localDb.setSetting(keyLastSyncedUserId, '');
     await _secureStore.delete(key: ProfileRepository.keyKidsPinHash);
     await _secureStore.delete(key: keyLastSyncedAt);

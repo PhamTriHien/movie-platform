@@ -228,8 +228,12 @@ class _FakeWindowControl implements WindowControlPort {
     String? episodeTitle,
     int? seasonNumber,
     int? episodeNumber,
+    String posterAspectRatio = '16:9',
   }) async =>
       false;
+
+  @override
+  Future<bool> attachChildProcessToJob(int pid) async => false;
 
   @override
   Future<bool> removeWatchNextProgram(String internalProviderId) async => false;
@@ -803,5 +807,154 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
     });
+
+    testWidgets(
+      'applies OLED/accent theme, avoids <360px overflow with active ad, disables unaffordable redeem, and shows ad start errors',
+      (tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(340, 800);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+
+        var startAdCount = 0;
+        final mockClient = MockClient((request) async {
+          if (request.url.path == '/v1/coins/wallet') {
+            return _json({
+              'balance': 120,
+              'lifetimeEarned': 120,
+              'lifetimeSpent': 0,
+              'streakDays': 2,
+              'canCheckInToday': true,
+              'nextCheckInReward': 15,
+              'dailyAdRewardsUsed': 0,
+              'dailyAdRewardLimit': 5,
+              'policy': {
+                'freeEpisodeLimit': 3,
+                'freeMaxResolution': '720p',
+                'episodeUnlockCostCoins': 20,
+                'adRewardCoins': 20,
+                'adRewardMinWatchSeconds': 10,
+                'dailyAdRewardLimit': 5,
+              },
+              'recentTransactions': [],
+            });
+          }
+          if (request.url.path == '/v1/coins/rewards') {
+            return _json({
+              'items': [
+                {
+                  'code': 'vip_1_day',
+                  'name': '1 ngày Premium',
+                  'description': 'Mở khóa toàn bộ tập và 4K trong 24 giờ.',
+                  'rewardType': 'vip_days',
+                  'costCoins': 100,
+                  'rewardValue': 1,
+                  'isActive': true,
+                },
+                {
+                  'code': 'voucher_20k',
+                  'name': 'Mã giảm giá 20.000đ',
+                  'description': 'Giảm 20.000đ khi nâng cấp gói.',
+                  'rewardType': 'voucher_fixed',
+                  'costCoins': 180,
+                  'rewardValue': 20000,
+                  'isActive': true,
+                },
+              ],
+              'redemptions': [],
+            });
+          }
+          if (request.url.path == '/v1/coins/ad-reward/start') {
+            startAdCount += 1;
+            if (startAdCount == 1) {
+              return _json({
+                'message': 'Tạm hết nguồn quảng cáo lúc này.',
+              }, 503);
+            }
+            return _json({
+              'tokenId': 'ad-tok-1',
+              'rewardCoins': 20,
+              'minWatchSeconds': 10,
+              'adSlot': {
+                'id': 'slot-1',
+                'title': 'Nhà tài trợ đối tác siêu dài để kiểm tra không tràn',
+                'mediaUrl': 'https://example.com/ad.mp4',
+              },
+            });
+          }
+          return _json({'message': 'Not found'}, 404);
+        });
+
+        final apiClient = ApiClient(
+          baseUrl: 'http://localhost:4000',
+          httpClient: mockClient,
+        );
+        final auth = _GuestAuthSession();
+        final coinRepo = CoinRepository(apiClient: apiClient, authSession: auth);
+        final cyanTheme = AppTheme.dark(
+          surfaceMode: 'oled',
+          accentColorKey: 'cyan',
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: cyanTheme,
+            home: RewardsScreen(
+              coinRepository: coinRepo,
+              authSession: auth,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(tester.takeException(), isNull);
+
+        // Balance text uses active cyan accent instead of hardcoded gold.
+        final balanceText = tester.widget<Text>(find.text('120 Xu'));
+        expect(balanceText.style?.color, cyanTheme.colorScheme.primary);
+
+        // First ad start fails and surfaces SnackBar instead of swallowing.
+        await tester.tap(find.text('Xem quảng cáo (+20 Xu)'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('Tạm hết nguồn quảng cáo lúc này.'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Second ad start succeeds and active countdown fits cleanly at 340px.
+        await tester.tap(find.text('Xem quảng cáo (+20 Xu)'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.textContaining('Vui lòng chờ'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Scroll to reward catalog: affordable item enabled, unaffordable disabled.
+        await tester.scrollUntilVisible(
+          find.text('Mã giảm giá 20.000đ'),
+          180,
+          scrollable: find.descendant(
+            of: find.byType(CustomScrollView),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+
+        final redeemButtons = tester
+            .widgetList<FilledButton>(
+              find.ancestor(
+                of: find.text('Đổi ngay'),
+                matching: find.byType(FilledButton),
+              ),
+            )
+            .toList();
+        expect(redeemButtons, hasLength(2));
+        expect(redeemButtons[0].onPressed, isNotNull);
+        expect(redeemButtons[1].onPressed, isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      },
+    );
   });
 }

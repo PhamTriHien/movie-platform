@@ -191,7 +191,7 @@ class AppTheme {
       fontFamily: fontFamily,
       colorScheme: scheme,
       scaffoldBackgroundColor: bgColor,
-      focusColor: primaryColor.withValues(alpha: 0.24),
+      focusColor: primaryColor.withValues(alpha: 0.28),
       hoverColor: Colors.white.withValues(alpha: 0.08),
       extensions: <ThemeExtension<dynamic>>[
         AppThemeColors(
@@ -477,7 +477,15 @@ class AppTheme {
       ),
       navigationRailTheme: NavigationRailThemeData(
         backgroundColor: surfColor,
+        useIndicator: true,
         indicatorColor: navIndicatorColor,
+        indicatorShape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(
+            color: primaryColor.withValues(alpha: 0.5),
+            width: 1.5,
+          ),
+        ),
         selectedIconTheme: IconThemeData(color: primaryColor),
         unselectedIconTheme: const IconThemeData(color: textSecondary),
         selectedLabelTextStyle: TextStyle(

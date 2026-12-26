@@ -362,19 +362,23 @@ export async function getCatalogRecommendations({
            lwp.title_slug,
            lwp.completed,
            lwp.updated_at,
-           t.country_code,
+           coalesce(t_slug.country_code, t_id.country_code) AS country_code,
            coalesce(
              (
                SELECT array_agg(DISTINCT g.slug)
                FROM movie.title_genres tg
                JOIN movie.genres g ON g.id = tg.genre_id
-               WHERE tg.title_id = t.id
+               WHERE tg.title_id = coalesce(t_slug.id, t_id.id)
              ),
              ARRAY[]::text[]
            ) AS genre_slugs
          FROM movie.live_watch_progress lwp
-         LEFT JOIN movie.titles t
-           ON t.slug = lwp.title_slug OR t.id::text = lwp.title_id
+         LEFT JOIN movie.titles t_slug
+           ON lwp.title_slug IS NOT NULL AND t_slug.slug = lwp.title_slug
+         LEFT JOIN movie.titles t_id
+           ON t_slug.id IS NULL
+           AND lwp.title_id ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+           AND t_id.id = lwp.title_id::uuid
          WHERE lwp.user_id = $1
            AND lwp.profile_id = $2
          ORDER BY lwp.updated_at DESC
@@ -385,21 +389,24 @@ export async function getCatalogRecommendations({
         `SELECT
            tr.title_slug,
            tr.rating,
-           t.country_code,
+           coalesce(t_id.country_code, t_slug.country_code) AS country_code,
            coalesce(
              (
                SELECT array_agg(DISTINCT g.slug)
                FROM movie.title_genres tg
                JOIN movie.genres g ON g.id = tg.genre_id
-               WHERE tg.title_id = t.id
+               WHERE tg.title_id = coalesce(t_id.id, t_slug.id)
              ),
              ARRAY[]::text[]
            ) AS genre_slugs
          FROM movie.title_reviews tr
-         JOIN movie.titles t
-           ON t.id = tr.title_id OR t.slug = tr.title_slug
+         LEFT JOIN movie.titles t_id
+           ON tr.title_id IS NOT NULL AND t_id.id = tr.title_id
+         LEFT JOIN movie.titles t_slug
+           ON t_id.id IS NULL AND tr.title_slug IS NOT NULL AND t_slug.slug = tr.title_slug
          WHERE tr.user_id = $1
            AND tr.rating >= 4
+           AND coalesce(t_id.id, t_slug.id) IS NOT NULL
          ORDER BY tr.rating DESC, tr.updated_at DESC
          LIMIT 30`,
         [userId]
@@ -517,8 +524,10 @@ export async function getCatalogRecommendations({
       `${TITLE_SUMMARY_SELECT}
        FROM movie.titles t
        WHERE t.status = 'published'${kidsClause}
+         AND (cardinality($1::text[]) = 0 OR NOT (lower(t.slug) = ANY($1::text[])))
        ${ratingOrderSql}
-       LIMIT 120`
+       LIMIT 120`,
+      [excludedSlugsArray]
     );
     const seenIds = new Set(candidateRows.map((r) => r.id || r.slug));
     for (const row of backfillRes.rows || []) {

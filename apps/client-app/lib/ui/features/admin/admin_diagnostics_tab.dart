@@ -18,21 +18,21 @@ extension _AdminDiagnosticsTab on _AdminScreenState {
     return '${mb.toStringAsFixed(1)} MB';
   }
 
-  Color _circuitStateColor(String state) {
+  Color _circuitStateColor(String state, ColorScheme colorScheme) {
     switch (state.toLowerCase()) {
       case 'open':
-        return AppTheme.danger;
+        return colorScheme.error;
       case 'half-open':
-        return AppTheme.accent;
+        return colorScheme.primary;
       default:
         return AppTheme.success;
     }
   }
 
-  Color _routeLatencyColor(int p95Ms, Color primary) {
-    if (p95Ms >= 1000) return AppTheme.danger;
-    if (p95Ms >= 400) return AppTheme.accent;
-    return primary;
+  Color _routeLatencyColor(int p95Ms, ColorScheme colorScheme) {
+    if (p95Ms >= 1000) return colorScheme.error;
+    if (p95Ms >= 400) return colorScheme.primary;
+    return AppTheme.success;
   }
 
   Future<void> _handleResetCircuits({String? providerKey}) async {
@@ -64,7 +64,7 @@ extension _AdminDiagnosticsTab on _AdminScreenState {
     final diag = _viewModel.diagnostics;
     final routeMetrics = _viewModel.httpRouteMetrics;
     final colors = AppThemeColors.of(context);
-    final primary = Theme.of(context).colorScheme.primary;
+    final colorScheme = Theme.of(context).colorScheme;
 
     return Center(
       child: ConstrainedBox(
@@ -344,7 +344,7 @@ extension _AdminDiagnosticsTab on _AdminScreenState {
                                       fontWeight: FontWeight.w700,
                                       color: _routeLatencyColor(
                                         route.p95Ms,
-                                        primary,
+                                        colorScheme,
                                       ),
                                     ),
                                   ),
@@ -412,12 +412,16 @@ extension _AdminDiagnosticsTab on _AdminScreenState {
                                       vertical: 3,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: _circuitStateColor(provider.state)
-                                          .withValues(alpha: 0.16),
+                                      color: _circuitStateColor(
+                                        provider.state,
+                                        colorScheme,
+                                      ).withValues(alpha: 0.16),
                                       borderRadius: BorderRadius.circular(999),
                                       border: Border.all(
-                                        color:
-                                            _circuitStateColor(provider.state),
+                                        color: _circuitStateColor(
+                                          provider.state,
+                                          colorScheme,
+                                        ),
                                       ),
                                     ),
                                     child: Text(
@@ -425,8 +429,10 @@ extension _AdminDiagnosticsTab on _AdminScreenState {
                                       style: TextStyle(
                                         fontSize: 12,
                                         fontWeight: FontWeight.w700,
-                                        color:
-                                            _circuitStateColor(provider.state),
+                                        color: _circuitStateColor(
+                                          provider.state,
+                                          colorScheme,
+                                        ),
                                       ),
                                     ),
                                   ),
