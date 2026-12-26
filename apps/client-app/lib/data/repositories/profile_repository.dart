@@ -24,6 +24,18 @@ class ProfileRepository extends ChangeNotifier {
   static const keyActiveProfileId = 'active_viewer_profile_id_v1';
   static const keyKidsPinHash = 'kids_pin_hash_v1';
 
+  static ProfileRepository? _global;
+  static ProfileRepository? get global => _global;
+  static void registerGlobal(ProfileRepository repo) {
+    _global = repo;
+  }
+
+  static void clearGlobal(ProfileRepository repo) {
+    if (identical(_global, repo)) {
+      _global = null;
+    }
+  }
+
   final LocalOfflineDb _localDb;
   final SecureKeyValueStore _secureStore;
   final ApiClient? _apiClient;
@@ -57,7 +69,21 @@ class ProfileRepository extends ChangeNotifier {
         )!;
   }
 
-  bool get isKidsMode => activeProfile.isKids;
+  bool get isKidsMode =>
+      activeProfile.isKids ||
+      activeProfile.maxMaturity == ViewerProfile.maturityKids;
+
+  ViewerProfile? findProfileById(String profileId) {
+    for (final profile in _profiles) {
+      if (profile.id == profileId) return profile;
+    }
+    return null;
+  }
+
+  bool isProfilePinLocked(String profileId) {
+    final target = findProfileById(profileId);
+    return target?.hasPin ?? false;
+  }
 
   Future<void> load() async {
     var list = await _localDb.listViewerProfiles();
@@ -107,6 +133,8 @@ class ProfileRepository extends ChangeNotifier {
     required String name,
     required bool isKids,
     int avatarColorHex = 0xFFEAB308,
+    String? maxMaturity,
+    String? pin,
   }) async {
     final trimmed = name.trim();
     if (trimmed.isEmpty) {
@@ -115,12 +143,25 @@ class ProfileRepository extends ChangeNotifier {
     if (trimmed.length > 32) {
       throw ArgumentError('Tên hồ sơ tối đa 32 ký tự.');
     }
+    final normalizedMaturity = ViewerProfile.normalizeMaturity(
+      maxMaturity,
+      isKids: isKids,
+    );
+    final effectiveIsKids =
+        isKids || normalizedMaturity == ViewerProfile.maturityKids;
+    String? encodedPin;
+    if (pin != null && pin.trim().isNotEmpty) {
+      encodedPin = await _encodeNewPin(pin);
+    }
+
     final profile = ViewerProfile(
       id: _uuid.v4(),
       name: trimmed,
       avatarColorHex: avatarColorHex,
-      isKids: isKids,
+      isKids: effectiveIsKids,
       createdAt: DateTime.now().toUtc(),
+      pinHash: encodedPin,
+      maxMaturity: normalizedMaturity,
     );
     await _localDb.upsertViewerProfile(profile);
     _profiles = await _localDb.listViewerProfiles();
@@ -136,9 +177,14 @@ class ProfileRepository extends ChangeNotifier {
     String? name,
     bool? isKids,
     int? avatarColorHex,
+    String? maxMaturity,
     String? pin,
   }) async {
-    if (profile.isKids && isKids == false && _hasKidsPin) {
+    final nextIsKids = isKids ??
+        (maxMaturity != null
+            ? maxMaturity.trim().toLowerCase() == ViewerProfile.maturityKids
+            : profile.isKids);
+    if (profile.isKids && !nextIsKids && _hasKidsPin) {
       final ok = await verifyKidsPin(pin ?? '');
       if (!ok) {
         throw StateError('Mã PIN phụ huynh không chính xác.');
@@ -150,8 +196,9 @@ class ProfileRepository extends ChangeNotifier {
     }
     final updated = profile.copyWith(
       name: trimmed,
-      isKids: isKids,
+      isKids: nextIsKids,
       avatarColorHex: avatarColorHex,
+      maxMaturity: maxMaturity,
       updatedAt: DateTime.now().toUtc(),
     );
     await _localDb.upsertViewerProfile(updated);
@@ -161,6 +208,59 @@ class ProfileRepository extends ChangeNotifier {
       unawaited(_pushRemoteProfile(updated));
     }
     return updated;
+  }
+
+  Future<void> setProfilePin(
+    String profileId,
+    String? pin, {
+    String? currentPin,
+  }) async {
+    if (!_loaded) {
+      await load();
+    }
+    final target = findProfileById(profileId);
+    if (target == null) {
+      throw StateError('Không tìm thấy hồ sơ.');
+    }
+    final trimmedPin = pin?.trim() ?? '';
+    final ViewerProfile updated;
+    if (trimmedPin.isEmpty) {
+      if (target.hasPin && currentPin != null) {
+        final ok = await verifyProfilePin(profileId, currentPin);
+        if (!ok) {
+          throw StateError('Mã PIN hiện tại không chính xác.');
+        }
+      }
+      updated = target.copyWith(
+        clearPinHash: true,
+        updatedAt: DateTime.now().toUtc(),
+      );
+    } else {
+      final encoded = await _encodeNewPin(trimmedPin);
+      updated = target.copyWith(
+        pinHash: encoded,
+        updatedAt: DateTime.now().toUtc(),
+      );
+    }
+    await _localDb.upsertViewerProfile(updated);
+    _profiles = await _localDb.listViewerProfiles();
+    notifyListeners();
+    if (_canSyncRemote) {
+      unawaited(_pushRemoteProfile(updated));
+    }
+  }
+
+  Future<bool> verifyProfilePin(String profileId, String pin) async {
+    if (!_loaded) {
+      await load();
+    }
+    final target = findProfileById(profileId);
+    if (target == null) return false;
+    final stored = target.pinHash;
+    if (stored == null || stored.isEmpty) {
+      return true;
+    }
+    return _verifyEncodedPin(stored, pin);
   }
 
   Future<void> deleteProfile(String profileId, {String? pin}) async {
@@ -196,16 +296,18 @@ class ProfileRepository extends ChangeNotifier {
     if (!_loaded) {
       await load();
     }
-    final target = _profiles.cast<ViewerProfile?>().firstWhere(
-          (p) => p?.id == profileId,
-          orElse: () => null,
-        );
+    final target = findProfileById(profileId);
     if (target == null) {
       throw StateError('Không tìm thấy hồ sơ.');
     }
     if (target.id == _activeProfileId) return;
 
-    if (activeProfile.isKids && !target.isKids && _hasKidsPin) {
+    if (target.hasPin) {
+      final ok = await verifyProfilePin(target.id, pin ?? '');
+      if (!ok) {
+        throw StateError('Mã PIN hồ sơ không chính xác.');
+      }
+    } else if (activeProfile.isKids && !target.isKids && _hasKidsPin) {
       final ok = await verifyKidsPin(pin ?? '');
       if (!ok) {
         throw StateError('Mã PIN phụ huynh không chính xác.');
@@ -222,15 +324,7 @@ class ProfileRepository extends ChangeNotifier {
   }
 
   Future<void> setKidsPin(String pin) async {
-    final trimmed = pin.trim();
-    if (!RegExp(r'^\d{4}$').hasMatch(trimmed)) {
-      throw ArgumentError('Mã PIN phải gồm đúng 4 chữ số.');
-    }
-    final random = Random.secure();
-    final saltBytes = List<int>.generate(16, (_) => random.nextInt(256));
-    final salt = base64UrlEncode(saltBytes);
-    final hash = await _hashPin(salt, trimmed);
-    final encodedPin = '$salt:$hash';
+    final encodedPin = await _encodeNewPin(pin);
     await _secureStore.write(key: keyKidsPinHash, value: encodedPin);
     await _bumpSettingsUpdatedAt();
     _hasKidsPin = true;
@@ -267,7 +361,26 @@ class ProfileRepository extends ChangeNotifier {
     if (stored == null || !stored.contains(':')) {
       return true;
     }
+    return _verifyEncodedPin(stored, pin);
+  }
+
+  Future<String> _encodeNewPin(String pin) async {
+    final trimmed = pin.trim();
+    if (!RegExp(r'^\d{4}$').hasMatch(trimmed)) {
+      throw ArgumentError('Mã PIN phải gồm đúng 4 chữ số.');
+    }
+    final random = Random.secure();
+    final saltBytes = List<int>.generate(16, (_) => random.nextInt(256));
+    final salt = base64UrlEncode(saltBytes);
+    final hash = await _hashPin(salt, trimmed);
+    return '$salt:$hash';
+  }
+
+  Future<bool> _verifyEncodedPin(String stored, String pin) async {
     final idx = stored.indexOf(':');
+    if (idx <= 0) {
+      return false;
+    }
     final salt = stored.substring(0, idx);
     final expectedHash = stored.substring(idx + 1);
     final actualHash = await _hashPin(salt, pin.trim());
@@ -287,6 +400,8 @@ class ProfileRepository extends ChangeNotifier {
           'name': profile.name,
           'avatarColorHex': profile.avatarColorHex,
           'isKids': profile.isKids,
+          'pinHash': profile.pinHash,
+          'maxMaturity': profile.maxMaturity,
           'createdAt': profile.createdAt.toUtc().toIso8601String(),
           'updatedAt': profile.updatedAt.toUtc().toIso8601String(),
         },

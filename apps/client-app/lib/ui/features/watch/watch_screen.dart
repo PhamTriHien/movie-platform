@@ -18,6 +18,7 @@ import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/offline_repository.dart';
 import '../../../data/repositories/playback_repository.dart';
+import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/review_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/watch_party_repository.dart';
@@ -93,6 +94,7 @@ class WatchScreen extends StatefulWidget {
     required this.slug,
     this.episodeId,
     this.offlineId,
+    this.initialPartyCode,
     required this.catalogRepository,
     required this.playbackRepository,
     required this.offlineRepository,
@@ -100,6 +102,7 @@ class WatchScreen extends StatefulWidget {
     required this.windowControl,
     required this.playerEngineFactory,
     this.settingsRepository,
+    this.profileRepository,
     this.reviewRepository,
     this.commercialRepository,
     this.watchPartyRepository,
@@ -110,6 +113,7 @@ class WatchScreen extends StatefulWidget {
   final String slug;
   final String? episodeId;
   final String? offlineId;
+  final String? initialPartyCode;
   final CatalogRepository catalogRepository;
   final PlaybackRepository playbackRepository;
   final OfflineRepository offlineRepository;
@@ -117,6 +121,7 @@ class WatchScreen extends StatefulWidget {
   final WindowControlPort windowControl;
   final AppPlayerEngine Function() playerEngineFactory;
   final SettingsRepository? settingsRepository;
+  final ProfileRepository? profileRepository;
   final ReviewRepository? reviewRepository;
   final CommercialRepository? commercialRepository;
   final WatchPartyRepository? watchPartyRepository;
@@ -244,6 +249,7 @@ class _WatchScreenState extends State<WatchScreen> {
       slug: widget.slug,
       initialEpisodeId: widget.episodeId,
       offlineId: widget.offlineId,
+      initialPartyCode: widget.initialPartyCode,
       catalogRepository: widget.catalogRepository,
       playbackRepository: widget.playbackRepository,
       offlineRepository: widget.offlineRepository,
@@ -251,6 +257,7 @@ class _WatchScreenState extends State<WatchScreen> {
       windowControl: widget.windowControl,
       playerEngine: widget.playerEngineFactory(),
       settingsRepository: widget.settingsRepository,
+      profileRepository: widget.profileRepository,
       reviewRepository: widget.reviewRepository,
       commercialRepository: widget.commercialRepository,
       watchPartyRepository: widget.watchPartyRepository,
@@ -290,6 +297,13 @@ class _WatchScreenState extends State<WatchScreen> {
       _canvasDragMode = _CanvasDragMode.none;
       _horizontalSeekTarget = null;
       _viewModel = _createViewModel()..initialize();
+    } else if (widget.initialPartyCode != oldWidget.initialPartyCode) {
+      final code = widget.initialPartyCode?.trim().toUpperCase();
+      if (code != null &&
+          code.isNotEmpty &&
+          _viewModel.watchPartyRoom?.code != code) {
+        unawaited(_viewModel.joinWatchParty(code: code));
+      }
     }
   }
 
@@ -518,6 +532,9 @@ class _WatchScreenState extends State<WatchScreen> {
             ('E', 'Mở / đóng danh sách tập'),
             ('C', 'Mở / đóng bình luận & đánh giá'),
             ('N', 'Chuyển tập tiếp theo'),
+            ('[ / ]', 'Chỉnh trễ phụ đề ±0.1 giây'),
+            (', / .', 'Lùi / tiến từng khung hình khi tạm dừng'),
+            ('I / O', 'Đặt điểm A / điểm B cho vòng lặp A-B'),
             ('Esc', 'Đóng bảng nổi / thoát toàn màn hình'),
             ('?', 'Mở bảng phím tắt'),
           ];
@@ -583,6 +600,42 @@ class _WatchScreenState extends State<WatchScreen> {
         ),
       );
     });
+  }
+
+  Future<void> _showTranscriptSearchDialog() async {
+    await _runWithModalGuard(() async {
+      await showAppDialog<void>(
+        context: context,
+        builder: (_) => _TranscriptSearchDialog(viewModel: _viewModel),
+      );
+    });
+  }
+
+  Future<void> _showStoryBibleDialog() async {
+    await _runWithModalGuard(() async {
+      await showAppDialog<void>(
+        context: context,
+        builder: (_) => _StoryBibleDialog(viewModel: _viewModel),
+      );
+    });
+  }
+
+  Future<void> _showSkipMarkersDialog() async {
+    await _runWithModalGuard(() async {
+      await showAppDialog<void>(
+        context: context,
+        builder: (_) => _SkipMarkersDialog(viewModel: _viewModel),
+      );
+    });
+  }
+
+  String _buildWatchPartyInviteUrl(String roomCode) {
+    final encodedSlug = Uri.encodeComponent(widget.slug);
+    final encodedCode = Uri.encodeQueryComponent(roomCode.trim().toUpperCase());
+    if (PlatformInfo.isWeb) {
+      return '${Uri.base.origin}/watch/$encodedSlug?party=$encodedCode';
+    }
+    return 'movieplatform://watch/$encodedSlug?party=$encodedCode';
   }
 
   String _formatSubtitleDelay(double delaySeconds) {
@@ -816,6 +869,42 @@ class _WatchScreenState extends State<WatchScreen> {
                     ),
                   ],
                 ),
+              ),
+            ),
+          ),
+        ),
+      if (_viewModel.kidsRestrictedMessage != null && !_viewModel.isLoading)
+        Container(
+          color: Colors.black.withValues(alpha: 0.9),
+          padding: const EdgeInsets.all(24),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 400),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.shield_outlined,
+                    size: 48,
+                    color: AppTheme.primary,
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    _viewModel.kidsRestrictedMessage!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: AppTheme.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: _handleBack,
+                    icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                    label: const Text('Quay lại'),
+                  ),
+                ],
               ),
             ),
           ),
@@ -1137,6 +1226,25 @@ class _WatchScreenState extends State<WatchScreen> {
                               subtitleStyle: _viewModel.subtitleStyle,
                             ),
                           ),
+                          if (capabilities.supportsSubtitles)
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                child: _DualSubtitleOverlay(
+                                  secondaryTextListenable:
+                                      _viewModel.secondarySubtitleTextNotifier,
+                                  style: _viewModel.subtitleStyle,
+                                ),
+                              ),
+                            ),
+                          if (_viewModel.watchPartyRoom != null)
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                child: _WatchPartyFloatingReactionsOverlay(
+                                  reactionsListenable:
+                                      _viewModel.watchPartyReactionsNotifier,
+                                ),
+                              ),
+                            ),
                 if (capabilities.supportsNativeControls)
                   Positioned.fill(
                     child: GestureDetector(
@@ -1695,6 +1803,25 @@ class _WatchScreenState extends State<WatchScreen> {
                     ),
                   ),
                 ),
+                if (_viewModel.statsOverlayVisible)
+                  Positioned(
+                    top: 64,
+                    left: 16,
+                    child: _PlaybackStatsOverlayCard(
+                      statsListenable: _viewModel.playbackStatsNotifier,
+                      onClose: () => _viewModel.setStatsOverlayVisible(false),
+                    ),
+                  ),
+                if (_viewModel.watchPartyRoom != null &&
+                    showHud &&
+                    !_viewModel.isTouchLocked)
+                  Positioned(
+                    left: 16,
+                    bottom: 96,
+                    child: _WatchPartyQuickReactionBar(
+                      onSendReaction: _viewModel.sendWatchPartyReaction,
+                    ),
+                  ),
                 Positioned(
                   right: 18,
                   bottom: 96,
@@ -2203,6 +2330,48 @@ class _WatchScreenState extends State<WatchScreen> {
     }
     if (key == LogicalKeyboardKey.keyM) {
       _viewModel.toggleMute();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.bracketLeft &&
+        _viewModel.capabilities.supportsSubtitles &&
+        _viewModel.selectedSubtitle != null) {
+      unawaited(
+        _viewModel.adjustSubtitleDelay(-0.1).then((_) {
+          _viewModel.showNotice(
+            'Trễ phụ đề: ${_formatSubtitleDelay(_viewModel.subtitleDelaySeconds)}',
+          );
+        }),
+      );
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.bracketRight &&
+        _viewModel.capabilities.supportsSubtitles &&
+        _viewModel.selectedSubtitle != null) {
+      unawaited(
+        _viewModel.adjustSubtitleDelay(0.1).then((_) {
+          _viewModel.showNotice(
+            'Trễ phụ đề: ${_formatSubtitleDelay(_viewModel.subtitleDelaySeconds)}',
+          );
+        }),
+      );
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.comma &&
+        !_viewModel.playerSnapshot.isPlaying) {
+      unawaited(_viewModel.stepFrame(forward: false));
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.period &&
+        !_viewModel.playerSnapshot.isPlaying) {
+      unawaited(_viewModel.stepFrame(forward: true));
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyI) {
+      _viewModel.setAbLoopPointA();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyO) {
+      _viewModel.setAbLoopPointB();
       return KeyEventResult.handled;
     }
 

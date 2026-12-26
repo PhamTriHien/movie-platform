@@ -71,6 +71,7 @@ import {
   verifyEmbedFrameToken,
   verifyHlsProxyToken,
 } from './playback-token.service.js';
+import { getSkipMarkers } from './skip-markers.service.js';
 import { resolveSubtitlesForEpisode } from './subtitle.service.js';
 
 export function buildPlaybackCapabilities({
@@ -1140,6 +1141,9 @@ async function createLivePlaybackSession({
   }
 
   const isEmbedSession = activeSource.streamType === 'embed';
+  const skipMarkersPromise = effectiveSlug
+    ? getSkipMarkers({ titleSlug: effectiveSlug, episodeNumber: epNum }).catch(() => null)
+    : Promise.resolve(null);
   let subTimer = null;
   const subtitlePromise = isEmbedSession
     ? null
@@ -1149,19 +1153,22 @@ async function createLivePlaybackSession({
         context,
         apiPublicUrl: resolvedApiPublicUrl,
       }).catch(() => []);
-  const subtitles = !subtitlePromise
-    ? []
-    : await Promise.race([
-        subtitlePromise,
-        new Promise((resolve) => {
-          subTimer = setTimeout(() => resolve([]), SUBTITLE_STARTUP_WAIT_MS);
-          subTimer.unref?.();
+  const [subtitles, skipMarkers] = await Promise.all([
+    !subtitlePromise
+      ? Promise.resolve([])
+      : Promise.race([
+          subtitlePromise,
+          new Promise((resolve) => {
+            subTimer = setTimeout(() => resolve([]), SUBTITLE_STARTUP_WAIT_MS);
+            subTimer.unref?.();
+          }),
+        ]).finally(() => {
+          if (subTimer) {
+            clearTimeout(subTimer);
+          }
         }),
-      ]).finally(() => {
-        if (subTimer) {
-          clearTimeout(subTimer);
-        }
-      });
+    skipMarkersPromise,
+  ]);
 
   return {
     sessionId,
@@ -1181,7 +1188,7 @@ async function createLivePlaybackSession({
     resumePositionSeconds,
     drm: null,
     subtitles,
-    skipMarkers: null,
+    skipMarkers,
     expiresAt,
     entitlement: {
       planCode,
@@ -1555,7 +1562,7 @@ export async function createPlaybackSession({
     };
   }
 
-  const skipMarkers =
+  const dbSkipMarkers =
     episode.intro_start_seconds != null ||
     episode.intro_end_seconds != null ||
     episode.outro_start_seconds != null
@@ -1563,8 +1570,17 @@ export async function createPlaybackSession({
           introStartSeconds: episode.intro_start_seconds ?? null,
           introEndSeconds: episode.intro_end_seconds ?? null,
           outroStartSeconds: episode.outro_start_seconds ?? null,
+          source: 'admin',
         }
       : null;
+  const skipMarkers =
+    dbSkipMarkers ||
+    (episode.title_slug
+      ? await getSkipMarkers({
+          titleSlug: episode.title_slug,
+          episodeNumber: epNum,
+        }).catch(() => null)
+      : null);
 
   return {
     sessionId,

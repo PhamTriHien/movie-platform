@@ -20,6 +20,7 @@ const NO_STORE_FILES = new Set([
   'index.html',
   'flutter_service_worker.js',
   'flutter_bootstrap.js',
+  'sw.js',
 ]);
 const ASSET_EXTENSIONS = new Set(['.wasm', '.ttf', '.otf', '.woff', '.woff2']);
 const MAX_COMPRESSED_CACHE_ENTRIES = 128;
@@ -298,12 +299,16 @@ export function createWebServer(options = {}) {
       ? `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}-${encoding}"`
       : baseEtag;
 
+    const basename = path.basename(filePath).toLowerCase();
     const headers = {
       ...SECURITY_HEADERS,
       'Content-Type': contentType,
       'Cache-Control': cacheControl,
       ETag: fullEtag,
     };
+    if (basename === 'sw.js') {
+      headers['Service-Worker-Allowed'] = '/';
+    }
     if (COMPRESSIBLE_EXTENSIONS.has(ext)) {
       headers.Vary = 'Accept-Encoding';
     }

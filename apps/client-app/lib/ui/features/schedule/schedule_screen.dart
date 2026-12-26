@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../data/repositories/catalog_repository.dart';
+import '../../../data/repositories/profile_repository.dart';
 import '../../../domain/models/commercial_models.dart';
+import '../../../domain/models/viewer_profile.dart';
 import '../../app_router.dart';
 import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
@@ -14,10 +16,12 @@ class ScheduleScreen extends StatefulWidget {
   const ScheduleScreen({
     super.key,
     required this.catalogRepository,
+    this.profileRepository,
     this.initialTab,
   });
 
   final CatalogRepository catalogRepository;
+  final ProfileRepository? profileRepository;
   final String? initialTab;
 
   @override
@@ -34,21 +38,65 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   int? _selectedYear;
   String? _selectedMonthKey;
 
+  ProfileRepository? _boundProfileRepository;
+  bool _lastKidsMode = false;
+
+  ProfileRepository? get _effectiveProfileRepository =>
+      widget.profileRepository ?? ProfileRepository.global;
+
+  bool get _isKidsMode => _effectiveProfileRepository?.isKidsMode ?? false;
+
   @override
   void initState() {
     super.initState();
     _selectedMode = widget.initialTab == 'upcoming' ? 1 : 0;
+    _bindProfileRepository();
     _load();
   }
 
   @override
   void didUpdateWidget(covariant ScheduleScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.profileRepository != widget.profileRepository) {
+      _unbindProfileRepository();
+      _bindProfileRepository();
+    }
     if (oldWidget.initialTab != widget.initialTab && widget.initialTab != null) {
       setState(() {
         _selectedMode = widget.initialTab == 'upcoming' ? 1 : 0;
       });
     }
+  }
+
+  void _bindProfileRepository() {
+    final repo = _effectiveProfileRepository;
+    _boundProfileRepository = repo;
+    _lastKidsMode = repo?.isKidsMode ?? false;
+    repo?.addListener(_onProfileChanged);
+  }
+
+  void _unbindProfileRepository() {
+    _boundProfileRepository?.removeListener(_onProfileChanged);
+    _boundProfileRepository = null;
+  }
+
+  void _onProfileChanged() {
+    if (!mounted) return;
+    final nextKidsMode = _isKidsMode;
+    if (nextKidsMode != _lastKidsMode) {
+      _lastKidsMode = nextKidsMode;
+      setState(() {
+        _selectedDayIndex = 0;
+        _selectedYear = null;
+        _selectedMonthKey = null;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _unbindProfileRepository();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -83,19 +131,62 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     }
   }
 
+  List<ScheduleDayGroup> get _filteredDays {
+    final rawDays = _schedule?.days ?? const <ScheduleDayGroup>[];
+    if (!_isKidsMode) return rawDays;
+    return rawDays
+        .map(
+          (day) => ScheduleDayGroup(
+            date: day.date,
+            dayLabel: day.dayLabel,
+            items: day.items.where(isKidsSafeTitle).toList(growable: false),
+          ),
+        )
+        .toList(growable: false);
+  }
+
   List<UpcomingMonthGroup> get _upcomingGroups {
     final scheduleGroups = _schedule?.upcomingGroups ?? const [];
-    if (scheduleGroups.isNotEmpty) return scheduleGroups;
-    return _upcomingFallback?.groups ?? const [];
+    final rawGroups = scheduleGroups.isNotEmpty
+        ? scheduleGroups
+        : (_upcomingFallback?.groups ?? const <UpcomingMonthGroup>[]);
+    if (!_isKidsMode) return rawGroups;
+    return rawGroups
+        .map((group) {
+          final filteredItems =
+              group.items.where(isKidsSafeTitle).toList(growable: false);
+          return UpcomingMonthGroup(
+            key: group.key,
+            year: group.year,
+            month: group.month,
+            label: group.label,
+            count: filteredItems.length,
+            items: filteredItems,
+          );
+        })
+        .where((group) => group.items.isNotEmpty)
+        .toList(growable: false);
   }
 
   int get _upcomingTotal {
+    if (_isKidsMode) {
+      return _upcomingGroups.fold<int>(0, (sum, g) => sum + g.items.length);
+    }
     final scheduleGroups = _schedule?.upcomingGroups ?? const [];
     if (scheduleGroups.isNotEmpty) return _schedule!.upcomingTotal;
     return _upcomingFallback?.total ?? 0;
   }
 
   List<int> get _availableYears {
+    if (_isKidsMode) {
+      final derived = _upcomingGroups
+          .map((g) => g.year)
+          .where((y) => y > 0)
+          .toSet()
+          .toList()
+        ..sort();
+      return derived;
+    }
     final scheduleYears = _schedule?.availableYears ?? const [];
     if (scheduleYears.isNotEmpty) return scheduleYears;
     final fallbackYears = _upcomingFallback?.availableYears ?? const [];
@@ -110,6 +201,19 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   }
 
   List<UpcomingMonthOption> get _availableMonths {
+    if (_isKidsMode) {
+      return _upcomingGroups
+          .map(
+            (g) => UpcomingMonthOption(
+              key: g.key,
+              year: g.year,
+              month: g.month,
+              label: g.label,
+              count: g.items.length,
+            ),
+          )
+          .toList(growable: false);
+    }
     final scheduleMonths = _schedule?.availableMonths ?? const [];
     if (scheduleMonths.isNotEmpty) return scheduleMonths;
     return _upcomingFallback?.availableMonths ?? const [];
@@ -226,7 +330,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   }
 
   Widget _buildBroadcastSchedule() {
-    final days = _schedule?.days ?? const <ScheduleDayGroup>[];
+    final days = _filteredDays;
     if (days.isEmpty) {
       return const _ScheduleEmptyState(
         icon: Icons.event_busy_outlined,

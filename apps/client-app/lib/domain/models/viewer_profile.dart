@@ -9,9 +9,21 @@ class ViewerProfile {
     required this.isKids,
     required this.createdAt,
     DateTime? updatedAt,
-  }) : updatedAt = (updatedAt ?? createdAt).toUtc();
+    String? pinHash,
+    String? maxMaturity,
+  })  : updatedAt = (updatedAt ?? createdAt).toUtc(),
+        pinHash = _normalizePinHash(pinHash),
+        maxMaturity = normalizeMaturity(maxMaturity, isKids: isKids);
 
   static const String defaultProfileId = 'default';
+  static const String maturityKids = 'kids';
+  static const String maturityTeen = 'teen';
+  static const String maturityAdult = 'adult';
+  static const List<String> allowedMaturities = [
+    maturityKids,
+    maturityTeen,
+    maturityAdult,
+  ];
 
   final String id;
   final String name;
@@ -19,20 +31,50 @@ class ViewerProfile {
   final bool isKids;
   final DateTime createdAt;
   final DateTime updatedAt;
+  final String? pinHash;
+  final String maxMaturity;
+
+  bool get hasPin => pinHash != null && pinHash!.isNotEmpty;
+
+  static String? _normalizePinHash(String? raw) {
+    final trimmed = raw?.trim();
+    return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+  }
+
+  static String normalizeMaturity(String? raw, {required bool isKids}) {
+    final clean = raw?.trim().toLowerCase();
+    if (isKids) return maturityKids;
+    if (clean == maturityKids ||
+        clean == maturityTeen ||
+        clean == maturityAdult) {
+      return clean!;
+    }
+    return maturityAdult;
+  }
 
   ViewerProfile copyWith({
     String? name,
     int? avatarColorHex,
     bool? isKids,
     DateTime? updatedAt,
+    String? pinHash,
+    bool clearPinHash = false,
+    String? maxMaturity,
   }) {
+    final nextIsKids = isKids ?? this.isKids;
+    final resolvedMaturity = maxMaturity ??
+        (nextIsKids
+            ? maturityKids
+            : (this.isKids && !nextIsKids ? maturityAdult : this.maxMaturity));
     return ViewerProfile(
       id: id,
       name: name ?? this.name,
       avatarColorHex: avatarColorHex ?? this.avatarColorHex,
-      isKids: isKids ?? this.isKids,
+      isKids: nextIsKids,
       createdAt: createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+      pinHash: clearPinHash ? null : (pinHash ?? this.pinHash),
+      maxMaturity: resolvedMaturity,
     );
   }
 
@@ -43,6 +85,8 @@ class ViewerProfile {
         'is_kids': isKids ? 1 : 0,
         'created_at': createdAt.toUtc().toIso8601String(),
         'updated_at': updatedAt.toUtc().toIso8601String(),
+        'pin_hash': pinHash,
+        'max_maturity': maxMaturity,
       };
 
   Map<String, dynamic> toJson() => {
@@ -52,6 +96,8 @@ class ViewerProfile {
         'isKids': isKids,
         'createdAt': createdAt.toUtc().toIso8601String(),
         'updatedAt': updatedAt.toUtc().toIso8601String(),
+        'pinHash': pinHash,
+        'maxMaturity': maxMaturity,
       };
 
   factory ViewerProfile.fromJson(Map<String, dynamic> json) {
@@ -63,6 +109,10 @@ class ViewerProfile {
           (json['updatedAt'] ?? json['updated_at'])?.toString() ?? '',
         ) ??
         created;
+    final isKids =
+        (json['isKids'] as bool?) ?? (json['is_kids'] as bool?) ?? false;
+    final rawMaturity = (json['maxMaturity'] ?? json['max_maturity'])?.toString();
+    final rawPinHash = (json['pinHash'] ?? json['pin_hash'])?.toString();
     return ViewerProfile(
       id: (json['profileId'] ?? json['id'])?.toString() ??
           ViewerProfile.defaultProfileId,
@@ -71,10 +121,11 @@ class ViewerProfile {
           ((json['avatarColorHex'] ?? json['avatar_color_hex']) as num?)
                   ?.toInt() ??
               0xFFEAB308,
-      isKids:
-          (json['isKids'] as bool?) ?? (json['is_kids'] as bool?) ?? false,
+      isKids: isKids || rawMaturity?.trim().toLowerCase() == maturityKids,
       createdAt: created,
       updatedAt: updated,
+      pinHash: rawPinHash,
+      maxMaturity: rawMaturity,
     );
   }
 
@@ -84,22 +135,49 @@ class ViewerProfile {
     final updated = (updatedRaw != null && updatedRaw.isNotEmpty)
         ? (DateTime.tryParse(updatedRaw) ?? created)
         : created;
+    final isKids = ((map['is_kids'] as num?)?.toInt() ?? 0) != 0;
+    final rawMaturity = map['max_maturity']?.toString();
     return ViewerProfile(
       id: map['id'] as String,
       name: map['name'] as String,
       avatarColorHex: (map['avatar_color_hex'] as num?)?.toInt() ?? 0xFFEAB308,
-      isKids: ((map['is_kids'] as num?)?.toInt() ?? 0) != 0,
+      isKids: isKids || rawMaturity?.trim().toLowerCase() == maturityKids,
       createdAt: created,
       updatedAt: updated,
+      pinHash: map['pin_hash']?.toString(),
+      maxMaturity: rawMaturity,
     );
   }
 }
+
+const Set<String> _kidsBlockedAgeRatings = {
+  '16+',
+  'T16',
+  'C16',
+  '18+',
+  'T18',
+  'C18',
+  'NC-17',
+  'R',
+  'TV-MA',
+  'TV-14',
+};
+
+final RegExp _kidsBlockedAgePattern = RegExp(
+  r'^(?:16|18|t16|c16|t18|c18|nc-17|r|tv-ma|tv-14)(?:\b|\+|$)',
+  caseSensitive: false,
+);
 
 const Set<String> _kidsBlockedTokens = {
   'kinh di',
   'horror',
   '18+',
   'tam ly 18',
+  'phim 18',
+  'adult',
+  'erotic',
+  'nguoi lon',
+  'nhay cam',
   'hinh su',
   'crime',
   'chien tranh',
@@ -108,14 +186,22 @@ const Set<String> _kidsBlockedTokens = {
   'thriller',
 };
 
+final RegExp _kidsBlockedTextPattern = RegExp(
+  r'(?:\b(?:18\+|adult|erotic|porn|xxx|nsfw|gore|slasher)\b|phim\s*18|nguoi\s+lon)',
+  caseSensitive: false,
+);
+
 const Set<String> _kidsPreferredTokens = {
   'hoat hinh',
   'animation',
+  'anime',
   'gia dinh',
   'family',
   'thieu nhi',
   'tre em',
   'kids',
+  'cartoon',
+  'children',
   'hai huoc',
   'comedy',
   'phieu luu',
@@ -126,7 +212,25 @@ const Set<String> _kidsPreferredTokens = {
   'documentary',
 };
 
-String _normalizeToken(String raw) => normalizeViText(raw);
+const Set<String> _kidsNoGenreAllowTokens = {
+  'hoat hinh',
+  'anime',
+  'animation',
+  'gia dinh',
+  'family',
+  'thieu nhi',
+  'tre em',
+  'kids',
+  'cartoon',
+  'children',
+  'pixar',
+  'disney',
+  'doraemon',
+  'pokemon',
+};
+
+String _normalizeToken(String raw) =>
+    normalizeViText(raw).replaceAll('-', ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
 
 bool isKidsSafeGenre(Genre genre) {
   final slugNorm = _normalizeToken(genre.slug);
@@ -141,7 +245,18 @@ bool isKidsSafeGenre(Genre genre) {
 
 bool isKidsSafeTitle(TitleSummary title) {
   final age = (title.ageRating ?? '').trim().toUpperCase();
-  if (age == '18+' || age == 'T18' || age == 'NC-17' || age == 'R' || age == 'C18') {
+  if (age.isNotEmpty &&
+      (_kidsBlockedAgeRatings.contains(age) ||
+          _kidsBlockedAgePattern.hasMatch(age))) {
+    return false;
+  }
+
+  final rawTextNorm = _normalizeToken(
+    '${title.title} ${title.originalTitle ?? ''} ${title.synopsis ?? ''}',
+  );
+  if (_kidsBlockedTextPattern.hasMatch(rawTextNorm) ||
+      title.title.contains('18+') ||
+      (title.originalTitle?.contains('18+') ?? false)) {
     return false;
   }
 
@@ -159,17 +274,32 @@ bool isKidsSafeTitle(TitleSummary title) {
     }
   }
 
+  if (title.genres.isEmpty) {
+    final indicatorText = _normalizeToken(
+      '${title.title} ${title.originalTitle ?? ''} ${title.slug}',
+    );
+    for (final token in _kidsNoGenreAllowTokens) {
+      if (indicatorText.contains(token)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   if (hasPreferred) return true;
 
   if (age == 'P' || age == 'G' || age == 'PG' || age == 'K') {
     return true;
   }
 
-  // Allow animation titles detected via title/genres even if ageRating is omitted.
-  final normalizedTitle = _normalizeToken(title.title);
-  if (normalizedTitle.contains('hoat hinh') || normalizedTitle.contains('anime')) {
-    return true;
+  final normalizedTitle = _normalizeToken(
+    '${title.title} ${title.originalTitle ?? ''} ${title.slug}',
+  );
+  for (final token in _kidsNoGenreAllowTokens) {
+    if (normalizedTitle.contains(token)) {
+      return true;
+    }
   }
 
-  return title.genres.isEmpty;
+  return false;
 }

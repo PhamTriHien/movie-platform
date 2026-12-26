@@ -999,3 +999,68 @@ test('supabase_rest short likes use HEAD Content-Range exact count (>1000) and t
     }
   });
 });
+
+test('getShortsFeed and GET /v1/shorts/feed?kids=1 enforce fail-closed Kids filtering', async () => {
+  await withTestEnv(async ({ originalFetch }) => {
+    const payload = {
+      list: [
+        {
+          vod_id: '2001',
+          type_id: 36,
+          type_name: '短剧',
+          vod_name: 'Unlabeled Revenge Drama',
+          vod_remarks: '更新至2集',
+          vod_pic: 'https://img.example.com/2001.jpg',
+          vod_content: 'Dramatic revenge thriller.',
+          vod_year: '2026',
+          vod_time: '2026-05-02 12:00:00',
+          vod_play_from: 'ffm3u8',
+          vod_play_url:
+            '第01集$https://cdn.example.com/2001/ep1.m3u8#第02集$https://cdn.example.com/2001/ep2.m3u8',
+        },
+        {
+          vod_id: '2002',
+          type_id: 36,
+          type_name: '短剧',
+          vod_name: 'Hoạt Hình Phiêu Lưu Kids',
+          vod_remarks: '更新至2集',
+          vod_pic: 'https://img.example.com/2002.jpg',
+          vod_content: 'Vui nhộn cho gia đình.',
+          vod_year: '2026',
+          vod_time: '2026-05-03 12:00:00',
+          vod_play_from: 'ffm3u8',
+          vod_play_url:
+            '第01集$https://cdn.example.com/2002/ep1.m3u8#第02集$https://cdn.example.com/2002/ep2.m3u8',
+        },
+      ],
+    };
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const normalFeed = await getShortsFeed({ tab: 'drama', page: 1, limit: 12, kids: false });
+    assert.equal(normalFeed.items.length, 2);
+
+    const kidsFeed = await getShortsFeed({ tab: 'drama', page: 1, limit: 12, kids: true });
+    assert.equal(kidsFeed.items.length, 1);
+    assert.equal(kidsFeed.items[0].titleSlug, 'ff:2002');
+
+    const app = createApp();
+    const server = await new Promise((resolve) => {
+      const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+    });
+    const { port } = server.address();
+    try {
+      const res = await originalFetch(`http://127.0.0.1:${port}/v1/shorts/feed?tab=drama&kids=1`);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.items.length, 1);
+      assert.equal(body.items[0].titleSlug, 'ff:2002');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});

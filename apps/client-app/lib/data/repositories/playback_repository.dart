@@ -1,3 +1,8 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../../core/platform/platform_info.dart';
 import '../../core/user_activity_bus.dart';
 import '../../domain/models/playback_models.dart';
 import '../../domain/models/sync_models.dart';
@@ -15,6 +20,7 @@ class PlaybackRepository {
     this._localDb,
     this._activeProfileIdProvider,
     this.activityBus,
+    this._httpClient,
   });
 
   final ApiClient _apiClient;
@@ -22,6 +28,7 @@ class PlaybackRepository {
   final LocalOfflineDb? _localDb;
   final String Function()? _activeProfileIdProvider;
   final UserActivityBus? activityBus;
+  final http.Client? _httpClient;
   final Map<String, ({String? stage, String? stageLabel})> _asrJobStages = {};
 
   String get _activeProfileId =>
@@ -534,5 +541,166 @@ class PlaybackRepository {
     await _apiClient.deleteJson(
       '/v1/playback/subtitles/auto-generate/${Uri.encodeComponent(jobId)}',
     );
+  }
+
+  Future<SkipMarkers?> submitSkipMarkers({
+    required String titleSlug,
+    required int episodeNumber,
+    int? introStartSeconds,
+    int? introEndSeconds,
+    int? outroStartSeconds,
+    bool applyToSeries = false,
+  }) async {
+    final json = await _apiClient.postJson(
+      '/v1/playback/skip-markers',
+      body: {
+        'titleSlug': titleSlug.trim(),
+        'episodeNumber': episodeNumber,
+        'introStartSeconds': ?introStartSeconds,
+        'introEndSeconds': ?introEndSeconds,
+        'outroStartSeconds': ?outroStartSeconds,
+        'applyToSeries': applyToSeries,
+      },
+    );
+    final map = json as Map<String, dynamic>;
+    final rawMarkers = map['skipMarkers'];
+    if (rawMarkers is Map<String, dynamic>) {
+      return SkipMarkers.fromJson(rawMarkers);
+    }
+    if (rawMarkers is Map) {
+      return SkipMarkers.fromJson(Map<String, dynamic>.from(rawMarkers));
+    }
+    return null;
+  }
+
+  Future<List<StoryBibleEntry>> fetchStoryBible(String titleSlug) async {
+    final cleanSlug = titleSlug.trim();
+    if (cleanSlug.isEmpty) return const [];
+    final json = await _apiClient.getJson(
+      '/v1/playback/story-bible/${Uri.encodeComponent(cleanSlug)}',
+    );
+    final map = json as Map<String, dynamic>;
+    final rawEntries = (map['entries'] as List<dynamic>?) ?? const [];
+    return rawEntries
+        .whereType<Map>()
+        .map((e) => StoryBibleEntry.fromJson(Map<String, dynamic>.from(e)))
+        .where((e) => e.source.isNotEmpty && e.target.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  Future<List<StoryBibleEntry>> saveStoryBible(
+    String titleSlug,
+    List<StoryBibleEntry> entries,
+  ) async {
+    final cleanSlug = titleSlug.trim();
+    final json = await _apiClient.putJson(
+      '/v1/playback/story-bible/${Uri.encodeComponent(cleanSlug)}',
+      body: {
+        'entries': entries
+            .where(
+              (e) => e.source.trim().isNotEmpty && e.target.trim().isNotEmpty,
+            )
+            .map((e) => e.toJson())
+            .toList(growable: false),
+      },
+    );
+    final map = json as Map<String, dynamic>;
+    final rawEntries = (map['entries'] as List<dynamic>?) ?? const [];
+    return rawEntries
+        .whereType<Map>()
+        .map((e) => StoryBibleEntry.fromJson(Map<String, dynamic>.from(e)))
+        .where((e) => e.source.isNotEmpty && e.target.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  Uri? buildSubtitleExportUri(
+    SubtitleTrack track, {
+    required String format,
+    String? filename,
+  }) {
+    final resolved = _apiClient.resolveApiUrl(track.url).trim();
+    if (resolved.isEmpty) return null;
+    final uri = Uri.tryParse(resolved);
+    if (uri == null) return null;
+    final normalizedFormat = format.trim().toLowerCase() == 'vtt' ? 'vtt' : 'srt';
+    final cleanFilename = filename?.trim();
+
+    final cachedMatch = RegExp(
+      r'/subtitles/cached/([^/]+)\.vtt$',
+      caseSensitive: false,
+    ).firstMatch(uri.path);
+    final cacheId = cachedMatch != null
+        ? Uri.decodeComponent(cachedMatch.group(1)!)
+        : uri.queryParameters['cacheId']?.trim();
+    final token = uri.queryParameters['token']?.trim();
+
+    if (cacheId != null && cacheId.isNotEmpty) {
+      return _apiClient.buildUri('/v1/playback/subtitles/export', {
+        'cacheId': cacheId,
+        'format': normalizedFormat,
+        if (cleanFilename != null && cleanFilename.isNotEmpty)
+          'filename': cleanFilename,
+      });
+    }
+    if (token != null && token.isNotEmpty) {
+      return _apiClient.buildUri('/v1/playback/subtitles/export', {
+        'token': token,
+        'format': normalizedFormat,
+        if (cleanFilename != null && cleanFilename.isNotEmpty)
+          'filename': cleanFilename,
+      });
+    }
+    if (uri.scheme == 'http' || uri.scheme == 'https') {
+      return uri;
+    }
+    return null;
+  }
+
+  bool _isSameApiOrigin(Uri target) {
+    final apiBase = Uri.tryParse(_apiClient.currentBaseUrl);
+    if (apiBase == null || !apiBase.hasScheme || !target.hasScheme) {
+      return false;
+    }
+    int effectivePort(Uri u) =>
+        u.hasPort ? u.port : (u.scheme.toLowerCase() == 'https' ? 443 : 80);
+    return target.scheme.toLowerCase() == apiBase.scheme.toLowerCase() &&
+        target.host.toLowerCase() == apiBase.host.toLowerCase() &&
+        effectivePort(target) == effectivePort(apiBase);
+  }
+
+  Future<String?> fetchRawSubtitleVtt(String url) async {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return null;
+    final resolved = _apiClient.resolveApiUrl(trimmed);
+    final uri = Uri.tryParse(resolved);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      final localPath = (uri != null && uri.scheme == 'file')
+          ? uri.toFilePath()
+          : resolved;
+      return PlatformInfo.readLocalFileText(localPath);
+    }
+
+    final headers = <String, String>{
+      'Accept': 'text/vtt, text/plain, */*',
+    };
+    if (_isSameApiOrigin(uri)) {
+      final token = await _authSession.getValidAccessToken();
+      if (token != null && token.isNotEmpty) {
+        headers['Authorization'] = 'Bearer $token';
+      }
+    }
+
+    try {
+      final response = await (_httpClient != null
+              ? _httpClient.get(uri, headers: headers)
+              : http.get(uri, headers: headers))
+          .timeout(const Duration(seconds: 15));
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        return utf8.decode(response.bodyBytes, allowMalformed: true);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 }

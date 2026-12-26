@@ -187,3 +187,70 @@ test('searchTitles routes category filters through Meilisearch when configured i
     env.meilisearchApiKey = originalMeiliKey;
   }
 });
+
+test('GET /v1/search sets Cache-Control header and enforces fail-closed kids=1 filtering on search and suggestions', async () => {
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalFetch = globalThis.fetch;
+  env.hasDatabaseUrl = false;
+  clearAggregatorCache();
+
+  indexTitleDetail({
+    id: 'kids-1',
+    slug: 'doraemon-kids-search',
+    title: 'Doraemon Chuyến Phiêu Lưu',
+    type: 'movie',
+    rating: 9.0,
+    genres: [{ slug: 'hoat-hinh', name: 'Hoạt Hình' }],
+  });
+  indexTitleDetail({
+    id: 'horror-1',
+    slug: 'doraemon-horror-parody',
+    title: 'Doraemon Kinh Dị',
+    type: 'movie',
+    ageRating: '18+',
+    rating: 8.5,
+    genres: [{ slug: 'kinh-di', name: 'Kinh Dị' }],
+  });
+  indexTitleDetail({
+    id: 'nogenre-1',
+    slug: 'secret-unlabeled-title',
+    title: 'Chuyến Phiêu Lưu Bí Ẩn',
+    type: 'movie',
+    rating: 8.8,
+    genres: [],
+  });
+
+  const app = createApp();
+  const server = await new Promise((resolve) => {
+    const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+  });
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const kidsSug = await getSearchSuggestions({ q: 'doraemon', limit: 8, kids: true });
+    assert.ok(kidsSug.suggestions.includes('Doraemon Chuyến Phiêu Lưu'));
+    assert.ok(!kidsSug.suggestions.includes('Doraemon Kinh Dị'));
+    assert.ok(!kidsSug.trending.includes('Doraemon Kinh Dị'));
+    assert.ok(!kidsSug.trending.includes('Chuyến Phiêu Lưu Bí Ẩn'));
+
+    const httpSugRes = await originalFetch(`${baseUrl}/v1/search/suggestions?q=chuyen&kids=1`);
+    assert.equal(httpSugRes.status, 200);
+    const httpSugBody = await httpSugRes.json();
+    assert.ok(!httpSugBody.suggestions.includes('Chuyến Phiêu Lưu Bí Ẩn'));
+
+    const httpSearchRes = await originalFetch(`${baseUrl}/v1/search?genre=kinh-di&kids=1`);
+    assert.equal(httpSearchRes.status, 200);
+    assert.equal(
+      httpSearchRes.headers.get('cache-control'),
+      'public, max-age=20, stale-while-revalidate=60'
+    );
+    const httpSearchBody = await httpSearchRes.json();
+    assert.deepEqual(httpSearchBody.items, []);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    globalThis.fetch = originalFetch;
+    env.hasDatabaseUrl = originalHasDb;
+    clearAggregatorCache();
+  }
+});

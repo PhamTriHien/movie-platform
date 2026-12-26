@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../../../core/user_activity_bus.dart';
@@ -8,6 +10,7 @@ import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/user_collection.dart';
+import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../core/user_error_formatter.dart';
 import '../../core/vi_text_matcher.dart';
@@ -23,6 +26,7 @@ class LibraryViewModel extends ChangeNotifier {
   }) {
     _wasSignedIn = _authSession.isSignedIn;
     _lastProfileId = profileRepository?.activeProfileId;
+    _lastIsKids = profileRepository?.isKidsMode ?? false;
     _lastSyncVersion = userSyncRepository?.syncVersion ?? 0;
     _lastProgressVersion = activityBus?.watchProgressVersion ?? 0;
     _lastWatchlistVersion = activityBus?.watchlistVersion ?? 0;
@@ -42,7 +46,10 @@ class LibraryViewModel extends ChangeNotifier {
   int _lastWatchlistVersion = 0;
   bool _wasSignedIn = false;
   String? _lastProfileId;
+  bool _lastIsKids = false;
   int _lastSyncVersion = 0;
+
+  bool get isKidsMode => profileRepository?.isKidsMode ?? false;
 
   void _onActivityBusChanged() {
     if (_disposed) return;
@@ -69,8 +76,10 @@ class LibraryViewModel extends ChangeNotifier {
   void _onProfileChanged() {
     if (_disposed) return;
     final nextProfileId = profileRepository?.activeProfileId;
-    if (nextProfileId != _lastProfileId) {
+    final nextIsKids = profileRepository?.isKidsMode ?? false;
+    if (nextProfileId != _lastProfileId || nextIsKids != _lastIsKids) {
       _lastProfileId = nextProfileId;
+      _lastIsKids = nextIsKids;
       load(force: true);
     }
   }
@@ -98,10 +107,12 @@ class LibraryViewModel extends ChangeNotifier {
   List<UserCollection> collections = const [];
   Map<String, WatchlistEpisodeUpdate> updatesBySlug = const {};
   List<LocalOfflineRecord> downloads = const [];
+  List<PendingDownloadQueueEntry> pendingDownloadQueue = const [];
   int totalStorageBytes = 0;
   String historySearchQuery = '';
   bool isWatchHistoryPaused = false;
   bool isPurgingExpired = false;
+  bool isResumingPendingQueue = false;
   bool _disposed = false;
   int _loadEpoch = 0;
   DateTime? _lastLoadStartedAt;
@@ -171,16 +182,41 @@ class LibraryViewModel extends ChangeNotifier {
         _offlineRepository.getTotalDownloadedBytes(),
         _catalogRepository.listCollections(),
         _catalogRepository.isWatchHistoryPaused(),
+        _offlineRepository.listPendingDownloadQueue(),
       ]);
       if (_disposed || epoch != _loadEpoch) return;
 
-      continueWatching = results[0] as List<ContinueWatchingItem>;
-      watchHistory = results[1] as List<ContinueWatchingItem>;
-      watchlist = results[2] as List<TitleSummary>;
-      downloads = results[3] as List<LocalOfflineRecord>;
+      final rawContinue = results[0] as List<ContinueWatchingItem>;
+      final rawHistory = results[1] as List<ContinueWatchingItem>;
+      final rawWatchlist = results[2] as List<TitleSummary>;
+      final rawDownloads = results[3] as List<LocalOfflineRecord>;
+      final rawPending = results[7] as List<PendingDownloadQueueEntry>;
+
+      if (isKidsMode) {
+        final unsafeSlugs = <String>{
+          for (final title in rawWatchlist)
+            if (!isKidsSafeTitle(title)) title.slug,
+        };
+        watchlist = rawWatchlist.where(isKidsSafeTitle).toList(growable: false);
+        continueWatching = rawContinue
+            .where((item) => !unsafeSlugs.contains(item.titleSlug))
+            .toList(growable: false);
+        watchHistory = rawHistory
+            .where((item) => !unsafeSlugs.contains(item.titleSlug))
+            .toList(growable: false);
+        downloads = rawDownloads
+            .where((item) => !unsafeSlugs.contains(item.titleSlug))
+            .toList(growable: false);
+      } else {
+        continueWatching = rawContinue;
+        watchHistory = rawHistory;
+        watchlist = rawWatchlist;
+        downloads = rawDownloads;
+      }
       totalStorageBytes = results[4] as int;
       collections = results[5] as List<UserCollection>;
       isWatchHistoryPaused = results[6] as bool;
+      pendingDownloadQueue = _filterRecoverablePendingQueue(rawPending, downloads);
 
       final seriesWatchlist = watchlist
           .where((item) => item.type == TitleType.series)
@@ -208,17 +244,70 @@ class LibraryViewModel extends ChangeNotifier {
     }
   }
 
+  List<PendingDownloadQueueEntry> _filterRecoverablePendingQueue(
+    List<PendingDownloadQueueEntry> rawPending,
+    List<LocalOfflineRecord> currentDownloads,
+  ) {
+    if (rawPending.isEmpty) return const [];
+    final activeEpisodeIds = _offlineRepository.activeDownloads.value.keys;
+    final completedEpisodeIds = currentDownloads
+        .where((r) => r.status == OfflineDownloadStatus.active)
+        .map((r) => r.episodeId)
+        .toSet();
+    return rawPending
+        .where(
+          (entry) =>
+              !completedEpisodeIds.contains(entry.episodeId) &&
+              !activeEpisodeIds.contains(entry.episodeId),
+        )
+        .toList(growable: false);
+  }
+
   Future<void> refreshDownloads() async {
     try {
       final results = await Future.wait<dynamic>([
         _offlineRepository.syncAndListDownloads(),
         _offlineRepository.getTotalDownloadedBytes(),
+        _offlineRepository.listPendingDownloadQueue(),
       ]);
       if (_disposed) return;
       downloads = results[0] as List<LocalOfflineRecord>;
       totalStorageBytes = results[1] as int;
+      pendingDownloadQueue = _filterRecoverablePendingQueue(
+        results[2] as List<PendingDownloadQueueEntry>,
+        downloads,
+      );
       notifyListeners();
     } catch (_) {}
+  }
+
+  Future<({int resumed, String? error})> resumePendingDownloadQueue() async {
+    if (isResumingPendingQueue) return (resumed: 0, error: null);
+    isResumingPendingQueue = true;
+    notifyListeners();
+    try {
+      final resumed = await _offlineRepository.resumePendingDownloadQueue();
+      if (!_disposed) {
+        await refreshDownloads();
+      }
+      return (resumed: resumed, error: null);
+    } on OfflineWifiOnlyException catch (e) {
+      return (resumed: 0, error: e.message);
+    } catch (e) {
+      return (resumed: 0, error: formatUserError(e));
+    } finally {
+      if (!_disposed) {
+        isResumingPendingQueue = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> clearPendingDownloadQueue() async {
+    await _offlineRepository.clearPendingDownloadQueue();
+    if (_disposed) return;
+    pendingDownloadQueue = const [];
+    notifyListeners();
   }
 
   Future<int> purgeExpiredDownloads() async {
@@ -272,6 +361,7 @@ class LibraryViewModel extends ChangeNotifier {
       updatedAt: now,
     );
     final saved = await _catalogRepository.upsertCollection(created);
+    _syncCollectionUpsert(saved);
     if (_disposed) return saved;
     collections = [
       saved,
@@ -279,6 +369,17 @@ class LibraryViewModel extends ChangeNotifier {
     ];
     notifyListeners();
     return saved;
+  }
+
+  void _syncCollectionUpsert(UserCollection collection) {
+    final syncRepo = userSyncRepository;
+    if (syncRepo == null) return;
+    unawaited(
+      syncRepo.syncCollectionUpsert(
+        collection,
+        profileId: profileRepository?.activeProfileId,
+      ),
+    );
   }
 
   Future<UserCollection?> renameCollection(String id, String nextName) async {
@@ -291,6 +392,7 @@ class LibraryViewModel extends ChangeNotifier {
       updatedAt: DateTime.now().toUtc(),
     );
     final saved = await _catalogRepository.upsertCollection(updated);
+    _syncCollectionUpsert(saved);
     if (_disposed) return saved;
     collections = [
       saved,
@@ -302,6 +404,15 @@ class LibraryViewModel extends ChangeNotifier {
 
   Future<void> deleteCollection(String id) async {
     await _catalogRepository.deleteCollection(id);
+    final syncRepo = userSyncRepository;
+    if (syncRepo != null) {
+      unawaited(
+        syncRepo.syncCollectionDelete(
+          id,
+          profileId: profileRepository?.activeProfileId,
+        ),
+      );
+    }
     if (_disposed) return;
     collections = collections.where((c) => c.id != id).toList(growable: false);
     notifyListeners();
@@ -320,6 +431,7 @@ class LibraryViewModel extends ChangeNotifier {
       updatedAt: DateTime.now().toUtc(),
     );
     final saved = await _catalogRepository.upsertCollection(updated);
+    _syncCollectionUpsert(saved);
     if (_disposed) return;
     collections = collections
         .map((c) => c.id == saved.id ? saved : c)
@@ -341,6 +453,7 @@ class LibraryViewModel extends ChangeNotifier {
       updatedAt: DateTime.now().toUtc(),
     );
     final saved = await _catalogRepository.upsertCollection(updated);
+    _syncCollectionUpsert(saved);
     if (_disposed) return;
     collections = collections
         .map((c) => c.id == saved.id ? saved : c)

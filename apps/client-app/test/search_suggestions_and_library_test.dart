@@ -227,6 +227,15 @@ class _SpeedTrackingPlayerEngine implements AppPlayerEngine {
   Future<void> setAudioEnhancement(String mode) async {}
 
   @override
+  Future<void> setAspectRatioPreset(String preset) async {}
+
+  @override
+  Future<PlaybackStats?> getPlaybackStats() async => null;
+
+  @override
+  Future<void> stepFrame({required bool forward}) async {}
+
+  @override
   Stream<PlayerSnapshot> get snapshotStream => _controller.stream;
 }
 

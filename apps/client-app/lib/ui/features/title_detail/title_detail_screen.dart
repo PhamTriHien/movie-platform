@@ -10,7 +10,9 @@ import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/offline_repository.dart';
+import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/review_repository.dart';
+import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/review_models.dart';
@@ -37,6 +39,8 @@ class TitleDetailScreen extends StatefulWidget {
     required this.offlineRepository,
     required this.reviewRepository,
     required this.authSession,
+    this.profileRepository,
+    this.settingsRepository,
     this.billingRepository,
     this.commercialRepository,
     this.coinRepository,
@@ -49,6 +53,8 @@ class TitleDetailScreen extends StatefulWidget {
   final OfflineRepository offlineRepository;
   final ReviewRepository reviewRepository;
   final AuthSessionPort authSession;
+  final ProfileRepository? profileRepository;
+  final SettingsRepository? settingsRepository;
   final BillingRepository? billingRepository;
   final CommercialRepository? commercialRepository;
   final CoinRepository? coinRepository;
@@ -79,6 +85,8 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
       slug: widget.slug,
       catalogRepository: widget.catalogRepository,
       offlineRepository: widget.offlineRepository,
+      profileRepository: widget.profileRepository,
+      settingsRepository: widget.settingsRepository,
       reviewRepository: widget.reviewRepository,
       authSession: widget.authSession,
       billingRepository: widget.billingRepository,
@@ -121,8 +129,187 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
     return 'Khán giả';
   }
 
+  Future<({String quality, int? maxHeight})?> _showDownloadQualityPicker() async {
+    final settingsRepo = widget.settingsRepository;
+    var selectedQuality = settingsRepo?.current.downloadQuality ??
+        await widget.offlineRepository.getDefaultDownloadQuality();
+    if (!const {'auto', '1080p', '720p', '480p'}.contains(selectedQuality)) {
+      selectedQuality = 'auto';
+    }
+    var rememberDefault = false;
+    if (!mounted) return null;
+
+    const options = <({String key, String label, String subtitle})>[
+      (key: 'auto', label: 'Tự động', subtitle: 'Tối ưu độ nét và dung lượng'),
+      (key: '1080p', label: '1080p', subtitle: 'Full HD · Sắc nét'),
+      (key: '720p', label: '720p', subtitle: 'HD · Cân bằng dung lượng'),
+      (key: '480p', label: '480p', subtitle: 'Tiêu chuẩn · Tiết kiệm dung lượng'),
+    ];
+
+    final picked = await showAppAdaptiveSheet<String>(
+      context: context,
+      desktopWidth: 400,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(
+                        Icons.download_rounded,
+                        color: AppTheme.primary,
+                        size: 22,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Chất lượng tải xuống',
+                          style: Theme.of(context)
+                              .textTheme
+                              .titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Đóng',
+                        onPressed: () => Navigator.of(sheetContext).pop(),
+                        icon: const Icon(Icons.close, size: 20),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  for (final opt in options)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Material(
+                        color: selectedQuality == opt.key
+                            ? AppTheme.navIndicator
+                            : AppTheme.surfaceElevated,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: BorderSide(
+                            color: selectedQuality == opt.key
+                                ? AppTheme.primary
+                                : AppTheme.borderSubtle,
+                          ),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: () => setSheetState(
+                            () => selectedQuality = opt.key,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 11,
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  selectedQuality == opt.key
+                                      ? Icons.radio_button_checked
+                                      : Icons.radio_button_off,
+                                  color: selectedQuality == opt.key
+                                      ? AppTheme.primary
+                                      : AppTheme.textSecondary,
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        opt.label,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 14,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        opt.subtitle,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: AppTheme.textSecondary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (settingsRepo != null)
+                    CheckboxListTile(
+                      value: rememberDefault,
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      title: const Text(
+                        'Ghi nhớ làm chất lượng mặc định',
+                        style: TextStyle(fontSize: 13),
+                      ),
+                      onChanged: (value) => setSheetState(
+                        () => rememberDefault = value == true,
+                      ),
+                    ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => Navigator.of(sheetContext).pop(),
+                          child: const Text('Hủy'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton(
+                          onPressed: () =>
+                              Navigator.of(sheetContext).pop(selectedQuality),
+                          child: const Text('Tải xuống'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    if (picked == null) return null;
+    if (rememberDefault && settingsRepo != null) {
+      await settingsRepo.update(
+        settingsRepo.current.copyWith(downloadQuality: picked),
+      );
+    }
+    return (
+      quality: picked,
+      maxHeight: OfflineRepository.maxHeightForQuality(picked),
+    );
+  }
+
   Future<void> _handleDownload(EpisodeItem episode) async {
-    final error = await _viewModel.downloadEpisode(episode);
+    final chosenQuality = await _showDownloadQualityPicker();
+    if (chosenQuality == null || !mounted) return;
+    final error = await _viewModel.downloadEpisode(
+      episode,
+      maxHeight: chosenQuality.maxHeight,
+      useDefaultQualityIfNull: false,
+    );
     if (!mounted) return;
     if (error != null) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -253,10 +440,23 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
         .where((ep) => selectedIds.contains(ep.id))
         .toList(growable: false);
 
+    final chosenQuality = await _showDownloadQualityPicker();
+    if (chosenQuality == null || !mounted) return;
+
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('Đang xếp hàng tải ${chosen.length} tập...')),
     );
-    await _viewModel.enqueueBatchDownload(chosen);
+    final error = await _viewModel.enqueueBatchDownload(
+      chosen,
+      maxHeight: chosenQuality.maxHeight,
+      useDefaultQualityIfNull: false,
+    );
+    if (!mounted) return;
+    if (error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error)),
+      );
+    }
   }
 
   Future<void> _handleShare(TitleDetail detail) async {
@@ -568,6 +768,55 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
           if (_viewModel.isLoading && _viewModel.detail == null) {
             body = const _TitleDetailLoadingSkeleton(
               key: ValueKey('detail-loading'),
+            );
+          } else if (_viewModel.isBlockedByKidsMode) {
+            body = Scaffold(
+              key: const ValueKey('detail-kids-blocked'),
+              appBar: AppBar(
+                leading: !Navigator.of(context).canPop()
+                    ? IconButton(
+                        tooltip: 'Trang chủ',
+                        onPressed: () => context.go('/'),
+                        icon: const Icon(Icons.arrow_back),
+                      )
+                    : null,
+                title: const Text('Chế độ trẻ em'),
+              ),
+              body: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.child_care_rounded,
+                        size: 52,
+                        color: AppTheme.primary,
+                      ),
+                      const SizedBox(height: 12),
+                      const Text(
+                        'Nội dung này không phù hợp với Chế độ trẻ em.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      FilledButton(
+                        onPressed: () {
+                          if (context.canPop()) {
+                            context.pop();
+                          } else {
+                            context.go('/');
+                          }
+                        },
+                        child: const Text('Quay lại'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             );
           } else if (_viewModel.errorMessage != null &&
               _viewModel.detail == null) {
@@ -1015,6 +1264,10 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                                                   detail: detail,
                                                   onSearchRoute: (route) =>
                                                       context.go(route),
+                                                  onOpenPerson: (name) =>
+                                                      context.push(
+                                                    buildPersonRoute(name),
+                                                  ),
                                                   showReminderButton: widget
                                                           .commercialRepository !=
                                                       null,
@@ -1025,6 +1278,20 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                                                   onToggleReminder:
                                                       _handleToggleReminder,
                                                 ),
+                                                if (detail.relatedSeasons
+                                                        .length >=
+                                                    2) ...[
+                                                  const SizedBox(height: 20),
+                                                  _RelatedSeasonsBar(
+                                                    seasons:
+                                                        detail.relatedSeasons,
+                                                    currentSlug: detail.slug,
+                                                    onSelectSeason: (slug) =>
+                                                        context.push(
+                                                      buildTitleRoute(slug),
+                                                    ),
+                                                  ),
+                                                ],
                                                 const SizedBox(height: 24),
                                                 episodesContent,
                                               ],
@@ -1046,6 +1313,9 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                                         detail: detail,
                                         onSearchRoute: (route) =>
                                             context.go(route),
+                                        onOpenPerson: (name) => context.push(
+                                          buildPersonRoute(name),
+                                        ),
                                         showReminderButton:
                                             widget.commercialRepository != null,
                                         hasReminder: _viewModel.hasReminder,
@@ -1055,6 +1325,17 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                                       ),
                                       const SizedBox(height: 16),
                                       ...actionButtons,
+                                      if (detail.relatedSeasons.length >= 2) ...[
+                                        const SizedBox(height: 20),
+                                        _RelatedSeasonsBar(
+                                          seasons: detail.relatedSeasons,
+                                          currentSlug: detail.slug,
+                                          onSelectSeason: (slug) =>
+                                              context.push(
+                                            buildTitleRoute(slug),
+                                          ),
+                                        ),
+                                      ],
                                       const SizedBox(height: 24),
                                       episodesContent,
                                       const SizedBox(height: 28),
@@ -1444,10 +1725,73 @@ class _PosterCard extends StatelessWidget {
   }
 }
 
+class _RelatedSeasonsBar extends StatelessWidget {
+  const _RelatedSeasonsBar({
+    required this.seasons,
+    required this.currentSlug,
+    required this.onSelectSeason,
+  });
+
+  final List<RelatedSeasonRef> seasons;
+  final String currentSlug;
+  final ValueChanged<String> onSelectSeason;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Icon(
+              Icons.layers_outlined,
+              size: 18,
+              color: AppTheme.primary,
+            ),
+            const SizedBox(width: 8),
+            Text(
+              'Các phần khác',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              for (var i = 0; i < seasons.length; i++) ...[
+                if (i > 0) const SizedBox(width: 8),
+                ChoiceChip(
+                  selected: seasons[i].slug == currentSlug,
+                  label: Text(
+                    seasons[i].releaseYear != null
+                        ? 'Phần ${seasons[i].seasonNumber} (${seasons[i].releaseYear})'
+                        : 'Phần ${seasons[i].seasonNumber}',
+                  ),
+                  tooltip: seasons[i].title,
+                  onSelected: (_) {
+                    if (seasons[i].slug != currentSlug) {
+                      onSelectSeason(seasons[i].slug);
+                    }
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _MetadataSection extends StatefulWidget {
   const _MetadataSection({
     required this.detail,
     required this.onSearchRoute,
+    required this.onOpenPerson,
     this.showReminderButton = false,
     this.hasReminder = false,
     this.isUpdatingReminder = false,
@@ -1456,6 +1800,7 @@ class _MetadataSection extends StatefulWidget {
 
   final TitleDetail detail;
   final ValueChanged<String> onSearchRoute;
+  final ValueChanged<String> onOpenPerson;
   final bool showReminderButton;
   final bool hasReminder;
   final bool isUpdatingReminder;
@@ -1818,9 +2163,7 @@ class _MetadataSectionState extends State<_MetadataSection> {
               for (final director in detail.directors)
                 ActionChip(
                   label: Text(director),
-                  onPressed: () => onSearchRoute(
-                    '/search?q=${Uri.encodeQueryComponent(director)}',
-                  ),
+                  onPressed: () => widget.onOpenPerson(director),
                 ),
             ],
           ),
@@ -1843,9 +2186,7 @@ class _MetadataSectionState extends State<_MetadataSection> {
               for (final writer in detail.writers)
                 ActionChip(
                   label: Text(writer),
-                  onPressed: () => onSearchRoute(
-                    '/search?q=${Uri.encodeQueryComponent(writer)}',
-                  ),
+                  onPressed: () => widget.onOpenPerson(writer),
                 ),
             ],
           ),
@@ -1868,9 +2209,7 @@ class _MetadataSectionState extends State<_MetadataSection> {
               for (final actor in detail.actors)
                 ActionChip(
                   label: Text(actor),
-                  onPressed: () => onSearchRoute(
-                    '/search?q=${Uri.encodeQueryComponent(actor)}',
-                  ),
+                  onPressed: () => widget.onOpenPerson(actor),
                 ),
             ],
           ),

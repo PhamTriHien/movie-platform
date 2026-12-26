@@ -1,6 +1,6 @@
 {
   "name": "@movie-platform/api",
-  "version": "1.0.27",
+  "version": "1.0.28",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,7 +8,7 @@
     "dev": "node --watch src/server.js",
     "check": "node scripts/check-syntax.js",
     "sync:ratings": "node scripts/sync-ratings-datasets.js",
-    "test": "node --test src/common/json-store.test.js src/cache/redis.test.js src/modules/auth/auth.service.test.js src/modules/auth/oauth-relay.service.test.js src/modules/billing/billing.service.test.js src/modules/billing/google-play.provider.test.js src/modules/billing/payos.provider.test.js src/modules/playback/playback-token.service.test.js src/modules/playback/subtitle-ai-dub.service.test.js src/integrations/video-provider/provider-utils.test.js src/integrations/video-provider/taxonomy.test.js src/integrations/video-provider/phimapi.live.test.js src/integrations/video-provider/providers.live.test.js src/integrations/video-provider/multi-source.aggregator.test.js src/integrations/ratings/ratings-dataset.test.js src/integrations/media-proxy/image-proxy.service.test.js src/modules/reviews/reviews.service.test.js src/modules/playback/playback.service.test.js src/modules/offline/offline.service.test.js src/modules/coins/coins.service.test.js src/modules/activity/activity.service.test.js src/modules/catalog/catalog.service.test.js src/modules/catalog/trailer-embed.service.test.js src/modules/search/search.service.test.js src/modules/commercial-platform.test.js src/integrations/metadata/title-translation.service.test.js src/modules/shorts/shorts.service.test.js"
+    "test": "node --test src/common/json-store.test.js src/common/compression.middleware.test.js src/cache/redis.test.js src/modules/auth/auth.service.test.js src/modules/auth/oauth-relay.service.test.js src/modules/billing/billing.service.test.js src/modules/billing/google-play.provider.test.js src/modules/billing/payos.provider.test.js src/modules/playback/playback-token.service.test.js src/modules/playback/skip-markers.service.test.js src/modules/playback/subtitle-ai-dub.service.test.js src/integrations/video-provider/provider-utils.test.js src/integrations/video-provider/taxonomy.test.js src/integrations/video-provider/phimapi.live.test.js src/integrations/video-provider/providers.live.test.js src/integrations/video-provider/multi-source.aggregator.test.js src/integrations/ratings/ratings-dataset.test.js src/integrations/media-proxy/image-proxy.service.test.js src/modules/reviews/reviews.service.test.js src/modules/notifications/notifications.service.test.js src/modules/playback/playback.service.test.js src/modules/offline/offline.service.test.js src/modules/coins/coins.service.test.js src/modules/activity/activity.service.test.js src/modules/catalog/catalog.service.test.js src/modules/catalog/trailer-embed.service.test.js src/modules/search/search.service.test.js src/modules/watch-party/watch-party.test.js src/modules/commercial-platform.test.js src/modules/events/events.routes.test.js src/modules/admin/admin.routes.test.js src/integrations/metadata/title-translation.service.test.js src/modules/shorts/shorts.service.test.js"
   },
   "dependencies": {
     "cookie-parser": "^1.4.7",

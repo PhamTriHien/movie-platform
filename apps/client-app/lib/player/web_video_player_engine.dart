@@ -41,6 +41,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   Duration _pendingInitialPosition = Duration.zero;
   bool _autoPlay = true;
   BoxFit _fitMode = BoxFit.contain;
+  String _aspectRatioPreset = 'default';
   SubtitleTrack? _activeSubtitleTrack;
   bool _subtitlesExplicitlyDisabled = false;
   double _subtitleDelaySeconds = 0.0;
@@ -78,6 +79,9 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
       ..style.width = '100%'
       ..style.height = '100%'
       ..style.position = 'relative'
+      ..style.display = 'flex'
+      ..style.alignItems = 'center'
+      ..style.justifyContent = 'center'
       ..style.backgroundColor = '#000000'
       ..style.overflow = 'hidden'
       ..style.pointerEvents = 'none';
@@ -580,6 +584,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     }
 
     _videoElement = video;
+    _applyWebAspectRatioPreset();
     _attachVideoDomListeners(video);
     container.appendChild(video);
 
@@ -1077,8 +1082,170 @@ video::cue {
   @override
   Future<void> setFitMode(VideoFitMode mode) async {
     _fitMode = mode.boxFit;
-    _videoElement?.style.objectFit = _mapFitToCss(mode.boxFit);
+    if (_aspectRatioPreset == 'default') {
+      _videoElement?.style.objectFit = _mapFitToCss(mode.boxFit);
+    }
   }
+
+  void _applyWebAspectRatioPreset() {
+    final video = _videoElement;
+    if (video == null) return;
+    switch (_aspectRatioPreset) {
+      case '16:9':
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.aspectRatio = '16 / 9';
+        video.style.objectFit = 'fill';
+      case '4:3':
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.aspectRatio = '4 / 3';
+        video.style.objectFit = 'fill';
+      case '21:9':
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.aspectRatio = '21 / 9';
+        video.style.objectFit = 'fill';
+      case 'zoom':
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.aspectRatio = '';
+        video.style.objectFit = 'cover';
+      case 'default':
+      default:
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.aspectRatio = '';
+        video.style.objectFit = _mapFitToCss(_fitMode);
+    }
+  }
+
+  @override
+  Future<void> setAspectRatioPreset(String preset) async {
+    final normalized = preset.trim().toLowerCase();
+    _aspectRatioPreset = switch (normalized) {
+      '16:9' || '4:3' || '21:9' || 'zoom' => normalized,
+      _ => 'default',
+    };
+    _applyWebAspectRatioPreset();
+  }
+
+  @override
+  Future<PlaybackStats?> getPlaybackStats() async {
+    final video = _videoElement;
+    if (video == null || _disposed) return null;
+
+    final width = video.videoWidth;
+    final height = video.videoHeight;
+    var bufferedAheadMs = 0;
+    try {
+      final currentTime = video.currentTime;
+      final ranges = video.buffered;
+      for (var i = 0; i < ranges.length; i += 1) {
+        final start = ranges.start(i);
+        final end = ranges.end(i);
+        if (currentTime >= start - 0.1 && currentTime <= end + 0.1) {
+          bufferedAheadMs = ((end - currentTime) * 1000).round().clamp(0, 1 << 30);
+          break;
+        }
+      }
+      if (bufferedAheadMs == 0 && ranges.length > 0) {
+        final end = ranges.end(ranges.length - 1);
+        if (end.isFinite && currentTime.isFinite && end > currentTime) {
+          bufferedAheadMs = ((end - currentTime) * 1000).round().clamp(0, 1 << 30);
+        }
+      }
+    } catch (_) {}
+
+    var droppedFrames = 0;
+    try {
+      final rawQuality =
+          (video as JSObject).callMethod('getVideoPlaybackQuality'.toJS);
+      if (rawQuality != null && rawQuality.isA<JSObject>()) {
+        final qualityObj = rawQuality as JSObject;
+        droppedFrames =
+            (qualityObj.getProperty('droppedVideoFrames'.toJS) as JSNumber?)
+                    ?.toDartInt ??
+                0;
+      }
+    } catch (_) {}
+
+    String? videoCodec;
+    String? audioCodec;
+    var bitrateBps = 0;
+    var fps = 0.0;
+    final hls = _hlsInstance;
+    if (hls != null) {
+      try {
+        final currentLevel =
+            (hls.getProperty('currentLevel'.toJS) as JSNumber?)?.toDartInt ?? -1;
+        final loadLevel =
+            (hls.getProperty('loadLevel'.toJS) as JSNumber?)?.toDartInt ?? -1;
+        final levelIdx = currentLevel >= 0 ? currentLevel : loadLevel;
+        final levelsAny = hls.getProperty('levels'.toJS);
+        if (levelIdx >= 0 && levelsAny != null && levelsAny.isA<JSArray>()) {
+          final levels = levelsAny as JSArray;
+          if (levelIdx < levels.length) {
+            final rawLvl = levels[levelIdx];
+            if (rawLvl != null && rawLvl.isA<JSObject>()) {
+              final lvl = rawLvl as JSObject;
+              bitrateBps =
+                  (lvl.getProperty('bitrate'.toJS) as JSNumber?)?.toDartInt ?? 0;
+              videoCodec =
+                  (lvl.getProperty('videoCodec'.toJS) as JSString?)?.toDart;
+              audioCodec =
+                  (lvl.getProperty('audioCodec'.toJS) as JSString?)?.toDart;
+              final frameRate =
+                  (lvl.getProperty('frameRate'.toJS) as JSNumber?)
+                      ?.toDartDouble;
+              if (frameRate != null && frameRate.isFinite && frameRate > 0) {
+                fps = frameRate;
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    return PlaybackStats(
+      width: width,
+      height: height,
+      videoCodec: videoCodec,
+      audioCodec: audioCodec,
+      bitrateBps: bitrateBps,
+      bufferedAheadMs: bufferedAheadMs,
+      droppedFrames: droppedFrames,
+      fps: fps,
+    );
+  }
+
+  @override
+  Future<void> stepFrame({required bool forward}) async {
+    final video = _videoElement;
+    if (video == null || _disposed) return;
+    if (!video.paused) {
+      _autoPlay = false;
+      video.pause();
+    }
+    final current = video.currentTime.isFinite ? video.currentTime : 0.0;
+    final step = forward ? (1.0 / 24.0) : -(1.0 / 24.0);
+    final dur = video.duration;
+    final maxSec = (dur.isFinite && dur > 0) ? dur : double.infinity;
+    final nextSec = (current + step).clamp(0.0, maxSec).toDouble();
+    video.currentTime = nextSec;
+    _emit(
+      _snapshot.copyWith(
+        position: Duration(milliseconds: (nextSec * 1000).round()),
+      ),
+    );
+  }
+
+  double? _aspectRatioValueForPreset() => switch (_aspectRatioPreset) {
+        '16:9' => 16 / 9,
+        '4:3' => 4 / 3,
+        '21:9' => 21 / 9,
+        _ => null,
+      };
 
   @override
   Widget buildVideoView({
@@ -1086,17 +1253,29 @@ video::cue {
     BoxFit fit = BoxFit.contain,
     SubtitleStyleConfig? subtitleStyle,
   }) {
-    final cssFit = _mapFitToCss(fit);
-    if (_videoElement != null && _videoElement!.style.objectFit != cssFit) {
-      _videoElement!.style.objectFit = cssFit;
+    if (_aspectRatioPreset == 'default') {
+      final cssFit = _mapFitToCss(fit);
+      if (_videoElement != null && _videoElement!.style.objectFit != cssFit) {
+        _videoElement!.style.objectFit = cssFit;
+      }
     }
     if (_viewType == null) {
       return const SizedBox.expand();
     }
-    return HtmlElementView(
+    final view = HtmlElementView(
       key: key,
       viewType: _viewType!,
     );
+    final ratio = _aspectRatioValueForPreset();
+    if (ratio != null) {
+      return Center(
+        child: AspectRatio(
+          aspectRatio: ratio,
+          child: view,
+        ),
+      );
+    }
+    return view;
   }
 
   @override

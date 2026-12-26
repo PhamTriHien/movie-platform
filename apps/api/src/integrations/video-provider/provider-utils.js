@@ -16,6 +16,7 @@ const MAX_PROVIDER_HEALTH_ENTRIES = 512;
 const providerCacheBypassStorage = new AsyncLocalStorage();
 const providerCircuitContextStorage = new AsyncLocalStorage();
 const providerHealthMap = new Map();
+const inFlightJsonRequests = new Map();
 
 export function runWithProviderCacheBypass(fn) {
   return providerCacheBypassStorage.run(true, fn);
@@ -201,8 +202,21 @@ export function getProviderHealthSummary(now = Date.now()) {
   return summary;
 }
 
+export function resetProviderCircuit(providerKey = null) {
+  if (providerKey === null || providerKey === undefined || providerKey === '') {
+    providerHealthMap.clear();
+    return;
+  }
+  const normalized = normalizeProviderKey(providerKey);
+  if (!normalized) {
+    return;
+  }
+  providerHealthMap.delete(normalized);
+}
+
 export function resetProviderHealthForTests() {
-  providerHealthMap.clear();
+  resetProviderCircuit(null);
+  inFlightJsonRequests.clear();
 }
 
 export async function runWithProviderCircuit(
@@ -1163,30 +1177,66 @@ export async function fetchJsonWithTimeout(
     }
   }
 
-  const response = await fetchWithTimeout(url, {
-    providerKey,
-    providerLabel,
-    cacheKey,
-    method: resolvedMethod,
-    headers: requestHeaders,
-    body: serializedBody,
-    timeoutMs,
-  });
+  const isCacheBypass = providerCacheBypassStorage.getStore() === true;
+  const hasSensitiveHeaders = Boolean(
+    headers &&
+      Object.keys(headers).some((key) => {
+        const lower = key.toLowerCase();
+        return lower === 'authorization' || lower === 'cookie' || lower === 'x-api-key';
+      })
+  );
+  const canCoalesce =
+    !isCacheBypass &&
+    resolvedMethod.toUpperCase() === 'GET' &&
+    body === undefined &&
+    !hasSensitiveHeaders;
+  const singleflightKey = canCoalesce
+    ? `${preserveLargeIds ? 'lid:' : ''}${cacheKey || String(url)}`
+    : null;
 
-  if (response.status === 404) {
-    throw new HttpError(404, `Resource not found on ${providerLabel}`);
-  }
-  if (!response.ok) {
-    throw new HttpError(502, `${providerLabel} returned HTTP ${response.status}`, 'Bad Gateway');
+  if (singleflightKey && inFlightJsonRequests.has(singleflightKey)) {
+    return inFlightJsonRequests.get(singleflightKey);
   }
 
-  const payload = preserveLargeIds
-    ? JSON.parse((await response.text()).replace(/("vod_id"\s*:\s*)(\d{16,20})(?=[,\s}])/g, '$1"$2"'))
-    : await response.json();
-  if (cache && cacheKey && ttlMs > 0) {
-    cache.set(cacheKey, payload, ttlMs);
+  let promise;
+  const executeFetch = async () => {
+    try {
+      const response = await fetchWithTimeout(url, {
+        providerKey,
+        providerLabel,
+        cacheKey,
+        method: resolvedMethod,
+        headers: requestHeaders,
+        body: serializedBody,
+        timeoutMs,
+      });
+
+      if (response.status === 404) {
+        throw new HttpError(404, `Resource not found on ${providerLabel}`);
+      }
+      if (!response.ok) {
+        throw new HttpError(502, `${providerLabel} returned HTTP ${response.status}`, 'Bad Gateway');
+      }
+
+      const payload = preserveLargeIds
+        ? JSON.parse((await response.text()).replace(/("vod_id"\s*:\s*)(\d{16,20})(?=[,\s}])/g, '$1"$2"'))
+        : await response.json();
+      if (cache && cacheKey && ttlMs > 0) {
+        cache.set(cacheKey, payload, ttlMs);
+      }
+      return payload;
+    } finally {
+      if (singleflightKey && inFlightJsonRequests.get(singleflightKey) === promise) {
+        inFlightJsonRequests.delete(singleflightKey);
+      }
+    }
+  };
+
+  promise = executeFetch();
+  if (singleflightKey) {
+    inFlightJsonRequests.set(singleflightKey, promise);
   }
-  return payload;
+  return promise;
 }
 
 export async function fetchSafeJson(url, options = {}) {

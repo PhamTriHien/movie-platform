@@ -1,9 +1,11 @@
 package com.movieplatform.movie_client_app
 
+import android.app.Activity
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
 import android.app.UiModeManager
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -11,7 +13,10 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.drawable.Icon
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
+import android.speech.RecognizerIntent
 import android.util.Rational
 import android.view.WindowManager
 import androidx.annotation.RequiresApi
@@ -31,10 +36,13 @@ class MainActivity : FlutterActivity() {
         private const val PIP_REQ_SEEK_BACKWARD = 2001
         private const val PIP_REQ_TOGGLE_PLAY_PAUSE = 2002
         private const val PIP_REQ_SEEK_FORWARD = 2003
+        private const val VOICE_SEARCH_REQUEST_CODE = 2101
     }
 
     private var deepLinkChannel: MethodChannel? = null
     private var windowControlsChannel: MethodChannel? = null
+    private var voiceSearchChannel: MethodChannel? = null
+    private var pendingVoiceSearchResult: MethodChannel.Result? = null
     private var dubAudioManager: Media3DubAudioManager? = null
     private var isPlaybackActive: Boolean = false
     private var isPipPlaying: Boolean = false
@@ -65,6 +73,32 @@ class MainActivity : FlutterActivity() {
         val direct = call.arguments as? Boolean
         if (direct != null) return direct
         return call.argument<Boolean>("enabled") ?: false
+    }
+
+    private fun isUnmeteredNetwork(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return true
+            val activeNetwork = cm.activeNetwork ?: return false
+            val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return true
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun isVoiceSearchAvailable(): Boolean {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        val matches = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(
+                intent,
+                PackageManager.ResolveInfoFlags.of(0L),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(intent, 0)
+        }
+        return matches.isNotEmpty()
     }
 
     private fun supportsPip(): Boolean =
@@ -207,13 +241,72 @@ class MainActivity : FlutterActivity() {
                         Media3PlayerPlatformView.applyOrQueueAudioEnhancement(mode, boostPercent)
                         result.success(null)
                     }
+                    "getPlaybackStats" -> {
+                        result.success(Media3PlayerPlatformView.getActivePlaybackStats())
+                    }
+                    "setAspectRatioPreset" -> {
+                        val preset = call.argument<String>("preset") ?: "default"
+                        Media3PlayerPlatformView.applyOrQueueAspectRatioPreset(preset)
+                        result.success(null)
+                    }
                     "dispose" -> {
                         Media3PlayerPlatformView.clearPendingAudioEnhancement()
+                        Media3PlayerPlatformView.clearPendingAspectRatioPreset()
                         playerFactory.onMethodCall(call, result)
                     }
                     else -> playerFactory.onMethodCall(call, result)
                 }
             }
+
+        voiceSearchChannel = MethodChannel(messenger, "com.movieplatform/voice_search").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isAvailable" -> {
+                        result.success(isVoiceSearchAvailable())
+                    }
+                    "startVoiceSearch" -> {
+                        if (!isVoiceSearchAvailable()) {
+                            result.success(null)
+                            return@setMethodCallHandler
+                        }
+                        val language = call.argument<String>("language")
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: "vi-VN"
+                        val prompt = call.argument<String>("prompt")
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: "Nói tên phim bạn muốn tìm"
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(
+                                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                            )
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
+                            putExtra(RecognizerIntent.EXTRA_PROMPT, prompt)
+                            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                        }
+                        pendingVoiceSearchResult?.success(null)
+                        pendingVoiceSearchResult = result
+                        try {
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, VOICE_SEARCH_REQUEST_CODE)
+                        } catch (_: ActivityNotFoundException) {
+                            pendingVoiceSearchResult = null
+                            result.success(null)
+                        } catch (e: Exception) {
+                            pendingVoiceSearchResult = null
+                            result.error(
+                                "voice_search_error",
+                                e.message ?: "Không thể mở tìm kiếm bằng giọng nói.",
+                                null,
+                            )
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
 
         windowControlsChannel = MethodChannel(messenger, "com.movieplatform/window_controls").apply {
             setMethodCallHandler { call, result ->
@@ -312,6 +405,7 @@ class MainActivity : FlutterActivity() {
                         isFullscreenState = extractEnabledArg(call)
                         result.success(null)
                     }
+                    "isUnmeteredNetwork" -> result.success(isUnmeteredNetwork())
                     "setAlwaysOnTop" -> result.success(null)
                     else -> result.notImplemented()
                 }
@@ -349,6 +443,25 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == VOICE_SEARCH_REQUEST_CODE) {
+            val pending = pendingVoiceSearchResult
+            pendingVoiceSearchResult = null
+            if (pending != null) {
+                if (resultCode == Activity.RESULT_OK && data != null) {
+                    val matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                    val topMatch = matches?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    pending.success(topMatch)
+                } else {
+                    pending.success(null)
+                }
+            }
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -371,6 +484,9 @@ class MainActivity : FlutterActivity() {
         }
         dubAudioManager?.release()
         dubAudioManager = null
+        pendingVoiceSearchResult?.success(null)
+        pendingVoiceSearchResult = null
+        voiceSearchChannel?.setMethodCallHandler(null)
         deepLinkChannel?.setMethodCallHandler(null)
         windowControlsChannel?.setMethodCallHandler(null)
         super.onDestroy()

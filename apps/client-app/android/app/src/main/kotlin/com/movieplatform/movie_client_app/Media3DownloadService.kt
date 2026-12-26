@@ -1,5 +1,6 @@
 package com.movieplatform.movie_client_app
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -17,6 +18,8 @@ import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.DownloadNotificationHelper
 import androidx.media3.exoplayer.offline.DownloadService
+import androidx.media3.exoplayer.scheduler.PlatformScheduler
+import androidx.media3.exoplayer.scheduler.Requirements
 import androidx.media3.exoplayer.scheduler.Scheduler
 import java.io.File
 import java.util.concurrent.ExecutorService
@@ -33,7 +36,10 @@ class Media3DownloadService : DownloadService(
         private const val CHANNEL_NAME = "Tải xuống ngoại tuyến"
         private const val CHANNEL_DESCRIPTION = "Hiển thị tiến trình tải phim ngoại tuyến"
         private const val FOREGROUND_NOTIFICATION_ID = 4102
+        private const val JOB_ID = 4103
         private const val CACHE_DIR_NAME = "media3_offline_cache"
+        private const val PREFS_NAME = "media3_download_settings"
+        private const val KEY_WIFI_ONLY = "wifi_only"
 
         @Volatile
         private var databaseProvider: StandaloneDatabaseProvider? = null
@@ -85,6 +91,38 @@ class Media3DownloadService : DownloadService(
             }
         }
 
+        fun isWifiOnly(context: Context): Boolean {
+            return context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_WIFI_ONLY, false)
+        }
+
+        private fun buildRequirements(wifiOnly: Boolean): Requirements =
+            if (wifiOnly) {
+                Requirements(Requirements.NETWORK_UNMETERED)
+            } else {
+                Requirements(Requirements.NETWORK)
+            }
+
+        fun setWifiOnly(context: Context, enabled: Boolean) {
+            val appContext = context.applicationContext
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_WIFI_ONLY, enabled)
+                .apply()
+            val requirements = buildRequirements(enabled)
+            getDownloadManager(appContext).requirements = requirements
+            try {
+                DownloadService.sendSetRequirements(
+                    appContext,
+                    Media3DownloadService::class.java,
+                    requirements,
+                    false,
+                )
+            } catch (_: Exception) {
+            }
+        }
+
         @Synchronized
         fun getDownloadManager(context: Context): DownloadManager {
             return downloadManager ?: DownloadManager(
@@ -95,6 +133,7 @@ class Media3DownloadService : DownloadService(
                 getDownloadExecutor(),
             ).apply {
                 maxParallelDownloads = 2
+                requirements = buildRequirements(isWifiOnly(context))
             }.also {
                 downloadManager = it
             }
@@ -128,7 +167,8 @@ class Media3DownloadService : DownloadService(
     override fun getDownloadManager(): DownloadManager =
         Media3DownloadService.getDownloadManager(applicationContext)
 
-    override fun getScheduler(): Scheduler? = null
+    @SuppressLint("MissingPermission")
+    override fun getScheduler(): Scheduler = PlatformScheduler(this, JOB_ID)
 
     override fun getForegroundNotification(
         downloads: MutableList<Download>,

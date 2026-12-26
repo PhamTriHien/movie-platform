@@ -19,7 +19,7 @@ watchPartyRouter.post('/rooms', optionalAuth, (req, res) => {
     titleName: body.titleName || '',
     episodeId: body.episodeId,
     episodeNumber: body.episodeNumber ?? null,
-    hostName: body.hostName || req.user?.email?.split('@')[0] || 'Chủ phòng',
+    hostName: body.hostName || req.user?.displayName || req.user?.email?.split('@')[0] || 'Chủ phòng',
   });
   res.status(201).json(room);
 });

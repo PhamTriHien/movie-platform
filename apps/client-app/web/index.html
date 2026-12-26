@@ -55,6 +55,37 @@
 <body>
   <div id="app-splash" aria-hidden="true"><div id="app-splash-spinner"></div></div>
   <script>
+    window.__mpDeferredInstallPrompt = null;
+    window.addEventListener('beforeinstallprompt', function (e) {
+      e.preventDefault();
+      window.__mpDeferredInstallPrompt = e;
+      window.dispatchEvent(new CustomEvent('mp-pwa-installable'));
+    });
+    window.addEventListener('appinstalled', function () {
+      window.__mpDeferredInstallPrompt = null;
+    });
+    window.__mpCanInstallPwa = function () {
+      return Boolean(window.__mpDeferredInstallPrompt);
+    };
+    window.__mpTriggerPwaInstall = async function () {
+      var promptEvent = window.__mpDeferredInstallPrompt;
+      if (!promptEvent || typeof promptEvent.prompt !== 'function') {
+        return 'unavailable';
+      }
+      window.__mpDeferredInstallPrompt = null;
+      try {
+        await promptEvent.prompt();
+        var choice = await promptEvent.userChoice;
+        return choice && choice.outcome === 'accepted' ? 'accepted' : 'dismissed';
+      } catch (_) {
+        return 'unavailable';
+      }
+    };
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('./sw.js').catch(function () {});
+      });
+    }
     window.addEventListener('flutter-first-frame', function () {
       var splash = document.getElementById('app-splash');
       if (splash) splash.remove();

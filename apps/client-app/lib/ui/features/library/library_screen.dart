@@ -148,6 +148,24 @@ class _LibraryScreenState extends State<LibraryScreen>
     }
   }
 
+  Future<void> _handleResumePendingQueue() async {
+    final result = await _viewModel.resumePendingDownloadQueue();
+    if (!mounted) return;
+    if (result.error != null) {
+      _showMessage(result.error!);
+    } else if (result.resumed > 0) {
+      _showMessage('Đã tiếp tục tải ${result.resumed} tập phim.');
+    } else {
+      _showMessage('Hàng đợi tải đã được cập nhật.');
+    }
+  }
+
+  Future<void> _handleClearPendingQueue() async {
+    await _viewModel.clearPendingDownloadQueue();
+    if (!mounted) return;
+    _showMessage('Đã xóa hàng đợi tải chưa hoàn tất.');
+  }
+
   Future<void> _showCreateCollectionDialog() async {
     final nameController = TextEditingController();
     final createdName = await showDialog<String>(
@@ -1252,14 +1270,105 @@ class _LibraryScreenState extends State<LibraryScreen>
     );
   }
 
+  Widget _buildPendingQueueBanner() {
+    final pending = _viewModel.pendingDownloadQueue;
+    if (pending.isEmpty) return const SizedBox.shrink();
+    final first = pending.first;
+    final detailLabel = pending.length == 1
+        ? '${first.titleName} · ${first.episodeTitle}'
+        : '${first.titleName} · ${first.episodeTitle} và ${pending.length - 1} tập khác';
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 14),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: AppTheme.primary.withValues(alpha: 0.45)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.download_for_offline_rounded,
+                  color: AppTheme.primary,
+                  size: 22,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Còn ${pending.length} tập chưa hoàn tất tải xuống',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        detailLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: _viewModel.isResumingPendingQueue
+                      ? null
+                      : _handleResumePendingQueue,
+                  icon: _viewModel.isResumingPendingQueue
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.play_arrow_rounded, size: 18),
+                  label: Text(
+                    _viewModel.isResumingPendingQueue
+                        ? 'Đang tiếp tục...'
+                        : 'Tiếp tục tải',
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: _viewModel.isResumingPendingQueue
+                      ? null
+                      : _handleClearPendingQueue,
+                  icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+                  label: const Text('Xóa hàng đợi'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildDownloadsTab() {
     final items = _viewModel.downloads;
+    final hasPendingQueue = _viewModel.pendingDownloadQueue.isNotEmpty;
     if (items.isEmpty) {
       return ValueListenableBuilder<Map<String, ActiveDownloadTask>>(
         valueListenable: _viewModel.activeDownloads,
         builder: (context, activeMap, _) {
           final activeTasks = activeMap.values.toList(growable: false);
-          if (activeTasks.isEmpty) {
+          if (activeTasks.isEmpty && !hasPendingQueue) {
             return const _LibraryEmptyState(
               icon: Icons.download_for_offline_outlined,
               message: 'Chưa có phim nào được tải xuống trên thiết bị này.',
@@ -1275,8 +1384,14 @@ class _LibraryScreenState extends State<LibraryScreen>
                   padding: const EdgeInsets.all(16),
                   children: [
                     _buildDownloadsSummaryCard(items.length),
-                    const SizedBox(height: 18),
-                    ..._buildActiveDownloadsSection(context, activeTasks),
+                    if (hasPendingQueue) ...[
+                      const SizedBox(height: 14),
+                      _buildPendingQueueBanner(),
+                    ],
+                    if (activeTasks.isNotEmpty) ...[
+                      const SizedBox(height: 18),
+                      ..._buildActiveDownloadsSection(context, activeTasks),
+                    ],
                   ],
                 ),
               ),
@@ -1295,6 +1410,10 @@ class _LibraryScreenState extends State<LibraryScreen>
             padding: const EdgeInsets.all(16),
             children: [
               _buildDownloadsSummaryCard(items.length),
+              if (hasPendingQueue) ...[
+                const SizedBox(height: 14),
+                _buildPendingQueueBanner(),
+              ],
               ValueListenableBuilder<Map<String, ActiveDownloadTask>>(
                 valueListenable: _viewModel.activeDownloads,
                 builder: (context, activeMap, _) {
@@ -1465,7 +1584,11 @@ class _LibraryScreenState extends State<LibraryScreen>
     final watchlistBySlug = {
       for (final title in _viewModel.watchlist) title.slug: title,
     };
-    final slugs = collection.titleSlugs;
+    final slugs = _viewModel.isKidsMode
+        ? collection.titleSlugs
+            .where(watchlistBySlug.containsKey)
+            .toList(growable: false)
+        : collection.titleSlugs;
 
     return Center(
       child: ConstrainedBox(

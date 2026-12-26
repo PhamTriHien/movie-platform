@@ -12,9 +12,16 @@ class WatchPartyRepository {
   WatchPartySocketConnection? _socket;
   StreamSubscription<dynamic>? _socketSub;
   StreamController<WatchPartyWsEvent>? _eventController;
+  final StreamController<WatchPartyReaction> _reactionController =
+      StreamController<WatchPartyReaction>.broadcast();
   Timer? _reconnectTimer;
   bool _manuallyDisconnected = false;
+  bool _kickedFromRoom = false;
   int _reconnectAttempts = 0;
+  String? _activeCode;
+  String? _activeName;
+  bool _activeIsHost = false;
+  String? _activeHostToken;
 
   static const List<Duration> _reconnectDelays = [
     Duration(seconds: 2),
@@ -23,6 +30,7 @@ class WatchPartyRepository {
   ];
 
   bool get isConnected => _socket?.isOpen ?? false;
+  Stream<WatchPartyReaction> get reactions => _reactionController.stream;
 
   Uri buildWebSocketUri({
     required String code,
@@ -86,7 +94,12 @@ class WatchPartyRepository {
   }) async {
     await disconnect();
     _manuallyDisconnected = false;
+    _kickedFromRoom = false;
     _reconnectAttempts = 0;
+    _activeCode = code;
+    _activeName = name;
+    _activeIsHost = isHost;
+    _activeHostToken = hostToken;
 
     final controller = StreamController<WatchPartyWsEvent>.broadcast();
     _eventController = controller;
@@ -99,14 +112,25 @@ class WatchPartyRepository {
     );
     final ws = await WatchPartySocketConnection.connect(uri);
     _socket = ws;
-    _attachSocket(ws, controller, uri);
+    _attachSocket(ws, controller);
     return controller.stream;
+  }
+
+  Uri? _currentReconnectUri() {
+    final code = _activeCode;
+    final name = _activeName;
+    if (code == null || name == null) return null;
+    return buildWebSocketUri(
+      code: code,
+      name: name,
+      isHost: _activeIsHost,
+      hostToken: _activeIsHost ? _activeHostToken : null,
+    );
   }
 
   void _attachSocket(
     WatchPartySocketConnection ws,
     StreamController<WatchPartyWsEvent> controller,
-    Uri uri,
   ) {
     _socketSub?.cancel();
     _socketSub = ws.listen(
@@ -116,8 +140,23 @@ class WatchPartyRepository {
           final decoded = jsonDecode(raw);
           if (decoded is Map<String, dynamic>) {
             final event = WatchPartyWsEvent.fromJson(decoded);
-            if (event.type == 'room_snapshot') {
+            if (event.type == 'room_snapshot' || event.type == 'room_state') {
               _reconnectAttempts = 0;
+              if (event.selfIsHost != null) {
+                _activeIsHost = event.selfIsHost!;
+              }
+            } else if (event.type == 'host_promoted') {
+              _activeIsHost = event.isHost ?? true;
+              final nextToken = event.hostToken?.trim();
+              if (nextToken != null && nextToken.isNotEmpty) {
+                _activeHostToken = nextToken;
+              }
+            } else if (event.type == 'kicked') {
+              _kickedFromRoom = true;
+            } else if (event.type == 'reaction' && event.reaction != null) {
+              if (!_reactionController.isClosed) {
+                _reactionController.add(event.reaction!);
+              }
             }
             controller.add(event);
           }
@@ -132,6 +171,7 @@ class WatchPartyRepository {
       },
       onDone: () {
         if (_manuallyDisconnected ||
+            _kickedFromRoom ||
             controller.isClosed ||
             _eventController != controller) {
           if (!controller.isClosed) {
@@ -139,16 +179,16 @@ class WatchPartyRepository {
           }
           return;
         }
-        _scheduleReconnect(controller, uri);
+        _scheduleReconnect(controller);
       },
     );
   }
 
   void _scheduleReconnect(
     StreamController<WatchPartyWsEvent> controller,
-    Uri uri,
   ) {
     if (_manuallyDisconnected ||
+        _kickedFromRoom ||
         controller.isClosed ||
         _eventController != controller) {
       return;
@@ -163,13 +203,20 @@ class WatchPartyRepository {
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(delay, () async {
       if (_manuallyDisconnected ||
+          _kickedFromRoom ||
           controller.isClosed ||
           _eventController != controller) {
+        return;
+      }
+      final uri = _currentReconnectUri();
+      if (uri == null) {
+        controller.add(const WatchPartyWsEvent(type: 'disconnected'));
         return;
       }
       try {
         final nextWs = await WatchPartySocketConnection.connect(uri);
         if (_manuallyDisconnected ||
+            _kickedFromRoom ||
             controller.isClosed ||
             _eventController != controller) {
           await nextWs.close();
@@ -177,9 +224,10 @@ class WatchPartyRepository {
         }
         _socket = nextWs;
         _reconnectAttempts = 0;
-        _attachSocket(nextWs, controller, uri);
+        _attachSocket(nextWs, controller);
       } catch (err) {
         if (_manuallyDisconnected ||
+            _kickedFromRoom ||
             controller.isClosed ||
             _eventController != controller) {
           return;
@@ -190,7 +238,7 @@ class WatchPartyRepository {
           );
           controller.add(const WatchPartyWsEvent(type: 'disconnected'));
         } else {
-          _scheduleReconnect(controller, uri);
+          _scheduleReconnect(controller);
         }
       }
     });
@@ -208,6 +256,7 @@ class WatchPartyRepository {
       jsonEncode({
         'type': 'state_sync',
         'playing': playing,
+        'isPlaying': playing,
         'positionSeconds': positionSeconds,
         'playbackRate': playbackRate,
         if (episodeId != null && episodeId.isNotEmpty) 'episodeId': episodeId,
@@ -227,11 +276,57 @@ class WatchPartyRepository {
     );
   }
 
+  void sendReaction(String emoji) {
+    final ws = _socket;
+    final clean = emoji.trim();
+    if (ws == null ||
+        !ws.isOpen ||
+        clean.isEmpty ||
+        !WatchPartyReaction.allowedEmojis.contains(clean)) {
+      return;
+    }
+    ws.send(
+      jsonEncode({
+        'type': 'reaction',
+        'emoji': clean,
+      }),
+    );
+  }
+
+  void kickParticipant(String targetClientId) {
+    final ws = _socket;
+    final clean = targetClientId.trim();
+    if (ws == null || !ws.isOpen || clean.isEmpty) return;
+    ws.send(
+      jsonEncode({
+        'type': 'kick_participant',
+        'targetClientId': clean,
+      }),
+    );
+  }
+
+  void transferHost(String targetClientId) {
+    final ws = _socket;
+    final clean = targetClientId.trim();
+    if (ws == null || !ws.isOpen || clean.isEmpty) return;
+    ws.send(
+      jsonEncode({
+        'type': 'transfer_host',
+        'targetClientId': clean,
+      }),
+    );
+  }
+
   Future<void> disconnect() async {
     _manuallyDisconnected = true;
+    _kickedFromRoom = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _reconnectAttempts = 0;
+    _activeCode = null;
+    _activeName = null;
+    _activeIsHost = false;
+    _activeHostToken = null;
     await _socketSub?.cancel();
     _socketSub = null;
     final ws = _socket;

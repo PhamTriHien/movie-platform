@@ -1,11 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../../domain/models/review_models.dart';
 import '../../../domain/models/short_models.dart';
+import '../../../player/ai_dubbing_models.dart';
 import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/tv_focus_utils.dart';
+import 'shorts_action_rail.dart';
 import 'shorts_view_model.dart';
 
 Future<void> showShortsEpisodesSheet({
@@ -283,7 +287,11 @@ class _ShortsCommentsSheetContent extends StatefulWidget {
 class _ShortsCommentsSheetContentState
     extends State<_ShortsCommentsSheetContent> {
   final TextEditingController _commentController = TextEditingController();
+  final FocusNode _commentFocusNode = FocusNode();
+  final Set<String> _revealedSpoilerIds = <String>{};
   EpisodeCommentsResponse? _response;
+  EpisodeCommentItem? _replyingTo;
+  bool _isSpoiler = false;
   bool _isLoading = true;
   bool _isSubmitting = false;
   String? _error;
@@ -298,6 +306,7 @@ class _ShortsCommentsSheetContentState
   @override
   void dispose() {
     _commentController.dispose();
+    _commentFocusNode.dispose();
     super.dispose();
   }
 
@@ -336,9 +345,33 @@ class _ShortsCommentsSheetContentState
     }
   }
 
+  void _startReply(EpisodeCommentItem comment) {
+    setState(() {
+      _replyingTo = comment;
+      _actionError = null;
+    });
+    _commentFocusNode.requestFocus();
+  }
+
+  void _cancelReply() {
+    setState(() => _replyingTo = null);
+  }
+
+  void _revealSpoiler(String commentId) {
+    if (_revealedSpoilerIds.contains(commentId)) return;
+    setState(() => _revealedSpoilerIds.add(commentId));
+  }
+
   Future<void> _submitComment() async {
     final text = _commentController.text.trim();
     if (text.isEmpty || _isSubmitting) return;
+    final replyingTo = _replyingTo;
+    final targetParentId = replyingTo == null
+        ? null
+        : ((replyingTo.parentId != null && replyingTo.parentId!.isNotEmpty)
+            ? replyingTo.parentId
+            : replyingTo.id);
+    final submitSpoiler = _isSpoiler;
     setState(() {
       _isSubmitting = true;
       _actionError = null;
@@ -351,6 +384,8 @@ class _ShortsCommentsSheetContentState
         episodeId: widget.item.episodeId,
         episodeNumber: widget.item.episodeNumber,
         episodeTitle: widget.item.episodeLabel,
+        parentId: targetParentId,
+        isSpoiler: submitSpoiler,
         authorName: _defaultAuthorName(),
         comment: text,
       );
@@ -358,13 +393,36 @@ class _ShortsCommentsSheetContentState
       _commentController.clear();
       setState(() {
         _isSubmitting = false;
+        _replyingTo = null;
+        _isSpoiler = false;
         final current = _response;
         if (current != null) {
-          _response = current.copyWith(
-            summary: created.summary,
-            comments: [created.comment, ...current.comments],
-            total: current.total + 1,
-          );
+          if (targetParentId != null) {
+            var attached = false;
+            final updatedComments = current.comments.map((item) {
+              if (item.id == targetParentId) {
+                attached = true;
+                return item.copyWith(
+                  replyCount: item.replyCount + 1,
+                  replies: [...item.replies, created.comment],
+                );
+              }
+              return item;
+            }).toList(growable: false);
+            _response = current.copyWith(
+              summary: created.summary,
+              comments: attached
+                  ? updatedComments
+                  : [created.comment, ...current.comments],
+              total: current.total + 1,
+            );
+          } else {
+            _response = current.copyWith(
+              summary: created.summary,
+              comments: [created.comment, ...current.comments],
+              total: current.total + 1,
+            );
+          }
         } else {
           _response = EpisodeCommentsResponse(
             titleSlug: widget.item.titleSlug,
@@ -421,6 +479,23 @@ class _ShortsCommentsSheetContentState
     }
   }
 
+  EpisodeCommentItem _updateCommentNode(
+    EpisodeCommentItem node,
+    String targetId,
+    EpisodeCommentItem Function(EpisodeCommentItem) updater,
+  ) {
+    if (node.id == targetId) return updater(node);
+    if (node.replies.isEmpty) return node;
+    var changed = false;
+    final updatedReplies = <EpisodeCommentItem>[];
+    for (final reply in node.replies) {
+      final next = _updateCommentNode(reply, targetId, updater);
+      if (!identical(next, reply)) changed = true;
+      updatedReplies.add(next);
+    }
+    return changed ? node.copyWith(replies: updatedReplies) : node;
+  }
+
   void _replaceComment(
     String commentId,
     EpisodeCommentItem Function(EpisodeCommentItem) updater,
@@ -428,7 +503,7 @@ class _ShortsCommentsSheetContentState
     final current = _response;
     if (current == null) return;
     final nextList = current.comments
-        .map((c) => c.id == commentId ? updater(c) : c)
+        .map((c) => _updateCommentNode(c, commentId, updater))
         .toList(growable: false);
     setState(() {
       _response = current.copyWith(comments: nextList);
@@ -486,6 +561,92 @@ class _ShortsCommentsSheetContentState
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (_replyingTo != null) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppTheme.surfaceElevated,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: AppTheme.borderSubtle),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.reply_rounded,
+                          size: 14,
+                          color: AppTheme.primary,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'Đang trả lời ${_replyingTo!.authorName}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: AppTheme.textPrimary,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Hủy trả lời',
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 24,
+                            minHeight: 24,
+                          ),
+                          onPressed: _cancelReply,
+                          icon: const Icon(
+                            Icons.close_rounded,
+                            size: 16,
+                            color: AppTheme.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                ],
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => setState(() => _isSpoiler = !_isSpoiler),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: Checkbox(
+                            value: _isSpoiler,
+                            onChanged: (v) =>
+                                setState(() => _isSpoiler = v ?? false),
+                            visualDensity: VisualDensity.compact,
+                            materialTapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        const Flexible(
+                          child: Text(
+                            'Chứa tiết lộ nội dung (Spoiler)',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
                 if (_actionError != null) ...[
                   Text(
                     _actionError!,
@@ -501,12 +662,15 @@ class _ShortsCommentsSheetContentState
                     Expanded(
                       child: TextField(
                         controller: _commentController,
+                        focusNode: _commentFocusNode,
                         minLines: 1,
                         maxLines: 3,
                         textInputAction: TextInputAction.send,
                         onSubmitted: (_) => _submitComment(),
-                        decoration: const InputDecoration(
-                          hintText: 'Viết bình luận...',
+                        decoration: InputDecoration(
+                          hintText: _replyingTo != null
+                              ? 'Viết trả lời cho ${_replyingTo!.authorName}...'
+                              : 'Viết bình luận...',
                           isDense: true,
                         ),
                       ),
@@ -582,20 +746,62 @@ class _ShortsCommentsSheetContentState
       separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (context, index) {
         final comment = comments[index];
-        return Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: AppTheme.surfaceElevated,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: AppTheme.borderSubtle),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+        return _ShortCommentTile(
+          comment: comment,
+          formatDate: _formatDate,
+          revealedSpoilerIds: _revealedSpoilerIds,
+          onRevealSpoiler: _revealSpoiler,
+          onToggleLike: _toggleLike,
+          onReply: _startReply,
+        );
+      },
+    );
+  }
+}
+
+class _ShortCommentTile extends StatelessWidget {
+  const _ShortCommentTile({
+    required this.comment,
+    required this.formatDate,
+    required this.revealedSpoilerIds,
+    required this.onRevealSpoiler,
+    required this.onToggleLike,
+    required this.onReply,
+    this.isReply = false,
+  });
+
+  final EpisodeCommentItem comment;
+  final String Function(DateTime) formatDate;
+  final Set<String> revealedSpoilerIds;
+  final ValueChanged<String> onRevealSpoiler;
+  final ValueChanged<EpisodeCommentItem> onToggleLike;
+  final ValueChanged<EpisodeCommentItem> onReply;
+  final bool isReply;
+
+  @override
+  Widget build(BuildContext context) {
+    final hideSpoiler =
+        comment.isSpoiler && !revealedSpoilerIds.contains(comment.id);
+
+    return Container(
+      padding: EdgeInsets.all(isReply ? 10 : 12),
+      decoration: BoxDecoration(
+        color: isReply ? AppTheme.surface : AppTheme.surfaceElevated,
+        borderRadius: BorderRadius.circular(isReply ? 10 : 12),
+        border: Border.all(color: AppTheme.borderSubtle),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
                       comment.authorName,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -605,29 +811,92 @@ class _ShortsCommentsSheetContentState
                         color: AppTheme.textPrimary,
                       ),
                     ),
-                  ),
-                  Text(
-                    _formatDate(comment.createdAt),
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: AppTheme.textSecondary,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Text(
-                comment.comment,
-                style: const TextStyle(
-                  fontSize: 13,
-                  height: 1.4,
-                  color: AppTheme.textPrimary,
+                    if (comment.isSpoiler)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppTheme.accent.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: const Text(
+                          'Spoiler',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.accent,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
-              const SizedBox(height: 8),
+              Text(
+                formatDate(comment.createdAt),
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          if (hideSpoiler)
+            InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => onRevealSpoiler(comment.id),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 9,
+                ),
+                decoration: BoxDecoration(
+                  color: AppTheme.background.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: AppTheme.accent.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(
+                      Icons.visibility_off_outlined,
+                      size: 15,
+                      color: AppTheme.accent,
+                    ),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Nội dung tiết lộ — Chạm để xem',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.accent,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else
+            Text(
+              comment.comment,
+              style: const TextStyle(
+                fontSize: 13,
+                height: 1.4,
+                color: AppTheme.textPrimary,
+              ),
+            ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
               InkWell(
                 borderRadius: BorderRadius.circular(8),
-                onTap: () => _toggleLike(comment),
+                onTap: () => onToggleLike(comment),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 6,
@@ -657,10 +926,381 @@ class _ShortsCommentsSheetContentState
                   ),
                 ),
               ),
+              const SizedBox(width: 10),
+              InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => onReply(comment),
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.reply_rounded,
+                        size: 15,
+                        color: AppTheme.textSecondary,
+                      ),
+                      SizedBox(width: 4),
+                      Text(
+                        'Trả lời',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (comment.replies.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Container(
+              margin: const EdgeInsets.only(left: 10),
+              padding: const EdgeInsets.only(left: 10),
+              decoration: const BoxDecoration(
+                border: Border(
+                  left: BorderSide(
+                    color: AppTheme.borderHighlight,
+                    width: 2,
+                  ),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < comment.replies.length; i += 1) ...[
+                    if (i > 0) const SizedBox(height: 8),
+                    _ShortCommentTile(
+                      comment: comment.replies[i],
+                      formatDate: formatDate,
+                      revealedSpoilerIds: revealedSpoilerIds,
+                      onRevealSpoiler: onRevealSpoiler,
+                      onToggleLike: onToggleLike,
+                      onReply: onReply,
+                      isReply: true,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+Future<void> showShortsAiOptionsSheet({
+  required BuildContext context,
+  required ShortsViewModel viewModel,
+}) async {
+  await showAppAdaptiveSheet<void>(
+    context: context,
+    desktopWidth: 380,
+    barrierLabel: 'Đóng tùy chọn phụ đề',
+    builder: (sheetContext) {
+      final isWide = MediaQuery.sizeOf(sheetContext).width >= 720;
+      final content = _ShortsAiOptionsSheetContent(
+        viewModel: viewModel,
+        onClose: () => Navigator.of(sheetContext).pop(),
+      );
+      if (isWide) return content;
+      return SizedBox(
+        height: MediaQuery.sizeOf(sheetContext).height * 0.62,
+        child: content,
+      );
+    },
+  );
+}
+
+class _ShortsAiOptionsSheetContent extends StatelessWidget {
+  const _ShortsAiOptionsSheetContent({
+    required this.viewModel,
+    required this.onClose,
+  });
+
+  final ShortsViewModel viewModel;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: viewModel,
+      builder: (context, _) {
+        final modes = <({String id, String label, IconData icon})>[
+          (
+            id: ShortsViewModel.vietsubModeOff,
+            label: 'Tắt',
+            icon: Icons.subtitles_off_outlined,
+          ),
+          (
+            id: ShortsViewModel.vietsubModeSubOnly,
+            label: 'Chỉ phụ đề',
+            icon: Icons.subtitles_rounded,
+          ),
+          (
+            id: ShortsViewModel.vietsubModeSubAndDub,
+            label: 'Phụ đề + Lồng tiếng',
+            icon: Icons.record_voice_over_rounded,
+          ),
+        ];
+
+        return SafeArea(
+          top: true,
+          bottom: true,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 14, 10, 10),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Phụ đề & Lồng tiếng',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Đóng',
+                      onPressed: onClose,
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    const Text(
+                      'Chế độ hiển thị',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    for (final mode in modes) ...[
+                      _SelectableSheetRow(
+                        icon: mode.icon,
+                        label: mode.label,
+                        selected: viewModel.vietsubMode == mode.id,
+                        onTap: () => unawaited(viewModel.setVietsubMode(mode.id)),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    const SizedBox(height: 10),
+                    const Text(
+                      'Giọng đọc',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final voice in AiDubVoiceProfile.values)
+                          ChoiceChip(
+                            label: Text(voice.label),
+                            selected: viewModel.aiVoice == voice,
+                            onSelected: (_) =>
+                                unawaited(viewModel.setAiVoice(voice)),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
             ],
           ),
         );
       },
+    );
+  }
+}
+
+Future<void> showShortsSpeedSheet({
+  required BuildContext context,
+  required ShortsViewModel viewModel,
+}) async {
+  await showAppAdaptiveSheet<void>(
+    context: context,
+    desktopWidth: 360,
+    barrierLabel: 'Đóng tốc độ phát',
+    builder: (sheetContext) {
+      final isWide = MediaQuery.sizeOf(sheetContext).width >= 720;
+      final content = _ShortsSpeedSheetContent(
+        viewModel: viewModel,
+        onClose: () => Navigator.of(sheetContext).pop(),
+      );
+      if (isWide) return content;
+      return SizedBox(
+        height: MediaQuery.sizeOf(sheetContext).height * 0.52,
+        child: content,
+      );
+    },
+  );
+}
+
+class _ShortsSpeedSheetContent extends StatelessWidget {
+  const _ShortsSpeedSheetContent({
+    required this.viewModel,
+    required this.onClose,
+  });
+
+  final ShortsViewModel viewModel;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: viewModel,
+      builder: (context, _) {
+        return SafeArea(
+          top: true,
+          bottom: true,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 14, 10, 10),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Tốc độ phát',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Đóng',
+                      onPressed: onClose,
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    for (final speed in ShortsViewModel.supportedPlaybackSpeeds) ...[
+                      _SelectableSheetRow(
+                        icon: Icons.speed_rounded,
+                        label: formatShortSpeed(speed),
+                        selected: (viewModel.playbackSpeed - speed).abs() < 0.01,
+                        onTap: () {
+                          unawaited(viewModel.setPlaybackSpeed(speed));
+                          onClose();
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    const Divider(height: 20),
+                    SwitchListTile(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                      title: const Text(
+                        'Tự chuyển video tiếp theo',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                      value: viewModel.autoAdvanceEnabled,
+                      onChanged: (_) =>
+                          unawaited(viewModel.toggleAutoAdvance()),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _SelectableSheetRow extends StatelessWidget {
+  const _SelectableSheetRow({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return TvFocusable(
+      borderRadius: BorderRadius.circular(12),
+      semanticLabel: label,
+      onTap: onTap,
+      builder: (_, isFocused, isHovered) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+          color: selected
+              ? AppTheme.navIndicator
+              : (isHovered ? AppTheme.surfaceElevated : AppTheme.background),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: selected || isFocused
+                ? AppTheme.primary
+                : AppTheme.borderSubtle,
+            width: selected ? 1.5 : 1.0,
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              icon,
+              size: 18,
+              color: selected ? AppTheme.primary : AppTheme.textSecondary,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected ? AppTheme.primary : AppTheme.textPrimary,
+                ),
+              ),
+            ),
+            if (selected)
+              const Icon(
+                Icons.check_rounded,
+                size: 18,
+                color: AppTheme.primary,
+              ),
+          ],
+        ),
+      ),
     );
   }
 }

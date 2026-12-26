@@ -93,6 +93,7 @@ class ShortsRepository {
     int limit = 12,
     bool refresh = false,
     List<String>? excludeIds,
+    bool isKids = false,
   }) async {
     final normalizedTab = tab == 'clips' ? 'clips' : 'drama';
     final fingerprint = await _authSession.getOrCreateDeviceFingerprint();
@@ -103,6 +104,7 @@ class ShortsRepository {
       'platform': _authSession.getPlatformName(),
       'deviceFingerprint': fingerprint,
       'refresh': refresh ? 'true' : 'false',
+      if (isKids) 'kids': '1',
     };
     if (excludeIds != null && excludeIds.isNotEmpty) {
       final sanitized = excludeIds

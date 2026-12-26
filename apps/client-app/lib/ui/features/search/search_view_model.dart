@@ -85,8 +85,12 @@ class SearchViewModel extends ChangeNotifier {
     if (nextProfileId != _lastProfileId || nextIsKids != _lastIsKids) {
       _debounce?.cancel();
       _suggestionDebounce?.cancel();
+      final kidsChanged = nextIsKids != _lastIsKids;
       _lastProfileId = nextProfileId;
       _lastIsKids = nextIsKids;
+      if (kidsChanged) {
+        _trendingLoaded = false;
+      }
       if (nextIsKids && selectedGenre == null && selectedCategory == null) {
         selectedCategory = 'animation';
       } else if (!nextIsKids && selectedCategory == 'animation') {
@@ -235,10 +239,16 @@ class SearchViewModel extends ChangeNotifier {
     final epoch = ++_filtersEpoch;
     final shouldFetchTrending = !_trendingLoaded;
     final trendingFuture = shouldFetchTrending
-        ? _catalogRepository.fetchSearchSuggestions('', limit: 8)
+        ? _catalogRepository.fetchSearchSuggestions(
+            '',
+            limit: 8,
+            isKids: isKidsMode,
+          )
         : Future<SearchSuggestionsResponse?>.value(null);
     try {
-      final homeFuture = _catalogRepository.getCachedOrFetchHome();
+      final homeFuture = _catalogRepository.getCachedOrFetchHome(
+        isKids: isKidsMode,
+      );
       final historyFuture = _catalogRepository.getSearchHistory();
       final home = await homeFuture;
       final history = await historyFuture;
@@ -303,6 +313,7 @@ class SearchViewModel extends ChangeNotifier {
     final response = await _catalogRepository.fetchSearchSuggestions(
       trimmedQuery,
       limit: 8,
+      isKids: isKidsMode,
     );
     if (_disposed || epoch != _suggestionEpoch || query.trim() != trimmedQuery) {
       return;
@@ -436,6 +447,7 @@ class SearchViewModel extends ChangeNotifier {
   Future<PagedTitlesResponse> _fetchPage(int page) {
     if (_shouldUseTopRatedEndpoint) {
       return _catalogRepository.fetchTopRatedTitles(
+        isKids: isKidsMode,
         page: page,
         limit: pageSize,
       );
@@ -444,6 +456,7 @@ class SearchViewModel extends ChangeNotifier {
     if (_shouldUseLatestEndpoint) {
       return _catalogRepository.fetchLatestTitles(
         category: selectedCategory,
+        isKids: isKidsMode,
         page: page,
         limit: pageSize,
       );
@@ -457,6 +470,7 @@ class SearchViewModel extends ChangeNotifier {
       country: selectedCountry,
       year: selectedYear,
       sort: selectedSort,
+      isKids: isKidsMode,
       page: page,
       limit: pageSize,
     );

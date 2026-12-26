@@ -1655,3 +1655,912 @@ class _ExternalSubtitleImportDialogState
     );
   }
 }
+
+class _DualSubtitleOverlay extends StatelessWidget {
+  const _DualSubtitleOverlay({
+    required this.secondaryTextListenable,
+    required this.style,
+  });
+
+  final ValueListenable<String?> secondaryTextListenable;
+  final SubtitleStyleConfig style;
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: ValueListenableBuilder<String?>(
+        valueListenable: secondaryTextListenable,
+        builder: (context, text, _) {
+          if (text == null || text.trim().isEmpty) {
+            return const SizedBox.shrink();
+          }
+          final primaryFontSize = style.fontSize.clamp(12.0, 48.0);
+          final secondaryFontSize = (primaryFontSize * 0.82).clamp(11.0, 28.0);
+          final bottomPadding = 24.0 +
+              style.bottomOffset.clamp(0.0, 120.0) +
+              (primaryFontSize * 2.2) +
+              12.0;
+
+          return Align(
+            alignment: Alignment.bottomCenter,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(28, 12, 28, bottomPadding),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.62),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    text,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      height: 1.32,
+                      fontSize: secondaryFontSize,
+                      fontWeight: FontWeight.w500,
+                      color: const Color(0xFFF3F4F6),
+                      shadows: const [
+                        Shadow(
+                          color: Color(0xCC000000),
+                          offset: Offset(0, 1),
+                          blurRadius: 3,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _PlaybackStatsOverlayCard extends StatelessWidget {
+  const _PlaybackStatsOverlayCard({
+    required this.statsListenable,
+    required this.onClose,
+  });
+
+  final ValueListenable<PlaybackStats?> statsListenable;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: ValueListenableBuilder<PlaybackStats?>(
+        valueListenable: statsListenable,
+        builder: (context, stats, _) {
+          final current = stats ?? const PlaybackStats();
+          return Container(
+            width: 244,
+            padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.76),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.white12),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Thông số phát',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.primary,
+                        ),
+                      ),
+                    ),
+                    InkWell(
+                      onTap: onClose,
+                      borderRadius: BorderRadius.circular(12),
+                      child: const Padding(
+                        padding: EdgeInsets.all(2),
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 16,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                _StatInfoRow(label: 'Độ phân giải', value: current.resolutionLabel),
+                _StatInfoRow(label: 'Mã hóa', value: current.codecLabel),
+                _StatInfoRow(label: 'Tốc độ bit', value: current.bitrateLabel),
+                _StatInfoRow(label: 'Khung hình', value: current.fpsLabel),
+                _StatInfoRow(label: 'Bộ đệm', value: current.bufferedAheadLabel),
+                _StatInfoRow(
+                  label: 'Khung bị bỏ',
+                  value: '${current.droppedFrames}',
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _StatInfoRow extends StatelessWidget {
+  const _StatInfoRow({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        children: [
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 11.5,
+              color: AppTheme.textSecondary,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              value,
+              textAlign: TextAlign.right,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.textPrimary,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _WatchPartyFloatingReactionsOverlay extends StatelessWidget {
+  const _WatchPartyFloatingReactionsOverlay({
+    required this.reactionsListenable,
+  });
+
+  final ValueListenable<List<WatchPartyReaction>> reactionsListenable;
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: ValueListenableBuilder<List<WatchPartyReaction>>(
+        valueListenable: reactionsListenable,
+        builder: (context, reactions, _) {
+          if (reactions.isEmpty) return const SizedBox.shrink();
+          return LayoutBuilder(
+            builder: (context, constraints) {
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  for (final reaction in reactions)
+                    _FloatingReactionBubble(
+                      key: ValueKey(reaction.id),
+                      reaction: reaction,
+                      maxHeight: constraints.maxHeight,
+                    ),
+                ],
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _FloatingReactionBubble extends StatelessWidget {
+  const _FloatingReactionBubble({
+    super.key,
+    required this.reaction,
+    required this.maxHeight,
+  });
+
+  final WatchPartyReaction reaction;
+  final double maxHeight;
+
+  @override
+  Widget build(BuildContext context) {
+    final lane = (reaction.id.hashCode.abs() % 5);
+    final rightOffset = 20.0 + lane * 28.0;
+    final riseDistance = math.min(220.0, math.max(100.0, maxHeight * 0.45));
+
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(begin: 0.0, end: 1.0),
+      duration: AppMotion.isReduced(context)
+          ? const Duration(milliseconds: 200)
+          : const Duration(milliseconds: 2200),
+      curve: Curves.easeOutCubic,
+      builder: (context, t, child) {
+        final opacity = t < 0.15
+            ? (t / 0.15)
+            : (t > 0.72 ? (1.0 - (t - 0.72) / 0.28).clamp(0.0, 1.0) : 1.0);
+        final scale = t < 0.2 ? (0.7 + (t / 0.2) * 0.35) : 1.05 - (t * 0.1);
+        return Positioned(
+          right: rightOffset,
+          bottom: 108.0 + (riseDistance * t),
+          child: Opacity(
+            opacity: opacity,
+            child: Transform.scale(scale: scale, child: child),
+          ),
+        );
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.56),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: Colors.white12),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(reaction.emoji, style: const TextStyle(fontSize: 20)),
+            if (reaction.displayName.isNotEmpty) ...[
+              const SizedBox(width: 5),
+              Text(
+                reaction.displayName,
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: AppTheme.textPrimary,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _WatchPartyQuickReactionBar extends StatelessWidget {
+  const _WatchPartyQuickReactionBar({required this.onSendReaction});
+
+  final ValueChanged<String> onSendReaction;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.68),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final emoji in const ['🔥', '😂', '😮', '❤️', '👏', '😢'])
+              InkWell(
+                onTap: () => onSendReaction(emoji),
+                borderRadius: BorderRadius.circular(999),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 3,
+                  ),
+                  child: Text(emoji, style: const TextStyle(fontSize: 18)),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TranscriptSearchDialog extends StatefulWidget {
+  const _TranscriptSearchDialog({required this.viewModel});
+
+  final WatchViewModel viewModel;
+
+  @override
+  State<_TranscriptSearchDialog> createState() =>
+      _TranscriptSearchDialogState();
+}
+
+class _TranscriptSearchDialogState extends State<_TranscriptSearchDialog> {
+  final TextEditingController _searchController = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.viewModel,
+      builder: (context, _) {
+        final cues = widget.viewModel.searchPrimarySubtitleCues(_query);
+        final isLoading = widget.viewModel.isLoadingPrimarySubtitleCues;
+
+        return AlertDialog(
+          title: const Text('Tìm lời thoại'),
+          content: SizedBox(
+            width: 460,
+            height: 400,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: _searchController,
+                  autofocus: true,
+                  onChanged: (value) => setState(() => _query = value),
+                  decoration: InputDecoration(
+                    hintText: 'Nhập từ khóa lời thoại...',
+                    prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                    suffixIcon: _query.isNotEmpty
+                        ? IconButton(
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() => _query = '');
+                            },
+                            icon: const Icon(Icons.close_rounded, size: 18),
+                          )
+                        : null,
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Expanded(
+                  child: isLoading && cues.isEmpty
+                      ? const Center(child: CircularProgressIndicator())
+                      : cues.isEmpty
+                          ? const Center(
+                              child: Text(
+                                'Không tìm thấy câu thoại phù hợp.',
+                                style: TextStyle(color: AppTheme.textSecondary),
+                              ),
+                            )
+                          : ListView.separated(
+                              itemCount: cues.length,
+                              separatorBuilder: (_, _) =>
+                                  const Divider(height: 1, color: Colors.white12),
+                              itemBuilder: (context, index) {
+                                final cue = cues[index];
+                                return ListTile(
+                                  dense: true,
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  leading: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 4,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: AppTheme.navIndicator,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      formatDurationShort(
+                                        cue.startSeconds.round(),
+                                      ),
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppTheme.primary,
+                                        fontFeatures: [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  title: Text(
+                                    cue.text,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 13),
+                                  ),
+                                  onTap: () {
+                                    Navigator.of(context).pop();
+                                    unawaited(
+                                      widget.viewModel.jumpToSubtitleCue(cue),
+                                    );
+                                  },
+                                );
+                              },
+                            ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Đóng'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _StoryBibleDialog extends StatefulWidget {
+  const _StoryBibleDialog({required this.viewModel});
+
+  final WatchViewModel viewModel;
+
+  @override
+  State<_StoryBibleDialog> createState() => _StoryBibleDialogState();
+}
+
+class _StoryBibleDialogState extends State<_StoryBibleDialog> {
+  final TextEditingController _sourceController = TextEditingController();
+  final TextEditingController _targetController = TextEditingController();
+  final TextEditingController _noteController = TextEditingController();
+  List<StoryBibleEntry> _entries = [];
+  bool _loading = true;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInitial();
+  }
+
+  Future<void> _loadInitial() async {
+    final loaded = await widget.viewModel.loadStoryBible();
+    if (!mounted) return;
+    setState(() {
+      _entries = List<StoryBibleEntry>.from(loaded);
+      _loading = false;
+      _error = widget.viewModel.storyBibleError;
+    });
+  }
+
+  @override
+  void dispose() {
+    _sourceController.dispose();
+    _targetController.dispose();
+    _noteController.dispose();
+    super.dispose();
+  }
+
+  void _addEntry() {
+    final source = _sourceController.text.trim();
+    final target = _targetController.text.trim();
+    final note = _noteController.text.trim();
+    if (source.isEmpty || target.isEmpty) {
+      setState(() => _error = 'Vui lòng nhập đầy đủ Tên gốc và Tên dịch.');
+      return;
+    }
+    setState(() {
+      _error = null;
+      _entries.removeWhere(
+        (e) => e.source.toLowerCase() == source.toLowerCase(),
+      );
+      _entries.add(StoryBibleEntry(source: source, target: target, note: note));
+      _sourceController.clear();
+      _targetController.clear();
+      _noteController.clear();
+    });
+  }
+
+  Future<void> _save() async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final ok = await widget.viewModel.saveStoryBible(_entries);
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      _error = ok ? null : widget.viewModel.storyBibleError;
+    });
+    if (ok) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Từ điển nhân vật'),
+      content: SizedBox(
+        width: 480,
+        child: _loading
+            ? const SizedBox(
+                height: 160,
+                child: Center(child: CircularProgressIndicator()),
+              )
+            : SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _sourceController,
+                            decoration: const InputDecoration(
+                              labelText: 'Tên gốc',
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            controller: _targetController,
+                            decoration: const InputDecoration(
+                              labelText: 'Tên dịch',
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _noteController,
+                            decoration: const InputDecoration(
+                              labelText: 'Ghi chú (tùy chọn)',
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.tonalIcon(
+                          onPressed: _saving ? null : _addEntry,
+                          icon: const Icon(Icons.add_rounded, size: 18),
+                          label: const Text('Thêm'),
+                        ),
+                      ],
+                    ),
+                    if (_error != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        _error!,
+                        style: const TextStyle(
+                          color: Colors.redAccent,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    if (_entries.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 16),
+                        child: Text(
+                          'Chưa có mục từ điển nào cho phim này.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: AppTheme.textSecondary),
+                        ),
+                      )
+                    else
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 240),
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          itemCount: _entries.length,
+                          separatorBuilder: (_, _) =>
+                              const Divider(height: 1, color: Colors.white12),
+                          itemBuilder: (context, index) {
+                            final entry = _entries[index];
+                            return ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(
+                                '${entry.source} → ${entry.target}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              subtitle: entry.note.isNotEmpty
+                                  ? Text(
+                                      entry.note,
+                                      style: const TextStyle(fontSize: 12),
+                                    )
+                                  : null,
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    tooltip: 'Sửa',
+                                    icon: const Icon(Icons.edit_outlined, size: 17),
+                                    onPressed: _saving
+                                        ? null
+                                        : () {
+                                            _sourceController.text = entry.source;
+                                            _targetController.text = entry.target;
+                                            _noteController.text = entry.note;
+                                          },
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Xóa',
+                                    icon: const Icon(
+                                      Icons.delete_outline,
+                                      size: 17,
+                                      color: Colors.redAccent,
+                                    ),
+                                    onPressed: _saving
+                                        ? null
+                                        : () => setState(
+                                              () => _entries.removeAt(index),
+                                            ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.of(context).pop(),
+          child: const Text('Hủy'),
+        ),
+        FilledButton(
+          onPressed: (_loading || _saving) ? null : _save,
+          child: Text(_saving ? 'Đang lưu...' : 'Lưu từ điển'),
+        ),
+      ],
+    );
+  }
+}
+
+class _SkipMarkersDialog extends StatefulWidget {
+  const _SkipMarkersDialog({required this.viewModel});
+
+  final WatchViewModel viewModel;
+
+  @override
+  State<_SkipMarkersDialog> createState() => _SkipMarkersDialogState();
+}
+
+class _SkipMarkersDialogState extends State<_SkipMarkersDialog> {
+  late final TextEditingController _introStartController;
+  late final TextEditingController _introEndController;
+  late final TextEditingController _outroStartController;
+  bool _applyToSeries = false;
+  bool _submitting = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final existing = widget.viewModel.activeSession?.skipMarkers;
+    final currentSec = widget.viewModel.playerSnapshot.position.inSeconds;
+    _introStartController = TextEditingController(
+      text: existing?.introStartSeconds != null
+          ? '${existing!.introStartSeconds}'
+          : '$currentSec',
+    );
+    _introEndController = TextEditingController(
+      text: existing?.introEndSeconds != null
+          ? '${existing!.introEndSeconds}'
+          : '',
+    );
+    _outroStartController = TextEditingController(
+      text: existing?.outroStartSeconds != null
+          ? '${existing!.outroStartSeconds}'
+          : '',
+    );
+  }
+
+  @override
+  void dispose() {
+    _introStartController.dispose();
+    _introEndController.dispose();
+    _outroStartController.dispose();
+    super.dispose();
+  }
+
+  int? _parseOptionalSeconds(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.contains(':')) {
+      final parts = trimmed.split(':').map((e) => int.tryParse(e.trim())).toList();
+      if (parts.any((e) => e == null)) return null;
+      if (parts.length == 2) return parts[0]! * 60 + parts[1]!;
+      if (parts.length == 3) return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
+      return null;
+    }
+    return int.tryParse(trimmed);
+  }
+
+  void _fillCurrentTime(TextEditingController controller) {
+    final sec = widget.viewModel.playerSnapshot.position.inSeconds;
+    setState(() => controller.text = '$sec');
+  }
+
+  Future<void> _submit() async {
+    final rawIntroStart = _introStartController.text.trim();
+    final rawIntroEnd = _introEndController.text.trim();
+    final rawOutroStart = _outroStartController.text.trim();
+
+    final introStart = _parseOptionalSeconds(rawIntroStart);
+    final introEnd = _parseOptionalSeconds(rawIntroEnd);
+    final outroStart = _parseOptionalSeconds(rawOutroStart);
+
+    if ((rawIntroStart.isNotEmpty && introStart == null) ||
+        (rawIntroEnd.isNotEmpty && introEnd == null) ||
+        (rawOutroStart.isNotEmpty && outroStart == null)) {
+      setState(() => _error = 'Vui lòng nhập thời điểm hợp lệ (giây hoặc mm:ss).');
+      return;
+    }
+
+    final hasIntro = introStart != null || introEnd != null;
+    if (hasIntro && (introStart == null || introEnd == null)) {
+      setState(
+        () => _error = 'Cần nhập đủ cả mốc bắt đầu và kết thúc Intro.',
+      );
+      return;
+    }
+    if (introStart != null && introEnd != null && introEnd <= introStart + 5) {
+      setState(
+        () => _error = 'Mốc kết thúc Intro phải lớn hơn bắt đầu ít nhất 6 giây.',
+      );
+      return;
+    }
+    if (!hasIntro && outroStart == null) {
+      setState(() => _error = 'Vui lòng nhập ít nhất mốc Intro hoặc Outro.');
+      return;
+    }
+
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      await widget.viewModel.submitSkipMarkers(
+        introStartSeconds: introStart,
+        introEndSeconds: introEnd,
+        outroStartSeconds: outroStart,
+        applyToSeries: _applyToSeries,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _error = formatUserError(e);
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Đánh dấu mốc Intro / Outro'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _introStartController,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Bắt đầu Intro (giây)',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Lấy thời điểm hiện tại',
+                    onPressed: () => _fillCurrentTime(_introStartController),
+                    icon: const Icon(Icons.my_location_rounded, size: 18),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _introEndController,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Kết thúc Intro (giây)',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Lấy thời điểm hiện tại',
+                    onPressed: () => _fillCurrentTime(_introEndController),
+                    icon: const Icon(Icons.my_location_rounded, size: 18),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _outroStartController,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Bắt đầu Outro (giây, tùy chọn)',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Lấy thời điểm hiện tại',
+                    onPressed: () => _fillCurrentTime(_outroStartController),
+                    icon: const Icon(Icons.my_location_rounded, size: 18),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: const Text('Áp dụng cho cả bộ phim'),
+                value: _applyToSeries,
+                onChanged: _submitting
+                    ? null
+                    : (val) => setState(() => _applyToSeries = val ?? false),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  _error!,
+                  style: const TextStyle(color: Colors.redAccent, fontSize: 12.5),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+          child: const Text('Hủy'),
+        ),
+        FilledButton(
+          onPressed: _submitting ? null : _submit,
+          child: Text(_submitting ? 'Đang lưu...' : 'Lưu mốc'),
+        ),
+      ],
+    );
+  }
+}

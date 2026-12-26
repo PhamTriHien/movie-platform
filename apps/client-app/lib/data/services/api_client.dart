@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -36,6 +37,16 @@ class ApiException implements DomainApiException {
   String toString() => 'ApiException($statusCode): $message';
 }
 
+class _EtagCacheEntry {
+  const _EtagCacheEntry({
+    required this.etag,
+    required this.decodedBody,
+  });
+
+  final String etag;
+  final dynamic decodedBody;
+}
+
 typedef AccessTokenProvider = Future<String?> Function();
 
 class ApiClient {
@@ -49,12 +60,22 @@ class ApiClient {
   })  : _staticBaseUrl = baseUrl != null ? _normalizeBaseUrl(baseUrl) : null,
         _httpClient = httpClient ?? http.Client();
 
+  static const int maxEtagCacheEntries = 60;
+
   final String? _staticBaseUrl;
   final String Function()? _baseUrlProvider;
   final http.Client _httpClient;
   final AccessTokenProvider? _tokenProvider;
   final Future<bool> Function(String apiBaseUrl)? _onLocalConnectionRefused;
   final Duration _timeout;
+  final LinkedHashMap<String, _EtagCacheEntry> _etagCache =
+      LinkedHashMap<String, _EtagCacheEntry>();
+
+  int get etagCacheSize => _etagCache.length;
+
+  void clearEtagCache() {
+    _etagCache.clear();
+  }
 
   String get currentBaseUrl {
     if (_staticBaseUrl != null) return _staticBaseUrl;
@@ -70,6 +91,41 @@ class ApiClient {
       return trimmed.substring(0, trimmed.length - 1);
     }
     return trimmed;
+  }
+
+  static String _hashTokenScope(String? token) {
+    if (token == null || token.isEmpty) {
+      return 'guest';
+    }
+    var hash = 0x811c9dc5;
+    for (final unit in token.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0xFFFFFFFF;
+    }
+    return 'auth:${token.length}:${hash.toRadixString(16).padLeft(8, '0')}';
+  }
+
+  static dynamic _cloneJsonValue(dynamic value) {
+    if (value is Map) {
+      return <String, dynamic>{
+        for (final entry in value.entries)
+          entry.key.toString(): _cloneJsonValue(entry.value),
+      };
+    }
+    if (value is List) {
+      return value.map(_cloneJsonValue).toList(growable: true);
+    }
+    return value;
+  }
+
+  _EtagCacheEntry? _peekEtagCache(String key) => _etagCache[key];
+
+  void _touchEtagCache(String key, _EtagCacheEntry entry) {
+    _etagCache.remove(key);
+    _etagCache[key] = entry;
+    while (_etagCache.length > maxEtagCacheEntries) {
+      _etagCache.remove(_etagCache.keys.first);
+    }
   }
 
   String resolveApiUrl(String rawUrl) {
@@ -240,10 +296,32 @@ class ApiClient {
       ...?headers,
     };
 
+    String? resolvedToken;
     if (authenticated && _tokenProvider != null) {
       final token = await _tokenProvider();
       if (token != null && token.isNotEmpty) {
+        resolvedToken = token;
         requestHeaders['Authorization'] = 'Bearer $token';
+      }
+    }
+
+    String? cacheKey;
+    _EtagCacheEntry? cachedEntry;
+    if (method == 'GET') {
+      final authHeader = requestHeaders.entries
+          .where((e) => e.key.toLowerCase() == 'authorization')
+          .map((e) => e.value)
+          .firstOrNull;
+      final scopeToken = resolvedToken ??
+          (authHeader != null && authHeader.toLowerCase().startsWith('bearer ')
+              ? authHeader.substring(7).trim()
+              : null);
+      cacheKey = '${_hashTokenScope(scopeToken)}|${uri.toString()}';
+      cachedEntry = _peekEtagCache(cacheKey);
+      final hasExplicitIfNoneMatch = requestHeaders.keys
+          .any((k) => k.toLowerCase() == 'if-none-match');
+      if (cachedEntry != null && !hasExplicitIfNoneMatch) {
+        requestHeaders['If-None-Match'] = cachedEntry.etag;
       }
     }
 
@@ -321,11 +399,32 @@ class ApiClient {
       rethrow;
     }
 
+    if (method == 'GET' &&
+        response.statusCode == 304 &&
+        cacheKey != null &&
+        cachedEntry != null) {
+      _touchEtagCache(cacheKey, cachedEntry);
+      return _cloneJsonValue(cachedEntry.decodedBody);
+    }
+
     if (response.statusCode >= 200 && response.statusCode < 300) {
       if (response.body.isEmpty) {
         return null;
       }
-      return jsonDecode(response.body);
+      final decoded = jsonDecode(response.body);
+      if (method == 'GET' && response.statusCode == 200 && cacheKey != null) {
+        final etag = response.headers['etag']?.trim();
+        if (etag != null && etag.isNotEmpty) {
+          _touchEtagCache(
+            cacheKey,
+            _EtagCacheEntry(
+              etag: etag,
+              decodedBody: _cloneJsonValue(decoded),
+            ),
+          );
+        }
+      }
+      return decoded;
     }
 
     throw _parseError(response);

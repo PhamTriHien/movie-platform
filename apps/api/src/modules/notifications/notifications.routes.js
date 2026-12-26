@@ -46,6 +46,7 @@ notificationsRouter.put('/reminders/:slug', optionalAuth, async (req, res) => {
     releaseDate: body.releaseDate ?? null,
     releaseLabel: body.releaseLabel ?? null,
     reminderType: body.reminderType ?? 'upcoming_premiere',
+    lastKnownEpisode: body.lastKnownEpisode ?? null,
     accessToken: req.accessToken ?? null,
   });
   res.json(saved);

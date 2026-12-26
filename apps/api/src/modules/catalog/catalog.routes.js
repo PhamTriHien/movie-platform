@@ -5,6 +5,8 @@ import {
   getCatalogRecommendations,
   getCatalogSources,
   getHomeCatalog,
+  getPersonFilmography,
+  getRandomTitle,
   getReleaseSchedule,
   getSitemapEntries,
   getTitleBySlug,
@@ -13,6 +15,7 @@ import {
   getWatchlistUpdates,
   listLatestTitles,
   listTitles,
+  parseKidsFlag,
   proxyRemoteImage,
   resolveEpisodeBySlug,
 } from './catalog.service.js';
@@ -106,14 +109,37 @@ catalogRouter.get('/upcoming', async (req, res) => {
       : undefined;
   const page = req.query.page !== undefined ? Number.parseInt(String(req.query.page), 10) : 1;
   const limit = req.query.limit !== undefined ? Number.parseInt(String(req.query.limit), 10) : 24;
+  const kids = parseKidsFlag(req.query.kids);
 
-  const data = await getUpcomingCatalog({ year, month, page, limit });
+  const data = await getUpcomingCatalog({ year, month, page, limit, kids });
   setPublicCatalogCache(res);
   res.json(data);
 });
 
-catalogRouter.get('/schedule', async (_req, res) => {
-  const data = await getReleaseSchedule();
+catalogRouter.get('/schedule', async (req, res) => {
+  const kids = parseKidsFlag(req.query.kids);
+  const data = await getReleaseSchedule({ kids });
+  setPublicCatalogCache(res);
+  res.json(data);
+});
+
+catalogRouter.get('/random', async (req, res) => {
+  const mood = typeof req.query.mood === 'string' && req.query.mood.trim() ? req.query.mood.trim() : null;
+  const type = typeof req.query.type === 'string' && req.query.type.trim() ? req.query.type.trim() : null;
+  const genre = typeof req.query.genre === 'string' && req.query.genre.trim() ? req.query.genre.trim() : null;
+  const country =
+    typeof req.query.country === 'string' && req.query.country.trim() ? req.query.country.trim() : null;
+  const kids = parseKidsFlag(req.query.kids);
+  const excludeSlugs = req.query.excludeSlugs ?? [];
+
+  const data = await getRandomTitle({ mood, type, genre, country, kids, excludeSlugs });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(data);
+});
+
+catalogRouter.get('/people/:name', async (req, res) => {
+  const kids = parseKidsFlag(req.query.kids);
+  const data = await getPersonFilmography(req.params.name, { kids });
   setPublicCatalogCache(res);
   res.json(data);
 });
@@ -140,8 +166,9 @@ catalogRouter.get('/sources', requireAuth, async (req, res) => {
 catalogRouter.get('/top-rated', async (req, res) => {
   const page = req.query.page !== undefined ? Number.parseInt(String(req.query.page), 10) : 1;
   const limit = req.query.limit !== undefined ? Number.parseInt(String(req.query.limit), 10) : 24;
+  const kids = parseKidsFlag(req.query.kids);
 
-  const data = await getTopRatedTitles({ page, limit });
+  const data = await getTopRatedTitles({ page, limit, kids });
   setPublicCatalogCache(res);
   res.json(data);
 });
@@ -154,6 +181,7 @@ catalogRouter.post('/recommendations', optionalAuth, async (req, res) => {
   const profileId =
     typeof body.profileId === 'string' && body.profileId.trim() ? body.profileId.trim() : 'default';
   const limit = body.limit !== undefined ? Number.parseInt(String(body.limit), 10) : 16;
+  const kids = parseKidsFlag(req.query.kids) || parseKidsFlag(body.kids);
 
   const data = await getCatalogRecommendations({
     userId: req.user?.id ?? null,
@@ -163,6 +191,7 @@ catalogRouter.post('/recommendations', optionalAuth, async (req, res) => {
     preferredCountries,
     excludeSlugs,
     limit,
+    kids,
   });
   res.json(data);
 });
@@ -181,8 +210,9 @@ catalogRouter.get('/latest', async (req, res) => {
     typeof req.query.category === 'string' && req.query.category.trim() ? req.query.category.trim() : 'latest';
   const page = req.query.page !== undefined ? Number.parseInt(String(req.query.page), 10) : 1;
   const limit = req.query.limit !== undefined ? Number.parseInt(String(req.query.limit), 10) : 24;
+  const kids = parseKidsFlag(req.query.kids);
 
-  const data = await listLatestTitles({ source, category, page, limit });
+  const data = await listLatestTitles({ source, category, page, limit, kids });
   setPublicCatalogCache(res);
   res.json(data);
 });
@@ -190,6 +220,7 @@ catalogRouter.get('/latest', async (req, res) => {
 catalogRouter.get('/home', optionalAuth, async (req, res) => {
   const refreshParam = typeof req.query.refresh === 'string' ? req.query.refresh.trim().toLowerCase() : '';
   const wantsRefresh = refreshParam === '1' || refreshParam === 'true';
+  const kids = parseKidsFlag(req.query.kids);
   const isAdmin = req.user?.role === 'admin';
   let forceRefresh = false;
   if (wantsRefresh) {
@@ -201,7 +232,7 @@ catalogRouter.get('/home', optionalAuth, async (req, res) => {
       }
     }
   }
-  const data = await getHomeCatalog({ forceRefresh });
+  const data = await getHomeCatalog({ forceRefresh, kids });
   if (!forceRefresh) {
     setPublicCatalogCache(res);
   }
@@ -219,14 +250,16 @@ catalogRouter.get('/titles', async (req, res) => {
       : undefined;
   const page = req.query.page !== undefined ? Number.parseInt(String(req.query.page), 10) : 1;
   const limit = req.query.limit !== undefined ? Number.parseInt(String(req.query.limit), 10) : 20;
+  const kids = parseKidsFlag(req.query.kids);
 
-  const data = await listTitles({ type, genre, country, year, page, limit });
+  const data = await listTitles({ type, genre, country, year, page, limit, kids });
   setPublicCatalogCache(res);
   res.json(data);
 });
 
 catalogRouter.get('/titles/:slug', async (req, res) => {
-  const data = await getTitleBySlug(req.params.slug);
+  const kids = parseKidsFlag(req.query.kids);
+  const data = await getTitleBySlug(req.params.slug, { kids });
   setPublicCatalogCache(res);
   res.json(data);
 });

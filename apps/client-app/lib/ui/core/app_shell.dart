@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connectivity_monitor.dart';
 import '../../core/platform/platform_info.dart';
+import '../../data/services/realtime_events_service.dart';
+import '../app_router.dart';
 import 'app_brand_logo.dart';
 import 'app_theme.dart';
 import 'tv_focus_utils.dart';
@@ -16,6 +20,7 @@ class AppShell extends StatefulWidget {
     this.child,
     this.onReselectHome,
     this.connectivityMonitor,
+    this.realtimeEventsService,
   });
 
   final StatefulNavigationShell? navigationShell;
@@ -23,14 +28,35 @@ class AppShell extends StatefulWidget {
   final Widget? child;
   final VoidCallback? onReselectHome;
   final ConnectivityMonitor? connectivityMonitor;
+  final RealtimeEventsService? realtimeEventsService;
 
   @override
   State<AppShell> createState() => _AppShellState();
 }
 
+class _RealtimeToastData {
+  const _RealtimeToastData({
+    required this.id,
+    required this.title,
+    required this.body,
+    required this.category,
+    this.actionUrl,
+  });
+
+  final String id;
+  final String title;
+  final String body;
+  final String category;
+  final String? actionUrl;
+}
+
 class _AppShellState extends State<AppShell> {
   final FocusScopeNode _navFocusScopeNode = FocusScopeNode();
   final FocusScopeNode _contentFocusScopeNode = FocusScopeNode();
+
+  StreamSubscription<RealtimeEvent>? _realtimeSub;
+  Timer? _toastDismissTimer;
+  _RealtimeToastData? _activeToast;
 
   static const _destinations = <_NavDestination>[
     _NavDestination(
@@ -66,7 +92,100 @@ class _AppShellState extends State<AppShell> {
   ];
 
   @override
+  void initState() {
+    super.initState();
+    _bindRealtimeEvents();
+  }
+
+  @override
+  void didUpdateWidget(covariant AppShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.realtimeEventsService != widget.realtimeEventsService) {
+      _realtimeSub?.cancel();
+      _realtimeSub = null;
+      _bindRealtimeEvents();
+    }
+  }
+
+  void _bindRealtimeEvents() {
+    final service =
+        widget.realtimeEventsService ?? RealtimeEventsService.global;
+    if (service == null) return;
+    _realtimeSub = service.events.listen(_handleRealtimeEvent);
+  }
+
+  void _handleRealtimeEvent(RealtimeEvent event) {
+    if (!mounted || event.type != 'notification') return;
+    final title = (event.data['title'] ?? '').toString().trim();
+    final body = (event.data['body'] ?? '').toString().trim();
+    if (title.isEmpty && body.isEmpty) return;
+    final category = (event.data['category'] ?? 'system').toString().trim();
+    final actionUrl =
+        (event.data['actionUrl'] ?? event.data['action_url'])?.toString().trim();
+    final id = (event.data['id'] ?? event.receivedAt.microsecondsSinceEpoch)
+        .toString();
+
+    _toastDismissTimer?.cancel();
+    setState(() {
+      _activeToast = _RealtimeToastData(
+        id: id,
+        title: title.isNotEmpty ? title : 'Thông báo mới',
+        body: body,
+        category: category,
+        actionUrl: (actionUrl != null && actionUrl.isNotEmpty) ? actionUrl : null,
+      );
+    });
+    _toastDismissTimer = Timer(const Duration(seconds: 5), () {
+      if (!mounted) return;
+      setState(() => _activeToast = null);
+    });
+  }
+
+  void _dismissToast() {
+    _toastDismissTimer?.cancel();
+    _toastDismissTimer = null;
+    if (_activeToast != null && mounted) {
+      setState(() => _activeToast = null);
+    }
+  }
+
+  void _openToastDestination(_RealtimeToastData toast) {
+    _dismissToast();
+    final raw = toast.actionUrl?.trim();
+    String? resolved;
+    if (raw != null && raw.isNotEmpty) {
+      final parsed = Uri.tryParse(raw);
+      if (parsed != null) {
+        resolved = normalizeDeepLinkUri(parsed);
+      }
+      if (resolved == null && raw.startsWith('/')) {
+        resolved = raw;
+      }
+    }
+    navigateAppRoute(context, resolved ?? '/notifications');
+  }
+
+  IconData _toastCategoryIcon(String category) {
+    switch (category) {
+      case 'billing':
+        return Icons.workspace_premium_outlined;
+      case 'episode_update':
+        return Icons.new_releases_outlined;
+      case 'comment_reply':
+        return Icons.forum_outlined;
+      case 'watch_party':
+        return Icons.groups_outlined;
+      case 'support':
+        return Icons.support_agent_outlined;
+      default:
+        return Icons.notifications_active_outlined;
+    }
+  }
+
+  @override
   void dispose() {
+    _toastDismissTimer?.cancel();
+    _realtimeSub?.cancel();
     _navFocusScopeNode.dispose();
     _contentFocusScopeNode.dispose();
     super.dispose();
@@ -171,6 +290,7 @@ class _AppShellState extends State<AppShell> {
   }
 
   Widget _buildOfflineBanner(ConnectivityMonitor monitor) {
+    final colors = AppThemeColors.of(context);
     return ValueListenableBuilder<bool>(
       valueListenable: monitor.isOffline,
       builder: (context, offline, _) {
@@ -178,7 +298,7 @@ class _AppShellState extends State<AppShell> {
           return const SizedBox.shrink();
         }
         return Material(
-          color: AppTheme.surfaceElevated,
+          color: colors.surfaceElevated,
           child: Container(
             width: double.infinity,
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
@@ -191,10 +311,10 @@ class _AppShellState extends State<AppShell> {
               bottom: false,
               child: Row(
                 children: [
-                  const Icon(
+                  Icon(
                     Icons.wifi_off_rounded,
                     size: 18,
-                    color: AppTheme.primary,
+                    color: colors.primary,
                   ),
                   const SizedBox(width: 10),
                   const Expanded(
@@ -210,7 +330,7 @@ class _AppShellState extends State<AppShell> {
                   TextButton(
                     onPressed: _openDownloads,
                     style: TextButton.styleFrom(
-                      foregroundColor: AppTheme.primary,
+                      foregroundColor: colors.primary,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 10,
                         vertical: 4,
@@ -235,11 +355,130 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
+  Widget _buildRealtimeToastOverlay(BuildContext context) {
+    final toast = _activeToast;
+    final colors = AppThemeColors.of(context);
+    return Positioned(
+      top: 12,
+      right: 16,
+      left: 16,
+      child: SafeArea(
+        bottom: false,
+        child: Align(
+          alignment: Alignment.topRight,
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 220),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            transitionBuilder: (child, animation) {
+              return FadeTransition(
+                opacity: animation,
+                child: SlideTransition(
+                  position: Tween<Offset>(
+                    begin: const Offset(0, -0.18),
+                    end: Offset.zero,
+                  ).animate(animation),
+                  child: child,
+                ),
+              );
+            },
+            child: toast == null
+                ? const SizedBox.shrink(key: ValueKey('no-realtime-toast'))
+                : ConstrainedBox(
+                    key: ValueKey('realtime-toast-${toast.id}'),
+                    constraints: const BoxConstraints(maxWidth: 380),
+                    child: Material(
+                      color: colors.surfaceElevated,
+                      elevation: 10,
+                      shadowColor: Colors.black.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(14),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: () => _openToastDestination(toast),
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: colors.primary.withValues(alpha: 0.55),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 34,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  color: colors.primary.withValues(alpha: 0.16),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  _toastCategoryIcon(toast.category),
+                                  size: 18,
+                                  color: colors.primary,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      toast.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: AppTheme.textPrimary,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    if (toast.body.isNotEmpty) ...[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        toast.body,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: AppTheme.textSecondary,
+                                          fontSize: 12,
+                                          height: 1.3,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Đóng',
+                                visualDensity: VisualDensity.compact,
+                                iconSize: 18,
+                                onPressed: _dismissToast,
+                                icon: const Icon(
+                                  Icons.close_rounded,
+                                  color: AppTheme.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final selectedIndex = _selectedIndex();
     final isDesktop = MediaQuery.sizeOf(context).width >= 720;
     final isTv = PlatformInfo.isAndroidTv;
+    final colors = AppThemeColors.of(context);
     final connectivityMonitor =
         widget.connectivityMonitor ?? ConnectivityMonitor.global;
     final bodyContent = Column(
@@ -275,13 +514,18 @@ class _AppShellState extends State<AppShell> {
                       targetNode: _contentFocusScopeNode,
                       child: NavigationRail(
                         minWidth: isTv ? 96 : null,
-                        selectedIconTheme:
-                            isTv ? const IconThemeData(color: AppTheme.primary, size: 28) : null,
-                        unselectedIconTheme:
-                            isTv ? const IconThemeData(color: AppTheme.textSecondary, size: 26) : null,
+                        selectedIconTheme: isTv
+                            ? IconThemeData(color: colors.primary, size: 28)
+                            : null,
+                        unselectedIconTheme: isTv
+                            ? const IconThemeData(
+                                color: AppTheme.textSecondary,
+                                size: 26,
+                              )
+                            : null,
                         selectedLabelTextStyle: isTv
-                            ? const TextStyle(
-                                color: AppTheme.primary,
+                            ? TextStyle(
+                                color: colors.primary,
                                 fontSize: 13.5,
                                 fontWeight: FontWeight.w700,
                               )
@@ -378,7 +622,13 @@ class _AppShellState extends State<AppShell> {
               _openSearch,
           const SingleActivator(LogicalKeyboardKey.find): _openSearch,
         },
-        child: scaffold,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            scaffold,
+            _buildRealtimeToastOverlay(context),
+          ],
+        ),
       ),
     );
   }

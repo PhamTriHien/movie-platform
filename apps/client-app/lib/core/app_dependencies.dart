@@ -20,6 +20,8 @@ import '../data/services/deep_link_service.dart';
 import '../data/services/google_play_billing_service.dart';
 import '../data/services/local_offline_db.dart';
 import '../data/services/platform_window_service.dart';
+import '../data/services/pwa_install_service.dart';
+import '../data/services/realtime_events_service.dart';
 import '../data/services/secure_key_value_store.dart';
 import '../domain/ports/auth_session_port.dart';
 import '../domain/ports/window_control_port.dart';
@@ -51,9 +53,13 @@ class AppDependencies {
     required this.activityBus,
     required this.connectivityMonitor,
     required this.appUpdateService,
+    required this.realtimeEventsService,
+    required this.pwaInstallService,
   });
 
-  factory AppDependencies.create() {
+  factory AppDependencies.create({
+    bool enableRealtimeEvents = true,
+  }) {
     final activityBus = UserActivityBus();
     final secureStore = createPlatformSecureStore();
     final authService = AuthService(secureStorage: secureStore);
@@ -74,6 +80,7 @@ class AppDependencies {
       apiClient: apiClient,
       authSession: authRepository,
     );
+    ProfileRepository.registerGlobal(profileRepository);
     final desktopOfflineVault = DesktopOfflineVault(secureStorage: secureStore);
     final androidOfflineBridge = AndroidMedia3OfflineBridge();
     final windowControl = PlatformWindowService();
@@ -85,6 +92,8 @@ class AppDependencies {
     ConnectivityMonitor.registerGlobal(connectivityMonitor);
     final appUpdateService = AppUpdateService();
     AppUpdateService.registerShared(appUpdateService);
+    final pwaInstallService = PwaInstallService();
+    PwaInstallService.registerShared(pwaInstallService);
     final settingsRepository = SettingsRepository(
       localDb: localOfflineDb,
       activeProfileIdProvider: () => profileRepository.activeProfileId,
@@ -107,6 +116,13 @@ class AppDependencies {
       coinRepository: coinRepository,
       activityBus: activityBus,
     );
+    final realtimeEventsService = RealtimeEventsService(
+      authSession: authRepository,
+      activityBus: activityBus,
+      onSyncInvalidated: () => userSyncRepository.syncNow(forceResync: true),
+      enableRealtimeEvents: enableRealtimeEvents,
+    );
+    RealtimeEventsService.registerGlobal(realtimeEventsService);
 
     return AppDependencies._(
       authRepository: authRepository,
@@ -162,6 +178,8 @@ class AppDependencies {
       activityBus: activityBus,
       connectivityMonitor: connectivityMonitor,
       appUpdateService: appUpdateService,
+      realtimeEventsService: realtimeEventsService,
+      pwaInstallService: pwaInstallService,
     );
   }
 
@@ -184,6 +202,8 @@ class AppDependencies {
   final UserActivityBus activityBus;
   final ConnectivityMonitor connectivityMonitor;
   final AppUpdateService appUpdateService;
+  final RealtimeEventsService realtimeEventsService;
+  final PwaInstallService pwaInstallService;
 
   bool _autoSyncBound = false;
   bool _wasSignedIn = false;
@@ -214,6 +234,7 @@ class AppDependencies {
         },
       );
     }
+    realtimeEventsService.start();
     if (authRepository.isSignedIn) {
       _lastSyncTriggerAt = DateTime.now();
       unawaited(userSyncRepository.syncNow());
@@ -305,6 +326,9 @@ class AppDependencies {
       authRepository.removeListener(_handleAuthChanged);
       _autoSyncBound = false;
     }
+    ProfileRepository.clearGlobal(profileRepository);
+    await realtimeEventsService.dispose();
+    pwaInstallService.dispose();
     await watchPartyRepository.disconnect();
     await billingRepository.dispose();
     await deepLinkService.dispose();

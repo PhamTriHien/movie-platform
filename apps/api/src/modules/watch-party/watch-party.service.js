@@ -5,6 +5,18 @@ import { HttpError } from '../../common/errors.js';
 const ROOM_TTL_MS = 2 * 60 * 60 * 1000;
 const MAX_ROOMS = 500;
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const ALLOWED_WATCH_PARTY_REACTIONS = Object.freeze([
+  '🔥',
+  '😂',
+  '😮',
+  '❤️',
+  '👏',
+  '😢',
+  '🍿',
+  '⚡',
+]);
+export const WATCH_PARTY_REACTION_COOLDOWN_MS = 400;
+const ALLOWED_REACTION_SET = new Set(ALLOWED_WATCH_PARTY_REACTIONS);
 
 const rooms = new Map();
 
@@ -72,6 +84,7 @@ export function createWatchPartyRoom({
     hostClientClaimed: false,
     state: {
       playing: false,
+      isPlaying: false,
       positionSeconds: 0,
       playbackRate: 1.0,
       episodeId: cleanEpId,
@@ -106,6 +119,18 @@ export function verifyWatchPartyHostToken(room, rawToken) {
   return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
+export function rotateWatchPartyHostToken(room) {
+  const nextToken = crypto.randomBytes(24).toString('base64url');
+  room.hostToken = nextToken;
+  room.hostClientClaimed = true;
+  room.updatedAtMs = Date.now();
+  return nextToken;
+}
+
+export function isAllowedWatchPartyReaction(emoji) {
+  return typeof emoji === 'string' && ALLOWED_REACTION_SET.has(emoji.trim());
+}
+
 export function getWatchPartyRoom(rawCode) {
   const code = normalizeRoomCode(rawCode);
   const room = rooms.get(code);
@@ -120,12 +145,32 @@ export function getInternalWatchPartyRoom(rawCode) {
   return rooms.get(code) || null;
 }
 
-export function formatRoomSnapshot(room) {
-  const participants = Array.from(room.clients.values()).map((c) => ({
-    id: c.id,
-    name: c.name,
-    isHost: c.isHost,
+export function formatRoomParticipants(room) {
+  return Array.from(room.clients.values()).map((c) => ({
+    clientId: c.clientId,
+    id: c.clientId,
+    displayName: c.displayName,
+    name: c.displayName,
+    isHost: Boolean(c.isHost),
+    joinedAt: c.joinedAt,
   }));
+}
+
+export function formatRoomSnapshot(room) {
+  const nowMs = Date.now();
+  const participants = formatRoomParticipants(room);
+  const isPlaying = Boolean(room.state?.isPlaying ?? room.state?.playing);
+  const playbackRate = Number.isFinite(Number(room.state?.playbackRate))
+    ? Number(room.state.playbackRate)
+    : 1.0;
+  const basePosition = Number.isFinite(Number(room.state?.positionSeconds))
+    ? Number(room.state.positionSeconds)
+    : 0;
+  const elapsedSeconds =
+    isPlaying && Number.isFinite(Number(room.state?.serverTimeMs))
+      ? Math.max(0, (nowMs - Number(room.state.serverTimeMs)) / 1000) * playbackRate
+      : 0;
+  const livePositionSeconds = Math.round((basePosition + elapsedSeconds) * 1000) / 1000;
 
   return {
     code: room.code,
@@ -136,9 +181,14 @@ export function formatRoomSnapshot(room) {
     hostName: room.hostName,
     participantCount: participants.length,
     participants,
+    serverTimeMs: nowMs,
     state: {
       ...room.state,
-      serverTimeMs: Date.now(),
+      playing: isPlaying,
+      isPlaying,
+      positionSeconds: livePositionSeconds,
+      playbackRate,
+      serverTimeMs: nowMs,
     },
     messages: room.messages.slice(-40),
   };

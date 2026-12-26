@@ -99,6 +99,15 @@ class _TestPlayerEngine implements AppPlayerEngine {
   Future<void> setAudioEnhancement(String mode) async {}
 
   @override
+  Future<void> setAspectRatioPreset(String preset) async {}
+
+  @override
+  Future<PlaybackStats?> getPlaybackStats() async => null;
+
+  @override
+  Future<void> stepFrame({required bool forward}) async {}
+
+  @override
   Future<void> setSubtitleDelay(double delaySeconds) async {
     subtitleDelays.add(delaySeconds);
   }

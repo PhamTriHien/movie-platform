@@ -116,6 +116,15 @@ class _PerfPlayerEngine implements AppPlayerEngine {
   Future<void> setAudioEnhancement(String mode) async {}
 
   @override
+  Future<void> setAspectRatioPreset(String preset) async {}
+
+  @override
+  Future<PlaybackStats?> getPlaybackStats() async => null;
+
+  @override
+  Future<void> stepFrame({required bool forward}) async {}
+
+  @override
   Future<void> setVolume(double volume) async {
     volumeCalls.add(volume);
     emitSnapshot(_snapshot.copyWith(volume: volume));

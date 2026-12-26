@@ -80,6 +80,7 @@ class AndroidMedia3OfflineBridge {
     String streamType = 'hls',
     String? drmLicenseUrl,
     String? drmToken,
+    int? maxHeight,
   }) async {
     final result = await _channel.invokeMapMethod<dynamic, dynamic>(
       'enqueueDownload',
@@ -90,6 +91,7 @@ class AndroidMedia3OfflineBridge {
         'streamType': streamType,
         'drmLicenseUrl': drmLicenseUrl,
         'drmToken': drmToken,
+        if (maxHeight != null && maxHeight > 0) 'maxHeight': maxHeight,
       },
     );
     if (result == null) {
@@ -125,5 +127,13 @@ class AndroidMedia3OfflineBridge {
 
   Future<void> resumeDownload(String id) async {
     await _channel.invokeMethod<void>('resumeDownload', {'id': id});
+  }
+
+  Future<bool> setWifiOnly(bool enabled) async {
+    final updated = await _channel.invokeMethod<bool>(
+      'setWifiOnly',
+      {'enabled': enabled},
+    );
+    return updated ?? false;
   }
 }

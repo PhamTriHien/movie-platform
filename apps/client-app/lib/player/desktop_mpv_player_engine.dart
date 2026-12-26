@@ -19,6 +19,7 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   List<mk.VideoTrack> _videoTracks = const [];
   List<mk.AudioTrack> _audioTracks = const [];
   VideoFitMode _fitMode = VideoFitMode.contain;
+  String _aspectRatioPreset = 'default';
   SubtitleStyleConfig _subtitleStyle = const SubtitleStyleConfig();
   double _subtitleDelaySeconds = 0.0;
   String _audioEnhancementMode = 'normal';
@@ -58,6 +59,9 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     _videoController = controller;
     if (_audioEnhancementMode != 'normal') {
       await _applyAudioEnhancement();
+    }
+    if (_aspectRatioPreset != 'default') {
+      await _applyAspectRatioPreset();
     }
 
     _subscriptions.addAll([
@@ -475,6 +479,121 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     _fitMode = mode;
   }
 
+  Future<void> _applyAspectRatioPreset() async {
+    final player = _player;
+    if (player == null || _disposed) return;
+    final platform = player.platform;
+    if (platform is! mk.NativePlayer) return;
+    try {
+      switch (_aspectRatioPreset) {
+        case '16:9':
+        case '4:3':
+        case '21:9':
+          await platform.setProperty('panscan', '0.0');
+          await platform.setProperty('video-aspect-override', _aspectRatioPreset);
+        case 'zoom':
+          await platform.setProperty('video-aspect-override', '-1');
+          await platform.setProperty('panscan', '1.0');
+        case 'default':
+        default:
+          await platform.setProperty('panscan', '0.0');
+          await platform.setProperty('video-aspect-override', '-1');
+      }
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> setAspectRatioPreset(String preset) async {
+    final normalized = preset.trim().toLowerCase();
+    _aspectRatioPreset = switch (normalized) {
+      '16:9' || '4:3' || '21:9' || 'zoom' => normalized,
+      _ => 'default',
+    };
+    if (_aspectRatioPreset == 'zoom') {
+      _fitMode = VideoFitMode.cover;
+    } else if (_aspectRatioPreset == 'default') {
+      _fitMode = VideoFitMode.contain;
+    }
+    await _applyAspectRatioPreset();
+  }
+
+  Future<String?> _readMpvProperty(mk.NativePlayer platform, String key) async {
+    try {
+      final raw = await platform.getProperty(key);
+      final trimmed = raw.trim();
+      return trimmed.isNotEmpty ? trimmed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<PlaybackStats?> getPlaybackStats() async {
+    final player = _player;
+    if (player == null || _disposed) return null;
+    final platform = player.platform;
+    if (platform is! mk.NativePlayer) return null;
+    final values = await Future.wait<String?>([
+      _readMpvProperty(platform, 'width'),
+      _readMpvProperty(platform, 'height'),
+      _readMpvProperty(platform, 'video-codec'),
+      _readMpvProperty(platform, 'audio-codec'),
+      _readMpvProperty(platform, 'video-bitrate'),
+      _readMpvProperty(platform, 'audio-bitrate'),
+      _readMpvProperty(platform, 'demuxer-cache-duration'),
+      _readMpvProperty(platform, 'frame-drop-count'),
+      _readMpvProperty(platform, 'estimated-vf-fps'),
+      _readMpvProperty(platform, 'container-fps'),
+    ]);
+    int parseInt(String? s) => double.tryParse(s ?? '')?.round() ?? 0;
+    double parseDouble(String? s) => double.tryParse(s ?? '') ?? 0.0;
+
+    final width = parseInt(values[0]);
+    final height = parseInt(values[1]);
+    final videoBitrate = parseInt(values[4]);
+    final audioBitrate = parseInt(values[5]);
+    final cacheSeconds = parseDouble(values[6]);
+    final droppedFrames = parseInt(values[7]);
+    final vfFps = parseDouble(values[8]);
+    final containerFps = parseDouble(values[9]);
+
+    return PlaybackStats(
+      width: width > 0 ? width : 0,
+      height: height > 0 ? height : 0,
+      videoCodec: values[2],
+      audioCodec: values[3],
+      bitrateBps: (videoBitrate > 0 ? videoBitrate : 0) +
+          (audioBitrate > 0 ? audioBitrate : 0),
+      bufferedAheadMs: cacheSeconds > 0 ? (cacheSeconds * 1000).round() : 0,
+      droppedFrames: droppedFrames > 0 ? droppedFrames : 0,
+      fps: vfFps > 0 ? vfFps : (containerFps > 0 ? containerFps : 0.0),
+    );
+  }
+
+  @override
+  Future<void> stepFrame({required bool forward}) async {
+    final player = _player;
+    if (player == null || _disposed) return;
+    final platform = player.platform;
+    if (platform is mk.NativePlayer) {
+      try {
+        await platform.command([forward ? 'frame-step' : 'frame-back-step']);
+        return;
+      } catch (_) {}
+    }
+    if (_snapshot.isPlaying) {
+      await player.pause();
+    }
+    final nextMs = (_snapshot.position.inMilliseconds + (forward ? 42 : -42))
+        .clamp(
+          0,
+          _snapshot.duration > Duration.zero
+              ? _snapshot.duration.inMilliseconds
+              : 1 << 30,
+        );
+    await player.seek(Duration(milliseconds: nextMs));
+  }
+
   @override
   Widget buildVideoView({
     Key? key,
@@ -487,13 +606,16 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       return const ColoredBox(color: Colors.black);
     }
     final activeStyle = subtitleStyle ?? _subtitleStyle;
+    final effectiveFit = _aspectRatioPreset == 'zoom'
+        ? BoxFit.cover
+        : (fit != BoxFit.contain ? fit : _fitMode.boxFit);
     return Stack(
       fit: StackFit.expand,
       children: [
         mkv.Video(
           key: key,
           controller: controller,
-          fit: fit != BoxFit.contain ? fit : _fitMode.boxFit,
+          fit: effectiveFit,
           controls: mkv.NoVideoControls,
           fill: Colors.black,
           subtitleViewConfiguration: const mkv.SubtitleViewConfiguration(

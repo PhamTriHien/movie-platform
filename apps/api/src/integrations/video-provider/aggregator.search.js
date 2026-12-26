@@ -33,6 +33,7 @@ import {
 } from './peertube.live.js';
 import { searchLiveTitles } from './phimapi.live.js';
 import {
+  createTtlCache,
   getProviderPriorityScore,
   matchesSearchKeyword,
   runWithProviderCircuit,
@@ -82,6 +83,18 @@ import {
 
 const RECOMMENDATIONS_CACHE_TTL_MS = 3 * 60 * 1000;
 const MAX_RECOMMENDATION_UPSTREAM_SEARCHES = 2;
+const SEARCH_RESULT_CACHE_TTL_MS = 30 * 1000;
+const SEARCH_RESULT_CACHE_MAX_ENTRIES = 120;
+
+const searchResultCache = createTtlCache(SEARCH_RESULT_CACHE_MAX_ENTRIES, {
+  bypassOnRefresh: true,
+});
+const searchInFlight = new Map();
+
+export function clearSearchAggregatorCache() {
+  searchResultCache.clear();
+  searchInFlight.clear();
+}
 
 function runTrackedSearchProvider(providerKey, taskFn, fallback = { items: [], total: 0 }) {
   if (shouldSkipProvider(providerKey)) {
@@ -257,6 +270,7 @@ export async function searchAggregatedTitles({
   sort = 'latest',
   page = 1,
   limit = 20,
+  refresh = false,
 } = {}) {
   if (type && type !== 'movie' && type !== 'series') {
     throw new HttpError(400, 'Invalid type filter');
@@ -289,6 +303,77 @@ export async function searchAggregatedTitles({
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
   const keyword = typeof q === 'string' ? q.trim() : '';
   const hasQuery = Boolean(keyword);
+  const bypassCache = refresh === true;
+
+  const searchCacheKey = JSON.stringify([
+    keyword.toLowerCase(),
+    type || '',
+    typeof genre === 'string' ? genre.trim().toLowerCase() : '',
+    typeof country === 'string' ? country.trim().toLowerCase() : '',
+    parsedYear ?? '',
+    cleanSource,
+    cleanCategory || '',
+    cleanSort,
+    safePage,
+    safeLimit,
+  ]);
+
+  if (!bypassCache) {
+    const cached = searchResultCache.get(searchCacheKey);
+    if (cached) {
+      return cached;
+    }
+    const existing = searchInFlight.get(searchCacheKey);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  let promise;
+  const run = async () => {
+    try {
+      const result = await executeSearchAggregatedTitles({
+        keyword,
+        hasQuery,
+        type,
+        genre,
+        country,
+        parsedYear,
+        cleanSource,
+        cleanCategory,
+        cleanSort,
+        safePage,
+        safeLimit,
+      });
+      searchResultCache.set(searchCacheKey, result, SEARCH_RESULT_CACHE_TTL_MS);
+      return result;
+    } finally {
+      if (!bypassCache && searchInFlight.get(searchCacheKey) === promise) {
+        searchInFlight.delete(searchCacheKey);
+      }
+    }
+  };
+
+  promise = run();
+  if (!bypassCache) {
+    searchInFlight.set(searchCacheKey, promise);
+  }
+  return promise;
+}
+
+async function executeSearchAggregatedTitles({
+  keyword,
+  hasQuery,
+  type,
+  genre,
+  country,
+  parsedYear,
+  cleanSource,
+  cleanCategory,
+  cleanSort,
+  safePage,
+  safeLimit,
+}) {
 
   if (cleanCategory) {
     let categoryResult;

@@ -56,7 +56,88 @@ class Media3PlayerPlatformView(
         isClickable = false
         descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
     }
-    private val playerView: PlayerView = PlayerView(context).apply {
+    private class AspectPresetPlayerView(context: Context) : PlayerView(context) {
+        private var contentFrameView: AspectRatioFrameLayout? = null
+        private var naturalAspectRatio: Float = 0f
+        private var aspectRatioOverride: Float? = null
+
+        override fun onContentAspectRatioChanged(
+            contentFrame: AspectRatioFrameLayout?,
+            aspectRatio: Float,
+        ) {
+            contentFrameView = contentFrame
+            if (aspectRatio > 0f) {
+                naturalAspectRatio = aspectRatio
+            }
+            super.onContentAspectRatioChanged(contentFrame, aspectRatioOverride ?: aspectRatio)
+        }
+
+        fun applyAspectRatioPreset(preset: String) {
+            val normalized = preset.trim().lowercase(Locale.ROOT)
+            val frame = contentFrameView ?: findAspectRatioFrameLayout(this)?.also {
+                contentFrameView = it
+            }
+            when (normalized) {
+                "16:9" -> {
+                    aspectRatioOverride = 16f / 9f
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    frame?.setAspectRatio(16f / 9f)
+                }
+                "4:3" -> {
+                    aspectRatioOverride = 4f / 3f
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    frame?.setAspectRatio(4f / 3f)
+                }
+                "21:9" -> {
+                    aspectRatioOverride = 21f / 9f
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    frame?.setAspectRatio(21f / 9f)
+                }
+                "zoom" -> {
+                    aspectRatioOverride = null
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    if (naturalAspectRatio > 0f) {
+                        frame?.setAspectRatio(naturalAspectRatio)
+                    }
+                }
+                else -> {
+                    aspectRatioOverride = null
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    if (naturalAspectRatio > 0f) {
+                        frame?.setAspectRatio(naturalAspectRatio)
+                    }
+                }
+            }
+        }
+
+        fun applyResizeMode(mode: String) {
+            aspectRatioOverride = null
+            val frame = contentFrameView ?: findAspectRatioFrameLayout(this)?.also {
+                contentFrameView = it
+            }
+            if (naturalAspectRatio > 0f) {
+                frame?.setAspectRatio(naturalAspectRatio)
+            }
+            resizeMode = when (mode) {
+                "cover" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                "fill" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
+        }
+
+        private fun findAspectRatioFrameLayout(view: View): AspectRatioFrameLayout? {
+            if (view is AspectRatioFrameLayout) return view
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) {
+                    val found = findAspectRatioFrameLayout(view.getChildAt(i))
+                    if (found != null) return found
+                }
+            }
+            return null
+        }
+    }
+
+    private val playerView: AspectPresetPlayerView = AspectPresetPlayerView(context).apply {
         useController = false
         isFocusable = false
         isFocusableInTouchMode = false
@@ -74,6 +155,7 @@ class Media3PlayerPlatformView(
     companion object {
         private var activeInstance: Media3PlayerPlatformView? = null
         private var pendingAudioEnhancement: Pair<String, Int>? = null
+        private var pendingAspectRatioPreset: String? = null
 
         fun applyOrQueueAudioEnhancement(mode: String, boostPercent: Int) {
             val instance = activeInstance
@@ -87,6 +169,38 @@ class Media3PlayerPlatformView(
         fun clearPendingAudioEnhancement() {
             pendingAudioEnhancement = null
         }
+
+        fun applyOrQueueAspectRatioPreset(preset: String) {
+            val instance = activeInstance
+            if (instance != null && !instance.isDisposed) {
+                instance.setAspectRatioPreset(preset)
+            } else {
+                pendingAspectRatioPreset = preset
+            }
+        }
+
+        fun clearPendingAspectRatioPreset() {
+            pendingAspectRatioPreset = null
+        }
+
+        fun getActivePlaybackStats(): Map<String, Any?> {
+            val instance = activeInstance
+            if (instance != null && !instance.isDisposed) {
+                return instance.getPlaybackStats()
+            }
+            return emptyPlaybackStats()
+        }
+
+        private fun emptyPlaybackStats(): Map<String, Any?> = mapOf(
+            "width" to 0,
+            "height" to 0,
+            "videoCodec" to null,
+            "audioCodec" to null,
+            "bitrateBps" to 0,
+            "bufferedAheadMs" to 0L,
+            "droppedFrames" to 0,
+            "fps" to 0.0,
+        )
     }
 
     private var exoPlayer: ExoPlayer? = null
@@ -175,6 +289,11 @@ class Media3PlayerPlatformView(
         if (pendingEnhancement != null) {
             pendingAudioEnhancement = null
             setAudioEnhancement(pendingEnhancement.first, pendingEnhancement.second)
+        }
+        val pendingPreset = pendingAspectRatioPreset
+        if (pendingPreset != null) {
+            pendingAspectRatioPreset = null
+            setAspectRatioPreset(pendingPreset)
         }
     }
 
@@ -286,6 +405,12 @@ class Media3PlayerPlatformView(
 
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(Uri.parse(uriString))
+        if (isOffline) {
+            val offlineStreamKeys = offlineManager.getOfflineStreamKeys(uriString)
+            if (offlineStreamKeys.isNotEmpty()) {
+                mediaItemBuilder.setStreamKeys(offlineStreamKeys)
+            }
+        }
 
         if (title != null || subtitle != null || artworkUrl != null) {
             val metadataBuilder = MediaMetadata.Builder()
@@ -920,11 +1045,84 @@ class Media3PlayerPlatformView(
     }
 
     fun setResizeMode(mode: String) {
-        playerView.resizeMode = when (mode) {
-            "cover" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-            "fill" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        playerView.applyResizeMode(mode)
+    }
+
+    fun setAspectRatioPreset(preset: String) {
+        playerView.applyAspectRatioPreset(preset)
+    }
+
+    fun getPlaybackStats(): Map<String, Any?> {
+        val player = exoPlayer ?: return emptyPlaybackStats()
+        val videoFormat = player.videoFormat
+        val audioFormat = player.audioFormat
+        val videoSize = player.videoSize
+
+        val width = when {
+            videoFormat != null && videoFormat.width > 0 -> videoFormat.width
+            videoSize.width > 0 -> videoSize.width
+            else -> 0
         }
+        val height = when {
+            videoFormat != null && videoFormat.height > 0 -> videoFormat.height
+            videoSize.height > 0 -> videoSize.height
+            else -> 0
+        }
+        val videoCodec = videoFormat?.codecs?.trim()?.takeIf { it.isNotEmpty() }
+            ?: videoFormat?.sampleMimeType?.trim()?.takeIf { it.isNotEmpty() }
+        val audioCodec = audioFormat?.codecs?.trim()?.takeIf { it.isNotEmpty() }
+            ?: audioFormat?.sampleMimeType?.trim()?.takeIf { it.isNotEmpty() }
+
+        var videoBitrate = videoFormat?.bitrate?.takeIf { it > 0 }
+            ?: videoFormat?.averageBitrate?.takeIf { it > 0 }
+            ?: videoFormat?.peakBitrate?.takeIf { it > 0 }
+            ?: 0
+        if (videoBitrate == 0) {
+            for (group in player.currentTracks.groups) {
+                if (group.type != C.TRACK_TYPE_VIDEO) continue
+                for (i in 0 until group.length) {
+                    if (!group.isTrackSelected(i)) continue
+                    val trackFormat = group.getTrackFormat(i)
+                    val candidate = trackFormat.bitrate.takeIf { it > 0 }
+                        ?: trackFormat.averageBitrate.takeIf { it > 0 }
+                        ?: trackFormat.peakBitrate.takeIf { it > 0 }
+                        ?: 0
+                    if (candidate > 0) {
+                        videoBitrate = candidate
+                        break
+                    }
+                }
+                if (videoBitrate > 0) break
+            }
+        }
+        val audioBitrate = audioFormat?.bitrate?.takeIf { it > 0 }
+            ?: audioFormat?.averageBitrate?.takeIf { it > 0 }
+            ?: 0
+        val bitrateBps = videoBitrate + audioBitrate
+
+        val bufferedAheadMs = player.totalBufferedDuration
+            .takeIf { it > 0L }
+            ?: (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+
+        val counters = player.videoDecoderCounters
+        counters?.ensureUpdated()
+        val droppedFrames = (counters?.droppedBufferCount ?: 0).coerceAtLeast(0)
+
+        val fps = videoFormat?.frameRate
+            ?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0f }
+            ?.toDouble()
+            ?: 0.0
+
+        return mapOf(
+            "width" to width,
+            "height" to height,
+            "videoCodec" to videoCodec,
+            "audioCodec" to audioCodec,
+            "bitrateBps" to bitrateBps,
+            "bufferedAheadMs" to bufferedAheadMs,
+            "droppedFrames" to droppedFrames,
+            "fps" to fps,
+        )
     }
 
     fun setAudioEnhancement(mode: String, boostPercent: Int) {

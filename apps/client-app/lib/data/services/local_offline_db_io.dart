@@ -40,7 +40,7 @@ class LocalOfflineDb {
     _database = await factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 7,
+        version: 8,
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE $_tableName (
@@ -92,6 +92,9 @@ class LocalOfflineDb {
           if (oldVersion < 7) {
             await _createV7CollectionsTable(db);
           }
+          if (oldVersion < 8) {
+            await _migrateToV8(db);
+          }
         },
       ),
     );
@@ -100,6 +103,7 @@ class LocalOfflineDb {
 
   static const String _syncTombstonesTable = 'sync_tombstones';
   static const String _syncDirtyEntitiesKey = 'sync_dirty_entities_v1';
+  static const String _collectionTombstoneType = 'collection';
 
   String _dirtyEntityKey(
     String entityType,
@@ -316,7 +320,9 @@ class LocalOfflineDb {
         avatar_color_hex INTEGER NOT NULL,
         is_kids INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
-        updated_at TEXT
+        updated_at TEXT,
+        pin_hash TEXT,
+        max_maturity TEXT NOT NULL DEFAULT 'adult'
       )
     ''');
     await db.insert(
@@ -328,6 +334,8 @@ class LocalOfflineDb {
         'is_kids': 0,
         'created_at': epochIso,
         'updated_at': epochIso,
+        'pin_hash': null,
+        'max_maturity': ViewerProfile.maturityAdult,
       },
       conflictAlgorithm: ConflictAlgorithm.ignore,
     );
@@ -361,6 +369,23 @@ class LocalOfflineDb {
       'CREATE INDEX IF NOT EXISTS idx_user_collections_profile_updated '
       'ON $_collectionsTable(profile_id, updated_at DESC)',
     );
+  }
+
+  Future<void> _migrateToV8(Database db) async {
+    final profileColumns = await _getTableColumns(db, _profilesTable);
+    if (!profileColumns.contains('pin_hash')) {
+      await db.execute(
+        'ALTER TABLE $_profilesTable ADD COLUMN pin_hash TEXT',
+      );
+    }
+    if (!profileColumns.contains('max_maturity')) {
+      await db.execute(
+        "ALTER TABLE $_profilesTable ADD COLUMN max_maturity TEXT NOT NULL DEFAULT 'adult'",
+      );
+      await db.execute(
+        "UPDATE $_profilesTable SET max_maturity = 'kids' WHERE is_kids != 0",
+      );
+    }
   }
 
   Future<Set<String>> _getTableColumns(Database db, String tableName) async {
@@ -738,18 +763,32 @@ class LocalOfflineDb {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
     final db = await _getDb();
-    await db.insert(
-      _collectionsTable,
-      {
-        'profile_id': profileId,
-        'id': collection.id,
-        'name': collection.name,
-        'title_slugs_json': jsonEncode(collection.titleSlugs),
-        'created_at': collection.createdAt.toUtc().toIso8601String(),
-        'updated_at': collection.updatedAt.toUtc().toIso8601String(),
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await db.transaction((txn) async {
+      await txn.insert(
+        _collectionsTable,
+        {
+          'profile_id': profileId,
+          'id': collection.id,
+          'name': collection.name,
+          'title_slugs_json': jsonEncode(collection.titleSlugs),
+          'created_at': collection.createdAt.toUtc().toIso8601String(),
+          'updated_at': collection.updatedAt.toUtc().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await _deleteTombstoneExecutor(
+        txn,
+        entityType: _collectionTombstoneType,
+        profileId: profileId,
+        entityId: collection.id,
+      );
+      await _markDirtyExecutor(
+        txn,
+        _collectionTombstoneType,
+        profileId,
+        collection.id,
+      );
+    });
     return collection;
   }
 
@@ -758,11 +797,181 @@ class LocalOfflineDb {
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
     final db = await _getDb();
-    await db.delete(
-      _collectionsTable,
-      where: 'profile_id = ? AND id = ?',
-      whereArgs: [profileId, id],
-    );
+    await db.transaction((txn) async {
+      await txn.delete(
+        _collectionsTable,
+        where: 'profile_id = ? AND id = ?',
+        whereArgs: [profileId, id],
+      );
+      await _upsertTombstoneExecutor(
+        txn,
+        SyncTombstone(
+          entityType: _collectionTombstoneType,
+          profileId: profileId,
+          entityId: id,
+          deletedAt: DateTime.now().toUtc(),
+        ),
+      );
+      await _removeDirtyEntitiesExecutor(
+        txn,
+        entityType: _collectionTombstoneType,
+        profileId: profileId,
+        entityIds: [id],
+      );
+    });
+  }
+
+  Future<void> mergeProfileCollections(
+    String profileId,
+    List<UserCollection> remoteItems, {
+    required DateTime syncStartedAt,
+    List<SyncTombstone> tombstones = const [],
+    bool pruneMissingBeforeSync = false,
+  }) async {
+    final db = await _getDb();
+    final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    await db.transaction((txn) async {
+      for (final t in tombstones) {
+        if (t.entityType == _collectionTombstoneType &&
+            t.profileId == profileId &&
+            t.entityId.isNotEmpty) {
+          await _upsertTombstoneExecutor(txn, t);
+        }
+      }
+
+      final tombRows = await txn.query(
+        _syncTombstonesTable,
+        where: 'entity_type = ? AND profile_id = ?',
+        whereArgs: [_collectionTombstoneType, profileId],
+      );
+      final deletedById = <String, DateTime>{
+        for (final row in tombRows)
+          if (row['entity_id'] != null)
+            row['entity_id'] as String:
+                DateTime.tryParse(row['deleted_at']?.toString() ?? '')?.toUtc() ??
+                    epochZero,
+      };
+
+      final existingRows = await txn.query(
+        _collectionsTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      final localById = <String, UserCollection>{};
+      for (final row in existingRows) {
+        final id = row['id']?.toString() ?? '';
+        if (id.isEmpty) continue;
+        List<String> slugs = const [];
+        final rawSlugs = row['title_slugs_json']?.toString();
+        if (rawSlugs != null && rawSlugs.isNotEmpty) {
+          try {
+            final decoded = jsonDecode(rawSlugs);
+            if (decoded is List) {
+              slugs = decoded
+                  .map((e) => e.toString().trim())
+                  .where((e) => e.isNotEmpty)
+                  .toList(growable: false);
+            }
+          } catch (_) {}
+        }
+        final created =
+            DateTime.tryParse(row['created_at']?.toString() ?? '')?.toUtc() ??
+                epochZero;
+        final updated =
+            DateTime.tryParse(row['updated_at']?.toString() ?? '')?.toUtc() ??
+                created;
+        localById[id] = UserCollection(
+          id: id,
+          name: row['name']?.toString() ?? '',
+          titleSlugs: slugs,
+          createdAt: created,
+          updatedAt: updated,
+        );
+      }
+
+      final staleTombstones = <String>{};
+      for (final entry in localById.entries.toList()) {
+        final deletedAt = deletedById[entry.key];
+        if (deletedAt != null) {
+          if (!entry.value.updatedAt.toUtc().isAfter(deletedAt)) {
+            localById.remove(entry.key);
+          } else {
+            staleTombstones.add(entry.key);
+          }
+        }
+      }
+
+      final dirtyMap = await _readDirtyMapExecutor(txn);
+      final dirtyIds = _dirtyTimestampsForProfile(
+        dirtyMap,
+        _collectionTombstoneType,
+        profileId,
+      );
+      final merged = <String, UserCollection>{};
+      if (!pruneMissingBeforeSync) {
+        merged.addAll(localById);
+      } else {
+        for (final entry in localById.entries) {
+          if (!entry.value.updatedAt.toUtc().isBefore(syncStartedAt.toUtc()) ||
+              dirtyIds.containsKey(entry.key)) {
+            merged[entry.key] = entry.value;
+          }
+        }
+      }
+
+      for (final remote in remoteItems) {
+        if (remote.id.isEmpty) continue;
+        final remoteUpdated = remote.updatedAt.toUtc();
+        final deletedAt = deletedById[remote.id];
+        if (deletedAt != null && !remoteUpdated.isAfter(deletedAt)) {
+          continue;
+        }
+        if (deletedAt != null && remoteUpdated.isAfter(deletedAt)) {
+          staleTombstones.add(remote.id);
+        }
+        final local = localById[remote.id];
+        if (local == null) {
+          merged[remote.id] = remote;
+        } else if (local.updatedAt.toUtc().isAfter(remoteUpdated)) {
+          merged[remote.id] = local;
+        } else if (remoteUpdated.isAfter(local.updatedAt.toUtc())) {
+          merged[remote.id] = remote;
+        } else if (!local.updatedAt.toUtc().isBefore(syncStartedAt.toUtc())) {
+          merged[remote.id] = local;
+        } else {
+          merged[remote.id] = remote;
+        }
+      }
+
+      for (final entityId in staleTombstones) {
+        await _deleteTombstoneExecutor(
+          txn,
+          entityType: _collectionTombstoneType,
+          profileId: profileId,
+          entityId: entityId,
+        );
+      }
+
+      await txn.delete(
+        _collectionsTable,
+        where: 'profile_id = ?',
+        whereArgs: [profileId],
+      );
+      for (final col in merged.values) {
+        await txn.insert(
+          _collectionsTable,
+          {
+            'profile_id': profileId,
+            'id': col.id,
+            'name': col.name,
+            'title_slugs_json': jsonEncode(col.titleSlugs),
+            'created_at': col.createdAt.toUtc().toIso8601String(),
+            'updated_at': col.updatedAt.toUtc().toIso8601String(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
   }
 
   Future<void> upsertWatchProgress(
@@ -2009,6 +2218,11 @@ class LocalOfflineDb {
       await _removeDirtyEntitiesExecutor(
         txn,
         entityType: SyncTombstone.typeSearchHistory,
+        profileId: profileId,
+      );
+      await _removeDirtyEntitiesExecutor(
+        txn,
+        entityType: _collectionTombstoneType,
         profileId: profileId,
       );
     });

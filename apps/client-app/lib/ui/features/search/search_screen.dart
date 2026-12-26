@@ -6,6 +6,7 @@ import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
+import '../../../data/services/voice_search_service.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
@@ -26,6 +27,7 @@ class SearchScreen extends StatefulWidget {
     this.authSession,
     this.userSyncRepository,
     this.activityBus,
+    this.voiceSearchService,
     this.routeTriggerEpoch = 0,
     this.initialQuery,
     this.initialSort,
@@ -41,6 +43,7 @@ class SearchScreen extends StatefulWidget {
   final AuthSessionPort? authSession;
   final UserSyncRepository? userSyncRepository;
   final UserActivityBus? activityBus;
+  final VoiceSearchService? voiceSearchService;
   final int routeTriggerEpoch;
   final String? initialQuery;
   final String? initialSort;
@@ -54,12 +57,17 @@ class SearchScreen extends StatefulWidget {
   State<SearchScreen> createState() => _SearchScreenState();
 }
 
-class _SearchScreenState extends State<SearchScreen> {
+class _SearchScreenState extends State<SearchScreen>
+    with SingleTickerProviderStateMixin {
   late final SearchViewModel _viewModel;
+  late final VoiceSearchService _voiceSearchService;
+  late final AnimationController _voicePulseController;
   final _controller = TextEditingController();
   final _searchFocusNode = FocusNode();
   final _scrollController = ScrollController();
   final ValueNotifier<bool> _sortFocusedNotifier = ValueNotifier<bool>(false);
+  bool _isVoiceSearchAvailable = false;
+  bool _isListeningVoice = false;
 
   List<int> get _yearOptions {
     final currentYear = DateTime.now().year;
@@ -70,6 +78,11 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void initState() {
     super.initState();
+    _voiceSearchService = widget.voiceSearchService ?? VoiceSearchService();
+    _voicePulseController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    );
     if (widget.initialQuery != null && widget.initialQuery!.trim().isNotEmpty) {
       _controller.text = widget.initialQuery!.trim();
     }
@@ -89,6 +102,44 @@ class _SearchScreenState extends State<SearchScreen> {
         initialYear: widget.initialYear,
       );
     _scrollController.addListener(_onScroll);
+    _probeVoiceSearchAvailability();
+  }
+
+  Future<void> _probeVoiceSearchAvailability() async {
+    final available = await _voiceSearchService.isAvailable();
+    if (!mounted) return;
+    if (available != _isVoiceSearchAvailable) {
+      setState(() => _isVoiceSearchAvailable = available);
+    }
+  }
+
+  Future<void> _toggleVoiceSearch() async {
+    if (_isListeningVoice) {
+      _voiceSearchService.cancel();
+      _voicePulseController.stop();
+      _voicePulseController.reset();
+      if (mounted) {
+        setState(() => _isListeningVoice = false);
+      }
+      return;
+    }
+    setState(() => _isListeningVoice = true);
+    if (!AppMotion.isReduced(context)) {
+      _voicePulseController.repeat(reverse: true);
+    }
+    try {
+      final transcript = await _voiceSearchService.listenOnce();
+      if (!mounted) return;
+      if (transcript != null && transcript.trim().isNotEmpty) {
+        _applySearchTerm(transcript);
+      }
+    } finally {
+      _voicePulseController.stop();
+      _voicePulseController.reset();
+      if (mounted) {
+        setState(() => _isListeningVoice = false);
+      }
+    }
   }
 
   @override
@@ -300,6 +351,8 @@ class _SearchScreenState extends State<SearchScreen> {
 
   @override
   void dispose() {
+    _voiceSearchService.cancel();
+    _voicePulseController.dispose();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _searchFocusNode.dispose();
@@ -483,13 +536,55 @@ class _SearchScreenState extends State<SearchScreen> {
                                     hintText:
                                         'Nhập tên phim, diễn viên hoặc từ khóa...',
                                     prefixIcon: const Icon(Icons.search),
-                                    suffixIcon: value.text.isNotEmpty
-                                        ? IconButton(
-                                            onPressed: () {
-                                              _controller.clear();
-                                              _viewModel.onQueryChanged('');
-                                            },
-                                            icon: const Icon(Icons.clear),
+                                    suffixIcon: (value.text.isNotEmpty ||
+                                            _isVoiceSearchAvailable)
+                                        ? Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              if (value.text.isNotEmpty)
+                                                IconButton(
+                                                  tooltip: 'Xóa',
+                                                  onPressed: () {
+                                                    _controller.clear();
+                                                    _viewModel
+                                                        .onQueryChanged('');
+                                                  },
+                                                  icon: const Icon(Icons.clear),
+                                                ),
+                                              if (_isVoiceSearchAvailable)
+                                                AnimatedBuilder(
+                                                  animation:
+                                                      _voicePulseController,
+                                                  builder: (context, _) {
+                                                    final pulse =
+                                                        _isListeningVoice
+                                                            ? 1.0 +
+                                                                (_voicePulseController
+                                                                        .value *
+                                                                    0.18)
+                                                            : 1.0;
+                                                    return Transform.scale(
+                                                      scale: pulse,
+                                                      child: IconButton(
+                                                        tooltip: _isListeningVoice
+                                                            ? 'Đang nghe...'
+                                                            : 'Tìm kiếm bằng giọng nói',
+                                                        onPressed:
+                                                            _toggleVoiceSearch,
+                                                        icon: Icon(
+                                                          _isListeningVoice
+                                                              ? Icons.mic_rounded
+                                                              : Icons
+                                                                  .mic_none_rounded,
+                                                          color: _isListeningVoice
+                                                              ? AppTheme.primary
+                                                              : null,
+                                                        ),
+                                                      ),
+                                                    );
+                                                  },
+                                                ),
+                                            ],
                                           )
                                         : null,
                                   ),

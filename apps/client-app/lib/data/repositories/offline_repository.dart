@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/platform/platform_info.dart';
 import '../../domain/models/offline_models.dart';
@@ -30,6 +31,18 @@ class PreparedOfflinePlayback {
   final VaultProxySession? vaultSession;
 }
 
+class OfflineWifiOnlyException implements Exception {
+  const OfflineWifiOnlyException([this.message = defaultMessage]);
+
+  static const String defaultMessage =
+      'Đang bật chế độ Chỉ tải qua Wi-Fi. Hãy kết nối Wi-Fi để tải xuống.';
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class PendingDownloadQueueEntry {
   const PendingDownloadQueueEntry({
     required this.episodeId,
@@ -37,6 +50,7 @@ class PendingDownloadQueueEntry {
     required this.titleName,
     required this.episodeTitle,
     this.posterUrl,
+    this.maxHeight,
     required this.queuedAt,
   });
 
@@ -45,6 +59,7 @@ class PendingDownloadQueueEntry {
   final String titleName;
   final String episodeTitle;
   final String? posterUrl;
+  final int? maxHeight;
   final DateTime queuedAt;
 
   Map<String, dynamic> toJson() => {
@@ -53,6 +68,7 @@ class PendingDownloadQueueEntry {
         'titleName': titleName,
         'episodeTitle': episodeTitle,
         'posterUrl': posterUrl,
+        if (maxHeight != null && maxHeight! > 0) 'maxHeight': maxHeight,
         'queuedAt': queuedAt.toUtc().toIso8601String(),
       };
 
@@ -63,6 +79,7 @@ class PendingDownloadQueueEntry {
       titleName: (json['titleName'] ?? '').toString(),
       episodeTitle: (json['episodeTitle'] ?? '').toString(),
       posterUrl: json['posterUrl']?.toString(),
+      maxHeight: (json['maxHeight'] as num?)?.toInt(),
       queuedAt:
           DateTime.tryParse(json['queuedAt']?.toString() ?? '')?.toUtc() ??
               DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
@@ -77,6 +94,7 @@ class OfflineRepository {
     required this._localDb,
     required this._desktopVault,
     required this._androidBridge,
+    this.isUnmeteredNetworkCheck,
   }) {
     if (PlatformInfo.isAndroid) {
       _androidProgressSub = _androidBridge.progressStream.listen(
@@ -90,9 +108,91 @@ class OfflineRepository {
   final LocalOfflineDb _localDb;
   final DesktopOfflineVault _desktopVault;
   final AndroidMedia3OfflineBridge _androidBridge;
+  final Future<bool> Function()? isUnmeteredNetworkCheck;
 
+  static const MethodChannel _windowControlsChannel = MethodChannel(
+    'com.movieplatform/window_controls',
+  );
   static const int _progressThrottleMs = 150;
   static const String _pendingQueueStorageKey = 'pending_download_queue_v1';
+  static const String _appSettingsStorageKey = 'app_settings_v1';
+
+  static int? maxHeightForQuality(String? quality) {
+    switch (quality?.trim().toLowerCase()) {
+      case '480p':
+        return 480;
+      case '720p':
+        return 720;
+      case '1080p':
+        return 1080;
+      default:
+        return null;
+    }
+  }
+
+  Future<Map<String, dynamic>> _readPersistedSettingsMap() async {
+    try {
+      final raw = await _localDb.getSetting(_appSettingsStorageKey);
+      if (raw == null || raw.isEmpty) return const {};
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    } catch (_) {}
+    return const {};
+  }
+
+  Future<bool> isWifiOnlyEnabled() async {
+    final settings = await _readPersistedSettingsMap();
+    return settings['downloadOnWifiOnly'] == true;
+  }
+
+  Future<String> getDefaultDownloadQuality() async {
+    final settings = await _readPersistedSettingsMap();
+    final raw = settings['downloadQuality']?.toString().trim().toLowerCase();
+    if (raw == '480p' || raw == '720p' || raw == '1080p' || raw == 'auto') {
+      return raw!;
+    }
+    return 'auto';
+  }
+
+  Future<bool> isSmartDownloadsEnabled() async {
+    final settings = await _readPersistedSettingsMap();
+    return settings['smartDownloadsEnabled'] == true;
+  }
+
+  Future<bool> isUnmeteredNetwork() async {
+    final override = isUnmeteredNetworkCheck;
+    if (override != null) {
+      return override();
+    }
+    if (!PlatformInfo.isAndroid) {
+      return true;
+    }
+    try {
+      final unmetered = await _windowControlsChannel.invokeMethod<bool>(
+        'isUnmeteredNetwork',
+      );
+      return unmetered ?? true;
+    } on MissingPluginException {
+      return true;
+    } on PlatformException {
+      return true;
+    }
+  }
+
+  Future<void> _enforceWifiOnlyGuard() async {
+    final wifiOnly = await isWifiOnlyEnabled();
+    if (PlatformInfo.isAndroid) {
+      try {
+        await _androidBridge.setWifiOnly(wifiOnly);
+      } catch (_) {}
+    }
+    if (!wifiOnly) return;
+    final unmetered = await isUnmeteredNetwork();
+    if (!unmetered) {
+      throw const OfflineWifiOnlyException();
+    }
+  }
 
   final ValueNotifier<Map<String, ActiveDownloadTask>> activeDownloads =
       ValueNotifier(const {});
@@ -324,7 +424,22 @@ class OfflineRepository {
   Future<void> enqueueBatchDownload({
     required TitleDetail title,
     required List<EpisodeItem> episodes,
+    int? maxHeight,
+    bool useDefaultQualityIfNull = true,
   }) async {
+    if (PlatformInfo.isWeb) {
+      throw UnsupportedError(
+        'Tính năng tải xem ngoại tuyến chỉ khả dụng trên ứng dụng Windows và Android.',
+      );
+    }
+    await _enforceWifiOnlyGuard();
+
+    final effectiveMaxHeight = (maxHeight != null && maxHeight > 0)
+        ? maxHeight
+        : (useDefaultQualityIfNull
+            ? maxHeightForQuality(await getDefaultDownloadQuality())
+            : null);
+
     final existingRecords = await _localDb.listDownloads();
     final downloadedIds = existingRecords
         .where((r) => r.status == OfflineDownloadStatus.active)
@@ -351,6 +466,7 @@ class OfflineRepository {
               titleName: title.title,
               episodeTitle: ep.title,
               posterUrl: title.posterUrl,
+              maxHeight: effectiveMaxHeight,
               queuedAt: queuedAt,
             ),
           )
@@ -380,20 +496,150 @@ class OfflineRepository {
         continue;
       }
       try {
-        await authorizeAndDownload(title: title, episode: ep);
+        await authorizeAndDownload(
+          title: title,
+          episode: ep,
+          maxHeight: effectiveMaxHeight,
+          useDefaultQualityIfNull: false,
+        );
         await _removeFromPendingQueue(ep.id);
       } on DownloadCancelledException {
         await _removeFromPendingQueue(ep.id);
         _removeTask(ep.id);
+      } on OfflineWifiOnlyException {
+        _removeTask(ep.id);
+        rethrow;
       } catch (_) {
         _removeTask(ep.id);
       }
     }
   }
 
+  Future<int> resumePendingDownloadQueue({int? maxHeight}) async {
+    if (PlatformInfo.isWeb) return 0;
+    final queued = await listPendingDownloadQueue();
+    if (queued.isEmpty) return 0;
+
+    await _enforceWifiOnlyGuard();
+
+    final existingRecords = await _localDb.listDownloads();
+    final downloadedIds = existingRecords
+        .where((r) => r.status == OfflineDownloadStatus.active)
+        .map((r) => r.episodeId)
+        .toSet();
+
+    final remaining = <PendingDownloadQueueEntry>[];
+    for (final entry in queued) {
+      if (downloadedIds.contains(entry.episodeId)) {
+        await _removeFromPendingQueue(entry.episodeId);
+        continue;
+      }
+      if (activeDownloads.value.containsKey(entry.episodeId)) {
+        continue;
+      }
+      remaining.add(entry);
+    }
+    if (remaining.isEmpty) return 0;
+
+    var resumed = 0;
+    for (final entry in remaining) {
+      final episode = EpisodeItem(
+        id: entry.episodeId,
+        slug: entry.episodeId,
+        episodeNumber: 1,
+        title: entry.episodeTitle.isNotEmpty ? entry.episodeTitle : 'Tập phim',
+        durationSeconds: 0,
+        isFreePreview: false,
+        drmProtected: false,
+      );
+      final title = TitleDetail(
+        id: entry.titleSlug,
+        slug: entry.titleSlug,
+        type: TitleType.series,
+        title: entry.titleName.isNotEmpty ? entry.titleName : entry.titleSlug,
+        posterUrl: entry.posterUrl,
+        genres: const [],
+        seasons: const [],
+        episodes: [episode],
+      );
+      try {
+        await authorizeAndDownload(
+          title: title,
+          episode: episode,
+          maxHeight: maxHeight ?? entry.maxHeight,
+        );
+        await _removeFromPendingQueue(entry.episodeId);
+        resumed++;
+      } on DownloadCancelledException {
+        await _removeFromPendingQueue(entry.episodeId);
+      } on OfflineWifiOnlyException {
+        rethrow;
+      } catch (e) {
+        _setDownloadError(entry.episodeId, e.toString());
+      }
+    }
+    return resumed;
+  }
+
+  Future<bool> handleSmartDownloadOnCompleted({
+    required String completedEpisodeId,
+    EpisodeItem? nextEpisode,
+    TitleDetail? titleDetail,
+  }) async {
+    if (PlatformInfo.isWeb) return false;
+    var didAct = false;
+
+    final completedRecord = await _localDb.getByEpisodeId(completedEpisodeId);
+    if (completedRecord != null) {
+      await removeDownload(completedRecord);
+      didAct = true;
+    }
+
+    if (nextEpisode == null ||
+        titleDetail == null ||
+        !nextEpisode.supportsDownload) {
+      return didAct;
+    }
+
+    final existingNext = await _localDb.getByEpisodeId(nextEpisode.id);
+    if (existingNext != null &&
+        existingNext.status == OfflineDownloadStatus.active) {
+      return didAct;
+    }
+    if (activeDownloads.value.containsKey(nextEpisode.id)) {
+      return didAct;
+    }
+
+    final wifiOnly = await isWifiOnlyEnabled();
+    if (PlatformInfo.isAndroid) {
+      try {
+        await _androidBridge.setWifiOnly(wifiOnly);
+      } catch (_) {}
+    }
+    if (wifiOnly && !(await isUnmeteredNetwork())) {
+      return didAct;
+    }
+
+    try {
+      final defaultMaxHeight =
+          maxHeightForQuality(await getDefaultDownloadQuality());
+      await authorizeAndDownload(
+        title: titleDetail,
+        episode: nextEpisode,
+        maxHeight: defaultMaxHeight,
+        useDefaultQualityIfNull: false,
+      );
+      return true;
+    } catch (_) {
+      return didAct;
+    }
+  }
+
   Future<LocalOfflineRecord> authorizeAndDownload({
     required TitleDetail title,
     required EpisodeItem episode,
+    int? maxHeight,
+    bool useDefaultQualityIfNull = true,
     void Function(int completed, int total)? onProgress,
   }) async {
     if (PlatformInfo.isWeb) {
@@ -401,6 +647,14 @@ class OfflineRepository {
         'Tính năng tải xem ngoại tuyến chỉ khả dụng trên ứng dụng Windows và Android.',
       );
     }
+    await _enforceWifiOnlyGuard();
+
+    final effectiveMaxHeight = (maxHeight != null && maxHeight > 0)
+        ? maxHeight
+        : (useDefaultQualityIfNull
+            ? maxHeightForQuality(await getDefaultDownloadQuality())
+            : null);
+
     _cancelledEpisodeIds.remove(episode.id);
     clearDownloadError(episode.id);
     _setTask(
@@ -466,6 +720,7 @@ class OfflineRepository {
           streamType: streamType,
           drmLicenseUrl: authItem.drmLicenseUrl,
           drmToken: authItem.drmToken,
+          maxHeight: effectiveMaxHeight,
         );
         if (_cancelledEpisodeIds.contains(episode.id)) {
           _androidDownloadIdsByEpisode.remove(episode.id);
@@ -528,6 +783,17 @@ class OfflineRepository {
             waitIfPaused: waitIfPaused,
             onProgress: handleProgress,
           );
+        } else if (effectiveMaxHeight != null) {
+          localManifestPath =
+              await (_desktopVault as dynamic).downloadAndEncryptHls(
+            episodeId: episode.id,
+            manifestUrl: manifestUrl,
+            headers: headers,
+            maxHeight: effectiveMaxHeight,
+            isCancelled: () => _cancelledEpisodeIds.contains(episode.id),
+            waitIfPaused: waitIfPaused,
+            onProgress: handleProgress,
+          ) as String;
         } else {
           localManifestPath = await _desktopVault.downloadAndEncryptHls(
             episodeId: episode.id,

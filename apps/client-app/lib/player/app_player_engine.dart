@@ -1,6 +1,9 @@
 import 'package:flutter/widgets.dart';
 
+import '../domain/models/playback_models.dart';
 import '../domain/models/title_models.dart';
+
+export '../domain/models/playback_models.dart' show PlaybackStats;
 import 'player_engine_factory_io.dart'
     if (dart.library.js_interop) 'player_engine_factory_web.dart';
 
@@ -207,6 +210,9 @@ abstract class AppPlayerEngine {
   Future<void> selectVideoQuality(String qualityId);
   Future<void> selectAudioTrack(String trackId);
   Future<void> setFitMode(VideoFitMode mode);
+  Future<void> setAspectRatioPreset(String preset) async {}
+  Future<PlaybackStats?> getPlaybackStats() async => null;
+  Future<void> stepFrame({required bool forward}) async {}
   Future<void> dispose();
 
   Stream<PlayerSnapshot> get snapshotStream;

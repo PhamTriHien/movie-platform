@@ -421,6 +421,8 @@ class LocalOfflineDb {
     await _setRawAsync(key, jsonEncode(map));
   }
 
+  static const String _collectionTombstoneType = 'collection';
+
   String _watchHistoryPausedKey(String profileId) =>
       'watch_history_paused_$profileId';
 
@@ -706,6 +708,16 @@ class LocalOfflineDb {
       ...collection.toJson(),
     });
     await _writeListAsync('user_collections', rows);
+    await _deleteTombstone(
+      entityType: _collectionTombstoneType,
+      profileId: profileId,
+      entityId: collection.id,
+    );
+    await _markDirty(
+      _collectionTombstoneType,
+      profileId,
+      collection.id,
+    );
     return collection;
   }
 
@@ -719,6 +731,128 @@ class LocalOfflineDb {
       (r) => r['profile_id'] == profileId && r['id'] == id,
     );
     await _writeListAsync('user_collections', rows);
+    await _upsertTombstone(
+      SyncTombstone(
+        entityType: _collectionTombstoneType,
+        profileId: profileId,
+        entityId: id,
+        deletedAt: DateTime.now().toUtc(),
+      ),
+    );
+    await _removeDirtyEntities(
+      entityType: _collectionTombstoneType,
+      profileId: profileId,
+      entityIds: [id],
+    );
+  }
+
+  Future<void> mergeProfileCollections(
+    String profileId,
+    List<UserCollection> remoteItems, {
+    required DateTime syncStartedAt,
+    List<SyncTombstone> tombstones = const [],
+    bool pruneMissingBeforeSync = false,
+  }) async {
+    await _ensureInitialized();
+    final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    for (final t in tombstones) {
+      if (t.entityType == _collectionTombstoneType &&
+          t.profileId == profileId &&
+          t.entityId.isNotEmpty) {
+        await _upsertTombstone(t);
+      }
+    }
+
+    final deletedById = <String, DateTime>{};
+    for (final row in _readList('sync_tombstones')) {
+      if (row['entity_type'] != _collectionTombstoneType ||
+          row['profile_id'] != profileId) {
+        continue;
+      }
+      final eid = row['entity_id']?.toString() ?? '';
+      if (eid.isEmpty) continue;
+      deletedById[eid] =
+          DateTime.tryParse(row['deleted_at']?.toString() ?? '')?.toUtc() ??
+              epochZero;
+    }
+
+    final allRows = _readList('user_collections');
+    final otherRows =
+        allRows.where((r) => r['profile_id'] != profileId).toList();
+    final localById = <String, UserCollection>{};
+    for (final row in allRows) {
+      if (row['profile_id'] != profileId) continue;
+      final col = UserCollection.fromJson(row);
+      if (col.id.isEmpty) continue;
+      localById[col.id] = col;
+    }
+
+    for (final entry in localById.entries.toList()) {
+      final deletedAt = deletedById[entry.key];
+      if (deletedAt != null) {
+        if (!entry.value.updatedAt.toUtc().isAfter(deletedAt)) {
+          localById.remove(entry.key);
+        } else {
+          await _deleteTombstone(
+            entityType: _collectionTombstoneType,
+            profileId: profileId,
+            entityId: entry.key,
+          );
+        }
+      }
+    }
+
+    final dirtyIds = _dirtyTimestampsForProfile(
+      _collectionTombstoneType,
+      profileId,
+    );
+    final merged = <String, UserCollection>{};
+    if (!pruneMissingBeforeSync) {
+      merged.addAll(localById);
+    } else {
+      for (final entry in localById.entries) {
+        if (!entry.value.updatedAt.toUtc().isBefore(syncStartedAt.toUtc()) ||
+            dirtyIds.containsKey(entry.key)) {
+          merged[entry.key] = entry.value;
+        }
+      }
+    }
+
+    for (final remote in remoteItems) {
+      if (remote.id.isEmpty) continue;
+      final remoteUpdated = remote.updatedAt.toUtc();
+      final deletedAt = deletedById[remote.id];
+      if (deletedAt != null && !remoteUpdated.isAfter(deletedAt)) {
+        continue;
+      }
+      if (deletedAt != null && remoteUpdated.isAfter(deletedAt)) {
+        await _deleteTombstone(
+          entityType: _collectionTombstoneType,
+          profileId: profileId,
+          entityId: remote.id,
+        );
+      }
+      final local = localById[remote.id];
+      if (local == null) {
+        merged[remote.id] = remote;
+      } else if (local.updatedAt.toUtc().isAfter(remoteUpdated)) {
+        merged[remote.id] = local;
+      } else if (remoteUpdated.isAfter(local.updatedAt.toUtc())) {
+        merged[remote.id] = remote;
+      } else if (!local.updatedAt.toUtc().isBefore(syncStartedAt.toUtc())) {
+        merged[remote.id] = local;
+      } else {
+        merged[remote.id] = remote;
+      }
+    }
+
+    for (final col in merged.values) {
+      otherRows.add({
+        'profile_id': profileId,
+        ...col.toJson(),
+      });
+    }
+    await _writeListAsync('user_collections', otherRows);
   }
 
   Future<void> upsertWatchProgress(
@@ -1786,6 +1920,10 @@ class LocalOfflineDb {
 
     await _removeDirtyEntities(
       entityType: SyncTombstone.typeWatchProgress,
+      profileId: profileId,
+    );
+    await _removeDirtyEntities(
+      entityType: _collectionTombstoneType,
       profileId: profileId,
     );
     await _removeDirtyEntities(

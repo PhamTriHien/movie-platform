@@ -8,7 +8,9 @@ import '../../../core/platform/platform_info.dart';
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/playback_repository.dart';
+import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/review_repository.dart';
+import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/shorts_repository.dart';
 import '../../../domain/models/short_models.dart';
 import '../../../domain/models/title_models.dart';
@@ -25,18 +27,36 @@ class ShortsViewModel extends ChangeNotifier {
     required this.reviewRepository,
     required this.authSession,
     required this.playerEngineFactory,
+    this.settingsRepository,
+    this.profileRepository,
     this.activityBus,
     AiDubbingEngine Function()? aiDubbingEngineFactory,
     this.pageLoadDebounce = const Duration(milliseconds: 30),
     this.isWebOverride,
     this.enableStandbyEngineOverride,
   }) : _aiDubbingEngineFactory = aiDubbingEngineFactory ?? createAiDubbingEngine {
+    autoAdvanceEnabled = settingsRepository?.current.shortsAutoAdvance ?? false;
+    aiVoice = _voiceFromSettings(settingsRepository?.current.aiDubVoice);
+    playbackSpeed = _initialPlaybackSpeed(settingsRepository);
+    _lastLoadedIsKids = _isKidsMode;
     activityBus?.addListener(_handleActivityBusChanged);
+    settingsRepository?.addListener(_handleSettingsChanged);
+    profileRepository?.addListener(_handleProfileChanged);
   }
 
   static const int _pageLimit = 12;
   static const double _aiDubDuckVolume = 0.2;
   static const int _maxPollErrors = 5;
+  static const List<double> supportedPlaybackSpeeds = [
+    0.75,
+    1.0,
+    1.25,
+    1.5,
+    2.0,
+  ];
+  static const String vietsubModeOff = 'off';
+  static const String vietsubModeSubOnly = 'sub_only';
+  static const String vietsubModeSubAndDub = 'sub_and_dub';
 
   final ShortsRepository shortsRepository;
   final CatalogRepository catalogRepository;
@@ -44,6 +64,8 @@ class ShortsViewModel extends ChangeNotifier {
   final ReviewRepository reviewRepository;
   final AuthSessionPort authSession;
   final AppPlayerEngine Function() playerEngineFactory;
+  final SettingsRepository? settingsRepository;
+  final ProfileRepository? profileRepository;
   final UserActivityBus? activityBus;
   final AiDubbingEngine Function() _aiDubbingEngineFactory;
   final Duration pageLoadDebounce;
@@ -82,12 +104,38 @@ class ShortsViewModel extends ChangeNotifier {
   bool isLoadingEpisodes = false;
   String? episodesError;
 
+  bool autoAdvanceEnabled = false;
+  VoidCallback? onAutoAdvanceToNextShort;
+  double playbackSpeed = 1.0;
+
   bool isAiEnabled = false;
   bool isAiLoading = false;
+  String vietsubMode = vietsubModeOff;
+  String _preferredActiveVietsubMode = vietsubModeSubAndDub;
   AiDubState aiState = AiDubState.idle;
   String? aiError;
   bool aiAutoplayBlocked = false;
   AiDubVoiceProfile aiVoice = AiDubVoiceProfile.female;
+  bool _lastLoadedIsKids = false;
+
+  bool get isAiDubAudioEnabled => vietsubMode == vietsubModeSubAndDub;
+  bool get _isKidsMode => profileRepository?.activeProfile.isKids ?? false;
+  double get effectivePlaybackSpeed =>
+      isSpeedBoostActiveNotifier.value ? 2.0 : playbackSpeed;
+
+  static AiDubVoiceProfile _voiceFromSettings(String? voiceId) {
+    if (voiceId == null || voiceId.isEmpty) return AiDubVoiceProfile.female;
+    return AiDubVoiceProfile.values.firstWhere(
+      (v) => v.id == voiceId,
+      orElse: () => AiDubVoiceProfile.female,
+    );
+  }
+
+  static double _initialPlaybackSpeed(SettingsRepository? repo) {
+    final saved = repo?.current.playbackSpeed;
+    if (saved == null || !saved.isFinite) return 1.0;
+    return saved.clamp(0.75, 2.0).toDouble();
+  }
 
   AppPlayerEngine? _playerEngine;
   StreamSubscription<PlayerSnapshot>? _snapshotSub;
@@ -141,12 +189,43 @@ class ShortsViewModel extends ChangeNotifier {
     _seenShortIds.add(id);
   }
 
+  Future<void> setPlaybackSpeed(double speed) async {
+    if (_disposed || !speed.isFinite) return;
+    final clamped = speed.clamp(0.75, 2.0).toDouble();
+    playbackSpeed = clamped;
+    _safeNotify();
+    final applied = isSpeedBoostActiveNotifier.value ? 2.0 : playbackSpeed;
+    try {
+      await _playerEngine?.setPlaybackSpeed(applied);
+    } catch (_) {}
+    final repo = settingsRepository;
+    if (repo != null && repo.current.playbackSpeed != clamped) {
+      try {
+        await repo.update(repo.current.copyWith(playbackSpeed: clamped));
+      } catch (_) {}
+    }
+  }
+
+  Future<void> toggleAutoAdvance() async {
+    if (_disposed) return;
+    autoAdvanceEnabled = !autoAdvanceEnabled;
+    _safeNotify();
+    final repo = settingsRepository;
+    if (repo != null) {
+      try {
+        await repo.update(
+          repo.current.copyWith(shortsAutoAdvance: autoAdvanceEnabled),
+        );
+      } catch (_) {}
+    }
+  }
+
   Future<void> setSpeedBoost(bool active) async {
     if (_disposed) return;
     if (isSpeedBoostActiveNotifier.value == active) return;
     isSpeedBoostActiveNotifier.value = active;
     try {
-      await _playerEngine?.setPlaybackSpeed(active ? 2.0 : 1.0);
+      await _playerEngine?.setPlaybackSpeed(active ? 2.0 : playbackSpeed);
     } catch (_) {}
   }
 
@@ -154,7 +233,7 @@ class ShortsViewModel extends ChangeNotifier {
     if (!isSpeedBoostActiveNotifier.value) return;
     isSpeedBoostActiveNotifier.value = false;
     unawaited(
-      _playerEngine?.setPlaybackSpeed(1.0).catchError((_) {}),
+      _playerEngine?.setPlaybackSpeed(playbackSpeed).catchError((_) {}),
     );
   }
 
@@ -200,6 +279,53 @@ class ShortsViewModel extends ChangeNotifier {
     final item = currentItem;
     if (item != null) {
       unawaited(_refreshBookmarkState(item.titleId));
+    }
+  }
+
+  void _handleSettingsChanged() {
+    if (_disposed) return;
+    final settings = settingsRepository?.current;
+    if (settings == null) return;
+    var changed = false;
+    if (autoAdvanceEnabled != settings.shortsAutoAdvance) {
+      autoAdvanceEnabled = settings.shortsAutoAdvance;
+      changed = true;
+    }
+    final nextVoice = _voiceFromSettings(settings.aiDubVoice);
+    if (aiVoice != nextVoice) {
+      aiVoice = nextVoice;
+      changed = true;
+    }
+    final nextSpeed = _initialPlaybackSpeed(settingsRepository);
+    if (playbackSpeed != nextSpeed) {
+      playbackSpeed = nextSpeed;
+      if (!isSpeedBoostActiveNotifier.value) {
+        unawaited(
+          _playerEngine?.setPlaybackSpeed(playbackSpeed).catchError((_) {}),
+        );
+      }
+      changed = true;
+    }
+    if (changed) {
+      _safeNotify();
+    }
+  }
+
+  void _handleProfileChanged() {
+    if (_disposed) return;
+    final nextIsKids = _isKidsMode;
+    if (nextIsKids == _lastLoadedIsKids) return;
+    _lastLoadedIsKids = nextIsKids;
+    _seenShortIds.clear();
+    episodesCache.clear();
+    if (isTabActive) {
+      unawaited(refreshFeed());
+    } else {
+      items = const [];
+      currentIndex = 0;
+      _activeLoadedIndex = null;
+      _disposeStandbyEngine();
+      _safeNotify();
     }
   }
 
@@ -371,6 +497,8 @@ class ShortsViewModel extends ChangeNotifier {
     itemErrorMessage = null;
     _safeNotify();
 
+    final isKids = _isKidsMode;
+    _lastLoadedIsKids = isKids;
     try {
       final response = await shortsRepository.fetchFeed(
         tab: targetTab,
@@ -378,6 +506,7 @@ class ShortsViewModel extends ChangeNotifier {
         limit: _pageLimit,
         refresh: refresh,
         excludeIds: refresh && _seenShortIds.isNotEmpty ? seenShortIds : null,
+        isKids: isKids,
       );
       if (_disposed || epoch != _feedEpoch || targetTab != activeTab) return;
 
@@ -436,6 +565,7 @@ class ShortsViewModel extends ChangeNotifier {
         tab: targetTab,
         page: nextPage,
         limit: _pageLimit,
+        isKids: _isKidsMode,
       );
       if (_disposed || epoch != _feedEpoch || targetTab != activeTab) return;
 
@@ -543,6 +673,7 @@ class ShortsViewModel extends ChangeNotifier {
     unawaited(() async {
       try {
         await promoted.setVolume(isMuted ? 0.0 : 1.0);
+        await promoted.setPlaybackSpeed(effectivePlaybackSpeed);
         if (_disposed || epoch != _loadEpoch || currentIndex != index) return;
         if (!isUserPaused) {
           await promoted.play();
@@ -779,6 +910,7 @@ class ShortsViewModel extends ChangeNotifier {
       await engine.initialize();
       if (_disposed || epoch != _loadEpoch || currentIndex != index) return;
       await engine.setVolume(isMuted ? 0.0 : 1.0);
+      await engine.setPlaybackSpeed(effectivePlaybackSpeed);
       await engine.load(
         PlayerMediaSource(
           uri: resolvedStreamUrl,
@@ -823,6 +955,8 @@ class ShortsViewModel extends ChangeNotifier {
           nextEpId != null &&
           nextEpId.isNotEmpty) {
         await _swapCurrentEpisodeByShortId(nextEpId);
+      } else if (autoAdvanceEnabled && currentIndex + 1 < items.length) {
+        onAutoAdvanceToNextShort?.call();
       } else {
         _spokenCueKeys.clear();
         _lastPositionSeconds = 0.0;
@@ -845,7 +979,7 @@ class ShortsViewModel extends ChangeNotifier {
     if (baseItem == null) return;
 
     final epoch = ++_loadEpoch;
-    final wasAiEnabled = isAiEnabled;
+    final previousVietsubMode = vietsubMode;
     await _stopAiAndRelease(keepEnabledFlag: false);
     isUserPaused = false;
     itemErrorMessage = null;
@@ -885,8 +1019,10 @@ class ShortsViewModel extends ChangeNotifier {
       _safeNotify();
 
       await _loadAndPlayItem(idx);
-      if (wasAiEnabled && updated.supportsAiSubtitles && !_disposed) {
-        unawaited(toggleAiSubtitlesAndDubbing());
+      if (previousVietsubMode != vietsubModeOff &&
+          updated.supportsAiSubtitles &&
+          !_disposed) {
+        unawaited(setVietsubMode(previousVietsubMode));
       }
     } catch (_) {
       if (_disposed || epoch != _loadEpoch || currentIndex != idx) return;
@@ -1141,9 +1277,101 @@ class ShortsViewModel extends ChangeNotifier {
     }
   }
 
+  Future<void> saveCurrentProgressForFullWatch({ShortVideoItem? item}) async {
+    final target = item ?? currentItem;
+    if (_disposed || target == null) return;
+    if (target.titleSlug.isEmpty || target.episodeId.isEmpty) return;
+
+    final snap = playbackSnapshotNotifier.value;
+    final posSec = snap.position.inSeconds;
+    final durSec = snap.duration.inSeconds > 0
+        ? snap.duration.inSeconds
+        : target.durationSeconds;
+    final completed = durSec > 0 && posSec >= (durSec * 0.95).round();
+
+    unawaited(_playerEngine?.pause());
+    try {
+      await playbackRepository.saveLocalWatchProgress(
+        ContinueWatchingItem(
+          episodeId: target.episodeId,
+          titleId: target.titleId.isNotEmpty ? target.titleId : target.titleSlug,
+          titleSlug: target.titleSlug,
+          episodeSlug: target.episodeId,
+          title: target.title,
+          episodeTitle: target.episodeLabel,
+          posterUrl: target.posterUrl,
+          backdropUrl: target.backdropUrl,
+          positionSeconds: posSec,
+          durationSeconds: durSec,
+          completed: completed,
+          updatedAt: DateTime.now().toUtc(),
+        ),
+      );
+    } catch (_) {}
+  }
+
+  String _normalizeVietsubMode(String mode) {
+    switch (mode) {
+      case vietsubModeSubOnly:
+        return vietsubModeSubOnly;
+      case vietsubModeSubAndDub:
+        return vietsubModeSubAndDub;
+      default:
+        return vietsubModeOff;
+    }
+  }
+
+  bool _isVietnameseSubtitleTrack(SubtitleTrack track) {
+    final lang = track.languageCode.trim().toLowerCase();
+    final label = track.label.trim().toLowerCase();
+    final url = track.url.trim().toLowerCase();
+    return lang == 'vi' ||
+        lang.startsWith('vi-') ||
+        lang.startsWith('vi_') ||
+        lang == 'vie' ||
+        label.contains('việt') ||
+        label.contains('vietsub') ||
+        url.contains('/subtitles/cached/');
+  }
+
+  void _setAiCues(List<AiDubCue> cues) {
+    final sorted = List<AiDubCue>.from(cues)
+      ..sort((a, b) => a.startSeconds.compareTo(b.startSeconds));
+    _aiCues = sorted;
+    _normalizedCueTexts = sorted
+        .map((cue) => cue.text.replaceAll(RegExp(r'\s+'), ' ').trim())
+        .toList(growable: false);
+  }
+
+  Future<void> _stopDubAudioOnly() async {
+    _aiPlaybackEpoch += 1;
+    _isAiDubSpeaking = false;
+    _isAiDubPaused = false;
+    _activeSpokenCueKey = null;
+    aiAutoplayBlocked = false;
+    final dubEngine = _aiDubbingEngine;
+    if (dubEngine != null) {
+      await dubEngine.stop();
+      await dubEngine.releaseIdleResources();
+    }
+    await _setDucked(false);
+  }
+
+  Future<void> toggleVietsub() => toggleAiSubtitlesAndDubbing();
+
   Future<void> toggleAiSubtitlesAndDubbing() async {
     if (_disposed) return;
     if (isAiEnabled) {
+      await setVietsubMode(vietsubModeOff);
+      return;
+    }
+    await setVietsubMode(_preferredActiveVietsubMode);
+  }
+
+  Future<void> setVietsubMode(String mode) async {
+    if (_disposed) return;
+    final normalized = _normalizeVietsubMode(mode);
+    if (normalized == vietsubModeOff) {
       await _stopAiAndRelease(keepEnabledFlag: false);
       _safeNotify();
       return;
@@ -1152,6 +1380,63 @@ class ShortsViewModel extends ChangeNotifier {
     final item = currentItem;
     if (item == null || !item.supportsAiSubtitles) return;
 
+    _preferredActiveVietsubMode = normalized;
+
+    if (isAiEnabled && aiState != AiDubState.error) {
+      if (vietsubMode == normalized) return;
+      vietsubMode = normalized;
+      if (!isAiDubAudioEnabled) {
+        await _stopDubAudioOnly();
+      } else {
+        unawaited(_ensureAiDubbingEngine().prime());
+        _spokenCueKeys.clear();
+        _syncAiWithSnapshot(playbackSnapshotNotifier.value);
+      }
+      _safeNotify();
+      return;
+    }
+
+    await _startVietsubForItem(item, normalized);
+  }
+
+  Future<void> retryAi() async {
+    if (_disposed) return;
+    final targetMode = vietsubMode != vietsubModeOff
+        ? vietsubMode
+        : _preferredActiveVietsubMode;
+    await _stopAiAndRelease(keepEnabledFlag: false);
+    await setVietsubMode(targetMode);
+  }
+
+  Future<void> setAiVoice(AiDubVoiceProfile voice) async {
+    if (_disposed) return;
+    if (aiVoice == voice) return;
+    aiVoice = voice;
+    _aiDubbingEngine?.cancelPrefetches();
+    if (isAiEnabled && isAiDubAudioEnabled && _isAiDubSpeaking) {
+      _aiPlaybackEpoch += 1;
+      _isAiDubSpeaking = false;
+      _isAiDubPaused = false;
+      final prevKey = _activeSpokenCueKey;
+      _activeSpokenCueKey = null;
+      if (prevKey != null) {
+        _spokenCueKeys.remove(prevKey);
+      }
+      await _aiDubbingEngine?.stop();
+      await _setDucked(false);
+      _syncAiWithSnapshot(playbackSnapshotNotifier.value);
+    }
+    _safeNotify();
+    final repo = settingsRepository;
+    if (repo != null && repo.current.aiDubVoice != voice.id) {
+      try {
+        await repo.update(repo.current.copyWith(aiDubVoice: voice.id));
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _startVietsubForItem(ShortVideoItem item, String mode) async {
+    vietsubMode = mode;
     isAiEnabled = true;
     isAiLoading = true;
     aiState = AiDubState.loading;
@@ -1163,21 +1448,60 @@ class ShortsViewModel extends ChangeNotifier {
     _lastAiProcessedSeconds = 0;
     _spokenCueKeys.clear();
 
-    final dubEngine = _ensureAiDubbingEngine();
-    unawaited(dubEngine.prime());
+    if (isAiDubAudioEnabled) {
+      final dubEngine = _ensureAiDubbingEngine();
+      unawaited(dubEngine.prime());
+    }
     final jobEpoch = ++_aiJobEpoch;
     _safeNotify();
+
+    final subtitleContext = <String, dynamic>{
+      'title': item.title,
+      if (item.originalTitle != null && item.originalTitle!.isNotEmpty)
+        'originalTitle': item.originalTitle,
+    };
+
+    try {
+      final tracks = await playbackRepository.fetchEpisodeSubtitles(
+        item.episodeId,
+        titleSlug: item.titleSlug,
+        context: subtitleContext,
+      );
+      if (_disposed || jobEpoch != _aiJobEpoch || !isAiEnabled) return;
+      SubtitleTrack? existingViTrack;
+      for (final track in tracks) {
+        if (track.url.trim().isNotEmpty && _isVietnameseSubtitleTrack(track)) {
+          existingViTrack = track;
+          break;
+        }
+      }
+      if (existingViTrack != null) {
+        final cues = await playbackRepository.fetchAiDubCues(
+          vttUrl: existingViTrack.url,
+          translateToVi: false,
+          context: subtitleContext,
+        );
+        if (_disposed || jobEpoch != _aiJobEpoch || !isAiEnabled) return;
+        if (cues.isNotEmpty) {
+          _setAiCues(cues);
+          isAiLoading = false;
+          aiState = AiDubState.active;
+          aiError = null;
+          _syncAiWithSnapshot(playbackSnapshotNotifier.value);
+          _safeNotify();
+          return;
+        }
+      }
+    } catch (_) {
+      if (_disposed || jobEpoch != _aiJobEpoch || !isAiEnabled) return;
+    }
 
     try {
       final snapshot = await playbackRepository.startAutoGenerateVietsub(
         episodeId: item.episodeId,
         titleSlug: item.titleSlug,
         startSeconds: playbackSnapshotNotifier.value.position.inSeconds,
-        context: {
-          'title': item.title,
-          if (item.originalTitle != null && item.originalTitle!.isNotEmpty)
-            'originalTitle': item.originalTitle,
-        },
+        context: subtitleContext,
       );
       if (_disposed || jobEpoch != _aiJobEpoch || !isAiEnabled) return;
 
@@ -1190,7 +1514,9 @@ class ShortsViewModel extends ChangeNotifier {
       if (_disposed || jobEpoch != _aiJobEpoch) return;
       isAiLoading = false;
       aiState = AiDubState.error;
-      aiError = 'Không thể khởi tạo phụ đề và lồng tiếng lúc này.';
+      aiError = isAiDubAudioEnabled
+          ? 'Không thể khởi tạo phụ đề và lồng tiếng lúc này.'
+          : 'Không thể khởi tạo phụ đề tiếng Việt lúc này.';
       _safeNotify();
     }
   }
@@ -1201,12 +1527,7 @@ class ShortsViewModel extends ChangeNotifier {
     _lastAiProcessedSeconds = snapshot.processedSeconds;
 
     if (!snapshot.cuesUnchanged && snapshot.cues.isNotEmpty) {
-      final sorted = List<AiDubCue>.from(snapshot.cues)
-        ..sort((a, b) => a.startSeconds.compareTo(b.startSeconds));
-      _aiCues = sorted;
-      _normalizedCueTexts = sorted
-          .map((cue) => cue.text.replaceAll(RegExp(r'\s+'), ' ').trim())
-          .toList(growable: false);
+      _setAiCues(snapshot.cues);
     }
 
     if (snapshot.status == 'error') {
@@ -1363,6 +1684,13 @@ class ShortsViewModel extends ChangeNotifier {
           nextText?.isNotEmpty == true ? nextText : null;
     }
 
+    if (!isAiDubAudioEnabled) {
+      if (_isDucked) {
+        unawaited(_setDucked(false));
+      }
+      return;
+    }
+
     if (!snapshot.isPlaying || !isTabActive || isMuted) {
       return;
     }
@@ -1425,6 +1753,7 @@ class ShortsViewModel extends ChangeNotifier {
               epoch != _aiPlaybackEpoch ||
               _activeSpokenCueKey != key ||
               !isAiEnabled ||
+              !isAiDubAudioEnabled ||
               !isTabActive ||
               isMuted) {
             return false;
@@ -1525,6 +1854,7 @@ class ShortsViewModel extends ChangeNotifier {
     aiAutoplayBlocked = false;
     if (!keepEnabledFlag) {
       isAiEnabled = false;
+      vietsubMode = vietsubModeOff;
       aiState = AiDubState.idle;
       aiError = null;
     }
@@ -1541,6 +1871,8 @@ class ShortsViewModel extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     activityBus?.removeListener(_handleActivityBusChanged);
+    settingsRepository?.removeListener(_handleSettingsChanged);
+    profileRepository?.removeListener(_handleProfileChanged);
     _pageDebounceTimer?.cancel();
     _feedbackTimer?.cancel();
     _autoplayWatchdogTimer?.cancel();

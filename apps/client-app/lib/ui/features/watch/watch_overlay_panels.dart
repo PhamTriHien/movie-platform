@@ -384,6 +384,19 @@ extension _WatchOverlayPanels on _WatchScreenState {
                         },
                         icon: const Icon(Icons.copy, size: 18),
                       ),
+                      IconButton(
+                        tooltip: 'Sao chép liên kết mời',
+                        onPressed: () {
+                          final inviteUrl = _buildWatchPartyInviteUrl(room.code);
+                          Clipboard.setData(ClipboardData(text: inviteUrl));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Đã sao chép liên kết mời xem chung.'),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.link_rounded, size: 18),
+                      ),
                       TextButton(
                         onPressed: _viewModel.leaveWatchParty,
                         child: const Text(
@@ -425,15 +438,73 @@ extension _WatchOverlayPanels on _WatchScreenState {
                     runSpacing: 4,
                     children: [
                       for (final p in participants)
-                        Chip(
-                          visualDensity: VisualDensity.compact,
-                          label: Text(
-                            p.isHost ? '${p.name} (Chủ)' : p.name,
-                            style: const TextStyle(fontSize: 11),
+                        if (_viewModel.watchPartyIsHost &&
+                            !p.isHost &&
+                            p.clientId.isNotEmpty)
+                          PopupMenuButton<String>(
+                            tooltip: 'Quản lý thành viên',
+                            onSelected: (action) {
+                              if (action == 'transfer') {
+                                _viewModel.transferWatchPartyHost(p.clientId);
+                              } else if (action == 'kick') {
+                                _viewModel.kickWatchPartyParticipant(p.clientId);
+                              }
+                            },
+                            itemBuilder: (_) => const [
+                              PopupMenuItem<String>(
+                                value: 'transfer',
+                                child: Text('Chuyển quyền chủ phòng'),
+                              ),
+                              PopupMenuItem<String>(
+                                value: 'kick',
+                                child: Text(
+                                  'Mời ra khỏi phòng',
+                                  style: TextStyle(color: Colors.redAccent),
+                                ),
+                              ),
+                            ],
+                            child: Chip(
+                              visualDensity: VisualDensity.compact,
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    p.displayName,
+                                    style: const TextStyle(fontSize: 11),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  const Icon(Icons.more_vert_rounded, size: 13),
+                                ],
+                              ),
+                            ),
+                          )
+                        else
+                          Chip(
+                            visualDensity: VisualDensity.compact,
+                            label: Text(
+                              p.isHost
+                                  ? '${p.displayName} (Chủ)'
+                                  : p.displayName,
+                              style: const TextStyle(fontSize: 11),
+                            ),
                           ),
-                        ),
                     ],
                   ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    for (final emoji in const ['🔥', '😂', '😮', '❤️', '👏', '😢'])
+                      ActionChip(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        label: Text(emoji, style: const TextStyle(fontSize: 15)),
+                        onPressed: () =>
+                            _viewModel.sendWatchPartyReaction(emoji),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -654,64 +725,154 @@ extension _WatchOverlayPanels on _WatchScreenState {
                 ],
               ],
               const Divider(height: 28, color: Colors.white12),
-              const _PanelSectionLabel('Đồng bộ phụ đề'),
-              const SizedBox(height: 10),
-              Row(
+              const _PanelSectionLabel('Phụ đề phụ (Song ngữ)'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: [
-                  OutlinedButton(
+                  ChoiceChip(
+                    label: const Text('Tắt'),
+                    selected: _viewModel.secondarySubtitle == null,
+                    onSelected: (_) =>
+                        _viewModel.selectSecondarySubtitle(null),
+                  ),
+                  for (final sub in subtitles)
+                    ChoiceChip(
+                      label: Text(sub.label),
+                      selected: _viewModel.secondarySubtitle?.url == sub.url,
+                      onSelected: (_) =>
+                          _viewModel.selectSecondarySubtitle(sub),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
                     onPressed: _viewModel.selectedSubtitle == null
                         ? null
-                        : () => _viewModel.adjustSubtitleDelay(-0.5),
-                    style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                    ),
-                    child: const Text('-0.5s'),
+                        : _showTranscriptSearchDialog,
+                    icon: const Icon(Icons.search_rounded, size: 16),
+                    label: const Text('Tìm lời thoại'),
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TvFocusable(
-                      trackHover: false,
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: _viewModel.selectedSubtitle == null ||
-                              _viewModel.subtitleDelaySeconds.abs() < 0.01
-                          ? null
-                          : _viewModel.resetSubtitleDelay,
-                      builder: (context, isFocused, isHovered) => Container(
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: AppTheme.surfaceElevated,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: AppTheme.borderSubtle),
-                        ),
+                  if (_viewModel.selectedSubtitle != null) ...[
+                    for (final fmt in const ['srt', 'vtt'])
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          final uri = _viewModel.buildSubtitleExportUri(
+                            _viewModel.selectedSubtitle!,
+                            format: fmt,
+                          );
+                          if (uri == null) {
+                            if (!mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text(
+                                  'Không hỗ trợ tải xuống cho phụ đề này.',
+                                ),
+                              ),
+                            );
+                            return;
+                          }
+                          await launchUrl(
+                            uri,
+                            mode: LaunchMode.externalApplication,
+                          );
+                        },
+                        icon: const Icon(Icons.download_rounded, size: 16),
+                        label: Text('Tải phụ đề (.$fmt)'),
+                      ),
+                  ],
+                  if (_viewModel.offlineRecord == null)
+                    OutlinedButton.icon(
+                      onPressed: _showStoryBibleDialog,
+                      icon: const Icon(Icons.menu_book_outlined, size: 16),
+                      label: const Text('Từ điển nhân vật'),
+                    ),
+                ],
+              ),
+              const Divider(height: 28, color: Colors.white12),
+              const _PanelSectionLabel('Đồng bộ phụ đề'),
+              const SizedBox(height: 10),
+              TvFocusable(
+                trackHover: false,
+                borderRadius: BorderRadius.circular(8),
+                onTap: _viewModel.selectedSubtitle == null ||
+                        _viewModel.subtitleDelaySeconds.abs() < 0.01
+                    ? null
+                    : _viewModel.resetSubtitleDelay,
+                builder: (context, isFocused, isHovered) => Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surfaceElevated,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: AppTheme.borderSubtle),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
                         child: Text(
                           _formatSubtitleDelay(_viewModel.subtitleDelaySeconds),
+                          textAlign: TextAlign.center,
                           style: const TextStyle(
+                            fontSize: 13.5,
                             fontWeight: FontWeight.w700,
                             fontFeatures: [FontFeature.tabularFigures()],
                           ),
                         ),
                       ),
-                    ),
+                      if (_viewModel.subtitleDelaySeconds.abs() >= 0.01)
+                        const Text(
+                          '0s',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.primary,
+                          ),
+                        ),
+                    ],
                   ),
-                  const SizedBox(width: 8),
-                  OutlinedButton(
-                    onPressed: _viewModel.selectedSubtitle == null
-                        ? null
-                        : () => _viewModel.adjustSubtitleDelay(0.5),
-                    style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  for (final step in const [
+                    (delta: -0.5, label: '-0.5s'),
+                    (delta: -0.1, label: '-0.1s'),
+                    (delta: 0.1, label: '+0.1s'),
+                    (delta: 0.5, label: '+0.5s'),
+                  ]) ...[
+                    if (step.delta != -0.5) const SizedBox(width: 6),
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: _viewModel.selectedSubtitle == null
+                            ? null
+                            : () => _viewModel.adjustSubtitleDelay(step.delta),
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          minimumSize: const Size(0, 34),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 6,
+                          ),
+                        ),
+                        child: Text(
+                          step.label,
+                          maxLines: 1,
+                          softWrap: false,
+                          style: const TextStyle(fontSize: 12),
+                        ),
                       ),
                     ),
-                    child: const Text('+0.5s'),
-                  ),
+                  ],
                 ],
               ),
               const Divider(height: 28, color: Colors.white12),
@@ -1164,12 +1325,57 @@ extension _WatchOverlayPanels on _WatchScreenState {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  for (final mode in VideoFitMode.values)
+                  for (final preset in const [
+                    (id: 'default', label: 'Mặc định'),
+                    (id: '16:9', label: '16:9'),
+                    (id: '4:3', label: '4:3'),
+                    (id: '21:9', label: '21:9'),
+                    (id: 'zoom', label: 'Phóng to'),
+                  ])
                     ChoiceChip(
-                      label: Text(mode.label),
-                      selected: _viewModel.fitMode == mode,
-                      onSelected: (_) => _viewModel.setFitMode(mode),
+                      label: Text(preset.label),
+                      selected: _viewModel.aspectRatioPreset == preset.id,
+                      onSelected: (_) =>
+                          _viewModel.setAspectRatioPreset(preset.id),
                     ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              const _PanelSectionLabel('Vòng lặp A-B'),
+              const SizedBox(height: 8),
+              if (_viewModel.abLoopStart != null || _viewModel.abLoopEnd != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    'A: ${_viewModel.abLoopStart != null ? formatDurationShort(_viewModel.abLoopStart!.inSeconds) : '--:--'}'
+                    '  ·  B: ${_viewModel.abLoopEnd != null ? formatDurationShort(_viewModel.abLoopEnd!.inSeconds) : '--:--'}',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: AppTheme.primary,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton(
+                    onPressed: _viewModel.setAbLoopPointA,
+                    child: const Text('Đặt A'),
+                  ),
+                  OutlinedButton(
+                    onPressed: _viewModel.setAbLoopPointB,
+                    child: const Text('Đặt B'),
+                  ),
+                  OutlinedButton(
+                    onPressed: (_viewModel.abLoopStart != null ||
+                            _viewModel.abLoopEnd != null)
+                        ? _viewModel.clearAbLoop
+                        : null,
+                    child: const Text('Xóa A-B'),
+                  ),
                 ],
               ),
               const SizedBox(height: 18),
@@ -1223,7 +1429,24 @@ extension _WatchOverlayPanels on _WatchScreenState {
                   onChanged: _viewModel.setAutoNextEnabled,
                 ),
               ],
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Thông số phát'),
+                value: _viewModel.statsOverlayVisible,
+                onChanged: _viewModel.setStatsOverlayVisible,
+              ),
               const Divider(height: 28, color: Colors.white12),
+              if (_viewModel.offlineRecord == null)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.fast_forward_rounded),
+                  title: const Text('Đánh dấu mốc Intro / Outro'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () {
+                    _closePanel();
+                    _showSkipMarkersDialog();
+                  },
+                ),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: const Icon(Icons.keyboard_outlined),

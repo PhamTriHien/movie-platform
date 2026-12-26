@@ -1,4 +1,5 @@
 import * as redis from '../cache/redis.js';
+import { HttpError } from './errors.js';
 
 const bucketsByLimiter = new Map();
 
@@ -38,7 +39,44 @@ export function securityHeadersMiddleware(req, res, next) {
   next();
 }
 
-function defaultKeyGenerator(req) {
+export function requireAdmin(req, _res, next) {
+  if (!req.user?.id) {
+    return next(new HttpError(401, 'Authentication required', 'Unauthorized'));
+  }
+  if (req.user.role !== 'admin') {
+    return next(new HttpError(403, 'Admin role required', 'Forbidden'));
+  }
+  return next();
+}
+
+export function createRateLimitActorMiddleware(optionalAuthFn, { skip = null } = {}) {
+  return async function rateLimitActorMiddleware(req, res, next) {
+    if (req.user?.id) {
+      return next();
+    }
+    if (typeof skip === 'function' && skip(req)) {
+      return next();
+    }
+    const authHeader = req.headers?.authorization;
+    const hasBearer =
+      typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ') && authHeader.slice(7).trim().length > 0;
+    const hasCookie =
+      typeof req.cookies?.movie_access_token === 'string' && req.cookies.movie_access_token.trim().length > 0;
+    if (!hasBearer && !hasCookie) {
+      return next();
+    }
+    try {
+      await new Promise((resolve) => {
+        Promise.resolve(optionalAuthFn(req, res, () => resolve())).catch(() => resolve());
+      });
+    } catch {
+      // Fall back to IP rate limiting when auth backend is unavailable or token is invalid
+    }
+    return next();
+  };
+}
+
+export function defaultKeyGenerator(req) {
   if (req.user?.id) {
     return `u:${req.user.id}`;
   }

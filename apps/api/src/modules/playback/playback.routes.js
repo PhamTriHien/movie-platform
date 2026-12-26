@@ -22,6 +22,17 @@ import {
   serveSignedEmbedFrame,
 } from './playback.service.js';
 import {
+  getSkipMarkers,
+  normalizeSkipMarkerEpisodeNumber,
+  normalizeSkipMarkerSlug,
+  submitSkipMarkers,
+} from './skip-markers.service.js';
+import {
+  getStoryBibleGlossary,
+  saveStoryBibleGlossary,
+} from './story-bible-store.service.js';
+import {
+  convertWebVttToSrt,
   createCustomVietsubTrack,
   getCachedCustomVtt,
   serveSignedSubtitleVtt,
@@ -84,7 +95,7 @@ function parseSubtitleContextFromQuery(query = {}) {
       // Ignore malformed JSON query parameter
     }
   }
-  for (const field of ['title', 'originalTitle', 'sourceLanguage', 'countryName', 'imdbId']) {
+  for (const field of ['title', 'originalTitle', 'sourceLanguage', 'countryName', 'imdbId', 'titleSlug']) {
     if (typeof query[field] === 'string' && query[field].trim()) {
       base[field] = query[field].trim();
     }
@@ -319,6 +330,49 @@ playbackRouter.get('/subtitles/vtt', async (req, res) => {
   return res.status(200).send(vtt);
 });
 
+function sanitizeExportFilename(rawFilename) {
+  const stripped = String(rawFilename || '')
+    .replace(/\.(?:srt|vtt)$/i, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, (ch) => (ch === 'Đ' ? 'D' : 'd'))
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 80);
+  return stripped || 'subtitle';
+}
+
+playbackRouter.get('/subtitles/export', async (req, res) => {
+  const cacheId = typeof req.query.cacheId === 'string' ? req.query.cacheId.trim() : '';
+  const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  if (!cacheId && !token) {
+    throw new HttpError(400, 'Missing cacheId or token query parameter');
+  }
+  const rawFormat =
+    typeof req.query.format === 'string' && req.query.format.trim()
+      ? req.query.format.trim().toLowerCase()
+      : 'srt';
+  if (rawFormat !== 'srt' && rawFormat !== 'vtt') {
+    throw new HttpError(400, 'format must be srt or vtt');
+  }
+
+  const vtt = cacheId ? getCachedCustomVtt(cacheId) : await serveSignedSubtitleVtt(token);
+  const output = rawFormat === 'srt' ? convertWebVttToSrt(vtt) : vtt;
+  const safeFilename = sanitizeExportFilename(req.query.filename);
+  const contentType =
+    rawFormat === 'srt'
+      ? 'application/x-subrip; charset=utf-8'
+      : 'text/vtt; charset=utf-8';
+
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}.${rawFormat}"`);
+  res.setHeader('Cache-Control', 'no-store');
+  return res.status(200).send(output);
+});
+
 playbackRouter.get('/subtitles/cached/:cacheId.vtt', (req, res) => {
   const vtt = getCachedCustomVtt(req.params.cacheId);
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -329,6 +383,42 @@ playbackRouter.get('/subtitles/cached/:cacheId.vtt', (req, res) => {
     typeof req.query.rev === 'string' && req.query.rev.trim() ? 'no-cache' : 'public, max-age=1800'
   );
   return res.status(200).send(vtt);
+});
+
+playbackRouter.get('/skip-markers/:titleSlug', async (req, res) => {
+  const titleSlug = normalizeSkipMarkerSlug(req.params.titleSlug);
+  const episodeNumber = normalizeSkipMarkerEpisodeNumber(req.query.episodeNumber);
+  const skipMarkers = await getSkipMarkers({ titleSlug, episodeNumber });
+  return res.json({ titleSlug, episodeNumber, skipMarkers });
+});
+
+playbackRouter.post('/skip-markers', requireAuth, async (req, res) => {
+  const body = req.body || {};
+  const result = await submitSkipMarkers({
+    user: req.user,
+    titleSlug: body.titleSlug,
+    episodeNumber: body.episodeNumber,
+    introStartSeconds: body.introStartSeconds,
+    introEndSeconds: body.introEndSeconds,
+    outroStartSeconds: body.outroStartSeconds,
+    applyToSeries: Boolean(body.applyToSeries),
+  });
+  return res.json(result);
+});
+
+playbackRouter.get('/story-bible/:titleSlug', optionalAuth, async (req, res) => {
+  const result = await getStoryBibleGlossary(req.params.titleSlug);
+  return res.json(result);
+});
+
+playbackRouter.put('/story-bible/:titleSlug', requireAuth, async (req, res) => {
+  const body = req.body || {};
+  const result = await saveStoryBibleGlossary({
+    titleSlug: req.params.titleSlug,
+    entries: body.entries,
+    userId: req.user.id,
+  });
+  return res.json(result);
 });
 
 playbackRouter.get('/subtitles/episode/:episodeId', async (req, res) => {

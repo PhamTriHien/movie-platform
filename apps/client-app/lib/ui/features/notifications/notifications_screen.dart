@@ -149,12 +149,31 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         return Icons.workspace_premium_outlined;
       case 'episode_update':
         return Icons.new_releases_outlined;
+      case 'comment_reply':
+        return Icons.forum_outlined;
       case 'watch_party':
         return Icons.groups_outlined;
       case 'support':
         return Icons.support_agent_outlined;
       default:
         return Icons.campaign_outlined;
+    }
+  }
+
+  String _categoryLabel(String category) {
+    switch (category) {
+      case 'billing':
+        return 'Gói cước';
+      case 'episode_update':
+        return 'Tập mới';
+      case 'comment_reply':
+        return 'Phản hồi bình luận';
+      case 'watch_party':
+        return 'Xem chung';
+      case 'support':
+        return 'Hỗ trợ';
+      default:
+        return 'Hệ thống';
     }
   }
 
@@ -285,18 +304,19 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
             separatorBuilder: (_, _) => const SizedBox(height: 10),
             itemBuilder: (context, index) {
               final item = _items[index];
+              final colors = AppThemeColors.of(context);
               return Semantics(
                 container: true,
                 child: AnimatedContainer(
                   duration: AppMotion.duration(context, AppMotion.medium),
                   curve: AppMotion.easeOut,
                   decoration: BoxDecoration(
-                    color: AppTheme.surface,
+                    color: colors.surface,
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(
                       color: item.isRead
                           ? AppTheme.borderSubtle
-                          : AppTheme.primary.withValues(alpha: 0.55),
+                          : colors.primary.withValues(alpha: 0.55),
                     ),
                   ),
                   clipBehavior: Clip.antiAlias,
@@ -310,13 +330,13 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                       onTap: () => _onTapItem(item),
                       leading: CircleAvatar(
                         backgroundColor: item.isRead
-                            ? AppTheme.surfaceElevated
-                            : AppTheme.navIndicator,
+                            ? colors.surfaceElevated
+                            : colors.primary.withValues(alpha: 0.16),
                         child: Icon(
                           _categoryIcon(item.category),
                           color: item.isRead
                               ? AppTheme.textSecondary
-                              : AppTheme.primary,
+                              : colors.primary,
                         ),
                       ),
                       title: Row(
@@ -336,8 +356,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                               width: 8,
                               height: 8,
                               margin: const EdgeInsets.only(left: 8),
-                              decoration: const BoxDecoration(
-                                color: AppTheme.primary,
+                              decoration: BoxDecoration(
+                                color: colors.primary,
                                 shape: BoxShape.circle,
                               ),
                             ),
@@ -355,12 +375,44 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                             ),
                           ),
                           const SizedBox(height: 6),
-                          Text(
-                            _formatDate(item.createdAt),
-                            style: const TextStyle(
-                              fontSize: 11,
-                              color: AppTheme.textSecondary,
-                            ),
+                          Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: item.category == 'comment_reply'
+                                      ? colors.primary.withValues(alpha: 0.16)
+                                      : colors.surfaceElevated,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: item.category == 'comment_reply'
+                                        ? colors.primary.withValues(alpha: 0.45)
+                                        : AppTheme.borderSubtle,
+                                  ),
+                                ),
+                                child: Text(
+                                  _categoryLabel(item.category),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: item.category == 'comment_reply'
+                                        ? colors.primary
+                                        : AppTheme.textSecondary,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                _formatDate(item.createdAt),
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: AppTheme.textSecondary,
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),

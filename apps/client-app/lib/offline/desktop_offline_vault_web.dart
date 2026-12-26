@@ -14,6 +14,7 @@ class DesktopOfflineVault {
     required String episodeId,
     required String manifestUrl,
     Map<String, String> headers = const {},
+    int? maxHeight,
     void Function(int completed, int total)? onProgress,
     bool Function()? isCancelled,
     Future<void> Function()? waitIfPaused,

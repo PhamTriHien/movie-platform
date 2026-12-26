@@ -19,6 +19,13 @@ class AppSettings {
     this.preferredSubtitleLanguage,
     this.subtitleDelayMs = 0,
     this.aiDubVoice,
+    this.themeSurfaceMode = 'default',
+    this.accentColorKey = 'gold',
+    this.downloadQuality = 'auto',
+    this.downloadOnWifiOnly = false,
+    this.smartDownloadsEnabled = false,
+    this.shortsAutoAdvance = false,
+    this.episodeSubtitleDelayMs = const <String, int>{},
   });
 
   static const List<String> allowedServerLanguages = [
@@ -47,6 +54,21 @@ class AppSettings {
     'boost',
   ];
 
+  static const List<String> allowedThemeSurfaceModes = [
+    'default',
+    'oled',
+  ];
+
+  static const List<String> allowedAccentColorKeys = [
+    'gold',
+    'crimson',
+    'cyan',
+    'emerald',
+    'violet',
+  ];
+
+  static const int maxEpisodeSubtitleDelayEntries = 50;
+
   final String preferredServerLanguage;
   final String defaultQuality;
   final bool autoPlayNext;
@@ -66,10 +88,54 @@ class AppSettings {
   final String? preferredSubtitleLanguage;
   final int subtitleDelayMs;
   final String? aiDubVoice;
+  final String themeSurfaceMode;
+  final String accentColorKey;
+  final String downloadQuality;
+  final bool downloadOnWifiOnly;
+  final bool smartDownloadsEnabled;
+  final bool shortsAutoAdvance;
+  final Map<String, int> episodeSubtitleDelayMs;
 
   static String? _normalizeOptionalString(Object? raw) {
     final value = raw?.toString().trim();
     return (value != null && value.isNotEmpty) ? value : null;
+  }
+
+  static Map<String, int> _sanitizeEpisodeSubtitleDelays(
+    Map<Object?, Object?>? raw,
+  ) {
+    if (raw == null || raw.isEmpty) {
+      return const <String, int>{};
+    }
+    final deduped = <String, int>{};
+    for (final entry in raw.entries) {
+      final key = entry.key?.toString().trim() ?? '';
+      if (key.isEmpty) continue;
+      final value = entry.value;
+      final parsed = value is num
+          ? value.toInt()
+          : int.tryParse(value?.toString().trim() ?? '');
+      if (parsed == null) continue;
+      deduped.remove(key);
+      deduped[key] = parsed.clamp(-10000, 10000);
+    }
+    if (deduped.isEmpty) {
+      return const <String, int>{};
+    }
+    final entries = deduped.entries.toList(growable: false);
+    final sliced = entries.length > maxEpisodeSubtitleDelayEntries
+        ? entries.sublist(entries.length - maxEpisodeSubtitleDelayEntries)
+        : entries;
+    return Map<String, int>.unmodifiable(Map<String, int>.fromEntries(sliced));
+  }
+
+  static bool _intMapEquals(Map<String, int> a, Map<String, int> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (b[entry.key] != entry.value) return false;
+    }
+    return true;
   }
 
   AppSettings copyWith({
@@ -92,6 +158,13 @@ class AppSettings {
     String? preferredSubtitleLanguage,
     int? subtitleDelayMs,
     String? aiDubVoice,
+    String? themeSurfaceMode,
+    String? accentColorKey,
+    String? downloadQuality,
+    bool? downloadOnWifiOnly,
+    bool? smartDownloadsEnabled,
+    bool? shortsAutoAdvance,
+    Map<String, int>? episodeSubtitleDelayMs,
   }) {
     return AppSettings(
       preferredServerLanguage:
@@ -124,6 +197,22 @@ class AppSettings {
       subtitleDelayMs:
           (subtitleDelayMs ?? this.subtitleDelayMs).clamp(-10000, 10000),
       aiDubVoice: aiDubVoice ?? this.aiDubVoice,
+      themeSurfaceMode: allowedThemeSurfaceModes.contains(themeSurfaceMode)
+          ? themeSurfaceMode!
+          : this.themeSurfaceMode,
+      accentColorKey: allowedAccentColorKeys.contains(accentColorKey)
+          ? accentColorKey!
+          : this.accentColorKey,
+      downloadQuality: allowedQualities.contains(downloadQuality)
+          ? downloadQuality!
+          : this.downloadQuality,
+      downloadOnWifiOnly: downloadOnWifiOnly ?? this.downloadOnWifiOnly,
+      smartDownloadsEnabled:
+          smartDownloadsEnabled ?? this.smartDownloadsEnabled,
+      shortsAutoAdvance: shortsAutoAdvance ?? this.shortsAutoAdvance,
+      episodeSubtitleDelayMs: episodeSubtitleDelayMs != null
+          ? _sanitizeEpisodeSubtitleDelays(episodeSubtitleDelayMs)
+          : this.episodeSubtitleDelayMs,
     );
   }
 
@@ -152,6 +241,13 @@ class AppSettings {
         'subtitleDelayMs': subtitleDelayMs,
         if (aiDubVoice != null && aiDubVoice!.isNotEmpty)
           'aiDubVoice': aiDubVoice,
+        'themeSurfaceMode': themeSurfaceMode,
+        'accentColorKey': accentColorKey,
+        'downloadQuality': downloadQuality,
+        'downloadOnWifiOnly': downloadOnWifiOnly,
+        'smartDownloadsEnabled': smartDownloadsEnabled,
+        'shortsAutoAdvance': shortsAutoAdvance,
+        'episodeSubtitleDelayMs': episodeSubtitleDelayMs,
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
@@ -159,6 +255,9 @@ class AppSettings {
     final rawQuality = json['defaultQuality']?.toString();
     final rawFitMode = json['fitMode']?.toString();
     final rawAudioMode = json['audioEnhancementMode']?.toString();
+    final rawSurfaceMode = json['themeSurfaceMode']?.toString();
+    final rawAccentKey = json['accentColorKey']?.toString();
+    final rawDownloadQuality = json['downloadQuality']?.toString();
     final rawFontSize = (json['subtitleFontSize'] as num?)?.toDouble() ?? 22.0;
     final rawOpacity = (json['subtitleBgOpacity'] as num?)?.toDouble() ?? 0.65;
     final rawBottomOffset = (json['subtitleBottomOffset'] as num?)?.toDouble();
@@ -166,6 +265,7 @@ class AppSettings {
     final rawSpeed = (json['playbackSpeed'] as num?)?.toDouble();
     final rawVolume = (json['volume'] as num?)?.toDouble();
     final rawDelayMs = (json['subtitleDelayMs'] as num?)?.toInt() ?? 0;
+    final rawEpisodeDelays = json['episodeSubtitleDelayMs'];
 
     return AppSettings(
       preferredServerLanguage: allowedServerLanguages.contains(rawLang)
@@ -200,6 +300,86 @@ class AppSettings {
           _normalizeOptionalString(json['preferredSubtitleLanguage']),
       subtitleDelayMs: rawDelayMs.clamp(-10000, 10000),
       aiDubVoice: _normalizeOptionalString(json['aiDubVoice']),
+      themeSurfaceMode: allowedThemeSurfaceModes.contains(rawSurfaceMode)
+          ? rawSurfaceMode!
+          : 'default',
+      accentColorKey: allowedAccentColorKeys.contains(rawAccentKey)
+          ? rawAccentKey!
+          : 'gold',
+      downloadQuality: allowedQualities.contains(rawDownloadQuality)
+          ? rawDownloadQuality!
+          : 'auto',
+      downloadOnWifiOnly: (json['downloadOnWifiOnly'] as bool?) ?? false,
+      smartDownloadsEnabled: (json['smartDownloadsEnabled'] as bool?) ?? false,
+      shortsAutoAdvance: (json['shortsAutoAdvance'] as bool?) ?? false,
+      episodeSubtitleDelayMs: rawEpisodeDelays is Map
+          ? _sanitizeEpisodeSubtitleDelays(rawEpisodeDelays)
+          : const <String, int>{},
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is AppSettings &&
+        other.preferredServerLanguage == preferredServerLanguage &&
+        other.defaultQuality == defaultQuality &&
+        other.autoPlayNext == autoPlayNext &&
+        other.autoSkipIntro == autoSkipIntro &&
+        other.audioEnhancementMode == audioEnhancementMode &&
+        other.subtitleFontSize == subtitleFontSize &&
+        other.subtitleColorHex == subtitleColorHex &&
+        other.subtitleBgOpacity == subtitleBgOpacity &&
+        other.subtitleOutlineEnabled == subtitleOutlineEnabled &&
+        other.subtitleBottomOffset == subtitleBottomOffset &&
+        other.playbackSpeed == playbackSpeed &&
+        other.volume == volume &&
+        other.isMuted == isMuted &&
+        other.fitMode == fitMode &&
+        other.preferredAudioLanguage == preferredAudioLanguage &&
+        other.subtitlesEnabled == subtitlesEnabled &&
+        other.preferredSubtitleLanguage == preferredSubtitleLanguage &&
+        other.subtitleDelayMs == subtitleDelayMs &&
+        other.aiDubVoice == aiDubVoice &&
+        other.themeSurfaceMode == themeSurfaceMode &&
+        other.accentColorKey == accentColorKey &&
+        other.downloadQuality == downloadQuality &&
+        other.downloadOnWifiOnly == downloadOnWifiOnly &&
+        other.smartDownloadsEnabled == smartDownloadsEnabled &&
+        other.shortsAutoAdvance == shortsAutoAdvance &&
+        _intMapEquals(other.episodeSubtitleDelayMs, episodeSubtitleDelayMs);
+  }
+
+  @override
+  int get hashCode => Object.hashAll([
+        preferredServerLanguage,
+        defaultQuality,
+        autoPlayNext,
+        autoSkipIntro,
+        audioEnhancementMode,
+        subtitleFontSize,
+        subtitleColorHex,
+        subtitleBgOpacity,
+        subtitleOutlineEnabled,
+        subtitleBottomOffset,
+        playbackSpeed,
+        volume,
+        isMuted,
+        fitMode,
+        preferredAudioLanguage,
+        subtitlesEnabled,
+        preferredSubtitleLanguage,
+        subtitleDelayMs,
+        aiDubVoice,
+        themeSurfaceMode,
+        accentColorKey,
+        downloadQuality,
+        downloadOnWifiOnly,
+        smartDownloadsEnabled,
+        shortsAutoAdvance,
+        Object.hashAllUnordered(
+          episodeSubtitleDelayMs.entries
+              .map((e) => Object.hash(e.key, e.value)),
+        ),
+      ]);
 }

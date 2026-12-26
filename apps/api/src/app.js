@@ -8,16 +8,24 @@ import yaml from 'js-yaml';
 import swaggerUi from 'swagger-ui-express';
 import { errorHandler, notFoundHandler } from './common/errors.js';
 import { jsonCompressionMiddleware } from './common/compression.middleware.js';
+import { httpMetricsMiddleware } from './common/http-metrics.js';
 import { requestContextMiddleware } from './common/logger.js';
-import { createRateLimiter, securityHeadersMiddleware } from './common/security.middleware.js';
+import {
+  createRateLimitActorMiddleware,
+  createRateLimiter,
+  securityHeadersMiddleware,
+} from './common/security.middleware.js';
 import { env } from './config/env.js';
 import { activityRouter } from './modules/activity/activity.routes.js';
+import { adminRouter } from './modules/admin/admin.routes.js';
 import { adsRouter } from './modules/ads/ads.routes.js';
 import { authRouter } from './modules/auth/auth.routes.js';
 import { devicesRouter } from './modules/auth/devices.routes.js';
+import { optionalAuth } from './modules/auth/supabase-auth.middleware.js';
 import { billingRouter } from './modules/billing/billing.routes.js';
 import { catalogRouter } from './modules/catalog/catalog.routes.js';
 import { coinsRouter } from './modules/coins/coins.routes.js';
+import { eventsRouter } from './modules/events/events.routes.js';
 import { notificationsRouter } from './modules/notifications/notifications.routes.js';
 import { offlineRouter } from './modules/offline/offline.routes.js';
 import { drmLicenseHandler, playbackRouter } from './modules/playback/playback.routes.js';
@@ -63,6 +71,7 @@ export function createApp() {
   app.disable('x-powered-by');
   app.set('trust proxy', env.trustProxy);
   app.use(requestContextMiddleware);
+  app.use(httpMetricsMiddleware);
   app.use(securityHeadersMiddleware);
 
   const authRateLimiter = createRateLimiter({
@@ -142,9 +151,36 @@ export function createApp() {
     })
   );
 
+  const rateLimitActorMiddleware = createRateLimitActorMiddleware(optionalAuth, {
+    skip: (req) => {
+      const pathOnly = req.path || '';
+      const original = req.originalUrl || '';
+      return (
+        pathOnly.startsWith('/health') ||
+        pathOnly.startsWith('/billing/webhooks') ||
+        pathOnly.startsWith('/catalog/image-proxy') ||
+        pathOnly.startsWith('/playback/hls-proxy') ||
+        pathOnly.startsWith('/playback/embed-frame') ||
+        pathOnly.startsWith('/playback/ai-dub/tts') ||
+        pathOnly.startsWith('/playback/subtitles/vtt') ||
+        pathOnly.startsWith('/playback/subtitles/cached') ||
+        pathOnly.startsWith('/events/stream') ||
+        original.startsWith('/v1/health') ||
+        original.startsWith('/v1/billing/webhooks') ||
+        original.startsWith('/v1/catalog/image-proxy') ||
+        original.startsWith('/v1/playback/hls-proxy') ||
+        original.startsWith('/v1/playback/embed-frame') ||
+        original.startsWith('/v1/playback/ai-dub/tts') ||
+        original.startsWith('/v1/playback/subtitles/vtt') ||
+        original.startsWith('/v1/playback/subtitles/cached') ||
+        original.startsWith('/v1/events/stream')
+      );
+    },
+  });
+
   app.use(cookieParser());
   app.use(jsonCompressionMiddleware);
-  app.use('/v1', generalApiLimiter);
+  app.use('/v1', rateLimitActorMiddleware, generalApiLimiter);
 
   // Widevine license challenges arrive as binary octet-stream payloads and must stay a raw Buffer.
   app.post(
@@ -184,6 +220,8 @@ export function createApp() {
   app.use('/v1/watch-party', writeRateLimiter, watchPartyRouter);
   app.use('/v1/telemetry', telemetryRouter);
   app.use('/v1/ads', adsRouter);
+  app.use('/v1/events', eventsRouter);
+  app.use('/v1/admin', adminRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

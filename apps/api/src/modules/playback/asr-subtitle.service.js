@@ -26,6 +26,10 @@ import {
   translateTextsWithMeta,
 } from './subtitle.service.js';
 import {
+  applyUserGlossaryToStoryBible,
+  loadUserStoryBibleGlossary,
+} from './story-bible-store.service.js';
+import {
   createEpisodeStoryBible,
   mergeStoryBibleGlossary,
 } from './subtitle-context-translator.js';
@@ -1427,11 +1431,19 @@ export async function startAutoSubtitleJob({
   await assertSafeExternalUrl(resolved.streamUrl);
 
   const safeStart = Math.max(0, Number(startSeconds) || 0);
+  const effectiveTitleSlug =
+    resolved.filmContext?.titleSlug || (typeof titleSlug === 'string' ? titleSlug.trim() : '');
+  const userGlossary = effectiveTitleSlug
+    ? await loadUserStoryBibleGlossary(effectiveTitleSlug)
+    : null;
   const jobKey = `${episodeId.trim()}::${normalizeStreamUrlForCache(resolved.streamUrl)}`;
   const existing = jobsByKey.get(jobKey);
 
   if (existing && existing.status !== 'error') {
     existing.filmContext = { ...existing.filmContext, ...resolved.filmContext };
+    if (userGlossary?.entries?.length > 0) {
+      applyUserGlossaryToStoryBible(existing.storyBible, userGlossary);
+    }
     const canReuseCompleted =
       existing.status === 'completed' &&
       (existing.coveredRanges.length === 0 ||
@@ -1512,6 +1524,9 @@ export async function startAutoSubtitleJob({
     if (diskHit.glossary && typeof diskHit.glossary === 'object') {
       mergeStoryBibleGlossary(hydratedStoryBible, diskHit.glossary);
     }
+    if (userGlossary?.entries?.length > 0) {
+      applyUserGlossaryToStoryBible(hydratedStoryBible, userGlossary);
+    }
     const hydratedJob = {
       jobId,
       jobKey,
@@ -1581,6 +1596,10 @@ export async function startAutoSubtitleJob({
 
   const jobId = crypto.randomUUID();
   const cacheId = crypto.randomUUID();
+  const initialStoryBible = createEpisodeStoryBible();
+  if (userGlossary?.entries?.length > 0) {
+    applyUserGlossaryToStoryBible(initialStoryBible, userGlossary);
+  }
   const job = {
     jobId,
     jobKey,
@@ -1599,7 +1618,7 @@ export async function startAutoSubtitleJob({
     durationSeconds: resolved.durationSeconds,
     filmContext: resolved.filmContext || {},
     previousTranslatedLines: [],
-    storyBible: createEpisodeStoryBible(),
+    storyBible: initialStoryBible,
     translationEngine: 'unknown',
     asrModel: env.asrWhisperModel || 'auto',
     activeCursorSeconds: safeStart,
@@ -1687,11 +1706,19 @@ export async function startProgressiveTranslationJob({
   );
 
   const storyBible = createEpisodeStoryBible();
+  const effectiveTitleSlug =
+    compactCtx.titleSlug || (typeof context?.titleSlug === 'string' ? context.titleSlug.trim() : '');
+  const userGlossary = effectiveTitleSlug
+    ? await loadUserStoryBibleGlossary(effectiveTitleSlug)
+    : null;
+  if (userGlossary?.entries?.length > 0) {
+    applyUserGlossaryToStoryBible(storyBible, userGlossary);
+  }
 
   if (cues.length <= PROGRESSIVE_SYNC_THRESHOLD) {
     const translatedTexts = await translateTextsToVietnamese(
       cues.map((cue) => cue.text),
-      { ...compactCtx, storyBible }
+      { ...compactCtx, storyBible, _userGlossaryApplied: true }
     );
     const translatedCues = cues.map((cue, idx) => ({
       ...cue,
@@ -1716,7 +1743,8 @@ export async function startProgressiveTranslationJob({
     };
   }
 
-  const jobKey = sourceCacheKey ? `prog:${sourceCacheKey}` : null;
+  const glossarySuffix = userGlossary?.versionHash ? `:g=${userGlossary.versionHash}` : '';
+  const jobKey = sourceCacheKey ? `prog:${sourceCacheKey}${glossarySuffix}` : null;
   if (jobKey) {
     const existing = jobsByKey.get(jobKey);
     if (existing && (existing.status === 'ready' || existing.status === 'completed')) {

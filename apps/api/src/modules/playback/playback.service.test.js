@@ -46,6 +46,9 @@ import {
   renewPlaybackSession,
   serveSignedEmbedFrame,
 } from './playback.service.js';
+import { submitSkipMarkers } from './skip-markers.service.js';
+import { saveStoryBibleGlossary } from './story-bible-store.service.js';
+import { clearSubtitleCaches, storeCustomVtt } from './subtitle.service.js';
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -1772,5 +1775,98 @@ test('health diagnostics, X-Request-Id middleware, Swagger production guard, and
     else process.env.DATABASE_SSL_REJECT_UNAUTHORIZED = prevReject;
     if (prevLogLevel === undefined) delete process.env.LOG_LEVEL;
     else process.env.LOG_LEVEL = prevLogLevel;
+  }
+});
+
+test('playback routes expose skip-markers, story-bible glossary, and subtitle export endpoints with auth guards', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'playback-wave1b-routes-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  clearSubtitleCaches();
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Skip markers GET & auth guard on POST
+    const emptySkipRes = await fetch(`${baseUrl}/v1/playback/skip-markers/naruto?episodeNumber=1`);
+    assert.equal(emptySkipRes.status, 200);
+    assert.deepEqual(await emptySkipRes.json(), {
+      titleSlug: 'naruto',
+      episodeNumber: 1,
+      skipMarkers: null,
+    });
+
+    const unauthPostSkip = await fetch(`${baseUrl}/v1/playback/skip-markers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ titleSlug: 'naruto', episodeNumber: 1, introStartSeconds: 0, introEndSeconds: 90 }),
+    });
+    assert.equal(unauthPostSkip.status, 401);
+
+    await submitSkipMarkers({
+      user: { id: 'admin-route-1', role: 'admin' },
+      titleSlug: 'naruto',
+      applyToSeries: true,
+      introStartSeconds: 5,
+      introEndSeconds: 90,
+      outroStartSeconds: 1320,
+    });
+    const hitSkipRes = await fetch(`${baseUrl}/v1/playback/skip-markers/naruto?episodeNumber=7`);
+    assert.equal(hitSkipRes.status, 200);
+    const hitSkipJson = await hitSkipRes.json();
+    assert.equal(hitSkipJson.titleSlug, 'naruto');
+    assert.equal(hitSkipJson.episodeNumber, 7);
+    assert.deepEqual(hitSkipJson.skipMarkers, {
+      introStartSeconds: 5,
+      introEndSeconds: 90,
+      outroStartSeconds: 1320,
+      source: 'admin',
+    });
+
+    // Story Bible GET & auth guard on PUT
+    const unauthPutBible = await fetch(`${baseUrl}/v1/playback/story-bible/naruto`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ entries: [{ source: '木叶', target: 'Làng Lá' }] }),
+    });
+    assert.equal(unauthPutBible.status, 401);
+
+    await saveStoryBibleGlossary({
+      titleSlug: 'naruto',
+      entries: [{ source: '木叶', target: 'Làng Lá', note: 'Làng ninja' }],
+      userId: 'u-route-1',
+    });
+    const getBibleRes = await fetch(`${baseUrl}/v1/playback/story-bible/naruto`);
+    assert.equal(getBibleRes.status, 200);
+    const getBibleJson = await getBibleRes.json();
+    assert.equal(getBibleJson.titleSlug, 'naruto');
+    assert.deepEqual(getBibleJson.entries, [{ source: '木叶', target: 'Làng Lá', note: 'Làng ninja' }]);
+    assert.ok(getBibleJson.updatedAt);
+
+    // Subtitle export route
+    const cacheId = '22222222-3333-4444-8555-666666666666';
+    storeCustomVtt(cacheId, 'WEBVTT\n\n00:00:01.000 --> 00:00:03.250\nLàng Lá muôn năm!\n');
+    const exportRes = await fetch(
+      `${baseUrl}/v1/playback/subtitles/export?cacheId=${cacheId}&format=srt&filename=naruto-ep1`
+    );
+    assert.equal(exportRes.status, 200);
+    assert.equal(exportRes.headers.get('content-type'), 'application/x-subrip; charset=utf-8');
+    assert.equal(exportRes.headers.get('content-disposition'), 'attachment; filename="naruto-ep1.srt"');
+    assert.equal(
+      await exportRes.text(),
+      '1\n00:00:01,000 --> 00:00:03,250\nLàng Lá muôn năm!\n'
+    );
+  } finally {
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    clearSubtitleCaches();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

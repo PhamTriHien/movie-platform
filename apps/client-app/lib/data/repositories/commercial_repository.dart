@@ -3,6 +3,221 @@ import '../../domain/models/commercial_models.dart';
 import '../../domain/ports/auth_session_port.dart';
 import '../services/api_client.dart';
 
+class AdminServiceCheck {
+  const AdminServiceCheck({
+    required this.configured,
+    required this.ok,
+    this.latencyMs,
+  });
+
+  final bool configured;
+  final bool ok;
+  final int? latencyMs;
+
+  factory AdminServiceCheck.fromJson(Map<String, dynamic> json) {
+    return AdminServiceCheck(
+      configured: json['configured'] == true,
+      ok: json['ok'] == true,
+      latencyMs: (json['latencyMs'] as num?)?.toInt(),
+    );
+  }
+}
+
+class AdminProviderHealthItem {
+  const AdminProviderHealthItem({
+    required this.providerKey,
+    required this.state,
+    required this.failures,
+    required this.successes,
+    this.consecutiveFailures = 0,
+    this.openUntil = 0,
+    this.emaLatencyMs,
+    this.priorityScore,
+  });
+
+  final String providerKey;
+  final String state;
+  final int failures;
+  final int successes;
+  final int consecutiveFailures;
+  final int openUntil;
+  final int? emaLatencyMs;
+  final double? priorityScore;
+
+  factory AdminProviderHealthItem.fromJson(Map<String, dynamic> json) {
+    return AdminProviderHealthItem(
+      providerKey: (json['providerKey'] ?? '').toString(),
+      state: (json['state'] ?? 'closed').toString(),
+      failures: (json['failures'] as num?)?.toInt() ?? 0,
+      successes: (json['successes'] as num?)?.toInt() ?? 0,
+      consecutiveFailures: (json['consecutiveFailures'] as num?)?.toInt() ?? 0,
+      openUntil: (json['openUntil'] as num?)?.toInt() ?? 0,
+      emaLatencyMs: (json['emaLatencyMs'] as num?)?.round(),
+      priorityScore: (json['priorityScore'] as num?)?.toDouble(),
+    );
+  }
+}
+
+class AdminHttpMetrics {
+  const AdminHttpMetrics({
+    this.windowSeconds = 300,
+    this.requests = 0,
+    this.errors4xx = 0,
+    this.errors5xx = 0,
+    this.errorRate = 0.0,
+    this.avgMs = 0.0,
+    this.p50Ms = 0,
+    this.p95Ms = 0,
+    this.p99Ms = 0,
+  });
+
+  final int windowSeconds;
+  final int requests;
+  final int errors4xx;
+  final int errors5xx;
+  final double errorRate;
+  final double avgMs;
+  final int p50Ms;
+  final int p95Ms;
+  final int p99Ms;
+
+  factory AdminHttpMetrics.fromJson(Map<String, dynamic> json) {
+    return AdminHttpMetrics(
+      windowSeconds: (json['windowSeconds'] as num?)?.toInt() ?? 300,
+      requests: (json['requests'] as num?)?.toInt() ?? 0,
+      errors4xx: (json['errors4xx'] as num?)?.toInt() ?? 0,
+      errors5xx: (json['errors5xx'] as num?)?.toInt() ?? 0,
+      errorRate: (json['errorRate'] as num?)?.toDouble() ?? 0.0,
+      avgMs: (json['avgMs'] as num?)?.toDouble() ?? 0.0,
+      p50Ms: (json['p50Ms'] as num?)?.round() ?? 0,
+      p95Ms: (json['p95Ms'] as num?)?.round() ?? 0,
+      p99Ms: (json['p99Ms'] as num?)?.round() ?? 0,
+    );
+  }
+}
+
+class AdminHlsPrewarmStats {
+  const AdminHlsPrewarmStats({
+    this.playlists = 0,
+    this.segments = 0,
+    this.segmentBytes = 0,
+    this.maxSegmentBytes = 0,
+    this.inFlightPlaylists = 0,
+    this.inFlightSegments = 0,
+    this.activePrewarms = 0,
+  });
+
+  final int playlists;
+  final int segments;
+  final int segmentBytes;
+  final int maxSegmentBytes;
+  final int inFlightPlaylists;
+  final int inFlightSegments;
+  final int activePrewarms;
+
+  factory AdminHlsPrewarmStats.fromJson(Map<String, dynamic> json) {
+    return AdminHlsPrewarmStats(
+      playlists: (json['playlists'] as num?)?.toInt() ?? 0,
+      segments: (json['segments'] as num?)?.toInt() ?? 0,
+      segmentBytes: (json['segmentBytes'] as num?)?.toInt() ?? 0,
+      maxSegmentBytes: (json['maxSegmentBytes'] as num?)?.toInt() ?? 0,
+      inFlightPlaylists: (json['inFlightPlaylists'] as num?)?.toInt() ?? 0,
+      inFlightSegments: (json['inFlightSegments'] as num?)?.toInt() ?? 0,
+      activePrewarms: (json['activePrewarms'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class AdminSseStats {
+  const AdminSseStats({
+    this.activeUsers = 0,
+    this.activeConnections = 0,
+  });
+
+  final int activeUsers;
+  final int activeConnections;
+
+  factory AdminSseStats.fromJson(Map<String, dynamic> json) {
+    return AdminSseStats(
+      activeUsers: (json['activeUsers'] as num?)?.toInt() ?? 0,
+      activeConnections: (json['activeConnections'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class AdminDiagnosticsSnapshot {
+  const AdminDiagnosticsSnapshot({
+    required this.status,
+    required this.uptimeSeconds,
+    required this.rssMb,
+    required this.heapUsedMb,
+    required this.checks,
+    required this.providers,
+    required this.httpMetrics,
+    required this.hlsPrewarm,
+    required this.sse,
+    required this.activePlaybackLeases,
+  });
+
+  final String status;
+  final int uptimeSeconds;
+  final double rssMb;
+  final double heapUsedMb;
+  final Map<String, AdminServiceCheck> checks;
+  final List<AdminProviderHealthItem> providers;
+  final AdminHttpMetrics httpMetrics;
+  final AdminHlsPrewarmStats hlsPrewarm;
+  final AdminSseStats sse;
+  final int activePlaybackLeases;
+
+  factory AdminDiagnosticsSnapshot.fromJson(Map<String, dynamic> json) {
+    final memory = json['memory'] is Map
+        ? Map<String, dynamic>.from(json['memory'] as Map)
+        : const <String, dynamic>{};
+    final rawChecks = json['checks'] is Map
+        ? Map<String, dynamic>.from(json['checks'] as Map)
+        : const <String, dynamic>{};
+    final checks = <String, AdminServiceCheck>{};
+    for (final entry in rawChecks.entries) {
+      if (entry.value is Map) {
+        checks[entry.key] = AdminServiceCheck.fromJson(
+          Map<String, dynamic>.from(entry.value as Map),
+        );
+      }
+    }
+    final rawProviders = json['providers'] is List
+        ? json['providers'] as List<dynamic>
+        : const <dynamic>[];
+    final providers = rawProviders
+        .whereType<Map>()
+        .map((e) => AdminProviderHealthItem.fromJson(Map<String, dynamic>.from(e)))
+        .toList(growable: false);
+    final rawHttp = json['httpMetrics'] is Map
+        ? Map<String, dynamic>.from(json['httpMetrics'] as Map)
+        : const <String, dynamic>{};
+    final rawHls = json['hlsPrewarm'] is Map
+        ? Map<String, dynamic>.from(json['hlsPrewarm'] as Map)
+        : const <String, dynamic>{};
+    final rawSse = json['sse'] is Map
+        ? Map<String, dynamic>.from(json['sse'] as Map)
+        : const <String, dynamic>{};
+
+    return AdminDiagnosticsSnapshot(
+      status: (json['status'] ?? 'degraded').toString(),
+      uptimeSeconds: (json['uptimeSeconds'] as num?)?.toInt() ?? 0,
+      rssMb: (memory['rssMb'] as num?)?.toDouble() ?? 0.0,
+      heapUsedMb: (memory['heapUsedMb'] as num?)?.toDouble() ?? 0.0,
+      checks: checks,
+      providers: providers,
+      httpMetrics: AdminHttpMetrics.fromJson(rawHttp),
+      hlsPrewarm: AdminHlsPrewarmStats.fromJson(rawHls),
+      sse: AdminSseStats.fromJson(rawSse),
+      activePlaybackLeases:
+          (json['activePlaybackLeases'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 class CommercialRepository {
   CommercialRepository({
     required this._apiClient,
@@ -373,5 +588,40 @@ class CommercialRepository {
       body: {'isActive': isActive},
     );
     return AdCampaignItem.fromJson(json as Map<String, dynamic>);
+  }
+
+  Future<AdminDiagnosticsSnapshot> fetchAdminDiagnostics() async {
+    final json = await _apiClient.getJson('/v1/admin/diagnostics');
+    if (json is Map<String, dynamic>) {
+      return AdminDiagnosticsSnapshot.fromJson(json);
+    }
+    if (json is Map) {
+      return AdminDiagnosticsSnapshot.fromJson(Map<String, dynamic>.from(json));
+    }
+    throw const FormatException('Dữ liệu chẩn đoán hệ thống không hợp lệ.');
+  }
+
+  Future<String> resetAdminCircuits({String? providerKey}) async {
+    final cleanKey = providerKey?.trim();
+    final json = await _apiClient.postJson(
+      '/v1/admin/reset-circuits',
+      body: {
+        if (cleanKey != null && cleanKey.isNotEmpty) 'providerKey': cleanKey,
+      },
+    );
+    if (json is Map && json['providerKey'] != null) {
+      return json['providerKey'].toString();
+    }
+    return (cleanKey != null && cleanKey.isNotEmpty) ? cleanKey : 'all';
+  }
+
+  Future<List<String>> resetAdminCache() async {
+    final json = await _apiClient.postJson('/v1/admin/reset-cache');
+    if (json is Map && json['cleared'] is List) {
+      return (json['cleared'] as List<dynamic>)
+          .map((e) => e.toString())
+          .toList(growable: false);
+    }
+    return const <String>[];
   }
 }

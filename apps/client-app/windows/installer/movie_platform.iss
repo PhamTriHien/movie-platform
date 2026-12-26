@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.27"
+  #define AppVersion "1.0.28"
 #endif
 
 #define AppName "Rạp Phim Trực Tuyến"

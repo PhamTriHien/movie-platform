@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { optionalAuth } from '../auth/supabase-auth.middleware.js';
+import { parseKidsFlag } from '../catalog/catalog.service.js';
 import { resolveRequestPublicUrl } from '../playback/playback.routes.js';
 import {
   getShortEpisodes,
@@ -33,6 +34,7 @@ shortsRouter.get('/feed', optionalAuth, async (req, res) => {
   const excludeIds = typeof req.query.excludeIds === 'string'
     ? req.query.excludeIds.split(',').map((s) => s.trim()).filter(Boolean)
     : [];
+  const kids = parseKidsFlag(req.query.kids);
 
   const payload = await getShortsFeed({
     tab,
@@ -45,6 +47,7 @@ shortsRouter.get('/feed', optionalAuth, async (req, res) => {
     apiPublicUrl: resolveRequestPublicUrl(req),
     refresh,
     excludeIds,
+    kids,
   });
   res.json(payload);
 });

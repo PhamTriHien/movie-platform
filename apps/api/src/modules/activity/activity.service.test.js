@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { closeAllSseConnections, subscribeUserEvents } from '../../common/events.bus.js';
 import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
 import {
@@ -23,17 +25,20 @@ import {
   addToWatchlist,
   clearSearchHistory,
   clearWatchProgress,
+  deleteUserCollection,
   deleteViewerProfile,
   deleteWatchProgress,
   getUserAppSettings,
   getWatchProgressByEpisode,
   listContinueWatching,
   listSearchHistory,
+  listUserCollections,
   listViewerProfiles,
   listWatchlist,
   removeFromWatchlist,
   syncUserBootstrap,
   updateUserAppSettings,
+  upsertUserCollection,
   upsertViewerProfile,
   upsertWatchProgress,
 } from './activity.service.js';
@@ -988,6 +993,216 @@ test('listContinueWatching normalizes raw Chinese episodeTitle and recovers blan
     assert.equal(item2.title, 'Co Tich Mua Dong');
     assert.equal(item2.episodeTitle, 'Tập 3 (Tiếng Trung)');
   } finally {
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalRest;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('activity.service syncs UserCollections CRUD, LWW + tombstones, watchHistoryPausedByProfile, per-profile pinHash/maxMaturity, and SSE sync_invalidated events', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'activity-collections-sync-'));
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalRest = env.supabaseRestEnabled;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+
+  const userId = 'user-collections-1';
+  const sseChunks = [];
+  const sseEmitter = new EventEmitter();
+  const mockSseRes = {
+    headersSent: false,
+    writableEnded: false,
+    destroyed: false,
+    setHeader() {},
+    flushHeaders() {
+      this.headersSent = true;
+    },
+    write(chunk) {
+      sseChunks.push(String(chunk));
+      return true;
+    },
+    end() {
+      this.writableEnded = true;
+      sseEmitter.emit('close');
+    },
+    on(evt, fn) {
+      sseEmitter.on(evt, fn);
+    },
+    off(evt, fn) {
+      sseEmitter.off(evt, fn);
+    },
+  };
+  const unsubscribe = subscribeUserEvents(userId, mockSseRes);
+
+  try {
+    const kidsProfile = await upsertViewerProfile({
+      userId,
+      profileId: 'kids-a',
+      name: 'Bé Bi',
+      isKids: true,
+      pinHash: 'sha256:kids-pin-1',
+      updatedAt: '2026-12-20T10:00:00.000Z',
+    });
+    assert.equal(kidsProfile.maxMaturity, 'kids');
+    assert.equal(kidsProfile.pinHash, 'sha256:kids-pin-1');
+
+    const adultDefault = await upsertViewerProfile({
+      userId,
+      profileId: 'adult-a',
+      name: 'Người lớn',
+      isKids: false,
+      updatedAt: '2026-12-20T10:00:00.000Z',
+    });
+    assert.equal(adultDefault.maxMaturity, 'adult');
+    assert.equal(adultDefault.pinHash, null);
+
+    const teenProfile = await upsertViewerProfile({
+      userId,
+      profileId: 'teen-a',
+      name: 'Minh',
+      isKids: false,
+      maxMaturity: 'teen',
+      pinHash: 'sha256:teen-pin-2',
+      updatedAt: '2026-12-20T10:00:00.000Z',
+    });
+    assert.equal(teenProfile.maxMaturity, 'teen');
+    assert.equal(teenProfile.pinHash, 'sha256:teen-pin-2');
+
+    await assert.rejects(
+      () =>
+        upsertViewerProfile({
+          userId,
+          profileId: 'bad-mat',
+          name: 'Bad',
+          maxMaturity: 'invalid-tier',
+        }),
+      (err) => err instanceof HttpError && err.statusCode === 400
+    );
+
+    const createdCol = await upsertUserCollection({
+      userId,
+      profileId: 'default',
+      collectionId: 'col-weekend',
+      name: 'Phim Cuối Tuần',
+      titleSlugs: ['phim-1', 'phim-2', 'phim-1'],
+      updatedAt: '2026-12-20T10:00:00.000Z',
+    });
+    assert.deepEqual(createdCol.titleSlugs, ['phim-1', 'phim-2']);
+    assert.equal(createdCol.deletedAt, null);
+
+    const staleWrite = await upsertUserCollection({
+      userId,
+      profileId: 'default',
+      collectionId: 'col-weekend',
+      name: 'Old Name',
+      titleSlugs: ['phim-old'],
+      updatedAt: '2026-12-19T08:00:00.000Z',
+    });
+    assert.equal(staleWrite.name, 'Phim Cuối Tuần');
+
+    await upsertUserCollection({
+      userId,
+      profileId: 'default',
+      collectionId: 'col-to-delete',
+      name: 'Sắp Xóa',
+      titleSlugs: ['phim-x'],
+      updatedAt: '2026-12-20T10:00:00.000Z',
+    });
+
+    const bootstrap = await syncUserBootstrap({
+      userId,
+      activeProfileId: 'teen-a',
+      settings: { theme: 'dark' },
+      settingsUpdatedAt: '2026-12-21T12:00:00.000Z',
+      watchHistoryPausedByProfile: {
+        default: true,
+        'teen-a': false,
+        'ghost-deleted-profile': true,
+      },
+      profiles: [
+        {
+          profileId: 'default',
+          name: 'Mặc định',
+          isKids: false,
+          updatedAt: '2026-12-21T10:00:00.000Z',
+        },
+        {
+          profileId: 'teen-a',
+          name: 'Minh Updated',
+          isKids: false,
+          pinHash: 'sha256:teen-pin-new',
+          maxMaturity: 'teen',
+          updatedAt: '2026-12-21T11:00:00.000Z',
+        },
+      ],
+      collections: [
+        {
+          id: 'col-weekend',
+          profileId: 'default',
+          name: 'Phim Cuối Tuần VIP',
+          titleSlugs: ['phim-1', 'phim-2', 'phim-3'],
+          createdAt: '2026-12-20T10:00:00.000Z',
+          updatedAt: '2026-12-21T11:00:00.000Z',
+          deletedAt: null,
+        },
+        {
+          id: 'col-to-delete',
+          profileId: 'default',
+          name: 'Sắp Xóa',
+          titleSlugs: ['phim-x'],
+          createdAt: '2026-12-20T10:00:00.000Z',
+          updatedAt: '2026-12-21T11:30:00.000Z',
+          deletedAt: '2026-12-21T11:30:00.000Z',
+        },
+      ],
+    });
+
+    assert.deepEqual(bootstrap.watchHistoryPausedByProfile, {
+      default: true,
+      'teen-a': false,
+    });
+    assert.equal(bootstrap.collections.length, 1);
+    assert.equal(bootstrap.collections[0].id, 'col-weekend');
+    assert.equal(bootstrap.collections[0].name, 'Phim Cuối Tuần VIP');
+    assert.deepEqual(bootstrap.collections[0].titleSlugs, ['phim-1', 'phim-2', 'phim-3']);
+
+    const profilesAfter = await listViewerProfiles({ userId });
+    const teenAfter = profilesAfter.find((p) => p.profileId === 'teen-a');
+    assert.equal(teenAfter.name, 'Minh Updated');
+    assert.equal(teenAfter.pinHash, 'sha256:teen-pin-new');
+    assert.equal(teenAfter.maxMaturity, 'teen');
+
+    const afterStaleResurrect = await syncUserBootstrap({
+      userId,
+      collections: [
+        {
+          id: 'col-to-delete',
+          profileId: 'default',
+          name: 'Zombie',
+          titleSlugs: ['phim-x'],
+          updatedAt: '2026-12-20T12:00:00.000Z',
+        },
+      ],
+    });
+    assert.equal(afterStaleResurrect.collections.some((c) => c.id === 'col-to-delete'), false);
+
+    await deleteUserCollection({ userId, profileId: 'default', collectionId: 'col-weekend' });
+    const remainingCols = await listUserCollections({ userId, profileId: 'default' });
+    assert.equal(remainingCols.length, 0);
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const sseText = sseChunks.join('');
+    assert.match(sseText, /event: sync_invalidated/);
+    assert.match(sseText, /"scope":"profiles"/);
+    assert.match(sseText, /"scope":"collections"/);
+    assert.match(sseText, /"scope":"bootstrap"/);
+  } finally {
+    unsubscribe();
+    closeAllSseConnections();
     env.dataDir = originalDataDir;
     env.hasDatabaseUrl = originalHasDb;
     env.supabaseRestEnabled = originalRest;

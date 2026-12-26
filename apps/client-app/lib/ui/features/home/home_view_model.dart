@@ -321,7 +321,9 @@ class HomeViewModel extends ChangeNotifier {
     final requestEpoch = ++_loadEpoch;
     errorMessage = null;
     if (catalog == null) {
-      final cached = await _catalogRepository.readCachedHome();
+      final cached = await _catalogRepository.readCachedHome(
+        isKids: isKidsMode,
+      );
       if (_disposed || requestEpoch != _loadEpoch) return;
       if (cached != null) {
         catalog = cached;
@@ -344,6 +346,7 @@ class HomeViewModel extends ChangeNotifier {
       final shouldCheckHomeLatest = selectedLatestCategory == 'latest';
       final homeFuture = _catalogRepository.fetchHome(
         forceRefresh: forceRefresh,
+        isKids: isKidsMode,
       );
       Future<void>? latestFuture;
       if (!shouldCheckHomeLatest) {
@@ -475,6 +478,17 @@ class HomeViewModel extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<RandomTitleResponse> pickRandomTitle({
+    String? mood,
+    List<String> excludeSlugs = const [],
+  }) {
+    return _catalogRepository.fetchRandomTitle(
+      mood: mood,
+      isKids: isKidsMode,
+      excludeSlugs: excludeSlugs,
+    );
+  }
+
   Future<void> dismissContinueWatching(String episodeId) async {
     await _catalogRepository.removeLocalContinueWatching(episodeId);
     continueWatching = continueWatching
@@ -500,12 +514,14 @@ class HomeViewModel extends ChangeNotifier {
       final PagedTitlesResponse response;
       if (selectedLatestCategory == 'top-rated') {
         response = await _catalogRepository.fetchTopRatedTitles(
+          isKids: isKidsMode,
           page: 1,
           limit: 16,
         );
       } else {
         response = await _catalogRepository.fetchLatestTitles(
           category: selectedLatestCategory,
+          isKids: isKidsMode,
           page: 1,
           limit: 16,
         );
@@ -665,6 +681,7 @@ class HomeViewModel extends ChangeNotifier {
         preferredGenres: topGenres.take(4).map((e) => e.key).toList(),
         preferredCountries: topCountries.take(3).map((e) => e.key).toList(),
         excludeSlugs: excludeSlugs.take(40).toList(),
+        isKids: isKidsMode,
         limit: 16,
       );
       if (_disposed || epoch != _recommendationsEpoch) return;

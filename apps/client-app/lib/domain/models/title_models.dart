@@ -495,6 +495,40 @@ class SeasonItem {
       };
 }
 
+class RelatedSeasonRef {
+  const RelatedSeasonRef({
+    required this.slug,
+    required this.title,
+    required this.seasonNumber,
+    this.releaseYear,
+    this.posterUrl,
+  });
+
+  final String slug;
+  final String title;
+  final int seasonNumber;
+  final int? releaseYear;
+  final String? posterUrl;
+
+  factory RelatedSeasonRef.fromJson(Map<String, dynamic> json) {
+    return RelatedSeasonRef(
+      slug: (json['slug'] ?? '').toString().trim(),
+      title: (json['title'] ?? '').toString().trim(),
+      seasonNumber: (json['seasonNumber'] as num?)?.toInt() ?? 1,
+      releaseYear: (json['releaseYear'] as num?)?.toInt(),
+      posterUrl: json['posterUrl']?.toString(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'slug': slug,
+        'title': title,
+        'seasonNumber': seasonNumber,
+        if (releaseYear != null) 'releaseYear': releaseYear,
+        if (posterUrl != null) 'posterUrl': posterUrl,
+      };
+}
+
 class TitleDetail extends TitleSummary {
   const TitleDetail({
     required super.id,
@@ -543,6 +577,7 @@ class TitleDetail extends TitleSummary {
     this.countries = const [],
     this.episodeTotal,
     this.relatedTitles = const [],
+    this.relatedSeasons = const [],
     this.showtimes,
     this.notify,
     this.alternativeNames = const [],
@@ -560,6 +595,7 @@ class TitleDetail extends TitleSummary {
   final List<CountryOption> countries;
   final String? episodeTotal;
   final List<TitleSummary> relatedTitles;
+  final List<RelatedSeasonRef> relatedSeasons;
   final String? showtimes;
   final String? notify;
   final List<String> alternativeNames;
@@ -605,6 +641,8 @@ class TitleDetail extends TitleSummary {
     final rawWriters = (json['writers'] as List<dynamic>?) ?? const [];
     final rawCountries = (json['countries'] as List<dynamic>?) ?? const [];
     final rawRelated = (json['relatedTitles'] as List<dynamic>?) ?? const [];
+    final rawRelatedSeasons =
+        (json['relatedSeasons'] as List<dynamic>?) ?? const [];
     final rawAltNames =
         (json['alternativeNames'] as List<dynamic>?) ?? const [];
     final parsedSeasons = rawSeasons
@@ -670,6 +708,17 @@ class TitleDetail extends TitleSummary {
       relatedTitles: rawRelated
           .map((item) => TitleSummary.fromJson(item as Map<String, dynamic>))
           .toList(growable: false),
+      relatedSeasons: rawRelatedSeasons
+          .whereType<Map>()
+          .map(
+            (item) => RelatedSeasonRef.fromJson(
+              item is Map<String, dynamic>
+                  ? item
+                  : Map<String, dynamic>.from(item),
+            ),
+          )
+          .where((season) => season.slug.isNotEmpty)
+          .toList(growable: false),
       showtimes: json['showtimes']?.toString(),
       notify: json['notify']?.toString(),
       alternativeNames:
@@ -696,6 +745,9 @@ class TitleDetail extends TitleSummary {
         if (relatedTitles.isNotEmpty)
           'relatedTitles':
               relatedTitles.map((t) => t.toJson()).toList(growable: false),
+        if (relatedSeasons.isNotEmpty)
+          'relatedSeasons':
+              relatedSeasons.map((s) => s.toJson()).toList(growable: false),
         if (showtimes != null) 'showtimes': showtimes,
         if (notify != null) 'notify': notify,
         if (alternativeNames.isNotEmpty) 'alternativeNames': alternativeNames,
@@ -1038,5 +1090,100 @@ class WatchlistEpisodeUpdate {
         if (latestEpisodeCurrent != null)
           'latestEpisodeCurrent': latestEpisodeCurrent,
         'hasNewEpisode': hasNewEpisode,
+      };
+}
+
+class RandomTitleResponse {
+  const RandomTitleResponse({
+    this.item,
+    this.mood,
+    this.totalCandidates = 0,
+  });
+
+  final TitleSummary? item;
+  final String? mood;
+  final int totalCandidates;
+
+  factory RandomTitleResponse.fromJson(Map<String, dynamic> json) {
+    final rawItem = json['item'];
+    TitleSummary? parsedItem;
+    if (rawItem is Map<String, dynamic>) {
+      parsedItem = TitleSummary.fromJson(rawItem);
+    } else if (rawItem is Map) {
+      parsedItem = TitleSummary.fromJson(Map<String, dynamic>.from(rawItem));
+    }
+    final rawMood = json['mood']?.toString().trim();
+    return RandomTitleResponse(
+      item: parsedItem,
+      mood: (rawMood != null && rawMood.isNotEmpty) ? rawMood : null,
+      totalCandidates: (json['totalCandidates'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'item': item?.toJson(),
+        'mood': mood,
+        'totalCandidates': totalCandidates,
+      };
+}
+
+class PersonFilmography {
+  const PersonFilmography({
+    required this.name,
+    this.roles = const [],
+    this.totalTitles = 0,
+    this.directed = const [],
+    this.written = const [],
+    this.acted = const [],
+    this.items = const [],
+  });
+
+  final String name;
+  final List<String> roles;
+  final int totalTitles;
+  final List<TitleSummary> directed;
+  final List<TitleSummary> written;
+  final List<TitleSummary> acted;
+  final List<TitleSummary> items;
+
+  static List<TitleSummary> _parseTitles(Object? raw) {
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map(
+          (entry) => TitleSummary.fromJson(
+            entry is Map<String, dynamic>
+                ? entry
+                : Map<String, dynamic>.from(entry),
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  factory PersonFilmography.fromJson(Map<String, dynamic> json) {
+    final rawRoles = (json['roles'] as List<dynamic>?) ?? const [];
+    final parsedItems = _parseTitles(json['items']);
+    return PersonFilmography(
+      name: (json['name'] ?? '').toString().trim(),
+      roles: rawRoles
+          .map((r) => r.toString().trim())
+          .where((r) => r.isNotEmpty)
+          .toList(growable: false),
+      totalTitles: (json['totalTitles'] as num?)?.toInt() ?? parsedItems.length,
+      directed: _parseTitles(json['directed']),
+      written: _parseTitles(json['written']),
+      acted: _parseTitles(json['acted']),
+      items: parsedItems,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'roles': roles,
+        'totalTitles': totalTitles,
+        'directed': directed.map((t) => t.toJson()).toList(growable: false),
+        'written': written.map((t) => t.toJson()).toList(growable: false),
+        'acted': acted.map((t) => t.toJson()).toList(growable: false),
+        'items': items.map((t) => t.toJson()).toList(growable: false),
       };
 }

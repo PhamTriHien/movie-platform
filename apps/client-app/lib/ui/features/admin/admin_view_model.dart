@@ -45,10 +45,19 @@ class AdminViewModel extends ChangeNotifier {
   List<VoucherItem> vouchers = const [];
   List<AdCampaignItem> adCampaigns = const [];
 
+  AdminDiagnosticsSnapshot? diagnostics;
+  bool isLoadingDiagnostics = false;
+  String? diagnosticsError;
+  bool isResettingCache = false;
+  bool isResettingAllCircuits = false;
+  final Set<String> _resettingCircuitKeys = <String>{};
+
   bool _disposed = false;
 
   bool get hasMoreReviews => reviews.length < totalReviews;
   bool isDeletingReview(String id) => _deletingIds.contains(id);
+  bool isResettingCircuit(String providerKey) =>
+      _resettingCircuitKeys.contains(providerKey);
 
   Future<void> load() async {
     if (!_authSession.isSignedIn) {
@@ -133,6 +142,7 @@ class AdminViewModel extends ChangeNotifier {
           if (_disposed) return;
           adCampaigns = camps;
         }),
+        _safeRun(loadDiagnostics),
       ],
       if (billing != null)
         _safeRun(() async {
@@ -147,6 +157,82 @@ class AdminViewModel extends ChangeNotifier {
     try {
       await task();
     } catch (_) {}
+  }
+
+  Future<void> loadDiagnostics() async {
+    final comm = commercialRepository;
+    if (comm == null) return;
+    isLoadingDiagnostics = true;
+    diagnosticsError = null;
+    notifyListeners();
+    try {
+      final snapshot = await comm.fetchAdminDiagnostics();
+      if (_disposed) return;
+      diagnostics = snapshot;
+    } catch (e) {
+      if (_disposed) return;
+      diagnosticsError = e.toString();
+    } finally {
+      if (!_disposed) {
+        isLoadingDiagnostics = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<String?> resetCircuits({String? providerKey}) async {
+    final comm = commercialRepository;
+    if (comm == null) return 'Chưa kết nối dịch vụ quản trị.';
+    final cleanKey = providerKey?.trim();
+    final isSingle = cleanKey != null && cleanKey.isNotEmpty;
+    if (isSingle) {
+      if (_resettingCircuitKeys.contains(cleanKey)) return null;
+      _resettingCircuitKeys.add(cleanKey);
+    } else {
+      if (isResettingAllCircuits) return null;
+      isResettingAllCircuits = true;
+    }
+    notifyListeners();
+
+    try {
+      await comm.resetAdminCircuits(providerKey: isSingle ? cleanKey : null);
+      if (_disposed) return null;
+      await loadDiagnostics();
+      return null;
+    } catch (e) {
+      return e.toString();
+    } finally {
+      if (isSingle) {
+        _resettingCircuitKeys.remove(cleanKey);
+      } else {
+        isResettingAllCircuits = false;
+      }
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<String?> resetCache() async {
+    final comm = commercialRepository;
+    if (comm == null) return 'Chưa kết nối dịch vụ quản trị.';
+    if (isResettingCache) return null;
+    isResettingCache = true;
+    notifyListeners();
+
+    try {
+      await comm.resetAdminCache();
+      if (_disposed) return null;
+      await loadDiagnostics();
+      return null;
+    } catch (e) {
+      return e.toString();
+    } finally {
+      isResettingCache = false;
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
   }
 
   Future<void> setReportFilterStatus(String? status) async {

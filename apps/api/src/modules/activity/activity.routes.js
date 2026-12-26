@@ -5,16 +5,19 @@ import {
   addToWatchlist,
   clearSearchHistory,
   clearWatchProgress,
+  deleteUserCollection,
   deleteViewerProfile,
   deleteWatchProgress,
   getUserAppSettings,
   listContinueWatching,
   listSearchHistory,
+  listUserCollections,
   listViewerProfiles,
   listWatchlist,
   removeFromWatchlist,
   syncUserBootstrap,
   updateUserAppSettings,
+  upsertUserCollection,
   upsertViewerProfile,
   upsertWatchProgress,
 } from './activity.service.js';
@@ -118,6 +121,43 @@ activityRouter.delete('/watchlist/:titleId', requireAuth, async (req, res) => {
   res.json(result);
 });
 
+activityRouter.get('/collections', requireAuth, async (req, res) => {
+  const includeAllProfiles = req.query.profileId === '*' || req.query.allProfiles === 'true';
+  const items = await listUserCollections({
+    userId: req.user.id,
+    profileId: includeAllProfiles ? 'default' : resolveProfileId(req),
+    includeAllProfiles,
+    accessToken: req.accessToken ?? null,
+  });
+  res.json({ items });
+});
+
+activityRouter.put('/collections/:collectionId', requireAuth, async (req, res) => {
+  const body = req.body || {};
+  const saved = await upsertUserCollection({
+    userId: req.user.id,
+    profileId: resolveProfileId(req),
+    collectionId: req.params.collectionId,
+    name: body.name,
+    titleSlugs: body.titleSlugs ?? [],
+    createdAt: body.createdAt ?? null,
+    updatedAt: body.updatedAt ?? null,
+    deletedAt: body.deletedAt ?? null,
+    accessToken: req.accessToken ?? null,
+  });
+  res.json(saved);
+});
+
+activityRouter.delete('/collections/:collectionId', requireAuth, async (req, res) => {
+  const result = await deleteUserCollection({
+    userId: req.user.id,
+    profileId: resolveProfileId(req),
+    collectionId: req.params.collectionId,
+    accessToken: req.accessToken ?? null,
+  });
+  res.json(result);
+});
+
 activityRouter.get('/profiles', requireAuth, async (req, res) => {
   const items = await listViewerProfiles({
     userId: req.user.id,
@@ -134,6 +174,8 @@ activityRouter.put('/profiles/:profileId', requireAuth, async (req, res) => {
     name: body.name,
     avatarColorHex: body.avatarColorHex,
     isKids: body.isKids,
+    pinHash: 'pinHash' in body ? body.pinHash : undefined,
+    maxMaturity: body.maxMaturity,
     updatedAt: body.updatedAt ?? null,
     accessToken: req.accessToken ?? null,
   });
@@ -164,6 +206,7 @@ activityRouter.put('/settings', requireAuth, async (req, res) => {
     settings: body.settings,
     activeProfileId: body.activeProfileId,
     kidsPinHash: body.kidsPinHash,
+    watchHistoryPausedByProfile: body.watchHistoryPausedByProfile,
     updatedAt: body.updatedAt ?? null,
     accessToken: req.accessToken ?? null,
   });
@@ -204,7 +247,7 @@ activityRouter.delete('/search-history', requireAuth, async (req, res) => {
   res.json(result);
 });
 
-activityRouter.post('/sync/bootstrap', requireAuth, async (req, res) => {
+async function handleBootstrapSync(req, res) {
   const body = req.body || {};
   const headerFp = req.get('x-device-fingerprint');
   const deviceFingerprint =
@@ -221,11 +264,16 @@ activityRouter.post('/sync/bootstrap', requireAuth, async (req, res) => {
     settings: body.settings ?? null,
     settingsUpdatedAt: body.settingsUpdatedAt ?? null,
     kidsPinHash: body.kidsPinHash,
+    watchHistoryPausedByProfile: body.watchHistoryPausedByProfile,
     watchProgress: body.watchProgress ?? [],
     watchlist: body.watchlist ?? [],
+    collections: body.collections ?? [],
     searchHistory: body.searchHistory ?? [],
     tombstones: body.tombstones ?? [],
     accessToken: req.accessToken ?? null,
   });
   res.json(result);
-});
+}
+
+activityRouter.post('/sync/bootstrap', requireAuth, handleBootstrapSync);
+activityRouter.post('/bootstrap-sync', requireAuth, handleBootstrapSync);

@@ -10,7 +10,8 @@ import { clearWikimediaCache } from './wikimedia.live.js';
 import { clearYouTubeCache } from './youtube.live.js';
 import { clearAggregatorStateCaches } from './aggregator.state.js';
 import { resetHomeCatalogState } from './aggregator.home.js';
-import { resetProviderHealthForTests } from './provider-utils.js';
+import { clearSearchAggregatorCache } from './aggregator.search.js';
+import { resetProviderCircuit, resetProviderHealthForTests } from './provider-utils.js';
 
 export {
   flushEpisodeSlugIndex,
@@ -28,6 +29,7 @@ export {
   getProviderEffectiveTimeoutMs,
   getProviderPriorityScore,
   getProviderHealthSummary,
+  resetProviderCircuit,
   resetProviderHealthForTests,
 } from './provider-utils.js';
 export {
@@ -54,6 +56,7 @@ export { searchAggregatedTitles, getPersonalizedRecommendations } from './aggreg
 export function clearAggregatorCache() {
   clearAggregatorStateCaches();
   resetHomeCatalogState();
+  clearSearchAggregatorCache();
   resetProviderHealthForTests();
   clearTitleTranslationCache();
   clearMetadataEnrichmentCache();

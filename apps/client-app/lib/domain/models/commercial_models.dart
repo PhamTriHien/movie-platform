@@ -397,20 +397,80 @@ class ReleaseScheduleResponse {
 
 class WatchPartyParticipant {
   const WatchPartyParticipant({
-    required this.id,
-    required this.name,
+    String? id,
+    String? clientId,
+    String? name,
+    String? displayName,
     required this.isHost,
-  });
+    this.joinedAt,
+  })  : clientId = clientId ?? id ?? '',
+        id = id ?? clientId ?? '',
+        displayName = displayName ?? name ?? 'Khách',
+        name = name ?? displayName ?? 'Khách';
 
   final String id;
+  final String clientId;
   final String name;
+  final String displayName;
   final bool isHost;
+  final DateTime? joinedAt;
 
   factory WatchPartyParticipant.fromJson(Map<String, dynamic> json) {
+    final resolvedId =
+        (json['clientId'] ?? json['id'])?.toString().trim() ?? '';
+    final rawName =
+        (json['displayName'] ?? json['name'])?.toString().trim() ?? '';
+    final resolvedName = rawName.isNotEmpty ? rawName : 'Khách';
+    final rawJoined = json['joinedAt']?.toString();
     return WatchPartyParticipant(
-      id: json['id']?.toString() ?? '',
-      name: json['name']?.toString() ?? 'Khách',
+      id: resolvedId,
+      clientId: resolvedId,
+      name: resolvedName,
+      displayName: resolvedName,
       isHost: (json['isHost'] as bool?) ?? false,
+      joinedAt: rawJoined != null ? DateTime.tryParse(rawJoined) : null,
+    );
+  }
+}
+
+class WatchPartyReaction {
+  const WatchPartyReaction({
+    required this.id,
+    required this.emoji,
+    this.clientId = '',
+    this.displayName = 'Khán giả',
+    this.serverTimeMs = 0,
+  });
+
+  static const List<String> allowedEmojis = [
+    '🔥',
+    '😂',
+    '😮',
+    '❤️',
+    '👏',
+    '😢',
+    '🍿',
+    '⚡',
+  ];
+
+  final String id;
+  final String emoji;
+  final String clientId;
+  final String displayName;
+  final int serverTimeMs;
+
+  factory WatchPartyReaction.fromJson(Map<String, dynamic> json) {
+    final clientId = json['clientId']?.toString() ?? '';
+    final emoji = json['emoji']?.toString().trim() ?? '';
+    final serverTimeMs = (json['serverTimeMs'] as num?)?.toInt() ??
+        DateTime.now().millisecondsSinceEpoch;
+    final rawName = json['displayName']?.toString().trim() ?? '';
+    return WatchPartyReaction(
+      id: '$clientId-$serverTimeMs-$emoji',
+      emoji: emoji,
+      clientId: clientId,
+      displayName: rawName.isNotEmpty ? rawName : 'Khán giả',
+      serverTimeMs: serverTimeMs,
     );
   }
 }
@@ -456,14 +516,21 @@ class WatchPartyStateSnapshot {
   final String? updatedBy;
   final int? serverTimeMs;
 
-  factory WatchPartyStateSnapshot.fromJson(Map<String, dynamic> json) {
+  bool get isPlaying => playing;
+
+  factory WatchPartyStateSnapshot.fromJson(
+    Map<String, dynamic> json, {
+    int? fallbackServerTimeMs,
+  }) {
     return WatchPartyStateSnapshot(
-      playing: (json['playing'] as bool?) ?? false,
+      playing:
+          (json['isPlaying'] as bool?) ?? (json['playing'] as bool?) ?? false,
       positionSeconds: (json['positionSeconds'] as num?)?.toDouble() ?? 0.0,
       playbackRate: (json['playbackRate'] as num?)?.toDouble() ?? 1.0,
       episodeId: json['episodeId']?.toString() ?? '',
       updatedBy: json['updatedBy']?.toString(),
-      serverTimeMs: (json['serverTimeMs'] as num?)?.toInt(),
+      serverTimeMs:
+          (json['serverTimeMs'] as num?)?.toInt() ?? fallbackServerTimeMs,
     );
   }
 }
@@ -481,6 +548,7 @@ class WatchPartyRoom {
     required this.participants,
     required this.state,
     required this.messages,
+    this.serverTimeMs,
   });
 
   final String code;
@@ -494,19 +562,25 @@ class WatchPartyRoom {
   final List<WatchPartyParticipant> participants;
   final WatchPartyStateSnapshot state;
   final List<WatchPartyChatMessage> messages;
+  final int? serverTimeMs;
 
   factory WatchPartyRoom.fromJson(Map<String, dynamic> json) {
     final rawParticipants =
         (json['participants'] as List<dynamic>?) ?? const [];
     final rawMessages = (json['messages'] as List<dynamic>?) ?? const [];
     final parsedParticipants = rawParticipants
-        .whereType<Map<String, dynamic>>()
-        .map(WatchPartyParticipant.fromJson)
+        .whereType<Map>()
+        .map((e) => WatchPartyParticipant.fromJson(Map<String, dynamic>.from(e)))
         .toList(growable: false);
     final parsedMessages = rawMessages
-        .whereType<Map<String, dynamic>>()
-        .map(WatchPartyChatMessage.fromJson)
+        .whereType<Map>()
+        .map((e) => WatchPartyChatMessage.fromJson(Map<String, dynamic>.from(e)))
         .toList(growable: false);
+    final topServerTimeMs = (json['serverTimeMs'] as num?)?.toInt();
+    final rawState = json['state'];
+    final stateMap = rawState is Map
+        ? Map<String, dynamic>.from(rawState)
+        : const <String, dynamic>{};
 
     return WatchPartyRoom(
       code: json['code']?.toString() ?? '',
@@ -520,9 +594,11 @@ class WatchPartyRoom {
           (json['participantCount'] as num?)?.toInt() ?? parsedParticipants.length,
       participants: parsedParticipants,
       state: WatchPartyStateSnapshot.fromJson(
-        (json['state'] as Map<String, dynamic>?) ?? const <String, dynamic>{},
+        stateMap,
+        fallbackServerTimeMs: topServerTimeMs,
       ),
       messages: parsedMessages,
+      serverTimeMs: topServerTimeMs,
     );
   }
 }
@@ -539,6 +615,12 @@ class WatchPartyWsEvent {
     this.message,
     this.errorMessage,
     this.isHost,
+    this.serverTimeMs,
+    this.hostToken,
+    this.newHostClientId,
+    this.newHostName,
+    this.reason,
+    this.reaction,
   });
 
   final String type;
@@ -551,28 +633,62 @@ class WatchPartyWsEvent {
   final WatchPartyChatMessage? message;
   final String? errorMessage;
   final bool? isHost;
+  final int? serverTimeMs;
+  final String? hostToken;
+  final String? newHostClientId;
+  final String? newHostName;
+  final String? reason;
+  final WatchPartyReaction? reaction;
 
   factory WatchPartyWsEvent.fromJson(Map<String, dynamic> json) {
+    final type = json['type']?.toString() ?? '';
     final rawParticipants = json['participants'] as List<dynamic>?;
-    final rawRoom = json['room'] as Map<String, dynamic>?;
-    final rawState = json['state'] as Map<String, dynamic>?;
+    final rawRoom = json['room'];
+    final rawState = json['state'];
     final rawMessage = json['message'];
+    final topServerTimeMs = (json['serverTimeMs'] as num?)?.toInt();
+    WatchPartyStateSnapshot? parsedState;
+    if (rawState is Map) {
+      parsedState = WatchPartyStateSnapshot.fromJson(
+        Map<String, dynamic>.from(rawState),
+        fallbackServerTimeMs: topServerTimeMs,
+      );
+    } else if (type == 'state_sync' &&
+        (json.containsKey('positionSeconds') ||
+            json.containsKey('playing') ||
+            json.containsKey('isPlaying'))) {
+      parsedState = WatchPartyStateSnapshot.fromJson(
+        json,
+        fallbackServerTimeMs: topServerTimeMs,
+      );
+    }
+
     return WatchPartyWsEvent(
-      type: json['type']?.toString() ?? '',
+      type: type,
       selfClientId: json['selfClientId']?.toString(),
       selfIsHost: json['selfIsHost'] as bool?,
-      room: rawRoom != null ? WatchPartyRoom.fromJson(rawRoom) : null,
+      room: rawRoom is Map
+          ? WatchPartyRoom.fromJson(Map<String, dynamic>.from(rawRoom))
+          : null,
       participantCount: (json['participantCount'] as num?)?.toInt(),
       participants: rawParticipants
-          ?.whereType<Map<String, dynamic>>()
-          .map(WatchPartyParticipant.fromJson)
+          ?.whereType<Map>()
+          .map(
+            (e) => WatchPartyParticipant.fromJson(Map<String, dynamic>.from(e)),
+          )
           .toList(growable: false),
-      state: rawState != null ? WatchPartyStateSnapshot.fromJson(rawState) : null,
-      message: rawMessage is Map<String, dynamic>
-          ? WatchPartyChatMessage.fromJson(rawMessage)
+      state: parsedState,
+      message: rawMessage is Map
+          ? WatchPartyChatMessage.fromJson(Map<String, dynamic>.from(rawMessage))
           : null,
-      errorMessage: rawMessage is String ? rawMessage : json['message']?.toString(),
+      errorMessage: rawMessage is String ? rawMessage : null,
       isHost: json['isHost'] as bool?,
+      serverTimeMs: topServerTimeMs,
+      hostToken: json['hostToken']?.toString(),
+      newHostClientId: json['newHostClientId']?.toString(),
+      newHostName: json['newHostName']?.toString(),
+      reason: json['reason']?.toString(),
+      reaction: type == 'reaction' ? WatchPartyReaction.fromJson(json) : null,
     );
   }
 }

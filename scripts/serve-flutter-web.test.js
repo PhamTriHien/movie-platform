@@ -66,6 +66,10 @@ describe('serve-flutter-web', () => {
       path.join(webRoot, 'flutter_service_worker.js'),
       'self.addEventListener("fetch", () => {});'
     );
+    await fsp.writeFile(
+      path.join(webRoot, 'sw.js'),
+      'self.addEventListener("fetch", () => {});'
+    );
     await fsp.writeFile(path.join(webRoot, 'flutter_bootstrap.js'), 'console.log("boot");');
     await fsp.writeFile(path.join(webRoot, 'vendor', 'hls.min.js'), 'window.Hls={};');
     await fsp.writeFile(path.join(webRoot, 'canvaskit', 'canvaskit.wasm'), Buffer.from([0, 97, 115, 109]));
@@ -147,6 +151,16 @@ describe('serve-flutter-web', () => {
     const swRes = await rawRequest(port, '/flutter_service_worker.js');
     assert.equal(swRes.status, 200);
     assert.equal(swRes.headers['cache-control'], 'no-store, must-revalidate');
+
+    const customSwRes = await rawRequest(port, '/sw.js');
+    assert.equal(customSwRes.status, 200);
+    assert.equal(customSwRes.headers['cache-control'], 'no-store, must-revalidate');
+    assert.equal(customSwRes.headers['service-worker-allowed'], '/');
+    assert.equal(customSwRes.headers['content-type'], 'application/javascript; charset=utf-8');
+    assert.equal(
+      getCacheControl(path.join(webRoot, 'sw.js'), webRoot),
+      'no-store, must-revalidate'
+    );
 
     const bootRes = await rawRequest(port, '/flutter_bootstrap.js');
     assert.equal(bootRes.status, 200);

@@ -10,13 +10,17 @@ import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/offline_repository.dart';
+import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/review_repository.dart';
+import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
+import '../../../domain/models/api_error.dart';
 import '../../../domain/models/billing_models.dart';
 import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/review_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/offline_vault_models.dart';
+import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../core/user_error_formatter.dart';
 
@@ -26,6 +30,8 @@ class TitleDetailViewModel extends ChangeNotifier {
     required this._catalogRepository,
     required this._offlineRepository,
     required this._authSession,
+    this.profileRepository,
+    this.settingsRepository,
     this.reviewRepository,
     this.billingRepository,
     this.commercialRepository,
@@ -34,11 +40,13 @@ class TitleDetailViewModel extends ChangeNotifier {
     this.activityBus,
   }) {
     _wasSignedIn = _authSession.isSignedIn;
+    _lastIsKids = profileRepository?.isKidsMode ?? false;
     _lastSyncVersion = userSyncRepository?.syncVersion ?? 0;
     _lastProgressVersion = activityBus?.watchProgressVersion ?? 0;
     _lastWatchlistVersion = activityBus?.watchlistVersion ?? 0;
     _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
     _authSession.addListener(_onAuthChanged);
+    profileRepository?.addListener(_onProfileChanged);
     coinRepository?.addListener(_onCoinChanged);
     userSyncRepository?.addListener(_onSyncChanged);
     activityBus?.addListener(_onActivityBusChanged);
@@ -48,6 +56,8 @@ class TitleDetailViewModel extends ChangeNotifier {
   final CatalogRepository _catalogRepository;
   final OfflineRepository _offlineRepository;
   final AuthSessionPort _authSession;
+  final ProfileRepository? profileRepository;
+  final SettingsRepository? settingsRepository;
   final ReviewRepository? reviewRepository;
   final BillingRepository? billingRepository;
   final CommercialRepository? commercialRepository;
@@ -55,6 +65,18 @@ class TitleDetailViewModel extends ChangeNotifier {
   final UserSyncRepository? userSyncRepository;
   final UserActivityBus? activityBus;
   bool _wasSignedIn = false;
+  bool _lastIsKids = false;
+
+  bool get isKidsMode => profileRepository?.isKidsMode ?? false;
+
+  void _onProfileChanged() {
+    if (_disposed) return;
+    final nextIsKids = isKidsMode;
+    if (nextIsKids != _lastIsKids) {
+      _lastIsKids = nextIsKids;
+      load();
+    }
+  }
   int _lastSyncVersion = 0;
   int _lastProgressVersion = 0;
   int _lastWatchlistVersion = 0;
@@ -153,6 +175,7 @@ class TitleDetailViewModel extends ChangeNotifier {
   bool isLoadingMoreReviews = false;
   bool isSubmittingReview = false;
   bool isInWatchlist = false;
+  bool isBlockedByKidsMode = false;
   String? errorMessage;
   String? reviewsErrorMessage;
   String? reviewActionErrorMessage;
@@ -166,7 +189,9 @@ class TitleDetailViewModel extends ChangeNotifier {
 
   List<TitleSummary> get relatedTitles {
     final direct = detail?.relatedTitles ?? const [];
-    return direct.isNotEmpty ? direct : fallbackRelatedTitles;
+    final raw = direct.isNotEmpty ? direct : fallbackRelatedTitles;
+    if (!isKidsMode) return raw;
+    return raw.where(isKidsSafeTitle).toList(growable: false);
   }
 
   final Map<String, double> downloadProgressByEpisode = {};
@@ -220,12 +245,22 @@ class TitleDetailViewModel extends ChangeNotifier {
 
   Future<void> load() async {
     isLoading = true;
+    isBlockedByKidsMode = false;
     errorMessage = null;
     notifyListeners();
 
     try {
-      final fetched = await _catalogRepository.fetchTitleDetail(slug);
+      final kids = isKidsMode;
+      final fetched = await _catalogRepository.fetchTitleDetail(
+        slug,
+        isKids: kids,
+      );
       if (_disposed) return;
+      if (kids && !isKidsSafeTitle(fetched)) {
+        detail = null;
+        isBlockedByKidsMode = true;
+        return;
+      }
       detail = fetched;
       if (!fetched.isUpcoming) {
         final episodes = fetched.allEpisodes;
@@ -268,7 +303,12 @@ class TitleDetailViewModel extends ChangeNotifier {
       ]);
     } catch (e) {
       if (_disposed) return;
-      errorMessage = formatUserError(e);
+      if (isKidsMode && e is DomainApiException && e.statusCode == 403) {
+        detail = null;
+        isBlockedByKidsMode = true;
+      } else {
+        errorMessage = formatUserError(e);
+      }
     } finally {
       if (!_disposed) {
         isLoading = false;
@@ -289,10 +329,13 @@ class TitleDetailViewModel extends ChangeNotifier {
         preferredCountries:
             fetched.countries.map((c) => c.slug).toList(growable: false),
         excludeSlugs: [fetched.slug],
+        isKids: isKidsMode,
         limit: 12,
       );
       if (!_disposed) {
-        fallbackRelatedTitles = rec.items;
+        fallbackRelatedTitles = isKidsMode
+            ? rec.items.where(isKidsSafeTitle).toList(growable: false)
+            : rec.items;
       }
     } catch (_) {
       // Non-fatal fallback recommendation failure
@@ -593,7 +636,11 @@ class TitleDetailViewModel extends ChangeNotifier {
 
   static const int _downloadProgressThrottleMs = 150;
 
-  Future<String?> downloadEpisode(EpisodeItem episode) async {
+  Future<String?> downloadEpisode(
+    EpisodeItem episode, {
+    int? maxHeight,
+    bool useDefaultQualityIfNull = true,
+  }) async {
     final current = detail;
     if (current == null) return null;
     if (!episode.supportsDownload) {
@@ -609,6 +656,8 @@ class TitleDetailViewModel extends ChangeNotifier {
       await _offlineRepository.authorizeAndDownload(
         title: current,
         episode: episode,
+        maxHeight: maxHeight,
+        useDefaultQualityIfNull: useDefaultQualityIfNull,
         onProgress: (completed, total) {
           if (total > 0 && !_disposed) {
             final ratio = (completed / total).clamp(0.0, 1.0);
@@ -640,11 +689,15 @@ class TitleDetailViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> enqueueBatchDownload(List<EpisodeItem> episodes) async {
+  Future<String?> enqueueBatchDownload(
+    List<EpisodeItem> episodes, {
+    int? maxHeight,
+    bool useDefaultQualityIfNull = true,
+  }) async {
     final current = detail;
     final downloadable =
         episodes.where((e) => e.supportsDownload).toList(growable: false);
-    if (current == null || downloadable.isEmpty) return;
+    if (current == null || downloadable.isEmpty) return null;
 
     isBatchDownloading = true;
     notifyListeners();
@@ -653,12 +706,19 @@ class TitleDetailViewModel extends ChangeNotifier {
       await _offlineRepository.enqueueBatchDownload(
         title: current,
         episodes: downloadable,
+        maxHeight: maxHeight,
+        useDefaultQualityIfNull: useDefaultQualityIfNull,
       );
       final localDownloads = await _offlineRepository.syncAndListDownloads();
-      if (_disposed) return;
+      if (_disposed) return null;
       downloadedEpisodeIds
         ..clear()
         ..addAll(localDownloads.map((d) => d.episodeId));
+      return null;
+    } on OfflineWifiOnlyException catch (e) {
+      return e.message;
+    } catch (e) {
+      return formatUserError(e);
     } finally {
       if (!_disposed) {
         isBatchDownloading = false;
@@ -801,6 +861,7 @@ class TitleDetailViewModel extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _authSession.removeListener(_onAuthChanged);
+    profileRepository?.removeListener(_onProfileChanged);
     coinRepository?.removeListener(_onCoinChanged);
     userSyncRepository?.removeListener(_onSyncChanged);
     activityBus?.removeListener(_onActivityBusChanged);

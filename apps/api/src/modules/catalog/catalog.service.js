@@ -7,6 +7,10 @@ import { query } from '../../database/db.js';
 import { isSupabaseRestEnabled, supabaseRestRequest } from '../../database/supabase-rest.js';
 export { proxyRemoteImage } from '../../integrations/media-proxy/image-proxy.service.js';
 import {
+  homeCache,
+  searchableTitleCatalog,
+} from '../../integrations/video-provider/aggregator.state.js';
+import {
   buildUpcomingGroups,
   canonicalTitleSlug,
   checkWatchlistEpisodeUpdates,
@@ -44,6 +48,344 @@ import {
 
 const HOME_CACHE_KEY = 'catalog:home:v2';
 const HOME_CACHE_TTL_SECONDS = 60;
+const MAX_CREDITS_CACHE_ENTRIES = 1000;
+
+const BLOCKED_KIDS_AGE_RATINGS = new Set([
+  '16+',
+  'T16',
+  'C16',
+  '18+',
+  'T18',
+  'C18',
+  'NC-17',
+  'R',
+  'TV-MA',
+  'TV-14',
+]);
+
+const BLOCKED_KIDS_AGE_RE = /^(?:16|18|t16|c16|t18|c18|nc-17|r|tv-ma|tv-14)(?:\b|\+|$)/i;
+
+const BLOCKED_KIDS_GENRE_SLUGS = new Set([
+  'kinh-di',
+  'horror',
+  '18+',
+  'adult',
+  'erotic',
+  'phim-18',
+  'crime',
+  'hinh-su',
+  'thriller',
+  'giat-gan',
+  'tam-ly-18',
+  'nguoi-lon',
+  'nhay-cam',
+]);
+
+const BLOCKED_KIDS_TEXT_RE =
+  /(?:\b(?:18\+|adult|erotic|porn|xxx|nsfw|gore|slasher)\b|phim\s*18\+|người\s+lớn)/i;
+
+const KIDS_ALLOW_NO_GENRE_RE =
+  /(?:\b(?:hoat[-\s]*hinh|anime|animation|gia[-\s]*dinh|family|thieu[-\s]*nhi|tre[-\s]*em|kids|cartoon|children|pixar|disney|doraemon|pokemon)\b)/i;
+
+const MOOD_GENRE_MAP = Object.freeze({
+  'hanh-dong': ['hanh-dong', 'phieu-luu', 'vo-thuat', 'hinh-su', 'action', 'adventure'],
+  'hai-huoc': ['hai-huoc', 'comedy'],
+  'lang-man': ['tinh-cam', 'lang-man', 'tam-ly', 'romance'],
+  'kinh-di': ['kinh-di', 'bi-an', 'giat-gan', 'horror', 'thriller'],
+  'chua-lanh': ['gia-dinh', 'am-nhac', 'tai-lieu', 'hai-huoc', 'tinh-cam', 'chinh-kich', 'family'],
+  'hack-nao': ['bi-an', 'khoa-hoc', 'vien-tuong', 'hinh-su', 'tam-ly', 'sci-fi', 'mystery'],
+  'gia-dinh': ['gia-dinh', 'hoat-hinh', 'hai-huoc', 'phieu-luu', 'family'],
+  'hoat-hinh': ['hoat-hinh', 'anime', 'animation'],
+});
+
+let homeDbInFlight = null;
+const catalogCreditsCache = new Map();
+
+export function parseKidsFlag(value) {
+  if (value === true || value === 1) return true;
+  if (typeof value === 'string') {
+    const clean = value.trim().toLowerCase();
+    return clean === '1' || clean === 'true';
+  }
+  return false;
+}
+
+function normalizeDiacriticsLower(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/gi, 'd')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isBlockedKidsGenre(genreOrSlug) {
+  if (!genreOrSlug) return false;
+  const candidates = [];
+  if (typeof genreOrSlug === 'string') {
+    const trimmed = genreOrSlug.trim().toLowerCase();
+    if (trimmed) candidates.push(trimmed, slugifyVi(trimmed));
+  } else if (typeof genreOrSlug === 'object') {
+    if (typeof genreOrSlug.slug === 'string' && genreOrSlug.slug.trim()) {
+      candidates.push(genreOrSlug.slug.trim().toLowerCase());
+    }
+    if (typeof genreOrSlug.name === 'string' && genreOrSlug.name.trim()) {
+      candidates.push(genreOrSlug.name.trim().toLowerCase(), slugifyVi(genreOrSlug.name));
+    }
+  }
+  for (const token of candidates) {
+    if (!token) continue;
+    if (BLOCKED_KIDS_GENRE_SLUGS.has(token)) return true;
+    if (
+      /(?:^|[-\s])(?:18\+|adult|erotic|phim-18|kinh-di|horror|crime|hinh-su|thriller|giat-gan)(?:$|[-\s])/i.test(
+        token
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isKidsSafeTitle(item) {
+  if (!item || typeof item !== 'object') return false;
+
+  const rawAge = typeof item.ageRating === 'string' ? item.ageRating.trim().toUpperCase() : '';
+  if (rawAge && (BLOCKED_KIDS_AGE_RATINGS.has(rawAge) || BLOCKED_KIDS_AGE_RE.test(rawAge))) {
+    return false;
+  }
+
+  const rawGenres = [];
+  if (Array.isArray(item.genres)) rawGenres.push(...item.genres);
+  if (Array.isArray(item.genreSlugs)) rawGenres.push(...item.genreSlugs);
+
+  let validGenreCount = 0;
+  for (const g of rawGenres) {
+    if (isBlockedKidsGenre(g)) {
+      return false;
+    }
+    const hasVal =
+      (typeof g === 'string' && g.trim().length > 0) ||
+      (g &&
+        typeof g === 'object' &&
+        ((typeof g.slug === 'string' && g.slug.trim()) || (typeof g.name === 'string' && g.name.trim())));
+    if (hasVal) {
+      validGenreCount += 1;
+    }
+  }
+
+  const titleText = `${item.title || ''} ${item.originalTitle || ''} ${item.synopsis || ''}`;
+  if (BLOCKED_KIDS_TEXT_RE.test(titleText)) {
+    return false;
+  }
+
+  if (validGenreCount > 0) {
+    return true;
+  }
+
+  const indicatorText = normalizeDiacriticsLower(
+    `${item.title || ''} ${item.originalTitle || ''} ${item.slug || ''} ${item.category || ''}`
+  );
+  return KIDS_ALLOW_NO_GENRE_RE.test(indicatorText);
+}
+
+export function buildPostgresKidsSafeSqlCondition(alias = 't') {
+  const a = /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(alias) ? alias : 't';
+  return `(
+    upper(coalesce(${a}.age_rating, '')) NOT IN ('16+', 'T16', 'C16', '18+', 'T18', 'C18', 'NC-17', 'R', 'TV-MA', 'TV-14')
+    AND coalesce(${a}.age_rating, '') !~* '^(?:16|18|t16|c16|t18|c18|nc-17|r|tv-ma|tv-14)(?:\\y|\\+|$)'
+    AND NOT EXISTS (
+      SELECT 1
+      FROM movie.title_genres tg_kb
+      JOIN movie.genres g_kb ON g_kb.id = tg_kb.genre_id
+      WHERE tg_kb.title_id = ${a}.id
+        AND lower(g_kb.slug) = ANY(ARRAY[
+          'kinh-di', 'horror', '18+', 'adult', 'erotic', 'phim-18',
+          'crime', 'hinh-su', 'thriller', 'giat-gan', 'tam-ly-18', 'nguoi-lon', 'nhay-cam'
+        ])
+    )
+    AND (
+      EXISTS (
+        SELECT 1
+        FROM movie.title_genres tg_kh
+        WHERE tg_kh.title_id = ${a}.id
+      )
+      OR coalesce(${a}.title, '') || ' ' || coalesce(${a}.original_title, '') || ' ' || coalesce(${a}.slug, '') ~* '(hoat[-\\s]*hinh|hoạt\\s+hình|anime|animation|gia[-\\s]*dinh|gia\\s+đình|family|thieu[-\\s]*nhi|thiếu\\s+nhi|tre[-\\s]*em|trẻ\\s+em|kids|cartoon|children)'
+    )
+  )`;
+}
+
+function filterHomeCatalogForKids(home) {
+  if (!home || typeof home !== 'object') return home;
+  const rails = Array.isArray(home.rails)
+    ? home.rails
+        .map((rail) => ({
+          ...rail,
+          items: Array.isArray(rail.items) ? rail.items.filter(isKidsSafeTitle) : [],
+        }))
+        .filter((rail) => rail.items.length > 0)
+    : [];
+  const featured =
+    home.featured && isKidsSafeTitle(home.featured)
+      ? home.featured
+      : rails[0]?.items?.[0] ?? null;
+  const genres = Array.isArray(home.genres)
+    ? home.genres.filter((g) => !isBlockedKidsGenre(g))
+    : [];
+  return {
+    ...home,
+    featured,
+    rails,
+    genres,
+  };
+}
+
+function cacheCatalogCreditsFromDetail(detail) {
+  if (!detail || typeof detail !== 'object' || !detail.slug) return;
+  const cleanSlug = String(detail.slug).trim();
+  if (!cleanSlug) return;
+  const directors = Array.isArray(detail.directors)
+    ? detail.directors.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim())
+    : [];
+  const writers = Array.isArray(detail.writers)
+    ? detail.writers.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim())
+    : [];
+  const actors = Array.isArray(detail.actors)
+    ? detail.actors.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim())
+    : [];
+  if (directors.length === 0 && writers.length === 0 && actors.length === 0) {
+    return;
+  }
+  if (catalogCreditsCache.has(cleanSlug)) {
+    catalogCreditsCache.delete(cleanSlug);
+  } else if (catalogCreditsCache.size >= MAX_CREDITS_CACHE_ENTRIES) {
+    const oldest = catalogCreditsCache.keys().next().value;
+    if (oldest) catalogCreditsCache.delete(oldest);
+  }
+  const summary = sanitizePublicTitleSummary({
+    id: detail.id,
+    slug: cleanSlug,
+    type: detail.type || 'movie',
+    title: detail.title,
+    originalTitle: detail.originalTitle ?? null,
+    synopsis: detail.synopsis ?? null,
+    releaseYear: detail.releaseYear ?? null,
+    releaseDate: detail.releaseDate ?? null,
+    releaseMonth: detail.releaseMonth ?? null,
+    releaseLabel: detail.releaseLabel ?? null,
+    durationText: detail.durationText ?? null,
+    durationMinutes: detail.durationMinutes ?? null,
+    status: detail.status ?? null,
+    statusLabel: detail.statusLabel ?? null,
+    isUpcoming: Boolean(detail.isUpcoming),
+    isTheatrical: Boolean(detail.isTheatrical),
+    countryCode: detail.countryCode ?? null,
+    countryName: detail.countryName ?? null,
+    ageRating: detail.ageRating ?? null,
+    posterUrl: detail.posterUrl ?? null,
+    backdropUrl: detail.backdropUrl ?? null,
+    quality: detail.quality ?? null,
+    lang: detail.lang ?? null,
+    episodeCurrent: detail.episodeCurrent ?? null,
+    rating: detail.rating ?? null,
+    drmProtected: Boolean(detail.drmProtected),
+    genres: Array.isArray(detail.genres) ? detail.genres : [],
+  });
+  catalogCreditsCache.set(cleanSlug, { summary, directors, writers, actors });
+}
+
+export function clearCatalogCreditsCache() {
+  catalogCreditsCache.clear();
+}
+
+const SEASON_SLUG_SUFFIX_RE = /-(?:phan|mua|season|part|s)-?\d+$/i;
+
+function extractSeriesBaseSlug(slug) {
+  const canonical = canonicalTitleSlug(slug || '');
+  if (!canonical) return '';
+  const stripped = canonical.replace(SEASON_SLUG_SUFFIX_RE, '').trim();
+  return stripped.length >= 3 ? stripped : canonical;
+}
+
+function isSiblingSeasonSlug(candidateSlug, targetSlug, baseSlug) {
+  if (!candidateSlug || !baseSlug) return false;
+  const candCanon = canonicalTitleSlug(candidateSlug);
+  const targetCanon = canonicalTitleSlug(targetSlug);
+  if (!candCanon || candCanon === targetCanon) return false;
+  if (candCanon === baseSlug) return true;
+  if (!candCanon.startsWith(`${baseSlug}-`)) return false;
+  const remainder = candCanon.slice(baseSlug.length + 1);
+  return /^(?:(?:phan|mua|season|part|s)-?)?\d+$/i.test(remainder);
+}
+
+function extractSeasonNumberFromSlug(slug, baseSlug) {
+  const canonical = canonicalTitleSlug(slug || '');
+  if (!canonical) return 1;
+  if (canonical === baseSlug) return 1;
+  const match = canonical.match(/(?:-(?:phan|mua|season|part|s)?-?)(\d+)$/i);
+  if (match) {
+    const num = Number.parseInt(match[1], 10);
+    if (Number.isInteger(num) && num >= 1) return num;
+  }
+  return 1;
+}
+
+function sanitizeRelatedSeasonsList(rawList, { kids = false, currentSlug = null } = {}) {
+  if (!Array.isArray(rawList)) return [];
+  const currentCanon = currentSlug ? canonicalTitleSlug(currentSlug) : '';
+  const seen = new Set();
+  const out = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object' || !entry.slug) continue;
+    const key = canonicalTitleSlug(entry.slug);
+    if (!key || seen.has(key)) continue;
+    if (kids && key !== currentCanon) {
+      const fullMeta = searchableTitleCatalog.get(entry.slug) || getCachedTitleMeta(entry.slug) || entry;
+      const hasGenres = Array.isArray(fullMeta.genres) && fullMeta.genres.length > 0;
+      if (hasGenres || fullMeta.ageRating) {
+        if (!isKidsSafeTitle(fullMeta)) continue;
+      } else if (BLOCKED_KIDS_TEXT_RE.test(`${entry.title || ''}`)) {
+        continue;
+      }
+    }
+    seen.add(key);
+    out.push(sanitizePublicTitleSummary(entry));
+  }
+  return out;
+}
+
+function collectCachedSiblingSeasons(detail, { kids = false } = {}) {
+  const baseSlug = extractSeriesBaseSlug(detail?.slug);
+  if (!baseSlug || baseSlug.length < 3) return [];
+  const candidates = [];
+  for (const item of searchableTitleCatalog.values()) {
+    if (isSiblingSeasonSlug(item?.slug, detail.slug, baseSlug)) {
+      candidates.push(item);
+    }
+  }
+  const cachedHome = homeCache.get('aggregated:home:v1');
+  if (cachedHome && Array.isArray(cachedHome.rails)) {
+    for (const rail of cachedHome.rails) {
+      for (const item of rail?.items || []) {
+        if (isSiblingSeasonSlug(item?.slug, detail.slug, baseSlug)) {
+          candidates.push(item);
+        }
+      }
+    }
+  }
+  if (candidates.length === 0) return [];
+  const combined = [detail, ...candidates].map((item) => ({
+    slug: item.slug,
+    title: item.title,
+    seasonNumber: extractSeasonNumberFromSlug(item.slug, baseSlug),
+    releaseYear: item.releaseYear ?? null,
+    posterUrl: item.posterUrl ?? null,
+  }));
+  combined.sort((a, b) => a.seasonNumber - b.seasonNumber);
+  return sanitizeRelatedSeasonsList(combined, { kids, currentSlug: detail?.slug });
+}
 
 function readMetaString(meta, ...keys) {
   if (!meta || typeof meta !== 'object') return null;
@@ -196,29 +538,35 @@ export async function getCatalogSources() {
   return getCatalogSourcesStatus();
 }
 
-export async function getTopRatedTitles({ page = 1, limit = 24 } = {}) {
+export async function getTopRatedTitles({ page = 1, limit = 24, kids = false } = {}) {
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
+  const kidsMode = parseKidsFlag(kids);
 
   if (!env.hasDatabaseUrl) {
-    const res = await getAggregatedTopRatedTitles({ page: safePage, limit: safeLimit });
+    const fetchLimit = kidsMode ? Math.min(safeLimit * 3, 100) : safeLimit;
+    const res = await getAggregatedTopRatedTitles({ page: safePage, limit: fetchLimit });
+    const rawItems = Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [];
+    const filtered = kidsMode ? rawItems.filter(isKidsSafeTitle).slice(0, safeLimit) : rawItems;
     return {
       ...res,
-      items: Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [],
+      items: filtered,
+      ...(kidsMode ? { total: filtered.length, limit: safeLimit } : {}),
     };
   }
 
   const offset = (safePage - 1) * safeLimit;
+  const kidsClause = kidsMode ? ` AND ${buildPostgresKidsSafeSqlCondition('t')}` : '';
   const [countResult, itemsResult] = await Promise.all([
     query(
       `SELECT count(*)::int AS total
        FROM movie.titles t
-       WHERE t.status = 'published'`
+       WHERE t.status = 'published'${kidsClause}`
     ),
     query(
       `${TITLE_SUMMARY_SELECT}
        FROM movie.titles t
-       WHERE t.status = 'published'
+       WHERE t.status = 'published'${kidsClause}
        ORDER BY
          CASE
            WHEN (t.seo_meta->>'rating') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (t.seo_meta->>'rating')::numeric
@@ -232,8 +580,11 @@ export async function getTopRatedTitles({ page = 1, limit = 24 } = {}) {
     ),
   ]);
 
+  const mapped = itemsResult.rows.map(mapTitleSummaryRow).map(sanitizePublicTitleSummary);
+  const items = kidsMode ? mapped.filter(isKidsSafeTitle) : mapped;
+
   return {
-    items: itemsResult.rows.map(mapTitleSummaryRow).map(sanitizePublicTitleSummary),
+    items,
     total: countResult.rows[0]?.total ?? 0,
     page: safePage,
     limit: safeLimit,
@@ -499,27 +850,37 @@ export async function getCatalogRecommendations({
   preferredCountries = [],
   excludeSlugs = [],
   limit = 16,
+  kids = false,
 } = {}) {
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 16;
+  const kidsMode = parseKidsFlag(kids);
 
   if (!env.hasDatabaseUrl) {
     const signals = await deriveLiveUserRecommendationSignals({
       userId,
       accessToken,
       profileId,
-      preferredGenres,
+      preferredGenres: kidsMode ? preferredGenres.filter((g) => !isBlockedKidsGenre(g)) : preferredGenres,
       preferredCountries,
       excludeSlugs,
     });
+    const safeGenres = kidsMode
+      ? signals.preferredGenres.filter((g) => !isBlockedKidsGenre(g))
+      : signals.preferredGenres;
     const res = await getPersonalizedRecommendations({
-      preferredGenres: signals.preferredGenres,
+      preferredGenres: safeGenres,
       preferredCountries: signals.preferredCountries,
       excludeSlugs: signals.excludeSlugs,
-      limit: safeLimit,
+      limit: kidsMode ? Math.min(safeLimit * 3, 50) : safeLimit,
     });
+    const rawItems = Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [];
+    const items = kidsMode ? rawItems.filter(isKidsSafeTitle).slice(0, safeLimit) : rawItems;
     return {
       ...res,
-      items: Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [],
+      reasonGenres: kidsMode
+        ? (Array.isArray(res?.reasonGenres) ? res.reasonGenres : safeGenres).filter((g) => !isBlockedKidsGenre(g))
+        : res?.reasonGenres ?? safeGenres,
+      items,
     };
   }
 
@@ -655,9 +1016,11 @@ export async function getCatalogRecommendations({
     }
   }
 
-  const cleanGenres = rankWeightedPreferences(genreWeights, 2);
+  const rawRankedGenres = rankWeightedPreferences(genreWeights, 6);
+  const cleanGenres = (kidsMode ? rawRankedGenres.filter((g) => !isBlockedKidsGenre(g)) : rawRankedGenres).slice(0, 2);
   const cleanCountries = rankWeightedPreferences(countryWeights, 1);
   const excludedSlugsArray = Array.from(excludedSet);
+  const kidsClause = kidsMode ? ` AND ${buildPostgresKidsSafeSqlCondition('t')}` : '';
 
   const ratingOrderSql = `
     ORDER BY
@@ -673,7 +1036,7 @@ export async function getCatalogRecommendations({
     const targetedRes = await query(
       `${TITLE_SUMMARY_SELECT}
        FROM movie.titles t
-       WHERE t.status = 'published'
+       WHERE t.status = 'published'${kidsClause}
          AND (
            (cardinality($1::text[]) > 0 AND EXISTS (
              SELECT 1
@@ -695,7 +1058,7 @@ export async function getCatalogRecommendations({
     const backfillRes = await query(
       `${TITLE_SUMMARY_SELECT}
        FROM movie.titles t
-       WHERE t.status = 'published'
+       WHERE t.status = 'published'${kidsClause}
        ${ratingOrderSql}
        LIMIT 120`
     );
@@ -715,6 +1078,7 @@ export async function getCatalogRecommendations({
   const items = candidateRows
     .map(mapTitleSummaryRow)
     .filter((item) => !excludedSet.has(canonicalTitleSlug(item.slug)))
+    .filter((item) => !kidsMode || isKidsSafeTitle(item))
     .map((item) => {
       const genreMatches = item.genres.reduce((acc, g) => {
         const slug = g?.slug ? String(g.slug).trim().toLowerCase() : '';
@@ -743,7 +1107,7 @@ export async function getCatalogRecommendations({
 
 export async function getWatchlistUpdates({ items = [] } = {}) {
   if (!Array.isArray(items) || items.length === 0) {
-    return { updates: [] };
+    return { updates: [], items: [] };
   }
 
   const sanitized = [];
@@ -754,17 +1118,21 @@ export async function getWatchlistUpdates({ items = [] } = {}) {
     const knownEpisodeCurrent =
       typeof entry.knownEpisodeCurrent === 'string' && entry.knownEpisodeCurrent.trim()
         ? entry.knownEpisodeCurrent.trim()
-        : null;
+        : typeof entry.episodeCurrent === 'string' && entry.episodeCurrent.trim()
+          ? entry.episodeCurrent.trim()
+          : null;
     sanitized.push({ slug, knownEpisodeCurrent });
     if (sanitized.length >= 30) break;
   }
 
   if (sanitized.length === 0) {
-    return { updates: [] };
+    return { updates: [], items: [] };
   }
 
   if (!env.hasDatabaseUrl) {
-    return checkWatchlistEpisodeUpdates(sanitized);
+    const res = await checkWatchlistEpisodeUpdates(sanitized);
+    const updates = Array.isArray(res?.updates) ? res.updates : [];
+    return { updates, items: updates };
   }
 
   const slugs = sanitized.map((e) => e.slug);
@@ -797,21 +1165,28 @@ export async function getWatchlistUpdates({ items = [] } = {}) {
     bySlug.set(row.slug, latestEpisodeCurrent);
   }
 
-  return {
-    updates: sanitized.map((entry) => {
-      const latestEpisodeCurrent = bySlug.get(entry.slug) ?? null;
-      return {
-        slug: entry.slug,
-        latestEpisodeCurrent,
-        hasNewEpisode: hasEpisodeProgressed(entry.knownEpisodeCurrent, latestEpisodeCurrent),
-      };
-    }),
-  };
+  const updates = sanitized.map((entry) => {
+    const latestEpisodeCurrent = bySlug.get(entry.slug) ?? null;
+    return {
+      slug: entry.slug,
+      latestEpisodeCurrent,
+      hasNewEpisode: hasEpisodeProgressed(entry.knownEpisodeCurrent, latestEpisodeCurrent),
+    };
+  });
+
+  return { updates, items: updates };
 }
 
-export async function listLatestTitles({ source = 'all', category = 'latest', page = 1, limit = 24 } = {}) {
+export async function listLatestTitles({
+  source = 'all',
+  category = 'latest',
+  page = 1,
+  limit = 24,
+  kids = false,
+} = {}) {
+  const kidsMode = parseKidsFlag(kids);
   if (category === 'top-rated') {
-    return getTopRatedTitles({ page, limit });
+    return getTopRatedTitles({ page, limit, kids: kidsMode });
   }
 
   if (
@@ -828,33 +1203,23 @@ export async function listLatestTitles({ source = 'all', category = 'latest', pa
     category === 'ai' ||
     category === 'indie'
   ) {
-    const res = await getAggregatedLatestTitles({ source, category, page, limit });
+    const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
+    const fetchLimit = kidsMode ? Math.min(safeLimit * 3, 100) : safeLimit;
+    const res = await getAggregatedLatestTitles({ source, category, page, limit: fetchLimit });
+    const rawItems = Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [];
+    const items = kidsMode ? rawItems.filter(isKidsSafeTitle).slice(0, safeLimit) : rawItems;
     return {
       ...res,
-      items: Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [],
+      items,
+      ...(kidsMode ? { total: items.length, limit: safeLimit } : {}),
     };
   }
 
   const mappedType = category === 'movies' ? 'movie' : category === 'series' ? 'series' : undefined;
-  return listTitles({ type: mappedType, page, limit });
+  return listTitles({ type: mappedType, page, limit, kids: kidsMode });
 }
 
-export async function getHomeCatalog({ forceRefresh = false } = {}) {
-  if (!env.hasDatabaseUrl) {
-    return sanitizePublicHomeCatalog(await getAggregatedHomeCatalog({ forceRefresh }));
-  }
-
-  if (!forceRefresh) {
-    try {
-      const cached = await getJson(HOME_CACHE_KEY);
-      if (cached) {
-        return sanitizePublicHomeCatalog(cached);
-      }
-    } catch {
-      // Proceed directly to PostgreSQL when Redis cache is unavailable
-    }
-  }
-
+async function loadHomeCatalogFromPostgres() {
   const [genresResult, countriesResult, recentResult, moviesResult, seriesResult] = await Promise.all([
     query(
       `SELECT id, slug, name
@@ -935,7 +1300,43 @@ export async function getHomeCatalog({ forceRefresh = false } = {}) {
   return payload;
 }
 
-export async function listTitles({ type, genre, country, year, page = 1, limit = 20 }) {
+export async function getHomeCatalog({ forceRefresh = false, kids = false } = {}) {
+  const kidsMode = parseKidsFlag(kids);
+
+  if (!env.hasDatabaseUrl) {
+    const home = sanitizePublicHomeCatalog(await getAggregatedHomeCatalog({ forceRefresh }));
+    return kidsMode ? filterHomeCatalogForKids(home) : home;
+  }
+
+  if (!forceRefresh) {
+    try {
+      const cached = await getJson(HOME_CACHE_KEY);
+      if (cached) {
+        const sanitized = sanitizePublicHomeCatalog(cached);
+        return kidsMode ? filterHomeCatalogForKids(sanitized) : sanitized;
+      }
+    } catch {
+      // Proceed directly to PostgreSQL when Redis cache is unavailable
+    }
+  }
+
+  let payload;
+  if (!forceRefresh && homeDbInFlight) {
+    payload = await homeDbInFlight;
+  } else {
+    const inflight = loadHomeCatalogFromPostgres().finally(() => {
+      if (homeDbInFlight === inflight) {
+        homeDbInFlight = null;
+      }
+    });
+    homeDbInFlight = inflight;
+    payload = await inflight;
+  }
+
+  return kidsMode ? filterHomeCatalogForKids(payload) : payload;
+}
+
+export async function listTitles({ type, genre, country, year, page = 1, limit = 20, kids = false }) {
   let parsedYear;
   if (year !== undefined) {
     if (!Number.isInteger(year) || year < 1888 || year > 2100) {
@@ -944,20 +1345,41 @@ export async function listTitles({ type, genre, country, year, page = 1, limit =
     parsedYear = year;
   }
 
+  const kidsMode = parseKidsFlag(kids);
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
+
+  if (kidsMode && genre && isBlockedKidsGenre(genre)) {
+    return { items: [], total: 0, page: safePage, limit: safeLimit };
+  }
+
   if (!env.hasDatabaseUrl) {
-    const res = await searchAggregatedTitles({ type, genre, country, year: parsedYear, page, limit });
+    const fetchLimit = kidsMode ? Math.min(safeLimit * 3, 100) : safeLimit;
+    const res = await searchAggregatedTitles({
+      type,
+      genre,
+      country,
+      year: parsedYear,
+      page: safePage,
+      limit: fetchLimit,
+    });
+    const rawItems = Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [];
+    const items = kidsMode ? rawItems.filter(isKidsSafeTitle).slice(0, safeLimit) : rawItems;
     return {
       ...res,
-      items: Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [],
+      items,
+      ...(kidsMode ? { total: items.length, limit: safeLimit } : {}),
     };
   }
 
-  const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
-  const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
   const offset = (safePage - 1) * safeLimit;
 
   const conditions = [`t.status = 'published'`];
   const params = [];
+
+  if (kidsMode) {
+    conditions.push(buildPostgresKidsSafeSqlCondition('t'));
+  }
 
   if (type) {
     if (type !== 'movie' && type !== 'series') {
@@ -1009,17 +1431,40 @@ export async function listTitles({ type, genre, country, year, page = 1, limit =
     itemParams
   );
 
+  const mapped = itemsResult.rows.map(mapTitleSummaryRow).map(sanitizePublicTitleSummary);
+  const items = kidsMode ? mapped.filter(isKidsSafeTitle) : mapped;
+
   return {
-    items: itemsResult.rows.map(mapTitleSummaryRow).map(sanitizePublicTitleSummary),
+    items,
     total: countResult.rows[0]?.total ?? 0,
     page: safePage,
     limit: safeLimit,
   };
 }
 
-export async function getTitleBySlug(slug) {
+export async function getTitleBySlug(slug, { kids = false } = {}) {
+  const kidsMode = parseKidsFlag(kids);
+
   if (!env.hasDatabaseUrl) {
-    return sanitizePublicTitleDetail(await getAggregatedTitleBySlug(slug));
+    const rawDetail = await getAggregatedTitleBySlug(slug);
+    const detail = sanitizePublicTitleDetail(rawDetail);
+    cacheCatalogCreditsFromDetail(detail);
+    if (kidsMode && !isKidsSafeTitle(detail)) {
+      throw new HttpError(403, 'Nội dung không phù hợp với chế độ Trẻ em', 'KidsModeRestricted');
+    }
+    const forwardedSeasons = Array.isArray(rawDetail?.relatedSeasons)
+      ? sanitizeRelatedSeasonsList(rawDetail.relatedSeasons, { kids: kidsMode, currentSlug: detail.slug })
+      : collectCachedSiblingSeasons(detail, { kids: kidsMode });
+    const relatedTitles = Array.isArray(detail.relatedTitles)
+      ? kidsMode
+        ? detail.relatedTitles.filter(isKidsSafeTitle)
+        : detail.relatedTitles
+      : detail.relatedTitles;
+    return {
+      ...detail,
+      ...(relatedTitles !== undefined ? { relatedTitles } : {}),
+      relatedSeasons: forwardedSeasons,
+    };
   }
 
   const titleResult = await query(
@@ -1034,7 +1479,10 @@ export async function getTitleBySlug(slug) {
     throw new HttpError(404, 'Title not found');
   }
 
-  const [seasonsResult, episodesResult, creditsResult, relatedResult] = await Promise.all([
+  const baseSlug = extractSeriesBaseSlug(titleRow.slug);
+  const escapedLikePrefix = baseSlug ? `${baseSlug.replace(/[\\%_]/g, '\\$&')}-%` : '';
+
+  const [seasonsResult, episodesResult, creditsResult, relatedResult, siblingSeasonsResult] = await Promise.all([
     query(
       `SELECT id, season_number, name, synopsis
        FROM movie.seasons
@@ -1102,6 +1550,18 @@ export async function getTitleBySlug(slug) {
        LIMIT 10`,
       [titleRow.id]
     ),
+    baseSlug && baseSlug.length >= 3
+      ? query(
+          `${TITLE_SUMMARY_SELECT}
+           FROM movie.titles t
+           WHERE t.id <> $1
+             AND t.status = 'published'
+             AND (t.slug = $2 OR t.slug LIKE $3 ESCAPE '\\')
+           ORDER BY t.release_year ASC NULLS LAST, t.slug ASC
+           LIMIT 16`,
+          [titleRow.id, baseSlug, escapedLikePrefix]
+        )
+      : Promise.resolve({ rows: [] }),
   ]);
 
   const episodes = episodesResult.rows.map((ep) => ({
@@ -1176,7 +1636,30 @@ export async function getTitleBySlug(slug) {
     readMetaString(seoMeta, 'episodeTotal', 'episode_total') ??
     (episodes.length > 0 ? String(episodes.length) : null);
 
-  return sanitizePublicTitleDetail({
+  const creditWriters = creditsResult.rows
+    .filter((row) => row.role === 'writer' && typeof row.name === 'string' && row.name.trim())
+    .map((row) => row.name.trim());
+  const writers = creditWriters.length > 0 ? creditWriters : readMetaStringArray(seoMeta, 'writers');
+
+  const siblingSeasonsRaw = (siblingSeasonsResult.rows || [])
+    .map(mapTitleSummaryRow)
+    .filter((candidate) => isSiblingSeasonSlug(candidate.slug, titleRow.slug, baseSlug))
+    .filter((candidate) => !kidsMode || isKidsSafeTitle(candidate));
+
+  const siblingSeasons =
+    siblingSeasonsRaw.length > 0
+      ? [summary, ...siblingSeasonsRaw]
+          .map((item) => ({
+            slug: item.slug,
+            title: item.title,
+            seasonNumber: extractSeasonNumberFromSlug(item.slug, baseSlug),
+            releaseYear: item.releaseYear ?? null,
+            posterUrl: item.posterUrl ?? null,
+          }))
+          .sort((a, b) => a.seasonNumber - b.seasonNumber)
+      : [];
+
+  const detailPayload = sanitizePublicTitleDetail({
     ...summary,
     trailerUrl,
     actors,
@@ -1187,13 +1670,26 @@ export async function getTitleBySlug(slug) {
     notify: readMetaString(seoMeta, 'notify'),
     alternativeNames: readMetaStringArray(seoMeta, 'alternativeNames', 'alternative_names'),
     awards: readMetaString(seoMeta, 'awards'),
-    writers: readMetaStringArray(seoMeta, 'writers'),
+    writers,
     viewCount: readMetaInt(seoMeta, 'viewCount', 'view_count'),
     relatedTitles: relatedResult.rows.map(mapTitleSummaryRow),
+    relatedSeasons: sanitizeRelatedSeasonsList(siblingSeasons, { kids: kidsMode, currentSlug: titleRow.slug }),
     seoMeta,
     seasons,
     episodes,
   });
+
+  cacheCatalogCreditsFromDetail(detailPayload);
+
+  if (kidsMode && !isKidsSafeTitle(detailPayload)) {
+    throw new HttpError(403, 'Nội dung không phù hợp với chế độ Trẻ em', 'KidsModeRestricted');
+  }
+
+  if (kidsMode && Array.isArray(detailPayload.relatedTitles)) {
+    detailPayload.relatedTitles = detailPayload.relatedTitles.filter(isKidsSafeTitle);
+  }
+
+  return detailPayload;
 }
 
 export async function getSitemapEntries() {
@@ -1336,7 +1832,7 @@ export async function resolveEpisodeBySlug({ episodeSlug, titleSlug = null } = {
 
 const WEEKDAY_LABELS_VI = ['Chủ nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
 
-export async function getUpcomingCatalog({ year, month, page = 1, limit = 24 } = {}) {
+export async function getUpcomingCatalog({ year, month, page = 1, limit = 24, kids = false } = {}) {
   if (year !== undefined && (!Number.isInteger(year) || year < 1888 || year > 2100)) {
     throw new HttpError(400, 'Invalid year filter');
   }
@@ -1344,27 +1840,48 @@ export async function getUpcomingCatalog({ year, month, page = 1, limit = 24 } =
     throw new HttpError(400, 'Invalid month filter');
   }
 
-  if (!env.hasDatabaseUrl) {
-    const res = await getAggregatedUpcomingCatalog({ year, month, page, limit });
-    return {
-      ...res,
-      items: Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [],
-      groups: Array.isArray(res?.groups)
-        ? res.groups.map((group) => ({
-            ...group,
-            items: Array.isArray(group?.items) ? group.items.map(sanitizePublicTitleSummary) : [],
-          }))
-        : [],
-    };
-  }
-
+  const kidsMode = parseKidsFlag(kids);
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 24;
 
+  if (!env.hasDatabaseUrl) {
+    const res = await getAggregatedUpcomingCatalog({
+      year,
+      month,
+      page: safePage,
+      limit: kidsMode ? Math.min(safeLimit * 3, 100) : safeLimit,
+    });
+    const rawItems = Array.isArray(res?.items) ? res.items.map(sanitizePublicTitleSummary) : [];
+    const rawGroups = Array.isArray(res?.groups)
+      ? res.groups.map((group) => ({
+          ...group,
+          items: Array.isArray(group?.items) ? group.items.map(sanitizePublicTitleSummary) : [],
+        }))
+      : [];
+    if (!kidsMode) {
+      return { ...res, items: rawItems, groups: rawGroups };
+    }
+    const kidsGroups = rawGroups
+      .map((group) => ({
+        ...group,
+        items: group.items.filter(isKidsSafeTitle),
+      }))
+      .filter((group) => group.items.length > 0);
+    const kidsItems = rawItems.filter(isKidsSafeTitle).slice(0, safeLimit);
+    return {
+      ...res,
+      items: kidsItems,
+      total: kidsGroups.reduce((acc, g) => acc + g.items.length, 0) || kidsItems.length,
+      limit: safeLimit,
+      groups: kidsGroups,
+    };
+  }
+
+  const kidsClause = kidsMode ? ` AND ${buildPostgresKidsSafeSqlCondition('t')}` : '';
   const res = await query(
     `${TITLE_SUMMARY_SELECT}
      FROM movie.titles t
-     WHERE t.status = 'published'
+     WHERE t.status = 'published'${kidsClause}
        AND (
          lower(coalesce(t.seo_meta->>'isUpcoming', '')) = 'true'
          OR lower(coalesce(t.seo_meta->>'status', '')) = 'upcoming'
@@ -1374,12 +1891,14 @@ export async function getUpcomingCatalog({ year, month, page = 1, limit = 24 } =
      LIMIT 200`
   );
 
-  const pool = res.rows.map((row) => ({
-    ...mapTitleSummaryRow(row),
-    isUpcoming: true,
-    status: 'upcoming',
-    statusLabel: 'Sắp công chiếu',
-  }));
+  const pool = res.rows
+    .map((row) => ({
+      ...mapTitleSummaryRow(row),
+      isUpcoming: true,
+      status: 'upcoming',
+      statusLabel: 'Sắp công chiếu',
+    }))
+    .filter((item) => !kidsMode || isKidsSafeTitle(item));
 
   const { availableYears, availableMonths } = buildUpcomingGroups(pool);
   const filtered = pool.filter((item) => {
@@ -1407,9 +1926,10 @@ export async function getUpcomingCatalog({ year, month, page = 1, limit = 24 } =
   };
 }
 
-export async function getReleaseSchedule() {
+export async function getReleaseSchedule({ kids = false } = {}) {
+  const kidsMode = parseKidsFlag(kids);
   let poolItems = [];
-  const upcomingPromise = getUpcomingCatalog({ page: 1, limit: 60 }).catch(() => ({
+  const upcomingPromise = getUpcomingCatalog({ page: 1, limit: 60, kids: kidsMode }).catch(() => ({
     groups: [],
     total: 0,
     availableYears: [],
@@ -1417,37 +1937,38 @@ export async function getReleaseSchedule() {
   }));
 
   if (env.hasDatabaseUrl) {
+    const kidsClause = kidsMode ? ` AND ${buildPostgresKidsSafeSqlCondition('t')}` : '';
     const [res, upcomingData] = await Promise.all([
       query(
         `${TITLE_SUMMARY_SELECT}
          FROM movie.titles t
-         WHERE t.status = 'published' AND t.type = 'series'
+         WHERE t.status = 'published' AND t.type = 'series'${kidsClause}
          ORDER BY t.updated_at DESC
          LIMIT 42`
       ),
       upcomingPromise,
     ]);
-    poolItems = res.rows.map(mapTitleSummaryRow);
-    return buildReleaseSchedulePayload(poolItems, upcomingData);
+    poolItems = res.rows.map(mapTitleSummaryRow).filter((item) => !kidsMode || isKidsSafeTitle(item));
+    return buildReleaseSchedulePayload(poolItems, upcomingData, { kids: kidsMode });
   }
 
   const [seriesPage, animPage, upcomingData] = await Promise.all([
-    listLatestTitles({ category: 'series', page: 1, limit: 24 }).catch(() => ({ items: [] })),
-    listLatestTitles({ category: 'animation', page: 1, limit: 18 }).catch(() => ({ items: [] })),
+    listLatestTitles({ category: 'series', page: 1, limit: 24, kids: kidsMode }).catch(() => ({ items: [] })),
+    listLatestTitles({ category: 'animation', page: 1, limit: 18, kids: kidsMode }).catch(() => ({ items: [] })),
     upcomingPromise,
   ]);
   const seen = new Set();
   for (const item of [...(seriesPage.items || []), ...(animPage.items || [])]) {
-    if (item?.slug && !seen.has(item.slug)) {
+    if (item?.slug && !seen.has(item.slug) && (!kidsMode || isKidsSafeTitle(item))) {
       seen.add(item.slug);
       poolItems.push(item);
     }
   }
 
-  return buildReleaseSchedulePayload(poolItems, upcomingData);
+  return buildReleaseSchedulePayload(poolItems, upcomingData, { kids: kidsMode });
 }
 
-function buildReleaseSchedulePayload(poolItems, upcomingData) {
+function buildReleaseSchedulePayload(poolItems, upcomingData, { kids = false } = {}) {
   const now = new Date();
   const days = [];
   for (let i = 0; i < 7; i += 1) {
@@ -1461,7 +1982,8 @@ function buildReleaseSchedulePayload(poolItems, upcomingData) {
     });
   }
 
-  poolItems.forEach((item, index) => {
+  const safePool = kids ? poolItems.filter(isKidsSafeTitle) : poolItems;
+  safePool.forEach((item, index) => {
     let bucketIndex = index % 7;
     if (item.modifiedAt) {
       const ts = Date.parse(item.modifiedAt);
@@ -1473,15 +1995,380 @@ function buildReleaseSchedulePayload(poolItems, upcomingData) {
     days[bucketIndex].items.push(sanitizePublicTitleSummary(item));
   });
 
+  const upcomingGroups = (upcomingData?.groups || [])
+    .map((group) => ({
+      ...group,
+      items: (Array.isArray(group?.items) ? group.items : [])
+        .filter((item) => !kids || isKidsSafeTitle(item))
+        .map(sanitizePublicTitleSummary),
+    }))
+    .filter((group) => !kids || group.items.length > 0);
+
   return {
     generatedAt: now.toISOString(),
     days,
-    upcomingGroups: (upcomingData?.groups || []).map((group) => ({
-      ...group,
-      items: Array.isArray(group?.items) ? group.items.map(sanitizePublicTitleSummary) : [],
-    })),
-    upcomingTotal: upcomingData?.total || 0,
+    upcomingGroups,
+    upcomingTotal: kids
+      ? upcomingGroups.reduce((acc, g) => acc + g.items.length, 0)
+      : upcomingData?.total || 0,
     availableYears: upcomingData?.availableYears || [],
     availableMonths: upcomingData?.availableMonths || [],
+  };
+}
+
+function parseExcludeSlugsList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function itemMatchesCountryFilter(item, targetCountry) {
+  if (!targetCountry) return true;
+  const code = typeof item?.countryCode === 'string' ? item.countryCode.trim().toLowerCase() : '';
+  if (code && code === targetCountry) return true;
+  const nameSlug = typeof item?.countryName === 'string' ? slugifyVi(item.countryName) : '';
+  return Boolean(nameSlug && nameSlug === targetCountry);
+}
+
+function pickWeightedRandomCandidate(candidates) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const ranked = [...candidates].sort((a, b) => {
+    const rA = typeof a.rating === 'number' && Number.isFinite(a.rating) ? a.rating : 6.0;
+    const rB = typeof b.rating === 'number' && Number.isFinite(b.rating) ? b.rating : 6.0;
+    if (rB !== rA) return rB - rA;
+    return (b.releaseYear || 0) - (a.releaseYear || 0);
+  });
+  const pool = ranked.slice(0, Math.min(ranked.length, 30));
+  const weights = pool.map((item) => {
+    const r =
+      typeof item.rating === 'number' && Number.isFinite(item.rating) && item.rating > 0
+        ? item.rating
+        : 6.0;
+    return Math.pow(Math.max(1, r - 3), 2);
+  });
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0);
+  let roll = Math.random() * totalWeight;
+  for (let i = 0; i < pool.length; i += 1) {
+    roll -= weights[i];
+    if (roll <= 0) return pool[i];
+  }
+  return pool[0];
+}
+
+export async function getRandomTitle({
+  mood = null,
+  type = null,
+  genre = null,
+  country = null,
+  kids = false,
+  excludeSlugs = [],
+} = {}) {
+  const cleanMood = typeof mood === 'string' && mood.trim() ? mood.trim().toLowerCase() : null;
+  if (cleanMood && !Object.prototype.hasOwnProperty.call(MOOD_GENRE_MAP, cleanMood)) {
+    throw new HttpError(400, `Invalid mood filter: ${cleanMood}`);
+  }
+  const cleanType = typeof type === 'string' && type.trim() ? type.trim().toLowerCase() : null;
+  if (cleanType && cleanType !== 'movie' && cleanType !== 'series') {
+    throw new HttpError(400, 'Invalid type filter');
+  }
+  const cleanGenre = typeof genre === 'string' && genre.trim() ? genre.trim().toLowerCase() : null;
+  const cleanCountry = typeof country === 'string' && country.trim() ? country.trim().toLowerCase() : null;
+  const kidsMode = parseKidsFlag(kids);
+  const moodGenres = cleanMood ? MOOD_GENRE_MAP[cleanMood] : [];
+
+  if (kidsMode && cleanGenre && isBlockedKidsGenre(cleanGenre)) {
+    return { item: null, mood: cleanMood, totalCandidates: 0 };
+  }
+
+  const excludeSet = new Set();
+  for (const s of parseExcludeSlugsList(excludeSlugs)) {
+    excludeSet.add(s.toLowerCase());
+    excludeSet.add(canonicalTitleSlug(s));
+  }
+
+  let rawCandidates = [];
+  if (env.hasDatabaseUrl) {
+    const conditions = [`t.status = 'published'`];
+    const params = [];
+    if (kidsMode) {
+      conditions.push(buildPostgresKidsSafeSqlCondition('t'));
+    }
+    if (cleanType) {
+      params.push(cleanType);
+      conditions.push(`t.type = $${params.length}`);
+    }
+    if (cleanCountry) {
+      params.push(cleanCountry);
+      conditions.push(`t.country_code = $${params.length}`);
+    }
+    if (cleanGenre) {
+      params.push(cleanGenre);
+      conditions.push(
+        `EXISTS (
+          SELECT 1
+          FROM movie.title_genres tg
+          JOIN movie.genres g ON g.id = tg.genre_id
+          WHERE tg.title_id = t.id AND g.slug = $${params.length}
+        )`
+      );
+    }
+    if (moodGenres.length > 0) {
+      params.push(moodGenres);
+      conditions.push(
+        `EXISTS (
+          SELECT 1
+          FROM movie.title_genres tg
+          JOIN movie.genres g ON g.id = tg.genre_id
+          WHERE tg.title_id = t.id AND g.slug = ANY($${params.length}::text[])
+        )`
+      );
+    }
+    const res = await query(
+      `${TITLE_SUMMARY_SELECT}
+       FROM movie.titles t
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY
+         CASE
+           WHEN (t.seo_meta->>'rating') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (t.seo_meta->>'rating')::numeric
+           ELSE NULL
+         END DESC NULLS LAST,
+         t.release_year DESC NULLS LAST,
+         t.created_at DESC
+       LIMIT 200`,
+      params
+    );
+    rawCandidates = res.rows.map(mapTitleSummaryRow);
+  } else {
+    const poolMap = new Map();
+    const addCandidate = (entry) => {
+      if (!entry || typeof entry !== 'object' || !entry.slug) return;
+      const key = canonicalTitleSlug(entry.slug);
+      if (!key || poolMap.has(key)) return;
+      poolMap.set(key, entry);
+    };
+    for (const item of searchableTitleCatalog.values()) {
+      addCandidate(item);
+    }
+    const cachedHome = homeCache.get('aggregated:home:v1');
+    if (cachedHome && Array.isArray(cachedHome.rails)) {
+      if (cachedHome.featured) addCandidate(cachedHome.featured);
+      for (const rail of cachedHome.rails) {
+        for (const item of rail?.items || []) addCandidate(item);
+      }
+    }
+    const cachedTop = homeCache.get('aggregated:top-rated:v1');
+    if (Array.isArray(cachedTop)) {
+      for (const item of cachedTop) addCandidate(item);
+    }
+    if (poolMap.size === 0) {
+      const liveRes = await searchAggregatedTitles({
+        type: cleanType || undefined,
+        genre: cleanGenre || moodGenres[0] || undefined,
+        country: cleanCountry || undefined,
+        page: 1,
+        limit: 40,
+      }).catch(() => ({ items: [] }));
+      for (const item of liveRes?.items || []) addCandidate(item);
+    }
+    rawCandidates = Array.from(poolMap.values());
+  }
+
+  const moodGenreSet = new Set(moodGenres);
+  const filtered = rawCandidates.filter((item) => {
+    if (!item?.slug) return false;
+    const rawSlug = String(item.slug).trim().toLowerCase();
+    if (excludeSet.has(rawSlug) || excludeSet.has(canonicalTitleSlug(rawSlug))) return false;
+    if (kidsMode && !isKidsSafeTitle(item)) return false;
+    if (cleanType && item.type !== cleanType) return false;
+    if (cleanCountry && !itemMatchesCountryFilter(item, cleanCountry)) return false;
+    const itemGenres = extractGenreSlugsFromMeta(item);
+    if (cleanGenre && !itemGenres.includes(cleanGenre)) return false;
+    if (moodGenreSet.size > 0 && !itemGenres.some((slug) => moodGenreSet.has(slug))) return false;
+    return true;
+  });
+
+  const chosen = pickWeightedRandomCandidate(filtered);
+  return {
+    item: chosen ? sanitizePublicTitleSummary(chosen) : null,
+    mood: cleanMood,
+    totalCandidates: filtered.length,
+  };
+}
+
+function extractCreditNamesFromObject(obj, field) {
+  if (!obj || typeof obj !== 'object') return [];
+  const direct = Array.isArray(obj[field]) ? obj[field] : [];
+  const fromMeta = Array.isArray(obj.seoMeta?.[field]) ? obj.seoMeta[field] : [];
+  const raw = direct.length > 0 ? direct : fromMeta;
+  return raw.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim());
+}
+
+export async function getPersonFilmography(rawName, { kids = false } = {}) {
+  let decodedName = typeof rawName === 'string' ? rawName : '';
+  try {
+    decodedName = decodeURIComponent(decodedName);
+  } catch {
+    // Keep raw string when already decoded or malformed percent encoding
+  }
+  const cleanName = decodedName.trim();
+  if (!cleanName || cleanName.length > 120) {
+    throw new HttpError(400, 'Valid person name is required');
+  }
+  const targetNorm = normalizeDiacriticsLower(cleanName);
+  const kidsMode = parseKidsFlag(kids);
+
+  let canonicalDisplayName = cleanName;
+  const directedMap = new Map();
+  const writtenMap = new Map();
+  const actedMap = new Map();
+  const allMap = new Map();
+
+  const addRoleMatch = (role, rawSummary, matchedPersonName = null) => {
+    if (!rawSummary || typeof rawSummary !== 'object' || !rawSummary.slug) return;
+    if (kidsMode && !isKidsSafeTitle(rawSummary)) return;
+    const summary = sanitizePublicTitleSummary(rawSummary);
+    const key = canonicalTitleSlug(summary.slug);
+    if (!key) return;
+    if (matchedPersonName && matchedPersonName.trim() && canonicalDisplayName === cleanName) {
+      canonicalDisplayName = matchedPersonName.trim();
+    }
+    if (!allMap.has(key)) {
+      allMap.set(key, summary);
+    }
+    if (role === 'director' && !directedMap.has(key)) directedMap.set(key, summary);
+    else if (role === 'writer' && !writtenMap.has(key)) writtenMap.set(key, summary);
+    else if (role === 'actor' && !actedMap.has(key)) actedMap.set(key, summary);
+  };
+
+  if (env.hasDatabaseUrl) {
+    const kidsClause = kidsMode ? ` AND ${buildPostgresKidsSafeSqlCondition('t')}` : '';
+    const runDbCreditQuery = (useUnaccent) =>
+      query(
+        `SELECT
+           tc.role,
+           p.name AS person_name,
+           t.id,
+           t.slug,
+           t.type,
+           t.title,
+           t.original_title,
+           t.synopsis,
+           t.release_year,
+           t.country_code,
+           t.age_rating,
+           t.poster_url,
+           t.backdrop_url,
+           t.seo_meta,
+           EXISTS (
+             SELECT 1
+             FROM movie.episodes e
+             JOIN movie.media_assets ma ON ma.episode_id = e.id
+             WHERE e.title_id = t.id
+               AND e.status = 'published'
+               AND ma.status = 'ready'
+               AND ma.drm_protected = true
+           ) AS drm_protected,
+           coalesce(
+             (
+               SELECT jsonb_agg(
+                 jsonb_build_object('id', g.id, 'slug', g.slug, 'name', g.name)
+                 ORDER BY g.name ASC
+               )
+               FROM movie.title_genres tg
+               JOIN movie.genres g ON g.id = tg.genre_id
+               WHERE tg.title_id = t.id
+             ),
+             '[]'::jsonb
+           ) AS genres
+         FROM movie.people p
+         JOIN movie.title_credits tc ON tc.person_id = p.id
+         JOIN movie.titles t ON t.id = tc.title_id
+         WHERE t.status = 'published'${kidsClause}
+           AND ${useUnaccent ? 'movie.immutable_unaccent(trim(p.name)) = movie.immutable_unaccent(trim($1))' : 'lower(trim(p.name)) = lower(trim($1))'}
+         ORDER BY t.release_year DESC NULLS LAST, t.created_at DESC
+         LIMIT 100`,
+        [cleanName]
+      );
+
+    let creditRows = [];
+    try {
+      const res = await runDbCreditQuery(true);
+      creditRows = res.rows || [];
+    } catch (err) {
+      if (err?.code === '42883') {
+        const res = await runDbCreditQuery(false);
+        creditRows = res.rows || [];
+      } else {
+        throw err;
+      }
+    }
+    for (const row of creditRows) {
+      addRoleMatch(row.role, mapTitleSummaryRow(row), row.person_name);
+    }
+  }
+
+  const scanCreditRecord = (summary, directors, writers, actors) => {
+    for (const name of directors) {
+      if (normalizeDiacriticsLower(name) === targetNorm) {
+        addRoleMatch('director', summary, name);
+      }
+    }
+    for (const name of writers) {
+      if (normalizeDiacriticsLower(name) === targetNorm) {
+        addRoleMatch('writer', summary, name);
+      }
+    }
+    for (const name of actors) {
+      if (normalizeDiacriticsLower(name) === targetNorm) {
+        addRoleMatch('actor', summary, name);
+      }
+    }
+  };
+
+  for (const record of catalogCreditsCache.values()) {
+    scanCreditRecord(record.summary, record.directors, record.writers, record.actors);
+  }
+
+  for (const item of searchableTitleCatalog.values()) {
+    const directors = extractCreditNamesFromObject(item, 'directors');
+    const writers = extractCreditNamesFromObject(item, 'writers');
+    const actors = extractCreditNamesFromObject(item, 'actors');
+    if (directors.length || writers.length || actors.length) {
+      scanCreditRecord(item, directors, writers, actors);
+    }
+  }
+
+  const sortByYearAndRating = (list) =>
+    list.sort((a, b) => {
+      const yDiff = (b.releaseYear || 0) - (a.releaseYear || 0);
+      if (yDiff !== 0) return yDiff;
+      return (b.rating || 0) - (a.rating || 0);
+    });
+
+  const directed = sortByYearAndRating(Array.from(directedMap.values()));
+  const written = sortByYearAndRating(Array.from(writtenMap.values()));
+  const acted = sortByYearAndRating(Array.from(actedMap.values()));
+  const items = sortByYearAndRating(Array.from(allMap.values()));
+
+  const roles = [];
+  if (directed.length > 0) roles.push('director');
+  if (written.length > 0) roles.push('writer');
+  if (acted.length > 0) roles.push('actor');
+
+  return {
+    name: canonicalDisplayName,
+    roles,
+    totalTitles: items.length,
+    directed,
+    written,
+    acted,
+    items,
   };
 }

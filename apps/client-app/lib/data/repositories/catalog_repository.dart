@@ -59,6 +59,7 @@ class CatalogRepository {
   });
 
   static const _homeCacheSettingKey = 'cached_home_catalog_v5';
+  static const _kidsHomeCacheSettingKey = 'cached_home_catalog_kids_v5';
   static const Duration _homeMemoryCacheTtl = Duration(seconds: 30);
 
   final ApiClient _apiClient;
@@ -69,10 +70,15 @@ class CatalogRepository {
   final UserActivityBus? activityBus;
   HomeCatalogResponse? _memoryHomeCache;
   DateTime? _memoryHomeCacheFetchedAt;
+  bool _memoryHomeCacheIsKids = false;
 
-  bool get _isMemoryHomeCacheFresh {
+  bool _isMemoryHomeCacheFreshFor(bool isKids) {
     final fetchedAt = _memoryHomeCacheFetchedAt;
-    if (_memoryHomeCache == null || fetchedAt == null) return false;
+    if (_memoryHomeCache == null ||
+        fetchedAt == null ||
+        _memoryHomeCacheIsKids != isKids) {
+      return false;
+    }
     return DateTime.now().difference(fetchedAt) < _homeMemoryCacheTtl;
   }
 
@@ -81,19 +87,21 @@ class CatalogRepository {
   String get _activeProfileId =>
       _activeProfileIdProvider?.call() ?? ViewerProfile.defaultProfileId;
 
-  Future<HomeCatalogResponse?> readCachedHome() async {
-    if (_memoryHomeCache != null) {
+  Future<HomeCatalogResponse?> readCachedHome({bool isKids = false}) async {
+    if (_memoryHomeCache != null && _memoryHomeCacheIsKids == isKids) {
       return _memoryHomeCache;
     }
     final localDb = _localDb;
     if (localDb == null) return null;
     try {
-      final raw = await localDb.getSetting(_homeCacheSettingKey);
+      final key = isKids ? _kidsHomeCacheSettingKey : _homeCacheSettingKey;
+      final raw = await localDb.getSetting(key);
       if (raw == null || raw.isEmpty) return null;
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) {
         final parsed = HomeCatalogResponse.fromJson(decoded);
         _memoryHomeCache = parsed;
+        _memoryHomeCacheIsKids = isKids;
         return parsed;
       }
       if (decoded is Map) {
@@ -101,13 +109,17 @@ class CatalogRepository {
           Map<String, dynamic>.from(decoded),
         );
         _memoryHomeCache = parsed;
+        _memoryHomeCacheIsKids = isKids;
         return parsed;
       }
     } catch (_) {}
     return null;
   }
 
-  Future<void> _persistCachedHome(Map<String, dynamic> rawJson) async {
+  Future<void> _persistCachedHome(
+    Map<String, dynamic> rawJson, {
+    required bool isKids,
+  }) async {
     final localDb = _localDb;
     if (localDb == null) return;
     try {
@@ -122,34 +134,44 @@ class CatalogRepository {
         if (rawJson['countries'] != null) 'countries': rawJson['countries'],
         if (rawJson['sources'] != null) 'sources': rawJson['sources'],
       };
-      await localDb.setSetting(_homeCacheSettingKey, jsonEncode(slimmed));
+      final key = isKids ? _kidsHomeCacheSettingKey : _homeCacheSettingKey;
+      await localDb.setSetting(key, jsonEncode(slimmed));
     } catch (_) {}
   }
 
-  Future<HomeCatalogResponse> getCachedOrFetchHome() async {
-    if (_isMemoryHomeCacheFresh) {
+  Future<HomeCatalogResponse> getCachedOrFetchHome({bool isKids = false}) async {
+    if (_isMemoryHomeCacheFreshFor(isKids)) {
       return _memoryHomeCache!;
     }
-    final cached = await readCachedHome();
+    final cached = await readCachedHome(isKids: isKids);
     if (cached != null) {
       return cached;
     }
-    return fetchHome();
+    return fetchHome(isKids: isKids);
   }
 
-  Future<HomeCatalogResponse> fetchHome({bool forceRefresh = false}) async {
-    if (!forceRefresh && _isMemoryHomeCacheFresh) {
+  Future<HomeCatalogResponse> fetchHome({
+    bool forceRefresh = false,
+    bool isKids = false,
+  }) async {
+    if (!forceRefresh && _isMemoryHomeCacheFreshFor(isKids)) {
       return _memoryHomeCache!;
     }
+    final params = <String, String>{
+      if (forceRefresh) 'refresh': '1',
+      if (isKids) 'kids': '1',
+    };
     final json = await _apiClient.getJson(
-      forceRefresh ? '/v1/catalog/home?refresh=1' : '/v1/catalog/home',
+      '/v1/catalog/home',
+      queryParameters: params.isEmpty ? null : params,
       authenticated: false,
     );
     final rawMap = json as Map<String, dynamic>;
     final parsed = HomeCatalogResponse.fromJson(rawMap);
     _memoryHomeCache = parsed;
+    _memoryHomeCacheIsKids = isKids;
     _memoryHomeCacheFetchedAt = DateTime.now();
-    unawaited(_persistCachedHome(rawMap));
+    unawaited(_persistCachedHome(rawMap, isKids: isKids));
     return parsed;
   }
 
@@ -177,6 +199,7 @@ class CatalogRepository {
     String? genre,
     String? country,
     int? year,
+    bool isKids = false,
     int page = 1,
     int limit = 20,
   }) async {
@@ -187,6 +210,7 @@ class CatalogRepository {
       if (genre != null && genre.isNotEmpty) 'genre': genre,
       if (country != null && country.isNotEmpty) 'country': country,
       if (year != null) 'year': '$year',
+      if (isKids) 'kids': '1',
     };
     final json = await _apiClient.getJson(
       '/v1/catalog/titles',
@@ -196,9 +220,32 @@ class CatalogRepository {
     return PagedTitlesResponse.fromJson(json as Map<String, dynamic>);
   }
 
-  Future<TitleDetail> fetchTitleDetail(String slug) async {
+  Future<PagedTitlesResponse> fetchTitles({
+    String? type,
+    String? genre,
+    String? country,
+    int? year,
+    bool isKids = false,
+    int page = 1,
+    int limit = 20,
+  }) =>
+      listTitles(
+        type: type,
+        genre: genre,
+        country: country,
+        year: year,
+        isKids: isKids,
+        page: page,
+        limit: limit,
+      );
+
+  Future<TitleDetail> fetchTitleDetail(
+    String slug, {
+    bool isKids = false,
+  }) async {
     final json = await _apiClient.getJson(
       '/v1/catalog/titles/${Uri.encodeComponent(slug)}',
+      queryParameters: isKids ? const {'kids': '1'} : null,
       authenticated: false,
     );
     return TitleDetail.fromJson(json as Map<String, dynamic>);
@@ -213,6 +260,7 @@ class CatalogRepository {
     String? country,
     int? year,
     String? sort,
+    bool isKids = false,
     int page = 1,
     int limit = 20,
   }) async {
@@ -227,6 +275,7 @@ class CatalogRepository {
       if (country != null && country.isNotEmpty) 'country': country,
       if (year != null) 'year': '$year',
       if (sort != null && sort.isNotEmpty) 'sort': sort,
+      if (isKids) 'kids': '1',
     };
     final json = await _apiClient.getJson(
       '/v1/search',
@@ -239,6 +288,7 @@ class CatalogRepository {
   Future<SearchSuggestionsResponse> fetchSearchSuggestions(
     String query, {
     int limit = 8,
+    bool isKids = false,
   }) async {
     final safeLimit = limit.clamp(1, 20);
     final trimmed = query.trim();
@@ -248,6 +298,7 @@ class CatalogRepository {
         queryParameters: {
           if (trimmed.isNotEmpty) 'q': trimmed,
           'limit': '$safeLimit',
+          if (isKids) 'kids': '1',
         },
         authenticated: false,
       );
@@ -264,6 +315,7 @@ class CatalogRepository {
   }
 
   Future<PagedTitlesResponse> fetchTopRatedTitles({
+    bool isKids = false,
     int page = 1,
     int limit = 24,
   }) async {
@@ -272,6 +324,7 @@ class CatalogRepository {
       queryParameters: {
         'page': '$page',
         'limit': '$limit',
+        if (isKids) 'kids': '1',
       },
       authenticated: false,
     );
@@ -282,21 +335,72 @@ class CatalogRepository {
     required List<String> preferredGenres,
     required List<String> preferredCountries,
     required List<String> excludeSlugs,
+    bool isKids = false,
     int limit = 16,
   }) async {
     final json = await _apiClient.postJson(
       '/v1/catalog/recommendations',
+      queryParameters: isKids ? const {'kids': '1'} : null,
       body: {
         'profileId': _activeProfileId,
         'preferredGenres': preferredGenres,
         'preferredCountries': preferredCountries,
         'excludeSlugs': excludeSlugs,
         'limit': limit,
+        if (isKids) 'kids': true,
       },
       authenticated: _isSignedIn,
     );
     return RecommendationResponse.fromJson(json as Map<String, dynamic>);
   }
+
+  Future<RandomTitleResponse> fetchRandomTitle({
+    String? mood,
+    String? type,
+    String? genre,
+    String? country,
+    bool isKids = false,
+    List<String> excludeSlugs = const [],
+  }) async {
+    final cleanedExcludes = excludeSlugs
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    final params = <String, String>{
+      if (mood != null && mood.trim().isNotEmpty) 'mood': mood.trim(),
+      if (type != null && type.trim().isNotEmpty) 'type': type.trim(),
+      if (genre != null && genre.trim().isNotEmpty) 'genre': genre.trim(),
+      if (country != null && country.trim().isNotEmpty)
+        'country': country.trim(),
+      if (isKids) 'kids': '1',
+      if (cleanedExcludes.isNotEmpty)
+        'excludeSlugs': cleanedExcludes.join(','),
+    };
+    final json = await _apiClient.getJson(
+      '/v1/catalog/random',
+      queryParameters: params.isEmpty ? null : params,
+      authenticated: false,
+    );
+    return RandomTitleResponse.fromJson(json as Map<String, dynamic>);
+  }
+
+  Future<PersonFilmography> fetchPersonFilmography(
+    String name, {
+    bool isKids = false,
+  }) async {
+    final trimmed = name.trim();
+    final json = await _apiClient.getJson(
+      '/v1/catalog/people/${Uri.encodeComponent(trimmed)}',
+      queryParameters: isKids ? const {'kids': '1'} : null,
+      authenticated: false,
+    );
+    return PersonFilmography.fromJson(json as Map<String, dynamic>);
+  }
+
+  Future<List<WatchlistEpisodeUpdate>> checkWatchlistEpisodeUpdates(
+    List<TitleSummary> watchlist,
+  ) =>
+      checkWatchlistUpdates(watchlist);
 
   Future<List<WatchlistEpisodeUpdate>> checkWatchlistUpdates(
     List<TitleSummary> watchlist,
@@ -308,8 +412,10 @@ class CatalogRepository {
         'items': watchlist
             .map((t) => {
                   'slug': t.slug,
-                  if (t.episodeCurrent != null)
+                  if (t.episodeCurrent != null) ...{
+                    'knownEpisodeCurrent': t.episodeCurrent,
                     'episodeCurrent': t.episodeCurrent,
+                  },
                 })
             .toList(growable: false),
       },
@@ -318,12 +424,16 @@ class CatalogRepository {
     final rawList = json is List
         ? json
         : (json is Map<String, dynamic>
-            ? (json['items'] as List<dynamic>? ?? const [])
+            ? ((json['updates'] ?? json['items']) as List<dynamic>? ?? const [])
             : const []);
     return rawList
+        .whereType<Map>()
         .map(
-          (item) =>
-              WatchlistEpisodeUpdate.fromJson(item as Map<String, dynamic>),
+          (item) => WatchlistEpisodeUpdate.fromJson(
+            item is Map<String, dynamic>
+                ? item
+                : Map<String, dynamic>.from(item),
+          ),
         )
         .toList(growable: false);
   }
@@ -331,6 +441,7 @@ class CatalogRepository {
   Future<PagedTitlesResponse> fetchLatestTitles({
     String? source,
     String? category,
+    bool isKids = false,
     int page = 1,
     int limit = 24,
   }) async {
@@ -339,6 +450,7 @@ class CatalogRepository {
       'limit': '$limit',
       if (source != null && source.isNotEmpty) 'source': source,
       if (category != null && category.isNotEmpty) 'category': category,
+      if (isKids) 'kids': '1',
     };
     final json = await _apiClient.getJson(
       '/v1/catalog/latest',
@@ -363,9 +475,12 @@ class CatalogRepository {
         .toList(growable: false);
   }
 
-  Future<ReleaseScheduleResponse> fetchReleaseSchedule() async {
+  Future<ReleaseScheduleResponse> fetchReleaseSchedule({
+    bool isKids = false,
+  }) async {
     final json = await _apiClient.getJson(
       '/v1/catalog/schedule',
+      queryParameters: isKids ? const {'kids': '1'} : null,
       authenticated: false,
     );
     return ReleaseScheduleResponse.fromJson(json as Map<String, dynamic>);
@@ -374,6 +489,7 @@ class CatalogRepository {
   Future<UpcomingCatalogResponse> fetchUpcomingCatalog({
     int? year,
     int? month,
+    bool isKids = false,
     int page = 1,
     int limit = 60,
   }) async {
@@ -382,6 +498,7 @@ class CatalogRepository {
       'limit': '$limit',
       if (year != null) 'year': '$year',
       if (month != null) 'month': '$month',
+      if (isKids) 'kids': '1',
     };
     final json = await _apiClient.getJson(
       '/v1/catalog/upcoming',

@@ -77,17 +77,21 @@ class SkipMarkers {
     this.introStartSeconds,
     this.introEndSeconds,
     this.outroStartSeconds,
+    this.source,
   });
 
   final int? introStartSeconds;
   final int? introEndSeconds;
   final int? outroStartSeconds;
+  final String? source;
 
   factory SkipMarkers.fromJson(Map<String, dynamic> json) {
+    final rawSource = json['source']?.toString().trim();
     return SkipMarkers(
       introStartSeconds: (json['introStartSeconds'] as num?)?.toInt(),
       introEndSeconds: (json['introEndSeconds'] as num?)?.toInt(),
       outroStartSeconds: (json['outroStartSeconds'] as num?)?.toInt(),
+      source: (rawSource != null && rawSource.isNotEmpty) ? rawSource : null,
     );
   }
 
@@ -95,7 +99,348 @@ class SkipMarkers {
         if (introStartSeconds != null) 'introStartSeconds': introStartSeconds,
         if (introEndSeconds != null) 'introEndSeconds': introEndSeconds,
         if (outroStartSeconds != null) 'outroStartSeconds': outroStartSeconds,
+        if (source != null && source!.isNotEmpty) 'source': source,
       };
+}
+
+class StoryBibleEntry {
+  const StoryBibleEntry({
+    required this.source,
+    required this.target,
+    this.note = '',
+  });
+
+  final String source;
+  final String target;
+  final String note;
+
+  StoryBibleEntry copyWith({
+    String? source,
+    String? target,
+    String? note,
+  }) {
+    return StoryBibleEntry(
+      source: source ?? this.source,
+      target: target ?? this.target,
+      note: note ?? this.note,
+    );
+  }
+
+  factory StoryBibleEntry.fromJson(Map<String, dynamic> json) {
+    return StoryBibleEntry(
+      source: json['source']?.toString().trim() ?? '',
+      target: json['target']?.toString().trim() ?? '',
+      note: json['note']?.toString().trim() ?? '',
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'source': source,
+        'target': target,
+        'note': note,
+      };
+}
+
+class PlaybackStats {
+  const PlaybackStats({
+    this.width = 0,
+    this.height = 0,
+    this.videoCodec,
+    this.audioCodec,
+    this.bitrateBps = 0,
+    this.bufferedAheadMs = 0,
+    this.droppedFrames = 0,
+    this.fps = 0.0,
+  });
+
+  final int width;
+  final int height;
+  final String? videoCodec;
+  final String? audioCodec;
+  final int bitrateBps;
+  final int bufferedAheadMs;
+  final int droppedFrames;
+  final double fps;
+
+  String get resolutionLabel =>
+      (width > 0 && height > 0) ? '${width}x$height' : '—';
+
+  String get codecLabel {
+    final v = videoCodec?.trim() ?? '';
+    final a = audioCodec?.trim() ?? '';
+    if (v.isNotEmpty && a.isNotEmpty) return '$v / $a';
+    if (v.isNotEmpty) return v;
+    if (a.isNotEmpty) return a;
+    return '—';
+  }
+
+  String get bitrateLabel {
+    if (bitrateBps <= 0) return '—';
+    if (bitrateBps >= 1000000) {
+      return '${(bitrateBps / 1000000).toStringAsFixed(2)} Mbps';
+    }
+    return '${(bitrateBps / 1000).round()} kbps';
+  }
+
+  String get fpsLabel => fps > 0 ? '${fps.toStringAsFixed(1)} fps' : '—';
+
+  String get bufferedAheadLabel =>
+      '${(bufferedAheadMs / 1000.0).clamp(0.0, 9999.0).toStringAsFixed(1)}s';
+
+  factory PlaybackStats.fromJson(Map<String, dynamic> json) {
+    String? cleanCodec(Object? raw) {
+      final value = raw?.toString().trim();
+      return (value != null && value.isNotEmpty) ? value : null;
+    }
+
+    final rawFps = (json['fps'] as num?)?.toDouble() ?? 0.0;
+    return PlaybackStats(
+      width: ((json['width'] as num?)?.toInt() ?? 0).clamp(0, 16384),
+      height: ((json['height'] as num?)?.toInt() ?? 0).clamp(0, 16384),
+      videoCodec: cleanCodec(json['videoCodec']),
+      audioCodec: cleanCodec(json['audioCodec']),
+      bitrateBps: ((json['bitrateBps'] as num?)?.toInt() ?? 0).clamp(0, 1 << 30),
+      bufferedAheadMs:
+          ((json['bufferedAheadMs'] as num?)?.toInt() ?? 0).clamp(0, 1 << 30),
+      droppedFrames:
+          ((json['droppedFrames'] as num?)?.toInt() ?? 0).clamp(0, 1 << 30),
+      fps: rawFps.isFinite && rawFps > 0 ? rawFps : 0.0,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'width': width,
+        'height': height,
+        if (videoCodec != null) 'videoCodec': videoCodec,
+        if (audioCodec != null) 'audioCodec': audioCodec,
+        'bitrateBps': bitrateBps,
+        'bufferedAheadMs': bufferedAheadMs,
+        'droppedFrames': droppedFrames,
+        'fps': fps,
+      };
+}
+
+class SubtitleCue {
+  const SubtitleCue({
+    required this.index,
+    required this.startSeconds,
+    required this.endSeconds,
+    required this.text,
+  });
+
+  final int index;
+  final double startSeconds;
+  final double endSeconds;
+  final String text;
+}
+
+final RegExp _cueTimeRangeRegex = RegExp(
+  r'((?:\d{1,3}:)?\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*((?:\d{1,3}:)?\d{2}:\d{2}[,.]\d{1,3})',
+);
+final RegExp _cueBlockSplitRegex = RegExp(r'\n\s*\n+');
+final RegExp _assTagRegex = RegExp(r'\{[^}]*\}');
+final RegExp _htmlTagRegex = RegExp(r'<[^>]+>');
+
+double? _parseSubtitleTimestampSeconds(String raw) {
+  final normalized = raw.trim().replaceAll(',', '.');
+  final parts = normalized.split(':');
+  if (parts.length != 2 && parts.length != 3) return null;
+  final hours = parts.length == 3 ? int.tryParse(parts[0]) : 0;
+  final minutes = int.tryParse(parts[parts.length - 2]);
+  final secParts = parts.last.split('.');
+  if (hours == null || minutes == null || secParts.length != 2) return null;
+  final seconds = int.tryParse(secParts[0]);
+  final msStr = secParts[1].padRight(3, '0').substring(0, 3);
+  final millis = int.tryParse(msStr);
+  if (seconds == null || millis == null) return null;
+  return (hours * 3600 + minutes * 60 + seconds) + (millis / 1000.0);
+}
+
+double? _parseAssTimestampSeconds(String raw) {
+  final parts = raw.trim().split(':');
+  if (parts.length != 3) return null;
+  final hours = int.tryParse(parts[0]);
+  final minutes = int.tryParse(parts[1]);
+  final secParts = parts[2].split('.');
+  final seconds = int.tryParse(secParts[0]);
+  if (hours == null || minutes == null || seconds == null) return null;
+  final centisStr = secParts.length > 1
+      ? secParts[1].padRight(2, '0').substring(0, 2)
+      : '00';
+  final centis = int.tryParse(centisStr) ?? 0;
+  return (hours * 3600 + minutes * 60 + seconds) + (centis / 100.0);
+}
+
+String _cleanSubtitleCueText(String raw) {
+  return raw
+      .replaceAll(_assTagRegex, '')
+      .replaceAll(_htmlTagRegex, '')
+      .replaceAll('&amp;', '&')
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&nbsp;', ' ')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&#39;', "'")
+      .split('\n')
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .join('\n')
+      .trim();
+}
+
+List<SubtitleCue> parseSubtitleCues(String rawText) {
+  if (rawText.trim().isEmpty) return const [];
+  final normalized = rawText
+      .replaceFirst('\uFEFF', '')
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n');
+
+  final rawCues = <({double start, double end, String text})>[];
+  final isAss = normalized.contains('[Events]') ||
+      normalized.split('\n').any(
+            (line) => line.trimLeft().toLowerCase().startsWith('dialogue:'),
+          );
+
+  if (isAss) {
+    var inEvents = false;
+    var startCol = 1;
+    var endCol = 2;
+    var textCol = 9;
+    for (final rawLine in normalized.split('\n')) {
+      final line = rawLine.trim();
+      if (line.isEmpty) continue;
+      if (line.startsWith('[') && line.endsWith(']')) {
+        inEvents = line.toLowerCase() == '[events]';
+        continue;
+      }
+      if (!inEvents) continue;
+      if (line.toLowerCase().startsWith('format:')) {
+        final cols = line
+            .substring(line.indexOf(':') + 1)
+            .split(',')
+            .map((c) => c.trim().toLowerCase())
+            .toList(growable: false);
+        final sIdx = cols.indexOf('start');
+        final eIdx = cols.indexOf('end');
+        final tIdx = cols.indexOf('text');
+        if (sIdx >= 0) startCol = sIdx;
+        if (eIdx >= 0) endCol = eIdx;
+        if (tIdx >= 0) textCol = tIdx;
+        continue;
+      }
+      if (line.toLowerCase().startsWith('dialogue:')) {
+        final payload = line.substring(line.indexOf(':') + 1).trimLeft();
+        final parts = <String>[];
+        var cursor = 0;
+        for (var i = 0; i < textCol; i += 1) {
+          final comma = payload.indexOf(',', cursor);
+          if (comma < 0) break;
+          parts.add(payload.substring(cursor, comma));
+          cursor = comma + 1;
+        }
+        parts.add(payload.substring(cursor));
+        if (parts.length <= textCol ||
+            parts.length <= startCol ||
+            parts.length <= endCol) {
+          continue;
+        }
+        final startSec = _parseAssTimestampSeconds(parts[startCol]);
+        final endSec = _parseAssTimestampSeconds(parts[endCol]);
+        if (startSec == null || endSec == null || endSec < startSec) continue;
+        final body = parts[textCol]
+            .replaceAll(r'\N', '\n')
+            .replaceAll(r'\n', '\n')
+            .replaceAll(r'\h', ' ');
+        final clean = _cleanSubtitleCueText(body);
+        if (clean.isNotEmpty) {
+          rawCues.add((start: startSec, end: endSec, text: clean));
+        }
+      }
+    }
+  } else {
+    for (final block in normalized.split(_cueBlockSplitRegex)) {
+      final lines = block
+          .split('\n')
+          .map((l) => l.trimRight())
+          .skipWhile((l) => l.trim().isEmpty)
+          .toList(growable: false);
+      if (lines.isEmpty) continue;
+      var timeLineIdx = -1;
+      final limit = lines.length < 3 ? lines.length : 3;
+      for (var i = 0; i < limit; i += 1) {
+        if (_cueTimeRangeRegex.hasMatch(lines[i])) {
+          timeLineIdx = i;
+          break;
+        }
+      }
+      if (timeLineIdx < 0) continue;
+      final head = lines.first.trim().toUpperCase();
+      if (timeLineIdx == 0 &&
+          (head.startsWith('WEBVTT') ||
+              head.startsWith('NOTE') ||
+              head.startsWith('STYLE') ||
+              head.startsWith('REGION'))) {
+        continue;
+      }
+      final match = _cueTimeRangeRegex.firstMatch(lines[timeLineIdx]);
+      if (match == null) continue;
+      final startSec = _parseSubtitleTimestampSeconds(match.group(1)!);
+      final endSec = _parseSubtitleTimestampSeconds(match.group(2)!);
+      if (startSec == null || endSec == null || endSec < startSec) continue;
+      final clean =
+          _cleanSubtitleCueText(lines.skip(timeLineIdx + 1).join('\n'));
+      if (clean.isNotEmpty) {
+        rawCues.add((start: startSec, end: endSec, text: clean));
+      }
+    }
+  }
+
+  rawCues.sort((a, b) => a.start.compareTo(b.start));
+  return [
+    for (var i = 0; i < rawCues.length; i += 1)
+      SubtitleCue(
+        index: i,
+        startSeconds: rawCues[i].start,
+        endSeconds: rawCues[i].end,
+        text: rawCues[i].text,
+      ),
+  ];
+}
+
+String? findActiveSubtitleCueText(
+  List<SubtitleCue> cues,
+  double effectiveSeconds, {
+  double? maxCueDurationSeconds,
+}) {
+  if (cues.isEmpty) return null;
+  var maxDur = maxCueDurationSeconds ?? 0.0;
+  if (maxCueDurationSeconds == null) {
+    for (final cue in cues) {
+      final dur = cue.endSeconds - cue.startSeconds;
+      if (dur > maxDur) maxDur = dur;
+    }
+  }
+  final threshold = effectiveSeconds - maxDur - 0.05;
+  var low = 0;
+  var high = cues.length;
+  while (low < high) {
+    final mid = (low + high) >> 1;
+    if (cues[mid].startSeconds < threshold) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  final matched = <String>[];
+  for (var i = low; i < cues.length; i += 1) {
+    final cue = cues[i];
+    if (cue.startSeconds > effectiveSeconds) break;
+    if (effectiveSeconds <= cue.endSeconds) {
+      matched.add(cue.text);
+    }
+  }
+  if (matched.isEmpty) return null;
+  return matched.join('\n');
 }
 
 class PlaybackEntitlement {
@@ -375,8 +720,11 @@ class PlaybackSession {
     String? manifestUrl,
     String? directManifestUrl,
     DrmConfig? drm,
+    List<SubtitleTrack>? subtitles,
     DateTime? expiresAt,
     List<PlaybackSource>? sources,
+    SkipMarkers? skipMarkers,
+    bool clearSkipMarkers = false,
   }) {
     return PlaybackSession(
       sessionId: sessionId,
@@ -387,11 +735,11 @@ class PlaybackSession {
       maxResolution: maxResolution,
       resumePositionSeconds: resumePositionSeconds,
       drm: drm ?? this.drm,
-      subtitles: subtitles,
+      subtitles: subtitles ?? this.subtitles,
       expiresAt: expiresAt ?? this.expiresAt,
       activeSourceId: activeSourceId,
       sources: sources ?? this.sources,
-      skipMarkers: skipMarkers,
+      skipMarkers: clearSkipMarkers ? null : (skipMarkers ?? this.skipMarkers),
       entitlement: entitlement,
       capabilities: capabilities,
     );

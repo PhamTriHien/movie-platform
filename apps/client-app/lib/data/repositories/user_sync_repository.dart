@@ -8,6 +8,7 @@ import '../../domain/models/app_settings.dart';
 import '../../domain/models/coin_models.dart';
 import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
+import '../../domain/models/user_collection.dart';
 import '../../domain/models/viewer_profile.dart';
 import '../../domain/ports/auth_session_port.dart';
 import '../services/api_client.dart';
@@ -53,6 +54,52 @@ class UserSyncRepository extends ChangeNotifier {
   Future<void>? _inFlightClear;
 
   Future<void>? get inFlightSync => _inFlightSync;
+
+  Future<void> syncCollectionUpsert(
+    UserCollection collection, {
+    String? profileId,
+  }) async {
+    if (!_authSession.isSignedIn) return;
+    final resolvedProfileId =
+        (profileId != null && profileId.trim().isNotEmpty)
+            ? profileId.trim()
+            : _profileRepository.activeProfileId;
+    try {
+      await _apiClient.putJson(
+        '/v1/activity/collections/${Uri.encodeComponent(collection.id)}',
+        body: {
+          'profileId': resolvedProfileId,
+          'name': collection.name,
+          'titleSlugs': collection.titleSlugs,
+          'createdAt': collection.createdAt.toUtc().toIso8601String(),
+          'updatedAt': collection.updatedAt.toUtc().toIso8601String(),
+        },
+      );
+    } catch (_) {
+      // Non-fatal while offline; next bootstrap sync reconciles LWW state.
+    }
+  }
+
+  Future<void> syncCollectionDelete(
+    String collectionId, {
+    String? profileId,
+  }) async {
+    if (!_authSession.isSignedIn) return;
+    final cleanId = collectionId.trim();
+    if (cleanId.isEmpty) return;
+    final resolvedProfileId =
+        (profileId != null && profileId.trim().isNotEmpty)
+            ? profileId.trim()
+            : _profileRepository.activeProfileId;
+    try {
+      await _apiClient.deleteJson(
+        '/v1/activity/collections/${Uri.encodeComponent(cleanId)}',
+        queryParameters: {'profileId': resolvedProfileId},
+      );
+    } catch (_) {
+      // Non-fatal while offline; tombstone reconciles on next bootstrap sync.
+    }
+  }
 
   Future<void> syncNow({bool forceResync = false}) {
     if (!_authSession.isSignedIn) {
@@ -148,9 +195,14 @@ class UserSyncRepository extends ChangeNotifier {
 
       final watchProgressPayload = <Map<String, dynamic>>[];
       final watchlistPayload = <Map<String, dynamic>>[];
+      final collectionsPayload = <Map<String, dynamic>>[];
       final searchHistoryPayload = <Map<String, dynamic>>[];
+      final watchHistoryPausedByProfile = <String, bool>{};
 
       for (final profile in localProfiles) {
+        watchHistoryPausedByProfile[profile.id] =
+            await _localDb.isWatchHistoryPaused(profileId: profile.id);
+
         final progressItems = await _localDb.listWatchHistory(
           limit: 100,
           profileId: profile.id,
@@ -170,6 +222,16 @@ class UserSyncRepository extends ChangeNotifier {
             ...entry.title.toJson(),
             'profileId': profile.id,
             'savedAt': entry.savedAt.toUtc().toIso8601String(),
+          });
+        }
+
+        final localCollections = await _localDb.listCollections(
+          profileId: profile.id,
+        );
+        for (final col in localCollections) {
+          collectionsPayload.add({
+            ...col.toJson(),
+            'profileId': profile.id,
           });
         }
 
@@ -211,8 +273,10 @@ class UserSyncRepository extends ChangeNotifier {
             'kidsPinHash': kidsPinHash
           else if (hasSettingsTimestamp)
             'kidsPinHash': null,
+          'watchHistoryPausedByProfile': watchHistoryPausedByProfile,
           'watchProgress': watchProgressPayload,
           'watchlist': watchlistPayload,
+          'collections': collectionsPayload,
           'searchHistory': searchHistoryPayload,
           if (localTombstones.isNotEmpty)
             'tombstones': localTombstones
@@ -369,6 +433,17 @@ class UserSyncRepository extends ChangeNotifier {
       );
     }
 
+    final rawPausedMap = _asStringMap(data['watchHistoryPausedByProfile']);
+    if (!hasConcurrentLocalSettingsEdit && rawPausedMap != null) {
+      for (final entry in rawPausedMap.entries) {
+        final pid = _resolveProfileId(entry.key);
+        final paused = entry.value == true ||
+            entry.value == 1 ||
+            entry.value?.toString() == 'true';
+        await _localDb.setWatchHistoryPaused(paused, profileId: pid);
+      }
+    }
+
     final mergedProfiles = await _localDb.listViewerProfiles();
     final knownProfileIds = <String>{
       ViewerProfile.defaultProfileId,
@@ -436,6 +511,34 @@ class UserSyncRepository extends ChangeNotifier {
       for (final entry in watchlistByProfile.entries) {
         if (epoch != _syncEpoch) return;
         await _localDb.mergeProfileWatchlist(
+          entry.key,
+          entry.value,
+          syncStartedAt: syncStartedAt,
+          tombstones: cloudTombstones,
+          pruneMissingBeforeSync: true,
+        );
+      }
+    }
+
+    final rawCollections = data['collections'];
+    if (rawCollections is List) {
+      final collectionsByProfile = <String, List<UserCollection>>{
+        for (final pid in knownProfileIds) pid: <UserCollection>[],
+      };
+      for (final entry in rawCollections) {
+        final map = _asStringMap(entry);
+        if (map == null) continue;
+        if (map['deletedAt'] != null || map['deleted_at'] != null) continue;
+        final col = UserCollection.fromJson(map);
+        if (col.id.isEmpty) continue;
+        final profileId = _resolveProfileId(map['profileId'] ?? map['profile_id']);
+        collectionsByProfile
+            .putIfAbsent(profileId, () => <UserCollection>[])
+            .add(col);
+      }
+      for (final entry in collectionsByProfile.entries) {
+        if (epoch != _syncEpoch) return;
+        await _localDb.mergeProfileCollections(
           entry.key,
           entry.value,
           syncStartedAt: syncStartedAt,

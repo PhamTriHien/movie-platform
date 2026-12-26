@@ -3,6 +3,10 @@ import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
 import { query } from '../../database/db.js';
 import {
+  homeCache,
+  searchableTitleCatalog,
+} from '../../integrations/video-provider/aggregator.state.js';
+import {
   getCachedSearchSuggestionsPool,
   searchAggregatedTitles,
 } from '../../integrations/video-provider/multi-source.aggregator.js';
@@ -12,7 +16,13 @@ import {
   normalizeSearchText,
 } from '../../integrations/video-provider/provider-utils.js';
 import { sanitizePublicTitleSummary } from '../../integrations/video-provider/source-normalizer.js';
-import { mapTitleSummaryRow } from '../catalog/catalog.service.js';
+import {
+  buildPostgresKidsSafeSqlCondition,
+  isBlockedKidsGenre,
+  isKidsSafeTitle,
+  mapTitleSummaryRow,
+  parseKidsFlag,
+} from '../catalog/catalog.service.js';
 
 const VALID_SORTS = new Set(['latest', 'rating', 'year']);
 const VALID_CATEGORIES = new Set([
@@ -38,6 +48,7 @@ let meiliClient = null;
 let meiliClientHost = '';
 const DB_SUGGESTIONS_CACHE_TTL_MS = 60 * 1000;
 let dbSuggestionsPoolCache = null;
+let dbKidsSuggestionsPoolCache = null;
 
 function getMeiliClient() {
   if (!env.meilisearchHost) {
@@ -143,7 +154,7 @@ function buildMeilisearchCategoryConfig(category, { type, sort, hasQuery }) {
   return { filters, effectiveSort, impossible };
 }
 
-async function searchWithMeilisearch({ q, type, genre, country, year, category, sort, page, limit }) {
+async function searchWithMeilisearch({ q, type, genre, country, year, category, sort, page, limit, kids = false }) {
   const client = getMeiliClient();
   if (!client) return null;
 
@@ -165,9 +176,10 @@ async function searchWithMeilisearch({ q, type, genre, country, year, category, 
   }
 
   const effectiveSort = categoryConfig.effectiveSort;
+  const fetchLimit = kids ? Math.min(limit * 3, 100) : limit;
   const searchOptions = {
     filter: filterParts.join(' AND '),
-    limit,
+    limit: fetchLimit,
     offset: (page - 1) * limit,
   };
   if (effectiveSort === 'rating') {
@@ -182,33 +194,37 @@ async function searchWithMeilisearch({ q, type, genre, country, year, category, 
   const result = await index.search(q || '', searchOptions);
 
   const hits = Array.isArray(result.hits) ? result.hits : [];
-  const total = typeof result.estimatedTotalHits === 'number'
-    ? result.estimatedTotalHits
-    : typeof result.totalHits === 'number'
-      ? result.totalHits
-      : hits.length;
+  const mappedItems = hits.map((hit) => ({
+    id: hit.id,
+    slug: hit.slug,
+    type: hit.type,
+    title: hit.title,
+    originalTitle: hit.originalTitle ?? null,
+    synopsis: hit.synopsis ?? null,
+    releaseYear: hit.releaseYear ?? null,
+    countryCode: hit.countryCode ?? null,
+    countryName: hit.countryName ?? null,
+    ageRating: hit.ageRating ?? null,
+    posterUrl: hit.posterUrl ?? null,
+    backdropUrl: hit.backdropUrl ?? null,
+    quality: hit.quality ?? null,
+    lang: hit.lang ?? null,
+    episodeCurrent: hit.episodeCurrent ?? null,
+    rating: hit.rating ?? null,
+    drmProtected: Boolean(hit.drmProtected),
+    genres: Array.isArray(hit.genres) ? hit.genres : [],
+  }));
+  const filteredItems = kids ? mappedItems.filter(isKidsSafeTitle).slice(0, limit) : mappedItems;
+  const total = kids
+    ? filteredItems.length
+    : typeof result.estimatedTotalHits === 'number'
+      ? result.estimatedTotalHits
+      : typeof result.totalHits === 'number'
+        ? result.totalHits
+        : hits.length;
 
   return {
-    items: hits.map((hit) => ({
-      id: hit.id,
-      slug: hit.slug,
-      type: hit.type,
-      title: hit.title,
-      originalTitle: hit.originalTitle ?? null,
-      synopsis: hit.synopsis ?? null,
-      releaseYear: hit.releaseYear ?? null,
-      countryCode: hit.countryCode ?? null,
-      countryName: hit.countryName ?? null,
-      ageRating: hit.ageRating ?? null,
-      posterUrl: hit.posterUrl ?? null,
-      backdropUrl: hit.backdropUrl ?? null,
-      quality: hit.quality ?? null,
-      lang: hit.lang ?? null,
-      episodeCurrent: hit.episodeCurrent ?? null,
-      rating: hit.rating ?? null,
-      drmProtected: Boolean(hit.drmProtected),
-      genres: Array.isArray(hit.genres) ? hit.genres : [],
-    })),
+    items: filteredItems,
     total,
     page,
     limit,
@@ -288,6 +304,7 @@ async function runPostgresSearchQueries({
   limit,
   offset,
   useWordSimilarity,
+  kids = false,
 }) {
   const similarityCondition = useWordSimilarity
     ? `extensions.word_similarity(n.q, t.search_text) > 0.3`
@@ -295,6 +312,7 @@ async function runPostgresSearchQueries({
   const rankExpr = useWordSimilarity
     ? `GREATEST(extensions.word_similarity(n.q, t.search_text), extensions.similarity(t.search_text, n.q))`
     : `extensions.similarity(t.search_text, n.q)`;
+  const kidsClause = kids ? ` AND ${buildPostgresKidsSafeSqlCondition('t')}` : '';
 
   const countResult = await query(
     `WITH normalized AS (
@@ -304,7 +322,7 @@ async function runPostgresSearchQueries({
      FROM movie.titles t
      CROSS JOIN normalized n
      WHERE t.status = 'published'
-       AND ${categoryClause}
+       AND ${categoryClause}${kidsClause}
        AND ($2::text IS NULL OR t.type = $2)
        AND ($4::int IS NULL OR t.release_year = $4)
        AND ($5::text IS NULL OR t.country_code = $5)
@@ -351,7 +369,7 @@ async function runPostgresSearchQueries({
        FROM movie.titles t
        CROSS JOIN normalized n
        WHERE t.status = 'published'
-         AND ${categoryClause}
+         AND ${categoryClause}${kidsClause}
          AND ($2::text IS NULL OR t.type = $2)
          AND ($4::int IS NULL OR t.release_year = $4)
          AND ($5::text IS NULL OR t.country_code = $5)
@@ -413,13 +431,14 @@ async function runPostgresSearchQueries({
     [q || '', type || null, genre || null, year ?? null, country || null, limit, offset]
   );
 
+  const mapped = searchResult.rows.map(mapTitleSummaryRow);
   return {
-    items: searchResult.rows.map(mapTitleSummaryRow),
+    items: kids ? mapped.filter(isKidsSafeTitle) : mapped,
     total: countResult.rows[0]?.total ?? 0,
   };
 }
 
-async function searchWithPostgres({ q, type, genre, country, year, category, sort, page, limit }) {
+async function searchWithPostgres({ q, type, genre, country, year, category, sort, page, limit, kids = false }) {
   const offset = (page - 1) * limit;
   const hasQuery = Boolean(typeof q === 'string' && q.trim());
   const categoryClause = buildPostgresCategoryClause(category);
@@ -439,6 +458,7 @@ async function searchWithPostgres({ q, type, genre, country, year, category, sor
       limit,
       offset,
       useWordSimilarity: true,
+      kids,
     });
   } catch (err) {
     if (!isWordSimilarityUnavailableError(err)) {
@@ -455,6 +475,7 @@ async function searchWithPostgres({ q, type, genre, country, year, category, sor
       limit,
       offset,
       useWordSimilarity: false,
+      kids,
     });
   }
 
@@ -477,6 +498,7 @@ export async function searchTitles({
   sort = 'latest',
   page = 1,
   limit = 20,
+  kids = false,
 }) {
   if (type && type !== 'movie' && type !== 'series') {
     throw new HttpError(400, 'Invalid type filter');
@@ -504,9 +526,15 @@ export async function searchTitles({
   const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
   const cleanCountry = typeof country === 'string' && country.trim() ? country.trim() : undefined;
+  const kidsMode = parseKidsFlag(kids);
+
+  if (kidsMode && genre && isBlockedKidsGenre(genre)) {
+    return { items: [], total: 0, page: safePage, limit: safeLimit };
+  }
 
   let result;
   if (!env.hasDatabaseUrl || (source && source !== 'all')) {
+    const fetchLimit = kidsMode ? Math.min(safeLimit * 3, 100) : safeLimit;
     result = await searchAggregatedTitles({
       q,
       type,
@@ -517,7 +545,7 @@ export async function searchTitles({
       category: cleanCategory,
       sort: cleanSort,
       page: safePage,
-      limit: safeLimit,
+      limit: fetchLimit,
     });
   } else if (env.meilisearchHost) {
     try {
@@ -531,6 +559,7 @@ export async function searchTitles({
         sort: cleanSort,
         page: safePage,
         limit: safeLimit,
+        kids: kidsMode,
       });
     } catch {
       // Fallback to PostgreSQL pg_trgm search when Meilisearch index is unavailable
@@ -548,33 +577,89 @@ export async function searchTitles({
       sort: cleanSort,
       page: safePage,
       limit: safeLimit,
+      kids: kidsMode,
     });
   }
 
+  const sanitizedItems = Array.isArray(result?.items)
+    ? result.items.map(sanitizePublicTitleSummary)
+    : [];
+  const finalItems = kidsMode ? sanitizedItems.filter(isKidsSafeTitle).slice(0, safeLimit) : sanitizedItems;
+
   return {
     ...result,
-    items: Array.isArray(result?.items) ? result.items.map(sanitizePublicTitleSummary) : [],
+    items: finalItems,
+    ...(kidsMode ? { total: finalItems.length, limit: safeLimit } : {}),
   };
 }
 
-async function getDbSuggestionPool(rawQuery) {
+function getCachedKidsSuggestionsPool() {
+  const trending = [];
+  const candidates = [];
+  const seenAll = new Set();
+  const seenTrending = new Set();
+
+  const pushItem = (item, isTrending = false) => {
+    if (!item || typeof item !== 'object' || !isKidsSafeTitle(item)) return;
+    const title = typeof item.title === 'string' ? item.title.trim() : '';
+    if (!title) return;
+    const key = normalizeSearchText(title) || title.toLowerCase();
+    if (isTrending && !seenTrending.has(key)) {
+      seenTrending.add(key);
+      trending.push(title);
+    }
+    if (!seenAll.has(key)) {
+      seenAll.add(key);
+      candidates.push({
+        title,
+        originalTitle: typeof item.originalTitle === 'string' ? item.originalTitle.trim() : '',
+        rating: typeof item.rating === 'number' && Number.isFinite(item.rating) ? item.rating : 0,
+      });
+    }
+  };
+
+  const cachedHome = homeCache.get('aggregated:home:v1');
+  if (cachedHome && Array.isArray(cachedHome.rails)) {
+    const hotRailKeys = new Set(['latest', 'theaters', 'movies', 'series']);
+    for (const rail of cachedHome.rails) {
+      const isHot = hotRailKeys.has(rail?.key);
+      for (const item of Array.isArray(rail?.items) ? rail.items : []) {
+        pushItem(item, isHot && trending.length < 30);
+      }
+    }
+  }
+
+  const cachedTopRated = homeCache.get('aggregated:top-rated:v1');
+  if (Array.isArray(cachedTopRated)) {
+    for (const item of cachedTopRated) {
+      pushItem(item, trending.length < 30);
+    }
+  }
+
+  for (const item of searchableTitleCatalog.values()) {
+    pushItem(item, trending.length < 20);
+  }
+
+  return { candidates, trending };
+}
+
+async function getDbSuggestionPool(rawQuery, { kids = false } = {}) {
   const now = Date.now();
-  let basePool =
-    dbSuggestionsPoolCache && dbSuggestionsPoolCache.expiresAt > now
-      ? dbSuggestionsPoolCache.value
-      : null;
+  const activeCache = kids ? dbKidsSuggestionsPoolCache : dbSuggestionsPoolCache;
+  let basePool = activeCache && activeCache.expiresAt > now ? activeCache.value : null;
+  const kidsClause = kids ? ` AND ${buildPostgresKidsSafeSqlCondition('t')}` : '';
 
   if (!basePool) {
     try {
       const res = await query(
-        `SELECT title, original_title,
+        `SELECT t.title, t.original_title,
                 CASE
-                  WHEN (seo_meta->>'rating') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (seo_meta->>'rating')::real
+                  WHEN (t.seo_meta->>'rating') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (t.seo_meta->>'rating')::real
                   ELSE 0::real
                 END AS rating
-         FROM movie.titles
-         WHERE status = 'published'
-         ORDER BY rating DESC NULLS LAST, release_year DESC NULLS LAST, created_at DESC
+         FROM movie.titles t
+         WHERE t.status = 'published'${kidsClause}
+         ORDER BY rating DESC NULLS LAST, t.release_year DESC NULLS LAST, t.created_at DESC
          LIMIT 200`
       );
       const candidates = [];
@@ -596,7 +681,11 @@ async function getDbSuggestionPool(rawQuery) {
         }
       }
       basePool = { candidates, trending };
-      dbSuggestionsPoolCache = { value: basePool, expiresAt: now + DB_SUGGESTIONS_CACHE_TTL_MS };
+      if (kids) {
+        dbKidsSuggestionsPoolCache = { value: basePool, expiresAt: now + DB_SUGGESTIONS_CACHE_TTL_MS };
+      } else {
+        dbSuggestionsPoolCache = { value: basePool, expiresAt: now + DB_SUGGESTIONS_CACHE_TTL_MS };
+      }
     } catch {
       basePool = { candidates: [], trending: [] };
     }
@@ -618,7 +707,7 @@ async function getDbSuggestionPool(rawQuery) {
               END AS rating
        FROM movie.titles t
        CROSS JOIN normalized n
-       WHERE t.status = 'published'
+       WHERE t.status = 'published'${kidsClause}
          AND n.q <> ''
          AND (
            t.search_text ILIKE '%' || n.q || '%'
@@ -741,14 +830,17 @@ function scoreSuggestionCandidate(candidate, normQuery, queryTokens) {
   return titleMatch || origMatch;
 }
 
-export async function getSearchSuggestions({ q = '', limit = 8 } = {}) {
+export async function getSearchSuggestions({ q = '', limit = 8, kids = false } = {}) {
   const safeLimit = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, 20) : 8;
   const rawQuery = typeof q === 'string' ? q.trim() : '';
   const normQuery = normalizeSearchText(rawQuery);
+  const kidsMode = parseKidsFlag(kids);
 
   const pool = env.hasDatabaseUrl
-    ? await getDbSuggestionPool(rawQuery)
-    : getCachedSearchSuggestionsPool();
+    ? await getDbSuggestionPool(rawQuery, { kids: kidsMode })
+    : kidsMode
+      ? getCachedKidsSuggestionsPool()
+      : getCachedSearchSuggestionsPool();
 
   const trending = Array.isArray(pool?.trending)
     ? pool.trending.slice(0, Math.min(safeLimit, 10))

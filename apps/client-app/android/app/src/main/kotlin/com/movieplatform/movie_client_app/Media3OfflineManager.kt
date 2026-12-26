@@ -11,6 +11,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.StreamKey
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.SimpleCache
@@ -31,8 +32,12 @@ import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -71,8 +76,12 @@ class Media3OfflineManager(
     private val httpDataSourceFactory: DefaultHttpDataSource.Factory
         get() = Media3DownloadService.getHttpDataSourceFactory()
 
+    private val offlineStreamKeysByUri = ConcurrentHashMap<String, List<StreamKey>>()
     private var eventSink: EventChannel.EventSink? = null
     private var isTickerRunning = false
+
+    fun getOfflineStreamKeys(manifestUrl: String): List<StreamKey> =
+        offlineStreamKeysByUri[manifestUrl].orEmpty()
 
     private val progressTicker = object : Runnable {
         override fun run() {
@@ -98,6 +107,9 @@ class Media3OfflineManager(
             download: Download,
             finalException: Exception?,
         ) {
+            if (download.request.streamKeys.isNotEmpty()) {
+                offlineStreamKeysByUri[download.request.uri.toString()] = download.request.streamKeys
+            }
             emitDownloadEvent(download)
             if (downloadManager.currentDownloads.isNotEmpty()) {
                 ensureTickerStarted()
@@ -108,6 +120,7 @@ class Media3OfflineManager(
             downloadManager: DownloadManager,
             download: Download,
         ) {
+            offlineStreamKeysByUri.remove(download.request.uri.toString())
             emitEventMap(
                 mapOf(
                     "id" to download.request.id,
@@ -128,6 +141,21 @@ class Media3OfflineManager(
         Media3DownloadService.getDownloadManager(context).apply {
             addListener(downloadManagerListener)
             resumeDownloads()
+            executor.execute { preloadOfflineStreamKeys(this) }
+        }
+    }
+
+    private fun preloadOfflineStreamKeys(manager: DownloadManager) {
+        try {
+            manager.downloadIndex.getDownloads().use { cursor ->
+                while (cursor.moveToNext()) {
+                    val req = cursor.download.request
+                    if (req.streamKeys.isNotEmpty()) {
+                        offlineStreamKeysByUri[req.uri.toString()] = req.streamKeys
+                    }
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -359,6 +387,7 @@ class Media3OfflineManager(
             "getStorageBytes" -> handleGetStorageBytes(result)
             "pauseDownload" -> handlePauseDownload(call, result)
             "resumeDownload" -> handleResumeDownload(call, result)
+            "setWifiOnly" -> handleSetWifiOnly(call, result)
             else -> result.notImplemented()
         }
     }
@@ -427,6 +456,7 @@ class Media3OfflineManager(
         val streamType = call.argument<String>("streamType")?.lowercase()
         val drmLicenseUrl = call.argument<String>("drmLicenseUrl")
         val drmToken = call.argument<String>("drmToken")
+        val maxHeight = (call.argument<Number>("maxHeight"))?.toInt()
 
         if (id.isNullOrEmpty() || manifestUrl.isNullOrEmpty()) {
             result.error("invalid_args", "Thiếu thông tin tải xuống.", null)
@@ -479,16 +509,38 @@ class Media3OfflineManager(
                     }
                 }
 
-                val requestBuilder = DownloadRequest.Builder(id, manifestUri)
-                    .setData(title.toByteArray(Charsets.UTF_8))
-                when (streamType) {
-                    "dash" -> requestBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-                    "hls" -> requestBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                val lowerUrl = manifestUrl.lowercase()
+                val isAdaptive = streamType == "dash" ||
+                    streamType == "hls" ||
+                    lowerUrl.contains(".mpd") ||
+                    lowerUrl.contains(".m3u8")
+                val request = if (maxHeight != null && maxHeight > 0 && isAdaptive) {
+                    buildQualityCappedDownloadRequest(
+                        id = id,
+                        manifestUri = manifestUri,
+                        title = title,
+                        streamType = streamType,
+                        maxHeight = maxHeight,
+                        keySetBytes = keySetBytes,
+                    ) ?: buildRawDownloadRequest(
+                        id = id,
+                        manifestUri = manifestUri,
+                        title = title,
+                        streamType = streamType,
+                        keySetBytes = keySetBytes,
+                    )
+                } else {
+                    buildRawDownloadRequest(
+                        id = id,
+                        manifestUri = manifestUri,
+                        title = title,
+                        streamType = streamType,
+                        keySetBytes = keySetBytes,
+                    )
                 }
-                if (keySetBytes != null) {
-                    requestBuilder.setKeySetId(keySetBytes)
+                if (request.streamKeys.isNotEmpty()) {
+                    offlineStreamKeysByUri[request.uri.toString()] = request.streamKeys
                 }
-                val request = requestBuilder.build()
 
                 mainHandler.post {
                     dispatchAddDownload(request)
@@ -513,6 +565,121 @@ class Media3OfflineManager(
                 }
             }
         }
+    }
+
+    private fun buildRawDownloadRequest(
+        id: String,
+        manifestUri: Uri,
+        title: String,
+        streamType: String?,
+        keySetBytes: ByteArray?,
+    ): DownloadRequest {
+        val requestBuilder = DownloadRequest.Builder(id, manifestUri)
+            .setData(title.toByteArray(Charsets.UTF_8))
+        when (streamType) {
+            "dash" -> requestBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+            "hls" -> requestBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        if (keySetBytes != null) {
+            requestBuilder.setKeySetId(keySetBytes)
+        }
+        return requestBuilder.build()
+    }
+
+    private fun buildQualityCappedDownloadRequest(
+        id: String,
+        manifestUri: Uri,
+        title: String,
+        streamType: String?,
+        maxHeight: Int,
+        keySetBytes: ByteArray?,
+    ): DownloadRequest? {
+        val mediaItemBuilder = MediaItem.Builder().setUri(manifestUri)
+        val lowerUrl = manifestUri.toString().lowercase()
+        if (streamType == "dash" || lowerUrl.contains(".mpd")) {
+            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+        } else if (streamType == "hls" || lowerUrl.contains(".m3u8")) {
+            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        val trackParams = DownloadHelper.DEFAULT_TRACK_SELECTOR_PARAMETERS
+            .buildUpon()
+            .setMaxVideoSize(Int.MAX_VALUE, maxHeight)
+            .build()
+        val helper = DownloadHelper.Factory()
+            .setDataSourceFactory(httpDataSourceFactory)
+            .setRenderersFactory(DefaultRenderersFactory(context))
+            .setTrackSelectionParameters(trackParams)
+            .create(mediaItemBuilder.build())
+
+        val latch = CountDownLatch(1)
+        val released = AtomicBoolean(false)
+        val preparedRequestRef = AtomicReference<DownloadRequest?>(null)
+
+        fun releaseOnce() {
+            if (released.compareAndSet(false, true)) {
+                try {
+                    helper.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        mainHandler.post {
+            if (released.get()) {
+                latch.countDown()
+                return@post
+            }
+            try {
+                helper.prepare(object : DownloadHelper.Callback {
+                    override fun onPrepared(
+                        preparedHelper: DownloadHelper,
+                        tracksInfoAvailable: Boolean,
+                    ) {
+                        try {
+                            if (tracksInfoAvailable && preparedHelper.periodCount > 0) {
+                                for (periodIndex in 0 until preparedHelper.periodCount) {
+                                    preparedHelper.replaceTrackSelections(periodIndex, trackParams)
+                                }
+                                val built = preparedHelper.getDownloadRequest(
+                                    id,
+                                    title.toByteArray(Charsets.UTF_8),
+                                )
+                                preparedRequestRef.set(
+                                    if (keySetBytes != null) built.copyWithKeySetId(keySetBytes) else built,
+                                )
+                            }
+                        } catch (_: Exception) {
+                            preparedRequestRef.set(null)
+                        } finally {
+                            releaseOnce()
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onPrepareError(preparedHelper: DownloadHelper, e: IOException) {
+                        preparedRequestRef.set(null)
+                        releaseOnce()
+                        latch.countDown()
+                    }
+                })
+            } catch (_: Exception) {
+                preparedRequestRef.set(null)
+                releaseOnce()
+                latch.countDown()
+            }
+        }
+
+        val completed = try {
+            latch.await(15L, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!completed) {
+            mainHandler.post { releaseOnce() }
+            return null
+        }
+        return preparedRequestRef.get()
     }
 
     private fun resolveDrmFormat(manifestUri: Uri, streamType: String?): Format? {
@@ -580,6 +747,10 @@ class Media3OfflineManager(
                 cursor.use {
                     while (it.moveToNext()) {
                         val download = it.download
+                        if (download.request.streamKeys.isNotEmpty()) {
+                            offlineStreamKeysByUri[download.request.uri.toString()] =
+                                download.request.streamKeys
+                        }
                         val id = download.request.id
                         val status = mapDownloadState(download.state)
                         val keySetId = readSecureValue("$SECURE_KEY_PREFIX$id", "key_$id")
@@ -728,6 +899,22 @@ class Media3OfflineManager(
             dispatchResumeDownloads()
             ensureTickerStarted()
             result.success(null)
+        }
+    }
+
+    private fun handleSetWifiOnly(call: MethodCall, result: MethodChannel.Result) {
+        val enabled = (call.arguments as? Boolean)
+            ?: call.argument<Boolean>("enabled")
+            ?: false
+        try {
+            Media3DownloadService.setWifiOnly(context, enabled)
+            result.success(true)
+        } catch (e: Exception) {
+            result.error(
+                "wifi_only_error",
+                e.message ?: "Không thể cập nhật chế độ chỉ tải qua Wi-Fi.",
+                null,
+            )
         }
     }
 }

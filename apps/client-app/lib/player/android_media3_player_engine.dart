@@ -187,6 +187,45 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   }
 
   @override
+  Future<void> setAspectRatioPreset(String preset) async {
+    final normalized = preset.trim().toLowerCase();
+    final safePreset = switch (normalized) {
+      '16:9' || '4:3' || '21:9' || 'zoom' => normalized,
+      _ => 'default',
+    };
+    await _methodChannel.invokeMethod<void>('setAspectRatioPreset', {
+      'preset': safePreset,
+    });
+  }
+
+  @override
+  Future<PlaybackStats?> getPlaybackStats() async {
+    if (_disposed) return null;
+    try {
+      final raw = await _methodChannel
+          .invokeMethod<Map<Object?, Object?>>('getPlaybackStats');
+      if (raw == null) return null;
+      return PlaybackStats.fromJson(Map<String, dynamic>.from(raw));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> stepFrame({required bool forward}) async {
+    if (_disposed) return;
+    if (_snapshot.isPlaying) {
+      await pause();
+    }
+    final maxMs = _snapshot.duration > Duration.zero
+        ? _snapshot.duration.inMilliseconds
+        : 1 << 30;
+    final targetMs = (_snapshot.position.inMilliseconds + (forward ? 42 : -42))
+        .clamp(0, maxMs);
+    await seekTo(Duration(milliseconds: targetMs));
+  }
+
+  @override
   Widget buildVideoView({
     Key? key,
     BoxFit fit = BoxFit.contain,

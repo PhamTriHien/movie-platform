@@ -1,0 +1,480 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { env } from '../../config/env.js';
+import { clearAggregatorCache } from '../../integrations/video-provider/multi-source.aggregator.js';
+import { clearPhimApiCache, getLiveTitleBySlug } from '../../integrations/video-provider/phimapi.live.js';
+import { createPlaybackSession } from './playback.service.js';
+import {
+  _setSkipMarkersDbQueryForTests,
+  getSkipMarkers,
+  submitSkipMarkers,
+} from './skip-markers.service.js';
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+test('skip-markers computes robust community median consensus, enforces admin override, and falls back to series-level markers', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skip-markers-test-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+
+  try {
+    assert.equal(await getSkipMarkers({ titleSlug: 'one-piece', episodeNumber: 1 }), null);
+
+    // 3 unique community voters with one outlier -> median ignores outlier
+    await submitSkipMarkers({
+      user: { id: 'u1', role: 'viewer' },
+      titleSlug: 'One-Piece',
+      episodeNumber: 5,
+      introStartSeconds: 10,
+      introEndSeconds: 95,
+      outroStartSeconds: 1320,
+    });
+    await submitSkipMarkers({
+      user: { id: 'u2', role: 'viewer' },
+      titleSlug: 'one-piece',
+      episodeNumber: 5,
+      introStartSeconds: 12,
+      introEndSeconds: 98,
+      outroStartSeconds: 1325,
+    });
+    const consensusRes = await submitSkipMarkers({
+      user: { id: 'u3', role: 'viewer' },
+      titleSlug: 'one-piece',
+      episodeNumber: 5,
+      introStartSeconds: 400,
+      introEndSeconds: 590,
+      outroStartSeconds: 2500,
+    });
+
+    assert.deepEqual(consensusRes.skipMarkers, {
+      introStartSeconds: 12,
+      introEndSeconds: 98,
+      outroStartSeconds: 1325,
+      source: 'community',
+    });
+
+    // Same user updating their vote replaces their previous vote instead of double-counting
+    const updatedVoterRes = await submitSkipMarkers({
+      user: { id: 'u3', role: 'viewer' },
+      titleSlug: 'one-piece',
+      episodeNumber: 5,
+      introStartSeconds: 14,
+      introEndSeconds: 100,
+      outroStartSeconds: 1330,
+    });
+    assert.deepEqual(updatedVoterRes.skipMarkers, {
+      introStartSeconds: 12,
+      introEndSeconds: 98,
+      outroStartSeconds: 1325,
+      source: 'community',
+    });
+
+    // Even voter count computes rounded median
+    const evenVoterRes = await submitSkipMarkers({
+      user: { id: 'u4', role: 'viewer' },
+      titleSlug: 'one-piece',
+      episodeNumber: 5,
+      introStartSeconds: 16,
+      introEndSeconds: 104,
+      outroStartSeconds: 1335,
+    });
+    assert.deepEqual(evenVoterRes.skipMarkers, {
+      introStartSeconds: 13,
+      introEndSeconds: 99,
+      outroStartSeconds: 1328,
+      source: 'community',
+    });
+
+    // Admin override becomes authoritative and cannot be overwritten by community votes
+    const adminRes = await submitSkipMarkers({
+      user: { id: 'admin-1', role: 'admin' },
+      titleSlug: 'one-piece',
+      episodeNumber: 5,
+      introStartSeconds: 5,
+      introEndSeconds: 90,
+      outroStartSeconds: 1300,
+    });
+    assert.deepEqual(adminRes.skipMarkers, {
+      introStartSeconds: 5,
+      introEndSeconds: 90,
+      outroStartSeconds: 1300,
+      source: 'admin',
+    });
+
+    const postAdminVote = await submitSkipMarkers({
+      user: { id: 'u5', role: 'viewer' },
+      titleSlug: 'one-piece',
+      episodeNumber: 5,
+      introStartSeconds: 50,
+      introEndSeconds: 180,
+      outroStartSeconds: 1450,
+    });
+    assert.deepEqual(postAdminVote.skipMarkers, {
+      introStartSeconds: 5,
+      introEndSeconds: 90,
+      outroStartSeconds: 1300,
+      source: 'admin',
+    });
+
+    // Series-level markers (applyToSeries -> episodeNumber 0) serve as fallback for other episodes
+    const seriesRes = await submitSkipMarkers({
+      user: { id: 'admin-1', role: 'admin' },
+      titleSlug: 'one-piece',
+      episodeNumber: 99,
+      applyToSeries: true,
+      introStartSeconds: 0,
+      introEndSeconds: 88,
+      outroStartSeconds: 1310,
+    });
+    assert.equal(seriesRes.episodeNumber, 0);
+
+    const ep12Fallback = await getSkipMarkers({ titleSlug: 'one-piece', episodeNumber: 12 });
+    assert.deepEqual(ep12Fallback, {
+      introStartSeconds: 0,
+      introEndSeconds: 88,
+      outroStartSeconds: 1310,
+      source: 'admin',
+    });
+
+    // Exact episode 5 still takes precedence over series-level fallback
+    const ep5Exact = await getSkipMarkers({ titleSlug: 'one-piece', episodeNumber: 5 });
+    assert.deepEqual(ep5Exact, {
+      introStartSeconds: 5,
+      introEndSeconds: 90,
+      outroStartSeconds: 1300,
+      source: 'admin',
+    });
+
+    // Persisted atomically to skip-markers.json
+    const diskRaw = await fs.readFile(path.join(tempDir, 'skip-markers.json'), 'utf8');
+    const diskJson = JSON.parse(diskRaw);
+    assert.ok(diskJson.entries['one-piece::5']);
+    assert.ok(diskJson.entries['one-piece::0']);
+  } finally {
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('skip-markers validates bounds, auth requirements, and falls back gracefully on PG 42P01', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skip-markers-val-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+
+  try {
+    await assert.rejects(
+      () =>
+        submitSkipMarkers({
+          user: null,
+          titleSlug: 'test-show',
+          episodeNumber: 1,
+          introStartSeconds: 0,
+          introEndSeconds: 90,
+        }),
+      (err) => err?.statusCode === 401
+    );
+
+    // Negative introStartSeconds
+    await assert.rejects(
+      () =>
+        submitSkipMarkers({
+          user: { id: 'u1', role: 'viewer' },
+          titleSlug: 'test-show',
+          episodeNumber: 1,
+          introStartSeconds: -1,
+          introEndSeconds: 90,
+        }),
+      (err) => err?.statusCode === 400
+    );
+
+    // introEndSeconds <= introStartSeconds + 5
+    await assert.rejects(
+      () =>
+        submitSkipMarkers({
+          user: { id: 'u1', role: 'viewer' },
+          titleSlug: 'test-show',
+          episodeNumber: 1,
+          introStartSeconds: 10,
+          introEndSeconds: 15,
+        }),
+      (err) => err?.statusCode === 400
+    );
+
+    // introEndSeconds > 600
+    await assert.rejects(
+      () =>
+        submitSkipMarkers({
+          user: { id: 'u1', role: 'viewer' },
+          titleSlug: 'test-show',
+          episodeNumber: 1,
+          introStartSeconds: 10,
+          introEndSeconds: 601,
+        }),
+      (err) => err?.statusCode === 400
+    );
+
+    // outroStartSeconds < 60
+    await assert.rejects(
+      () =>
+        submitSkipMarkers({
+          user: { id: 'u1', role: 'viewer' },
+          titleSlug: 'test-show',
+          episodeNumber: 1,
+          outroStartSeconds: 59,
+        }),
+      (err) => err?.statusCode === 400
+    );
+
+    // Missing intro pair half
+    await assert.rejects(
+      () =>
+        submitSkipMarkers({
+          user: { id: 'u1', role: 'viewer' },
+          titleSlug: 'test-show',
+          episodeNumber: 1,
+          introStartSeconds: 10,
+        }),
+      (err) => err?.statusCode === 400
+    );
+
+    // Empty submission
+    await assert.rejects(
+      () =>
+        submitSkipMarkers({
+          user: { id: 'u1', role: 'viewer' },
+          titleSlug: 'test-show',
+          episodeNumber: 1,
+        }),
+      (err) => err?.statusCode === 400
+    );
+
+    // Postgres table not yet migrated (42P01) falls back seamlessly to JSON store
+    env.hasDatabaseUrl = true;
+    let dbAttempts = 0;
+    _setSkipMarkersDbQueryForTests(async () => {
+      dbAttempts += 1;
+      const pgErr = new Error('relation "movie.episode_skip_markers" does not exist');
+      pgErr.code = '42P01';
+      throw pgErr;
+    });
+
+    const saved = await submitSkipMarkers({
+      user: { id: 'u1', role: 'viewer' },
+      titleSlug: 'pg-fallback-show',
+      episodeNumber: 2,
+      introStartSeconds: 15,
+      introEndSeconds: 95,
+      outroStartSeconds: 1200,
+    });
+    assert.equal(dbAttempts, 1);
+    assert.deepEqual(saved.skipMarkers, {
+      introStartSeconds: 15,
+      introEndSeconds: 95,
+      outroStartSeconds: 1200,
+      source: 'community',
+    });
+
+    const fetched = await getSkipMarkers({ titleSlug: 'pg-fallback-show', episodeNumber: 2 });
+    assert.equal(dbAttempts, 2);
+    assert.deepEqual(fetched, saved.skipMarkers);
+
+    // Postgres primary path matching migration 0021 (movie.episode_skip_markers.submissions jsonb)
+    const pgTable = new Map();
+    _setSkipMarkersDbQueryForTests(async (sql, params) => {
+      if (sql.includes('INSERT INTO movie.episode_skip_markers')) {
+        const [slug, epNum, iStart, iEnd, oStart, submissionsJson, isAdminOverride] = params;
+        pgTable.set(`${slug}::${epNum}`, {
+          title_slug: slug,
+          episode_number: epNum,
+          intro_start_seconds: iStart,
+          intro_end_seconds: iEnd,
+          outro_start_seconds: oStart,
+          submissions: JSON.parse(submissionsJson),
+          is_admin_override: isAdminOverride,
+          updated_at: new Date().toISOString(),
+        });
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes('episode_number IN ($2, 0)')) {
+        const [slug, epNum] = params;
+        const exact = pgTable.get(`${slug}::${epNum}`);
+        const series = pgTable.get(`${slug}::0`);
+        return { rows: exact ? [exact] : series ? [series] : [] };
+      }
+      const [slug, epNum] = params;
+      const row = pgTable.get(`${slug}::${epNum ?? 0}`);
+      return { rows: row ? [row] : [] };
+    });
+
+    await submitSkipMarkers({
+      user: { id: 'pg-u1', role: 'viewer' },
+      titleSlug: 'pg-native-show',
+      episodeNumber: 3,
+      introStartSeconds: 10,
+      introEndSeconds: 90,
+      outroStartSeconds: 1250,
+    });
+    await submitSkipMarkers({
+      user: { id: 'pg-u2', role: 'viewer' },
+      titleSlug: 'pg-native-show',
+      episodeNumber: 3,
+      introStartSeconds: 20,
+      introEndSeconds: 100,
+      outroStartSeconds: 1270,
+    });
+    const pgConsensus = await getSkipMarkers({ titleSlug: 'pg-native-show', episodeNumber: 3 });
+    assert.deepEqual(pgConsensus, {
+      introStartSeconds: 15,
+      introEndSeconds: 95,
+      outroStartSeconds: 1260,
+      source: 'community',
+    });
+    assert.equal(pgTable.get('pg-native-show::3').submissions.length, 2);
+  } finally {
+    _setSkipMarkersDbQueryForTests(null);
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('createLivePlaybackSession populates skipMarkers from exact episode and series fallback', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skip-markers-live-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+  const origRest = env.supabaseRestEnabled;
+  const origSecret = env.playbackSigningSecret;
+  const origPhimApi = env.phimApiBaseUrl;
+  const origFetch = globalThis.fetch;
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.playbackSigningSecret = 'test-skip-markers-live-secret-32b';
+  env.phimApiBaseUrl = 'https://phimapi.skip-test';
+  clearPhimApiCache();
+  clearAggregatorCache();
+
+  globalThis.fetch = async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === '/phim/skip-live-anime') {
+      return jsonResponse({
+        status: true,
+        movie: {
+          slug: 'skip-live-anime',
+          name: 'Skip Live Anime',
+          origin_name: 'Skip Live Anime',
+          type: 'series',
+          year: 2025,
+          poster_url: 'https://img.example.com/poster.jpg',
+          thumb_url: 'https://img.example.com/thumb.jpg',
+        },
+        episodes: [
+          {
+            server_name: 'Vietsub #1',
+            server_data: [
+              {
+                name: 'Tập 1',
+                slug: 'tap-1',
+                link_m3u8: 'https://cdn.example.com/skip-live/ep1.m3u8',
+              },
+              {
+                name: 'Tập 2',
+                slug: 'tap-2',
+                link_m3u8: 'https://cdn.example.com/skip-live/ep2.m3u8',
+              },
+            ],
+          },
+        ],
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const detail = await getLiveTitleBySlug('skip-live-anime');
+    const ep1 = detail.seasons[0].episodes[0];
+    const ep2 = detail.seasons[0].episodes[1];
+
+    // Before markers exist -> skipMarkers is null
+    const sessionBefore = await createPlaybackSession({
+      user: null,
+      episodeId: ep1.id,
+      titleSlug: 'skip-live-anime',
+      deviceFingerprint: 'device-skip-01',
+      platform: 'windows',
+    });
+    assert.equal(sessionBefore.skipMarkers, null);
+
+    // Add series-level marker + exact ep1 marker
+    await submitSkipMarkers({
+      user: { id: 'admin-1', role: 'admin' },
+      titleSlug: 'skip-live-anime',
+      applyToSeries: true,
+      introStartSeconds: 0,
+      introEndSeconds: 85,
+      outroStartSeconds: 1290,
+    });
+    await submitSkipMarkers({
+      user: { id: 'viewer-1', role: 'viewer' },
+      titleSlug: 'skip-live-anime',
+      episodeNumber: 1,
+      introStartSeconds: 12,
+      introEndSeconds: 97,
+      outroStartSeconds: 1315,
+    });
+
+    const sessionEp1 = await createPlaybackSession({
+      user: null,
+      episodeId: ep1.id,
+      titleSlug: 'skip-live-anime',
+      deviceFingerprint: 'device-skip-01',
+      platform: 'windows',
+    });
+    assert.deepEqual(sessionEp1.skipMarkers, {
+      introStartSeconds: 12,
+      introEndSeconds: 97,
+      outroStartSeconds: 1315,
+      source: 'community',
+    });
+
+    const sessionEp2 = await createPlaybackSession({
+      user: null,
+      episodeId: ep2.id,
+      titleSlug: 'skip-live-anime',
+      deviceFingerprint: 'device-skip-01',
+      platform: 'windows',
+    });
+    assert.deepEqual(sessionEp2.skipMarkers, {
+      introStartSeconds: 0,
+      introEndSeconds: 85,
+      outroStartSeconds: 1290,
+      source: 'admin',
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    env.supabaseRestEnabled = origRest;
+    env.playbackSigningSecret = origSecret;
+    env.phimApiBaseUrl = origPhimApi;
+    clearPhimApiCache();
+    clearAggregatorCache();
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});

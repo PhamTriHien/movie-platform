@@ -2,6 +2,75 @@ import 'package:flutter/material.dart';
 
 import 'app_transitions.dart';
 
+class AppThemeColors extends ThemeExtension<AppThemeColors> {
+  const AppThemeColors({
+    required this.background,
+    required this.surface,
+    required this.surfaceElevated,
+    required this.primary,
+  });
+
+  final Color background;
+  final Color surface;
+  final Color surfaceElevated;
+  final Color primary;
+
+  static const AppThemeColors defaultColors = AppThemeColors(
+    background: AppTheme.background,
+    surface: AppTheme.surface,
+    surfaceElevated: AppTheme.surfaceElevated,
+    primary: AppTheme.primary,
+  );
+
+  static AppThemeColors of(BuildContext context) {
+    return Theme.of(context).extension<AppThemeColors>() ?? defaultColors;
+  }
+
+  @override
+  AppThemeColors copyWith({
+    Color? background,
+    Color? surface,
+    Color? surfaceElevated,
+    Color? primary,
+  }) {
+    return AppThemeColors(
+      background: background ?? this.background,
+      surface: surface ?? this.surface,
+      surfaceElevated: surfaceElevated ?? this.surfaceElevated,
+      primary: primary ?? this.primary,
+    );
+  }
+
+  @override
+  AppThemeColors lerp(ThemeExtension<AppThemeColors>? other, double t) {
+    if (other is! AppThemeColors) return this;
+    return AppThemeColors(
+      background: Color.lerp(background, other.background, t) ?? background,
+      surface: Color.lerp(surface, other.surface, t) ?? surface,
+      surfaceElevated:
+          Color.lerp(surfaceElevated, other.surfaceElevated, t) ??
+              surfaceElevated,
+      primary: Color.lerp(primary, other.primary, t) ?? primary,
+    );
+  }
+}
+
+class AppAccentPreset {
+  const AppAccentPreset({
+    required this.key,
+    required this.label,
+    required this.primary,
+    required this.secondary,
+    required this.onPrimary,
+  });
+
+  final String key;
+  final String label;
+  final Color primary;
+  final Color secondary;
+  final Color onPrimary;
+}
+
 class AppTheme {
   const AppTheme._();
 
@@ -21,19 +90,87 @@ class AppTheme {
   static const Color scrim = Color(0x99000000);
   static const Color glassSurface = Color(0xEB101521);
 
+  static const Color oledBackground = Color(0xFF000000);
+  static const Color oledSurface = Color(0xFF0A0A0D);
+  static const Color oledSurfaceElevated = Color(0xFF141419);
+
+  static const List<AppAccentPreset> accentPresets = [
+    AppAccentPreset(
+      key: 'gold',
+      label: 'Vàng',
+      primary: Color(0xFFEAB308),
+      secondary: Color(0xFFF59E0B),
+      onPrimary: Color(0xFF0B0D14),
+    ),
+    AppAccentPreset(
+      key: 'crimson',
+      label: 'Đỏ',
+      primary: Color(0xFFE50914),
+      secondary: Color(0xFFF43F5E),
+      onPrimary: Colors.white,
+    ),
+    AppAccentPreset(
+      key: 'cyan',
+      label: 'Xanh lam',
+      primary: Color(0xFF06B6D4),
+      secondary: Color(0xFF22D3EE),
+      onPrimary: Color(0xFF0B0D14),
+    ),
+    AppAccentPreset(
+      key: 'emerald',
+      label: 'Ngọc lục bảo',
+      primary: Color(0xFF10B981),
+      secondary: Color(0xFF34D399),
+      onPrimary: Color(0xFF0B0D14),
+    ),
+    AppAccentPreset(
+      key: 'violet',
+      label: 'Tím',
+      primary: Color(0xFF8B5CF6),
+      secondary: Color(0xFFA78BFA),
+      onPrimary: Colors.white,
+    ),
+  ];
+
+  static AppAccentPreset resolveAccentPreset(String accentColorKey) {
+    final normalized = accentColorKey.trim().toLowerCase();
+    for (final preset in accentPresets) {
+      if (preset.key == normalized) {
+        return preset;
+      }
+    }
+    return accentPresets.first;
+  }
+
   static const String fontFamily = 'BeVietnamPro';
 
   static const TextStyle tabularFigures = TextStyle(
     fontFeatures: [FontFeature.tabularFigures()],
   );
 
-  static ThemeData dark() {
-    const scheme = ColorScheme.dark(
-      primary: primary,
-      onPrimary: onPrimary,
-      secondary: accent,
-      onSecondary: onPrimary,
-      surface: surface,
+  static ThemeData dark({
+    String surfaceMode = 'default',
+    String accentColorKey = 'gold',
+  }) {
+    final isOled = surfaceMode.trim().toLowerCase() == 'oled';
+    final accentPreset = resolveAccentPreset(accentColorKey);
+
+    final bgColor = isOled ? oledBackground : background;
+    final surfColor = isOled ? oledSurface : surface;
+    final surfElevColor = isOled ? oledSurfaceElevated : surfaceElevated;
+    final primaryColor = accentPreset.primary;
+    final secondaryColor = accentPreset.secondary;
+    final onPrimaryColor = accentPreset.onPrimary;
+    final navIndicatorColor = accentPreset.key == 'gold'
+        ? navIndicator
+        : primaryColor.withValues(alpha: 0.18);
+
+    final scheme = ColorScheme.dark(
+      primary: primaryColor,
+      onPrimary: onPrimaryColor,
+      secondary: secondaryColor,
+      onSecondary: onPrimaryColor,
+      surface: surfColor,
       onSurface: textPrimary,
       outline: borderSubtle,
       error: danger,
@@ -53,9 +190,17 @@ class AppTheme {
       brightness: Brightness.dark,
       fontFamily: fontFamily,
       colorScheme: scheme,
-      scaffoldBackgroundColor: background,
-      focusColor: primary.withValues(alpha: 0.24),
+      scaffoldBackgroundColor: bgColor,
+      focusColor: primaryColor.withValues(alpha: 0.24),
       hoverColor: Colors.white.withValues(alpha: 0.08),
+      extensions: <ThemeExtension<dynamic>>[
+        AppThemeColors(
+          background: bgColor,
+          surface: surfColor,
+          surfaceElevated: surfElevColor,
+          primary: primaryColor,
+        ),
+      ],
       textTheme: const TextTheme(
         displaySmall: TextStyle(
           fontSize: 32,
@@ -151,7 +296,7 @@ class AppTheme {
         thickness: 1,
       ),
       cardTheme: CardThemeData(
-        color: surface,
+        color: surfColor,
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
@@ -159,8 +304,8 @@ class AppTheme {
           side: const BorderSide(color: borderSubtle),
         ),
       ),
-      appBarTheme: const AppBarTheme(
-        backgroundColor: background,
+      appBarTheme: AppBarTheme(
+        backgroundColor: bgColor,
         foregroundColor: textPrimary,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
@@ -168,8 +313,8 @@ class AppTheme {
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
-          backgroundColor: primary,
-          foregroundColor: onPrimary,
+          backgroundColor: primaryColor,
+          foregroundColor: onPrimaryColor,
           minimumSize: const Size(0, 44),
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
           textStyle: const TextStyle(
@@ -200,11 +345,11 @@ class AppTheme {
         ).copyWith(
           side: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.focused)) {
-              return const BorderSide(color: primary, width: 2.5);
+              return BorderSide(color: primaryColor, width: 2.5);
             }
             if (states.contains(WidgetState.hovered)) {
               return BorderSide(
-                color: primary.withValues(alpha: 0.65),
+                color: primaryColor.withValues(alpha: 0.65),
                 width: 1.5,
               );
             }
@@ -212,26 +357,26 @@ class AppTheme {
           }),
           overlayColor: WidgetStateProperty.resolveWith(
             (states) => states.contains(WidgetState.focused)
-                ? primary.withValues(alpha: 0.18)
+                ? primaryColor.withValues(alpha: 0.18)
                 : null,
           ),
         ),
       ),
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
-          foregroundColor: primary,
+          foregroundColor: primaryColor,
           minimumSize: const Size(0, 40),
           textStyle: const TextStyle(fontWeight: FontWeight.w600),
         ).copyWith(
           shape: WidgetStatePropertyAll(shape10),
           side: WidgetStateProperty.resolveWith(
             (states) => states.contains(WidgetState.focused)
-                ? const BorderSide(color: primary, width: 2.0)
+                ? BorderSide(color: primaryColor, width: 2.0)
                 : BorderSide.none,
           ),
           overlayColor: WidgetStateProperty.resolveWith(
             (states) => states.contains(WidgetState.focused)
-                ? primary.withValues(alpha: 0.18)
+                ? primaryColor.withValues(alpha: 0.18)
                 : null,
           ),
         ),
@@ -240,26 +385,26 @@ class AppTheme {
         style: ButtonStyle(
           side: WidgetStateProperty.resolveWith(
             (states) => states.contains(WidgetState.focused)
-                ? const BorderSide(color: primary, width: 2.0)
+                ? BorderSide(color: primaryColor, width: 2.0)
                 : BorderSide.none,
           ),
           backgroundColor: WidgetStateProperty.resolveWith(
             (states) => states.contains(WidgetState.focused)
-                ? primary.withValues(alpha: 0.18)
+                ? primaryColor.withValues(alpha: 0.18)
                 : null,
           ),
         ),
       ),
       chipTheme: ChipThemeData(
-        backgroundColor: surfaceElevated,
-        selectedColor: navIndicator,
-        disabledColor: surface,
+        backgroundColor: surfElevColor,
+        selectedColor: navIndicatorColor,
+        disabledColor: surfColor,
         side: WidgetStateBorderSide.resolveWith((states) {
           if (states.contains(WidgetState.focused)) {
-            return const BorderSide(color: primary, width: 2.2);
+            return BorderSide(color: primaryColor, width: 2.2);
           }
           if (states.contains(WidgetState.selected)) {
-            return BorderSide(color: primary.withValues(alpha: 0.7));
+            return BorderSide(color: primaryColor.withValues(alpha: 0.7));
           }
           return const BorderSide(color: borderSubtle);
         }),
@@ -269,17 +414,17 @@ class AppTheme {
           fontSize: 13,
           fontWeight: FontWeight.w500,
         ),
-        secondaryLabelStyle: const TextStyle(
-          color: primary,
+        secondaryLabelStyle: TextStyle(
+          color: primaryColor,
           fontSize: 13,
           fontWeight: FontWeight.w600,
         ),
-        checkmarkColor: primary,
+        checkmarkColor: primaryColor,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: surfaceElevated,
+        fillColor: surfElevColor,
         hintStyle: const TextStyle(color: textSecondary),
         labelStyle: const TextStyle(color: textSecondary),
         contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
@@ -293,19 +438,19 @@ class AppTheme {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: primary, width: 2.2),
+          borderSide: BorderSide(color: primaryColor, width: 2.2),
         ),
       ),
       listTileTheme: ListTileThemeData(
         shape: shape10,
       ),
       navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: surface,
+        backgroundColor: surfColor,
         surfaceTintColor: Colors.transparent,
-        indicatorColor: navIndicator,
+        indicatorColor: navIndicatorColor,
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.focused)) {
-            return primary.withValues(alpha: 0.24);
+            return primaryColor.withValues(alpha: 0.24);
           }
           if (states.contains(WidgetState.hovered)) {
             return Colors.white.withValues(alpha: 0.08);
@@ -316,7 +461,7 @@ class AppTheme {
           final active = states.contains(WidgetState.selected) ||
               states.contains(WidgetState.focused);
           return IconThemeData(
-            color: active ? primary : textSecondary,
+            color: active ? primaryColor : textSecondary,
           );
         }),
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
@@ -326,62 +471,62 @@ class AppTheme {
             fontSize: 12,
             fontWeight:
                 (selected || focused) ? FontWeight.w600 : FontWeight.w500,
-            color: (selected || focused) ? primary : textSecondary,
+            color: (selected || focused) ? primaryColor : textSecondary,
           );
         }),
       ),
-      navigationRailTheme: const NavigationRailThemeData(
-        backgroundColor: surface,
-        indicatorColor: navIndicator,
-        selectedIconTheme: IconThemeData(color: primary),
-        unselectedIconTheme: IconThemeData(color: textSecondary),
+      navigationRailTheme: NavigationRailThemeData(
+        backgroundColor: surfColor,
+        indicatorColor: navIndicatorColor,
+        selectedIconTheme: IconThemeData(color: primaryColor),
+        unselectedIconTheme: const IconThemeData(color: textSecondary),
         selectedLabelTextStyle: TextStyle(
-          color: primary,
+          color: primaryColor,
           fontSize: 12,
           fontWeight: FontWeight.w600,
         ),
-        unselectedLabelTextStyle: TextStyle(
+        unselectedLabelTextStyle: const TextStyle(
           color: textSecondary,
           fontSize: 12,
           fontWeight: FontWeight.w500,
         ),
       ),
       sliderTheme: SliderThemeData(
-        activeTrackColor: primary,
+        activeTrackColor: primaryColor,
         secondaryActiveTrackColor: textSecondary.withValues(alpha: 0.45),
         inactiveTrackColor: Colors.white.withValues(alpha: 0.18),
-        thumbColor: primary,
-        overlayColor: navIndicator,
+        thumbColor: primaryColor,
+        overlayColor: navIndicatorColor,
         trackHeight: 3.5,
         thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
       ),
-      progressIndicatorTheme: const ProgressIndicatorThemeData(
-        color: primary,
-        linearTrackColor: surfaceElevated,
+      progressIndicatorTheme: ProgressIndicatorThemeData(
+        color: primaryColor,
+        linearTrackColor: surfElevColor,
       ),
       dialogTheme: DialogThemeData(
-        backgroundColor: surface,
+        backgroundColor: surfColor,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(14),
           side: const BorderSide(color: borderSubtle),
         ),
       ),
-      bottomSheetTheme: const BottomSheetThemeData(
-        backgroundColor: surface,
-        modalBackgroundColor: surface,
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: surfColor,
+        modalBackgroundColor: surfColor,
         surfaceTintColor: Colors.transparent,
         modalBarrierColor: scrim,
         showDragHandle: false,
-        shape: RoundedRectangleBorder(
+        shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
           side: BorderSide(color: borderHighlight),
         ),
       ),
       tabBarTheme: TabBarThemeData(
-        labelColor: primary,
+        labelColor: primaryColor,
         unselectedLabelColor: textSecondary,
-        indicatorColor: primary,
+        indicatorColor: primaryColor,
         dividerColor: borderSubtle,
         labelStyle: const TextStyle(
           fontSize: 13,
@@ -393,7 +538,7 @@ class AppTheme {
         ),
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.focused)) {
-            return primary.withValues(alpha: 0.2);
+            return primaryColor.withValues(alpha: 0.2);
           }
           if (states.contains(WidgetState.hovered)) {
             return Colors.white.withValues(alpha: 0.06);
@@ -402,7 +547,7 @@ class AppTheme {
         }),
       ),
       popupMenuTheme: PopupMenuThemeData(
-        color: surfaceElevated,
+        color: surfElevColor,
         surfaceTintColor: Colors.transparent,
         textStyle: const TextStyle(color: textPrimary, fontSize: 14),
         shape: menuShape,
@@ -410,7 +555,7 @@ class AppTheme {
       dropdownMenuTheme: DropdownMenuThemeData(
         textStyle: const TextStyle(color: textPrimary, fontSize: 14),
         menuStyle: MenuStyle(
-          backgroundColor: const WidgetStatePropertyAll(surfaceElevated),
+          backgroundColor: WidgetStatePropertyAll(surfElevColor),
           surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
           shape: WidgetStatePropertyAll(menuShape),
         ),
@@ -423,7 +568,7 @@ class AppTheme {
           fontWeight: FontWeight.w500,
         ),
         decoration: BoxDecoration(
-          color: surfaceElevated,
+          color: surfElevColor,
           borderRadius: BorderRadius.circular(8),
           border: Border.all(color: borderHighlight),
         ),
@@ -451,22 +596,22 @@ class AppTheme {
           shape: WidgetStatePropertyAll(shape10),
           backgroundColor: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.selected)) {
-              return navIndicator;
+              return navIndicatorColor;
             }
-            return surfaceElevated;
+            return surfElevColor;
           }),
           foregroundColor: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.selected)) {
-              return primary;
+              return primaryColor;
             }
             return textPrimary;
           }),
           side: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.focused)) {
-              return const BorderSide(color: primary, width: 2.0);
+              return BorderSide(color: primaryColor, width: 2.0);
             }
             if (states.contains(WidgetState.selected)) {
-              return BorderSide(color: primary.withValues(alpha: 0.65));
+              return BorderSide(color: primaryColor.withValues(alpha: 0.65));
             }
             return const BorderSide(color: borderSubtle);
           }),
@@ -476,7 +621,7 @@ class AppTheme {
         ),
       ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: surfaceElevated,
+        backgroundColor: surfElevColor,
         contentTextStyle: const TextStyle(color: textPrimary),
         behavior: SnackBarBehavior.floating,
         shape: shape10,

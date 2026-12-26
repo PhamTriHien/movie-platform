@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'core/app_dependencies.dart';
 import 'core/bootstrap/platform_bootstrap.dart';
 import 'core/platform/platform_info.dart';
+import 'domain/models/viewer_profile.dart';
 import 'ui/app_router.dart';
 import 'ui/core/app_theme.dart';
 import 'ui/core/user_error_formatter.dart';
@@ -98,10 +99,12 @@ class MoviePlatformApp extends StatefulWidget {
     super.key,
     required this.dependencies,
     this.initialLocation,
+    this.enableProfileGate = true,
   });
 
   final AppDependencies dependencies;
   final String? initialLocation;
+  final bool enableProfileGate;
 
   @override
   State<MoviePlatformApp> createState() => _MoviePlatformAppState();
@@ -114,9 +117,15 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
     initialLocation: widget.initialLocation,
   );
   final _scaffoldMessengerKey = GlobalKey<ScaffoldMessengerState>();
+  final _pinGateController = TextEditingController();
   StreamSubscription<Uri>? _deepLinkSub;
   void Function()? _stopWebStorageListener;
   Timer? _webAuthStorageDebounce;
+
+  bool _profileGateCompleted = false;
+  ViewerProfile? _pendingPinProfile;
+  String? _pinGateError;
+  bool _verifyingGatePin = false;
 
   @override
   void initState() {
@@ -228,9 +237,355 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
     }
   }
 
+  bool _shouldShowProfileGate() {
+    if (!widget.enableProfileGate || _profileGateCompleted) {
+      return false;
+    }
+    final profiles = widget.dependencies.profileRepository.profiles;
+    if (profiles.length < 2) {
+      return false;
+    }
+    return profiles.any((p) => p.isKids || p.hasPin);
+  }
+
+  bool _profileNeedsPinAtGate(ViewerProfile target) {
+    final repo = widget.dependencies.profileRepository;
+    if (target.hasPin) return true;
+    if (repo.activeProfile.isKids && !target.isKids && repo.hasKidsPin) {
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _selectProfileFromGate(ViewerProfile target) async {
+    if (_profileNeedsPinAtGate(target)) {
+      _pinGateController.clear();
+      setState(() {
+        _pendingPinProfile = target;
+        _pinGateError = null;
+      });
+      return;
+    }
+    final repo = widget.dependencies.profileRepository;
+    try {
+      if (repo.activeProfileId != target.id) {
+        await repo.switchProfile(target.id);
+      }
+      if (!mounted) return;
+      setState(() {
+        _pendingPinProfile = null;
+        _pinGateError = null;
+        _profileGateCompleted = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _pinGateError = formatUserError(e);
+      });
+    }
+  }
+
+  Future<void> _submitGatePin() async {
+    final target = _pendingPinProfile;
+    if (target == null || _verifyingGatePin) return;
+    final pin = _pinGateController.text.trim();
+    if (pin.length != 4) {
+      setState(() => _pinGateError = 'Vui lòng nhập đủ 4 chữ số.');
+      return;
+    }
+
+    setState(() {
+      _verifyingGatePin = true;
+      _pinGateError = null;
+    });
+
+    final repo = widget.dependencies.profileRepository;
+    try {
+      if (repo.activeProfileId == target.id) {
+        final ok = target.hasPin
+            ? await repo.verifyProfilePin(target.id, pin)
+            : true;
+        if (!ok) {
+          throw StateError('Mã PIN hồ sơ không chính xác.');
+        }
+      } else {
+        await repo.switchProfile(target.id, pin: pin);
+      }
+      if (!mounted) return;
+      setState(() {
+        _verifyingGatePin = false;
+        _pendingPinProfile = null;
+        _pinGateError = null;
+        _profileGateCompleted = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _verifyingGatePin = false;
+        _pinGateError = formatUserError(e);
+      });
+    }
+  }
+
+  String _maturityBadgeLabel(ViewerProfile profile) {
+    if (profile.isKids || profile.maxMaturity == ViewerProfile.maturityKids) {
+      return 'Trẻ em';
+    }
+    if (profile.maxMaturity == ViewerProfile.maturityTeen) {
+      return 'Thiếu niên';
+    }
+    return '';
+  }
+
+  Widget _buildProfileGateOverlay(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final profiles = widget.dependencies.profileRepository.profiles;
+    final pendingTarget = _pendingPinProfile;
+
+    return Positioned.fill(
+      child: Material(
+        color: colors.background.withValues(alpha: 0.98),
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 640),
+                child: pendingTarget != null
+                    ? Card(
+                        color: colors.surface,
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              CircleAvatar(
+                                radius: 30,
+                                backgroundColor:
+                                    Color(pendingTarget.avatarColorHex),
+                                child: Icon(
+                                  pendingTarget.isKids
+                                      ? Icons.child_care
+                                      : Icons.lock_outline,
+                                  size: 28,
+                                  color: Colors.black,
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              Text(
+                                pendingTarget.name,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleLarge
+                                    ?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                pendingTarget.hasPin
+                                    ? 'Nhập mã PIN 4 chữ số để mở hồ sơ này'
+                                    : 'Nhập mã PIN phụ huynh để chuyển hồ sơ',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: AppTheme.textSecondary,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              const SizedBox(height: 18),
+                              SizedBox(
+                                width: 220,
+                                child: TextField(
+                                  controller: _pinGateController,
+                                  obscureText: true,
+                                  maxLength: 4,
+                                  autofocus: true,
+                                  textAlign: TextAlign.center,
+                                  keyboardType: TextInputType.number,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Mã PIN',
+                                    counterText: '',
+                                  ),
+                                  onSubmitted: (_) => _submitGatePin(),
+                                ),
+                              ),
+                              if (_pinGateError != null) ...[
+                                const SizedBox(height: 10),
+                                Text(
+                                  _pinGateError!,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: AppTheme.danger,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(height: 18),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  TextButton(
+                                    onPressed: _verifyingGatePin
+                                        ? null
+                                        : () {
+                                            setState(() {
+                                              _pendingPinProfile = null;
+                                              _pinGateError = null;
+                                            });
+                                          },
+                                    child: const Text('Quay lại'),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  FilledButton(
+                                    onPressed: _verifyingGatePin
+                                        ? null
+                                        : _submitGatePin,
+                                    child: _verifyingGatePin
+                                        ? const SizedBox(
+                                            width: 18,
+                                            height: 18,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                            ),
+                                          )
+                                        : const Text('Xác nhận'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Ai đang xem?',
+                            textAlign: TextAlign.center,
+                            style: Theme.of(context)
+                                .textTheme
+                                .headlineMedium
+                                ?.copyWith(fontWeight: FontWeight.w800),
+                          ),
+                          const SizedBox(height: 28),
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: 20,
+                            runSpacing: 20,
+                            children: [
+                              for (final p in profiles)
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(16),
+                                  onTap: () => _selectProfileFromGate(p),
+                                  child: Container(
+                                    width: 128,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 16,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: colors.surface,
+                                      borderRadius: BorderRadius.circular(16),
+                                      border: Border.all(
+                                        color: widget.dependencies
+                                                    .profileRepository
+                                                    .activeProfileId ==
+                                                p.id
+                                            ? colors.primary
+                                                .withValues(alpha: 0.75)
+                                            : AppTheme.borderSubtle,
+                                      ),
+                                    ),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Stack(
+                                          clipBehavior: Clip.none,
+                                          children: [
+                                            CircleAvatar(
+                                              radius: 30,
+                                              backgroundColor:
+                                                  Color(p.avatarColorHex),
+                                              child: Icon(
+                                                p.isKids
+                                                    ? Icons.child_care
+                                                    : Icons.person,
+                                                size: 30,
+                                                color: Colors.black,
+                                              ),
+                                            ),
+                                            if (p.hasPin)
+                                              Positioned(
+                                                right: -2,
+                                                bottom: -2,
+                                                child: Container(
+                                                  padding:
+                                                      const EdgeInsets.all(4),
+                                                  decoration: BoxDecoration(
+                                                    color: colors.surfaceElevated,
+                                                    shape: BoxShape.circle,
+                                                    border: Border.all(
+                                                      color: colors.primary,
+                                                    ),
+                                                  ),
+                                                  child: Icon(
+                                                    Icons.lock_rounded,
+                                                    size: 12,
+                                                    color: colors.primary,
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 10),
+                                        Text(
+                                          p.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          textAlign: TextAlign.center,
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w700,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                        if (_maturityBadgeLabel(p)
+                                            .isNotEmpty) ...[
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            _maturityBadgeLabel(p),
+                                            style: TextStyle(
+                                              color: colors.primary,
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          if (_pinGateError != null) ...[
+                            const SizedBox(height: 16),
+                            Text(
+                              _pinGateError!,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: AppTheme.danger),
+                            ),
+                          ],
+                        ],
+                      ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _webAuthStorageDebounce?.cancel();
+    _pinGateController.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _stopWebStorageListener?.call();
     _deepLinkSub?.cancel();
@@ -242,23 +597,51 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp.router(
-      title: 'Rạp Phim Trực Tuyến',
-      debugShowCheckedModeBanner: false,
-      scaffoldMessengerKey: _scaffoldMessengerKey,
-      scrollBehavior: const AppScrollBehavior(),
-      shortcuts: <ShortcutActivator, Intent>{
-        ...WidgetsApp.defaultShortcuts,
-        const SingleActivator(LogicalKeyboardKey.select):
-            const ActivateIntent(),
-        const SingleActivator(LogicalKeyboardKey.gameButtonA):
-            const ActivateIntent(),
-        const SingleActivator(LogicalKeyboardKey.goBack): const DismissIntent(),
-        const SingleActivator(LogicalKeyboardKey.browserBack):
-            const DismissIntent(),
+    return ListenableBuilder(
+      listenable: widget.dependencies.settingsRepository,
+      builder: (context, _) {
+        final settings = widget.dependencies.settingsRepository.current;
+        return MaterialApp.router(
+          title: 'Rạp Phim Trực Tuyến',
+          debugShowCheckedModeBanner: false,
+          scaffoldMessengerKey: _scaffoldMessengerKey,
+          scrollBehavior: const AppScrollBehavior(),
+          shortcuts: <ShortcutActivator, Intent>{
+            ...WidgetsApp.defaultShortcuts,
+            const SingleActivator(LogicalKeyboardKey.select):
+                const ActivateIntent(),
+            const SingleActivator(LogicalKeyboardKey.gameButtonA):
+                const ActivateIntent(),
+            const SingleActivator(LogicalKeyboardKey.goBack):
+                const DismissIntent(),
+            const SingleActivator(LogicalKeyboardKey.browserBack):
+                const DismissIntent(),
+          },
+          theme: AppTheme.dark(
+            surfaceMode: settings.themeSurfaceMode,
+            accentColorKey: settings.accentColorKey,
+          ),
+          routerConfig: _router,
+          builder: (context, child) {
+            return ListenableBuilder(
+              listenable: widget.dependencies.profileRepository,
+              builder: (context, _) {
+                final content = child ?? const SizedBox.shrink();
+                if (!_shouldShowProfileGate()) {
+                  return content;
+                }
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    content,
+                    _buildProfileGateOverlay(context),
+                  ],
+                );
+              },
+            );
+          },
+        );
       },
-      theme: AppTheme.dark(),
-      routerConfig: _router,
     );
   }
 }

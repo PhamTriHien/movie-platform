@@ -36,6 +36,7 @@ import {
   resolveHttpsImage,
   runWithProviderCacheBypass,
 } from '../../integrations/video-provider/provider-utils.js';
+import { isKidsSafeTitle, parseKidsFlag } from '../catalog/catalog.service.js';
 import { prewarmHlsStream, prewarmMp4Stream } from '../playback/hls-prewarm.cache.js';
 import { signHlsProxyToken } from '../playback/playback-token.service.js';
 
@@ -54,8 +55,19 @@ const HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EXCLUDE_ADULT_RE =
   /(?:伦理|福利|色情|情色|里番|擦边|写真|成人|无码|porn|nsfw|adult|xxx|nude|exploitation|hentai|erotic)/i;
+const KIDS_MATURE_SHORT_RE =
+  /(?:\b(?:horror|thriller|crime|murder|blood|killer|revenge|affair|18\+|nsfw|adult|erotic)\b|kinh\s*dị|hình\s*sự|giật\s*gân|ám\s*sát|đẫm\s*máu|ngoại\s*tình|trả\s*thù|tổng\s*tài|cưỡng)/i;
 const ARCHIVE_CLIPS_QUERY =
   'mediatype:movies AND collection:(short_films OR animationandcartoons) AND format:MPEG4';
+
+function isKidsSafeShortEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const text = `${entry.title || ''} ${entry.originalTitle || ''} ${entry.synopsis || ''}`;
+  if (EXCLUDE_ADULT_RE.test(text) || KIDS_MATURE_SHORT_RE.test(text)) {
+    return false;
+  }
+  return isKidsSafeTitle(entry);
+}
 
 const shortFeedCache = createTtlCache(120, { bypassOnRefresh: true });
 const shortClipSourceCache = createTtlCache(120, { bypassOnRefresh: true });
@@ -505,6 +517,8 @@ async function fetchDramaFeedEntries({ page, limit }) {
       releaseYear: drama.releaseYear ?? null,
       countryCode: drama.countryCode || 'trung-quoc',
       countryName: drama.countryName || 'Trung Quốc',
+      ageRating: drama.ageRating ?? null,
+      genres: Array.isArray(drama.genres) ? drama.genres : [],
       episodes: drama.episodes,
     };
     registerDramaEpisodes(normalizedDrama);
@@ -640,6 +654,8 @@ async function fetchOdyseeClipCandidates(page, perSourceLimit) {
       backdropUrl: item.backdropUrl || item.posterUrl,
       durationSeconds: item.durationMinutes ? item.durationMinutes * 60 : 0,
       streamType: 'hls',
+      ageRating: item.ageRating ?? null,
+      genres: Array.isArray(item.genres) ? item.genres : [],
     });
   }
   return items;
@@ -666,6 +682,12 @@ async function fetchAcFunClipCandidates(sourceKey, page, perSourceLimit) {
       backdropUrl: item.backdropUrl || item.posterUrl,
       durationSeconds: item.durationMinutes * 60,
       streamType: 'hls',
+      ageRating: item.ageRating ?? null,
+      genres: Array.isArray(item.genres)
+        ? item.genres
+        : sourceKey === 'ac_aidonghua'
+          ? [{ slug: 'hoat-hinh', name: 'Hoạt Hình' }]
+          : [],
     });
   }
   return items;
@@ -695,6 +717,8 @@ async function fetchNasaClipCandidates(page, perSourceLimit) {
       backdropUrl: item.backdropUrl || item.posterUrl,
       durationSeconds: item.durationMinutes ? item.durationMinutes * 60 : 0,
       streamType: 'mp4',
+      ageRating: item.ageRating ?? null,
+      genres: Array.isArray(item.genres) ? item.genres : [],
     });
   }
   return items;
@@ -724,6 +748,8 @@ async function fetchWikimediaClipCandidates(page, perSourceLimit) {
       backdropUrl: item.backdropUrl || item.posterUrl,
       durationSeconds: item.durationMinutes ? item.durationMinutes * 60 : 0,
       streamType: 'mp4',
+      ageRating: item.ageRating ?? null,
+      genres: Array.isArray(item.genres) ? item.genres : [],
     });
   }
   return items;
@@ -789,6 +815,8 @@ async function fetchClipFeedEntries({ page, limit }) {
       backdropUrl: clip.backdropUrl || clip.posterUrl,
       durationSeconds: clip.durationSeconds || 0,
       streamType: clip.streamType === 'hls' ? 'hls' : 'mp4',
+      ageRating: clip.ageRating ?? null,
+      genres: Array.isArray(clip.genres) ? clip.genres : [],
     };
   });
 
@@ -956,11 +984,13 @@ export async function getShortsFeed({
   apiPublicUrl = env.apiPublicUrl,
   refresh = false,
   excludeIds = null,
+  kids = false,
 } = {}) {
   const cleanTab = normalizeTab(tab);
   const cleanPlatform = normalizePlatform(platform);
   const { page: safePage, limit: safeLimit } = normalizePagination(page, limit);
   const excludedSet = normalizeExcludeIds(excludeIds);
+  const kidsMode = parseKidsFlag(kids);
   const cacheKey = `${cleanTab}:p${safePage}:l${safeLimit}`;
 
   const loadFeedData = async () => {
@@ -978,10 +1008,11 @@ export async function getShortsFeed({
     return fetched;
   };
 
-  const { entries: rawEntries, hasMore } = refresh
+  const { entries: loadedEntries, hasMore } = refresh
     ? await runWithProviderCacheBypass(loadFeedData)
     : await loadFeedData();
 
+  const rawEntries = kidsMode ? loadedEntries.filter(isKidsSafeShortEntry) : loadedEntries;
   const entries = deprioritizeSeenEntries(rawEntries, excludedSet, cleanTab);
 
   if (cleanTab === 'drama') {

@@ -17,6 +17,22 @@ extension WatchViewModelCommercialParty on WatchViewModel {
       return;
     }
 
+    final completedEpId = currentEpisode?.id ?? offlineRecord?.episodeId;
+    if (completedEpId != null &&
+        settingsRepository?.current.smartDownloadsEnabled == true) {
+      unawaited(
+        Future<void>(() async {
+          try {
+            await _offlineRepository.handleSmartDownloadOnCompleted(
+              completedEpisodeId: completedEpId,
+              nextEpisode: nextEpisode,
+              titleDetail: detail,
+            );
+          } catch (_) {}
+        }),
+      );
+    }
+
     if (autoNextEnabled && hasNextEpisode) {
       _startAutoNextCountdown();
     }
@@ -473,6 +489,58 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     }
   }
 
+  void _startWatchPartyHostSyncTimer() {
+    _watchPartyHostSyncTimer?.cancel();
+    if (!watchPartyIsHost || watchPartyRoom == null || _disposed) {
+      _watchPartyHostSyncTimer = null;
+      return;
+    }
+    _watchPartyHostSyncTimer = Timer.periodic(
+      const Duration(seconds: 10),
+      (_) {
+        if (_disposed || !watchPartyIsHost || watchPartyRoom == null) {
+          _stopWatchPartyHostSyncTimer();
+          return;
+        }
+        if (watchPartySyncEnabled && playerSnapshot.isPlaying) {
+          _broadcastWatchPartySyncIfHost();
+        }
+      },
+    );
+  }
+
+  void _stopWatchPartyHostSyncTimer() {
+    _watchPartyHostSyncTimer?.cancel();
+    _watchPartyHostSyncTimer = null;
+  }
+
+  void _clearWatchPartyReactionTimers() {
+    for (final timer in _watchPartyReactionTimers) {
+      timer.cancel();
+    }
+    _watchPartyReactionTimers.clear();
+  }
+
+  void _pushWatchPartyReaction(WatchPartyReaction reaction) {
+    if (_disposed || reaction.emoji.isEmpty) return;
+    final next = <WatchPartyReaction>[
+      ...watchPartyReactionsNotifier.value,
+      reaction,
+    ];
+    watchPartyReactionsNotifier.value =
+        next.length > 24 ? next.sublist(next.length - 24) : next;
+    late final Timer cleanupTimer;
+    cleanupTimer = Timer(const Duration(milliseconds: 2600), () {
+      _watchPartyReactionTimers.remove(cleanupTimer);
+      if (_disposed) return;
+      final remaining = watchPartyReactionsNotifier.value
+          .where((item) => item.id != reaction.id)
+          .toList(growable: false);
+      watchPartyReactionsNotifier.value = remaining;
+    });
+    _watchPartyReactionTimers.add(cleanupTimer);
+  }
+
   Future<void> _connectWatchPartyRoom(
     WatchPartyRoom room, {
     required String name,
@@ -481,10 +549,14 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     final repo = watchPartyRepository;
     if (repo == null) return;
     await _watchPartySub?.cancel();
+    _stopWatchPartyHostSyncTimer();
+    _clearWatchPartyReactionTimers();
+    watchPartyReactionsNotifier.value = const [];
     watchPartyRoom = room;
     watchPartyParticipants = room.participants;
     watchPartyMessages = room.messages;
     watchPartyIsHost = isHost;
+    watchPartySelfClientId = null;
 
     final stream = await repo.connectToRoom(
       code: room.code,
@@ -493,28 +565,43 @@ extension WatchViewModelCommercialParty on WatchViewModel {
       hostToken: isHost ? _watchPartyHostToken : null,
     );
     _watchPartySub = stream.listen(_onWatchPartyEvent);
+    if (watchPartyIsHost) {
+      _startWatchPartyHostSyncTimer();
+    }
   }
 
   void _onWatchPartyEvent(WatchPartyWsEvent event) {
     if (_disposed) return;
     switch (event.type) {
       case 'room_snapshot':
+      case 'room_state':
         if (event.room != null) {
           watchPartyRoom = event.room;
           watchPartyParticipants = event.room!.participants;
-          watchPartyMessages = event.room!.messages;
+          if (event.room!.messages.isNotEmpty || watchPartyMessages.isEmpty) {
+            watchPartyMessages = event.room!.messages;
+          }
           final token = event.room!.hostToken?.trim();
           if (token != null && token.isNotEmpty) {
             _watchPartyHostToken = token;
           }
+        } else if (event.participants != null) {
+          watchPartyParticipants = event.participants!;
+        }
+        if (event.selfClientId != null && event.selfClientId!.isNotEmpty) {
+          watchPartySelfClientId = event.selfClientId;
         }
         if (event.selfIsHost != null) {
           watchPartyIsHost = event.selfIsHost!;
         }
-        if (!watchPartyIsHost &&
-            watchPartySyncEnabled &&
-            event.room != null) {
-          _applyRemoteWatchPartyState(event.room!.state);
+        if (watchPartyIsHost) {
+          _startWatchPartyHostSyncTimer();
+        } else {
+          _stopWatchPartyHostSyncTimer();
+        }
+        final syncState = event.state ?? event.room?.state;
+        if (!watchPartyIsHost && watchPartySyncEnabled && syncState != null) {
+          _applyRemoteWatchPartyState(syncState);
         }
         _notifyStateChanged();
       case 'participants_update':
@@ -522,8 +609,54 @@ extension WatchViewModelCommercialParty on WatchViewModel {
           watchPartyParticipants = event.participants!;
           _notifyStateChanged();
         }
+      case 'reaction':
+        if (event.reaction != null) {
+          _pushWatchPartyReaction(event.reaction!);
+        }
       case 'host_promoted':
         watchPartyIsHost = event.isHost ?? true;
+        final nextToken = event.hostToken?.trim();
+        if (nextToken != null && nextToken.isNotEmpty) {
+          _watchPartyHostToken = nextToken;
+        }
+        if (watchPartyIsHost) {
+          _startWatchPartyHostSyncTimer();
+          _showPlayerNotice('Bạn đã trở thành chủ phòng xem chung.');
+        }
+        _notifyStateChanged();
+      case 'host_changed':
+        if (watchPartySelfClientId != null && event.newHostClientId != null) {
+          watchPartyIsHost = event.newHostClientId == watchPartySelfClientId;
+        }
+        if (watchPartyIsHost) {
+          _startWatchPartyHostSyncTimer();
+        } else {
+          _stopWatchPartyHostSyncTimer();
+        }
+        final newHostName = event.newHostName?.trim();
+        if (newHostName != null && newHostName.isNotEmpty) {
+          _showPlayerNotice('Chủ phòng mới: $newHostName');
+        }
+        _notifyStateChanged();
+      case 'kicked':
+        _stopWatchPartyHostSyncTimer();
+        _clearWatchPartyReactionTimers();
+        watchPartyReactionsNotifier.value = const [];
+        unawaited(_watchPartySub?.cancel());
+        _watchPartySub = null;
+        unawaited(watchPartyRepository?.disconnect());
+        watchPartyRoom = null;
+        watchPartyParticipants = const [];
+        watchPartyMessages = const [];
+        watchPartyIsHost = false;
+        watchPartySelfClientId = null;
+        _watchPartyHostToken = null;
+        _syncingWatchPartyEpisodeId = null;
+        final reason = (event.reason != null && event.reason!.trim().isNotEmpty)
+            ? event.reason!.trim()
+            : 'Chủ phòng đã mời bạn khỏi phòng xem chung.';
+        watchPartyErrorMessage = reason;
+        _showPlayerNotice(reason);
         _notifyStateChanged();
       case 'state_sync':
         if (!watchPartyIsHost &&
@@ -540,6 +673,7 @@ extension WatchViewModelCommercialParty on WatchViewModel {
         watchPartyErrorMessage = event.errorMessage;
         _notifyStateChanged();
       case 'disconnected':
+        _stopWatchPartyHostSyncTimer();
         _notifyStateChanged();
     }
   }
@@ -581,10 +715,20 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     if ((playerSnapshot.playbackSpeed - state.playbackRate).abs() > 0.05) {
       _playerEngine.setPlaybackSpeed(state.playbackRate);
     }
-    final diff = (playerSnapshot.position.inSeconds - state.positionSeconds).abs();
-    if (diff > 2.5) {
+    var projectedPosition = state.positionSeconds;
+    final serverMs = state.serverTimeMs;
+    if (state.playing && serverMs != null && serverMs > 0) {
+      final driftSeconds =
+          (DateTime.now().millisecondsSinceEpoch - serverMs) / 1000.0;
+      if (driftSeconds > 0 && driftSeconds < 60.0) {
+        projectedPosition = state.positionSeconds + driftSeconds * state.playbackRate;
+      }
+    }
+    final currentSeconds = playerSnapshot.position.inMilliseconds / 1000.0;
+    final diff = (currentSeconds - projectedPosition).abs();
+    if (diff > 1.5) {
       _playerEngine.seekTo(
-        Duration(milliseconds: (state.positionSeconds * 1000).round()),
+        Duration(milliseconds: (projectedPosition * 1000).round()),
       );
     }
     if (state.playing && !playerSnapshot.isPlaying) {
@@ -625,7 +769,25 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     watchPartyRepository?.sendChat(text);
   }
 
+  void sendWatchPartyReaction(String emoji) {
+    if (watchPartyRoom == null) return;
+    watchPartyRepository?.sendReaction(emoji);
+  }
+
+  void kickWatchPartyParticipant(String clientId) {
+    if (!watchPartyIsHost || watchPartyRoom == null) return;
+    watchPartyRepository?.kickParticipant(clientId);
+  }
+
+  void transferWatchPartyHost(String clientId) {
+    if (!watchPartyIsHost || watchPartyRoom == null) return;
+    watchPartyRepository?.transferHost(clientId);
+  }
+
   Future<void> leaveWatchParty() async {
+    _stopWatchPartyHostSyncTimer();
+    _clearWatchPartyReactionTimers();
+    watchPartyReactionsNotifier.value = const [];
     await _watchPartySub?.cancel();
     _watchPartySub = null;
     await watchPartyRepository?.disconnect();
@@ -633,6 +795,7 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     watchPartyParticipants = const [];
     watchPartyMessages = const [];
     watchPartyIsHost = false;
+    watchPartySelfClientId = null;
     watchPartyErrorMessage = null;
     _watchPartyHostToken = null;
     _syncingWatchPartyEpisodeId = null;

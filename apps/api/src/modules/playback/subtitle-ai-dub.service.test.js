@@ -3,12 +3,14 @@ import { execFileSync } from 'node:child_process';
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { createApp } from '../../app.js';
 import { env } from '../../config/env.js';
 import {
   clearMacCmsCache,
@@ -45,9 +47,14 @@ import {
 import { signSubtitleProxyToken, verifySubtitleProxyToken } from './playback-token.service.js';
 import { resolveRequestPublicUrl } from './playback.routes.js';
 import {
+  getStoryBibleGlossary,
+  saveStoryBibleGlossary,
+} from './story-bible-store.service.js';
+import {
   assToWebVtt,
   clearSubtitleCaches,
   compactSubtitleContext,
+  convertWebVttToSrt,
   createCustomVietsubTrack,
   discoverImdbIdFromCinemeta,
   getCachedCustomVtt,
@@ -58,6 +65,7 @@ import {
   serveSignedSubtitleVtt,
   shiftWebVttCues,
   srtToWebVtt,
+  storeCustomVtt,
   translateTextsToVietnamese,
   translateTextsWithMeta,
 } from './subtitle.service.js';
@@ -3655,5 +3663,318 @@ test('AI dubbing applies voice speedBias and never persists degraded google-fall
     clearAiDubCaches();
     globalThis.fetch = originalFetch;
     env.ttsNeuralEnabled = origNeuralEnabled;
+  }
+});
+
+test('convertWebVttToSrt strips headers/STYLE/NOTE blocks and preserves multi-line UTF-8 dialogue', () => {
+  const rawVtt = [
+    '\uFEFFWEBVTT',
+    'Kind: captions',
+    'Language: vi',
+    '',
+    'STYLE',
+    '::cue { color: yellow; }',
+    '',
+    'NOTE Comment block',
+    'Second line of note',
+    '',
+    'X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000',
+    '',
+    'cue-1',
+    '01:02.500 --> 01:05.750 align:start position:10%',
+    '- Xin chào đại sư huynh!',
+    '- Đa tạ sư đệ đã cứu mạng.',
+    '',
+    '00:01:06.000 --> 00:01:09.125',
+    'NOTE: Đây là lời thoại trong cue.',
+    'Kiếm pháp tuyệt đỉnh!',
+  ].join('\r\n');
+
+  const srt = convertWebVttToSrt(rawVtt);
+  assert.equal(
+    srt,
+    [
+      '1',
+      '00:01:02,500 --> 00:01:05,750',
+      '- Xin chào đại sư huynh!',
+      '- Đa tạ sư đệ đã cứu mạng.',
+      '',
+      '2',
+      '00:01:06,000 --> 00:01:09,125',
+      'NOTE: Đây là lời thoại trong cue.',
+      'Kiếm pháp tuyệt đỉnh!',
+      '',
+    ].join('\n')
+  );
+  assert.equal(convertWebVttToSrt('WEBVTT\n\n'), '');
+});
+
+test('GET /v1/playback/subtitles/export exports cached and signed subtitles as .srt and .vtt safely', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalSecret = env.playbackSigningSecret;
+
+  env.playbackSigningSecret = 'test-export-sub-secret-32-bytes!';
+  clearSubtitleCaches();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const sampleVtt = 'WEBVTT\n\n00:00:02.000 --> 00:00:04.500\nXin chào thế giới!\n';
+  const cacheId = '11111111-2222-4333-8444-555555555555';
+  storeCustomVtt(cacheId, sampleVtt);
+
+  const signedToken = signSubtitleProxyToken({
+    url: 'https://subs.example.com/export-ep1.vtt',
+  });
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  globalThis.fetch = async (url, init) => {
+    const strUrl = String(url);
+    if (strUrl === 'https://subs.example.com/export-ep1.vtt') {
+      return new Response(sampleVtt, {
+        status: 200,
+        headers: { 'content-type': 'text/vtt; charset=utf-8' },
+      });
+    }
+    return originalFetch(url, init);
+  };
+
+  try {
+    // Cached SRT export with sanitized Vietnamese/path-traversal filename
+    const srtRes = await originalFetch(
+      `${baseUrl}/v1/playback/subtitles/export?cacheId=${cacheId}&format=srt&filename=${encodeURIComponent('../../Đấu Phá Tập 1.srt')}`
+    );
+    assert.equal(srtRes.status, 200);
+    assert.equal(srtRes.headers.get('content-type'), 'application/x-subrip; charset=utf-8');
+    assert.equal(
+      srtRes.headers.get('content-disposition'),
+      'attachment; filename="Dau-Pha-Tap-1.srt"'
+    );
+    const srtBody = await srtRes.text();
+    assert.ok(srtBody.includes('1\n00:00:02,000 --> 00:00:04,500\nXin chào thế giới!'));
+
+    // Signed token VTT export
+    const vttRes = await originalFetch(
+      `${baseUrl}/v1/playback/subtitles/export?token=${encodeURIComponent(signedToken)}&format=vtt&filename=ep1-vi`
+    );
+    assert.equal(vttRes.status, 200);
+    assert.equal(vttRes.headers.get('content-type'), 'text/vtt; charset=utf-8');
+    assert.equal(vttRes.headers.get('content-disposition'), 'attachment; filename="ep1-vi.vtt"');
+    const vttBody = await vttRes.text();
+    assert.ok(vttBody.startsWith('WEBVTT'));
+    assert.ok(vttBody.includes('Xin chào thế giới!'));
+
+    // Rejects missing cacheId/token and invalid format
+    const missingRes = await originalFetch(`${baseUrl}/v1/playback/subtitles/export?format=srt`);
+    assert.equal(missingRes.status, 400);
+
+    const badFormatRes = await originalFetch(
+      `${baseUrl}/v1/playback/subtitles/export?cacheId=${cacheId}&format=ass`
+    );
+    assert.equal(badFormatRes.status, 400);
+
+    const badTokenRes = await originalFetch(
+      `${baseUrl}/v1/playback/subtitles/export?token=forged.token&format=srt`
+    );
+    assert.equal(badTokenRes.status, 401);
+  } finally {
+    globalThis.fetch = originalFetch;
+    dns.lookup = originalLookup;
+    env.playbackSigningSecret = originalSecret;
+    clearSubtitleCaches();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Story Bible glossary CRUD merges user entries into translation prompt and ASR glossaryTerms immediately', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'story-bible-test-'));
+  const origDataDir = env.dataDir;
+  const origFetch = globalThis.fetch;
+  const origLookup = dns.lookup;
+  const origProvider = env.translationLlmProvider;
+  const origKey = env.translationLlmApiKey;
+  const origBase = env.translationLlmBaseUrl;
+  const origModel = env.translationLlmModel;
+  const origPhimApi = env.phimApiBaseUrl;
+
+  env.dataDir = tempDir;
+  env.translationLlmProvider = 'openai';
+  env.translationLlmApiKey = 'story-bible-test-key';
+  env.translationLlmBaseUrl = 'https://llm.story-bible.test/v1';
+  env.translationLlmModel = 'gpt-4o-mini';
+  env.phimApiBaseUrl = 'https://phimapi.story-bible.test';
+  clearSubtitleCaches();
+  clearAsrSubtitleJobs();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const capturedPrompts = [];
+  let capturedAsrConfig = null;
+
+  globalThis.fetch = async (url, init) => {
+    const strUrl = String(url);
+    if (strUrl === 'https://llm.story-bible.test/v1/chat/completions') {
+      const body = JSON.parse(init.body);
+      capturedPrompts.push(body.messages[0].content);
+      return jsonResponse({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                lines: ['Tiêu Viêm bước vào Già Nam Học Viện.'],
+                glossary: {},
+              }),
+            },
+          },
+        ],
+      });
+    }
+    if (new URL(strUrl).pathname === '/phim/dau-pha-thuong-khung') {
+      return jsonResponse({
+        status: true,
+        movie: {
+          slug: 'dau-pha-thuong-khung',
+          name: 'Đấu Phá Thương Khung',
+          origin_name: '斗破苍穹',
+          type: 'series',
+          year: 2024,
+        },
+        episodes: [
+          {
+            server_name: 'Vietsub #1',
+            server_data: [
+              {
+                name: 'Tập 1',
+                slug: 'tap-1',
+                link_m3u8: 'https://cdn.example.com/dptk/ep1.m3u8',
+              },
+            ],
+          },
+        ],
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    // Empty initially
+    const empty = await getStoryBibleGlossary('dau-pha-thuong-khung');
+    assert.deepEqual(empty.entries, []);
+    assert.equal(empty.updatedAt, null);
+
+    // Rejects invalid entries
+    await assert.rejects(
+      () =>
+        saveStoryBibleGlossary({
+          titleSlug: 'dau-pha-thuong-khung',
+          entries: [{ source: '', target: 'Tiêu Viêm' }],
+          userId: 'u1',
+        }),
+      (err) => err?.statusCode === 400
+    );
+
+    // Caps at 100 entries and deduplicates by source
+    const bulk = Array.from({ length: 105 }, (_, i) => ({
+      source: `Term${i}`,
+      target: `ThuậtNgữ${i}`,
+      note: `Ghi chú ${i}`,
+    }));
+    const bulkSaved = await saveStoryBibleGlossary({
+      titleSlug: 'dau-pha-thuong-khung',
+      entries: bulk,
+      userId: 'u1',
+    });
+    assert.equal(bulkSaved.entries.length, 100);
+
+    // Save realistic user character glossary
+    const saved = await saveStoryBibleGlossary({
+      titleSlug: 'Dau-Pha-Thuong-Khung',
+      entries: [
+        { source: '萧炎', target: 'Tiêu Viêm', note: 'Nhân vật chính' },
+        { source: '迦南学院', target: 'Già Nam Học Viện', note: 'Học viện' },
+      ],
+      userId: 'u1',
+    });
+    assert.equal(saved.titleSlug, 'dau-pha-thuong-khung');
+    assert.equal(saved.entries.length, 2);
+    assert.ok(saved.updatedAt);
+
+    // Translation prompt immediately receives user Story Bible terms
+    const tr = await translateTextsWithMeta(['萧炎走进了迦南学院'], {
+      titleSlug: 'dau-pha-thuong-khung',
+      title: 'Đấu Phá Thương Khung',
+    });
+    assert.equal(tr.lines[0], 'Tiêu Viêm bước vào Già Nam Học Viện.');
+    assert.equal(capturedPrompts.length, 1);
+    assert.ok(capturedPrompts[0].includes('萧炎 => Tiêu Viêm'));
+    assert.ok(capturedPrompts[0].includes('迦南学院 => Già Nam Học Viện'));
+
+    // Editing glossary immediately busts line cache and injects updated translation
+    await saveStoryBibleGlossary({
+      titleSlug: 'dau-pha-thuong-khung',
+      entries: [
+        { source: '萧炎', target: 'Tiêu Viêm (Viêm Đế)', note: 'Biệt danh' },
+      ],
+      userId: 'u1',
+    });
+    await translateTextsWithMeta(['萧炎走进了迦南学院'], {
+      titleSlug: 'dau-pha-thuong-khung',
+      title: 'Đấu Phá Thương Khung',
+    });
+    assert.equal(capturedPrompts.length, 2);
+    assert.ok(capturedPrompts[1].includes('萧炎 => Tiêu Viêm (Viêm Đế)'));
+
+    // ASR worker receives user glossary terms immediately in glossaryTerms
+    _setAsrWorkerFactoryForTests(() => {
+      const proc = new EventEmitter();
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.stdin = new PassThrough();
+      proc.killed = false;
+      proc.kill = () => {
+        proc.killed = true;
+        proc.emit('close', 0);
+      };
+      let stdinBuf = '';
+      proc.stdin.setEncoding('utf8');
+      proc.stdin.on('data', (chunk) => {
+        stdinBuf += chunk;
+      });
+      proc.stdin.on('end', () => {
+        capturedAsrConfig = JSON.parse(stdinBuf);
+        proc.stdout.write(`${JSON.stringify({ type: 'done', language: 'zh', duration: 60 })}\n`);
+        proc.stdout.end();
+        proc.emit('close', 0);
+      });
+      return proc;
+    });
+
+    const { getLiveTitleBySlug } = await import('../../integrations/video-provider/phimapi.live.js');
+    const titleDetail = await getLiveTitleBySlug('dau-pha-thuong-khung');
+    const epId = titleDetail.seasons[0].episodes[0].id;
+    await startAutoSubtitleJob({
+      episodeId: epId,
+      titleSlug: 'dau-pha-thuong-khung',
+    });
+    assert.ok(capturedAsrConfig);
+    assert.ok(capturedAsrConfig.glossaryTerms.includes('萧炎'));
+  } finally {
+    _setAsrWorkerFactoryForTests(null);
+    clearAsrSubtitleJobs();
+    clearSubtitleCaches();
+    clearAggregatorCache();
+    globalThis.fetch = origFetch;
+    dns.lookup = origLookup;
+    env.dataDir = origDataDir;
+    env.translationLlmProvider = origProvider;
+    env.translationLlmApiKey = origKey;
+    env.translationLlmBaseUrl = origBase;
+    env.translationLlmModel = origModel;
+    env.phimApiBaseUrl = origPhimApi;
+    await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

@@ -513,6 +513,8 @@ class AccountViewModel extends ChangeNotifier {
     required String name,
     required bool isKids,
     required int avatarColorHex,
+    String? maxMaturity,
+    String? pin,
   }) async {
     final repo = _profileRepository;
     if (repo == null) return 'Tính năng hồ sơ chưa sẵn sàng.';
@@ -521,8 +523,10 @@ class AccountViewModel extends ChangeNotifier {
         name: name,
         isKids: isKids,
         avatarColorHex: avatarColorHex,
+        maxMaturity: maxMaturity,
+        pin: pin,
       );
-      await repo.switchProfile(created.id);
+      await repo.switchProfile(created.id, pin: pin);
       return null;
     } catch (e) {
       return _formatError(e);
@@ -534,6 +538,7 @@ class AccountViewModel extends ChangeNotifier {
     required String name,
     required bool isKids,
     required int avatarColorHex,
+    String? maxMaturity,
     String? pin,
   }) async {
     final repo = _profileRepository;
@@ -544,8 +549,24 @@ class AccountViewModel extends ChangeNotifier {
         name: name,
         isKids: isKids,
         avatarColorHex: avatarColorHex,
+        maxMaturity: maxMaturity,
         pin: pin,
       );
+      return null;
+    } catch (e) {
+      return _formatError(e);
+    }
+  }
+
+  Future<String?> setViewerProfilePin(
+    String profileId,
+    String? pin, {
+    String? currentPin,
+  }) async {
+    final repo = _profileRepository;
+    if (repo == null) return 'Tính năng hồ sơ chưa sẵn sàng.';
+    try {
+      await repo.setProfilePin(profileId, pin, currentPin: currentPin);
       return null;
     } catch (e) {
       return _formatError(e);

@@ -1,5 +1,6 @@
 import { createApp } from './app.js';
 import { closeRedis } from './cache/redis.js';
+import { closeAllSseConnections } from './common/events.bus.js';
 import { logger } from './common/logger.js';
 import { env } from './config/env.js';
 import { closePool } from './database/db.js';
@@ -55,6 +56,7 @@ async function shutdown(signal) {
   shuttingDown = true;
   logger.info('api_server_shutdown_start', { signal });
   clearInterval(homeWarmTimer);
+  closeAllSseConnections();
 
   const flushTasks = [
     flushTitleTranslationCache(),

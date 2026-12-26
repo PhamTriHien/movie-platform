@@ -14,6 +14,7 @@ import { getOdyseeTitleBySlug, resolveOdyseeEpisodeById } from './odysee.live.js
 import { getOPhimTitleBySlug, resolveOPhimEpisodeById } from './ophim.live.js';
 import { getPeerTubeTitleBySlug, resolvePeerTubeEpisodeById } from './peertube.live.js';
 import { getLiveTitleBySlug, resolveLiveEpisodeById } from './phimapi.live.js';
+import { normalizeSearchText } from './provider-utils.js';
 import { countryMatchesFilter } from './taxonomy.js';
 import {
   derivePosterAspect,
@@ -331,6 +332,179 @@ function populateRelatedTitlesFallback(detail) {
   };
 }
 
+const detailInFlight = new Map();
+
+const TRAILING_YEAR_RE =
+  /(?:\s*(?:\(\s*(?:19|20)\d{2}\s*\)|\[\s*(?:19|20)\d{2}\s*\]|[-–—]\s*(?:19|20)\d{2}|\s+(?:19|20)\d{2}))+\s*$/u;
+const EXPLICIT_SEASON_WORD_RE =
+  /(?:^|[\s:\-–—(\[/]+)(?:phần|phan|season|mùa|mua)\s*0*(\d{1,2})(?=$|[\s:\-–—)\]/,.])/iu;
+const EXPLICIT_SEASON_SHORT_RE =
+  /(?:[\s:\-–—(\[/]+)s0*(\d{1,2})(?=$|[\s:\-–—)\]/,.])/i;
+
+function extractFranchiseSeasonInfo(rawTitle) {
+  if (typeof rawTitle !== 'string') {
+    return null;
+  }
+  const strippedYear = rawTitle.trim().replace(TRAILING_YEAR_RE, '').trim();
+  if (!strippedYear) {
+    return null;
+  }
+
+  let baseRaw = strippedYear;
+  let seasonNumber = 1;
+  let hasExplicitSeason = false;
+
+  const wordMatch = strippedYear.match(EXPLICIT_SEASON_WORD_RE);
+  const shortMatch = wordMatch ? null : strippedYear.match(EXPLICIT_SEASON_SHORT_RE);
+  const match = wordMatch || shortMatch;
+
+  if (match && typeof match.index === 'number') {
+    const parsed = Number.parseInt(match[1], 10);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 50) {
+      const prefix = strippedYear.slice(0, match.index).replace(/[\s:\-–—(\[/]+$/u, '').trim();
+      if (prefix) {
+        baseRaw = prefix;
+        seasonNumber = parsed;
+        hasExplicitSeason = true;
+      }
+    }
+  }
+
+  const baseKey = normalizeSearchText(baseRaw);
+  if (baseKey.replace(/\s+/g, '').length < 3) {
+    return null;
+  }
+  return { baseKey, seasonNumber, hasExplicitSeason };
+}
+
+function extractAllFranchiseInfos(item) {
+  if (!item || typeof item !== 'object') {
+    return [];
+  }
+  const infos = [];
+  const seenKeys = new Set();
+  for (const rawTitle of [item.title, item.originalTitle]) {
+    const info = extractFranchiseSeasonInfo(rawTitle);
+    if (!info) continue;
+    const dedup = `${info.baseKey}:${info.seasonNumber}:${info.hasExplicitSeason ? 1 : 0}`;
+    if (seenKeys.has(dedup)) continue;
+    seenKeys.add(dedup);
+    infos.push(info);
+  }
+  return infos;
+}
+
+function collectRelatedSeasons(detail) {
+  if (!detail || typeof detail !== 'object' || !detail.slug) {
+    return [];
+  }
+  const detailInfos = extractAllFranchiseInfos(detail);
+  if (detailInfos.length === 0) {
+    return [];
+  }
+
+  const detailBaseKeys = new Set(detailInfos.map((info) => info.baseKey));
+  const detailExplicit = detailInfos.find((info) => info.hasExplicitSeason);
+  const detailSeasonInfo = detailExplicit || detailInfos[0];
+  const detailCanonSlug = canonicalTitleSlug(detail.slug);
+
+  const pool = new Map();
+  const collectCandidate = (item) => {
+    if (!item || typeof item !== 'object' || !item.slug || !item.title) return;
+    if (!pool.has(item.slug)) {
+      pool.set(item.slug, item);
+    }
+  };
+
+  collectCandidate(detail);
+  for (const item of searchableTitleCatalog.values()) {
+    collectCandidate(item);
+  }
+  const cachedHomeRails = getCachedHomeRails();
+  if (Array.isArray(cachedHomeRails)) {
+    for (const rail of cachedHomeRails) {
+      if (Array.isArray(rail?.items)) {
+        for (const item of rail.items) {
+          collectCandidate(item);
+        }
+      }
+    }
+  }
+  const cachedTopRated = homeCache.get('aggregated:top-rated:v1');
+  if (Array.isArray(cachedTopRated)) {
+    for (const item of cachedTopRated) {
+      collectCandidate(item);
+    }
+  }
+
+  const bySeason = new Map();
+  bySeason.set(detailSeasonInfo.seasonNumber, {
+    item: detail,
+    seasonNumber: detailSeasonInfo.seasonNumber,
+    hasExplicitSeason: detailSeasonInfo.hasExplicitSeason,
+    isCurrent: true,
+  });
+
+  for (const candidate of pool.values()) {
+    if (canonicalTitleSlug(candidate.slug) === detailCanonSlug) {
+      continue;
+    }
+    const candInfos = extractAllFranchiseInfos(candidate);
+    const matching =
+      candInfos.find((info) => detailBaseKeys.has(info.baseKey) && info.hasExplicitSeason) ||
+      candInfos.find((info) => detailBaseKeys.has(info.baseKey));
+    if (!matching) {
+      continue;
+    }
+
+    const existing = bySeason.get(matching.seasonNumber);
+    if (existing?.isCurrent) {
+      continue;
+    }
+    if (!existing) {
+      bySeason.set(matching.seasonNumber, {
+        item: candidate,
+        seasonNumber: matching.seasonNumber,
+        hasExplicitSeason: matching.hasExplicitSeason,
+        isCurrent: false,
+      });
+      continue;
+    }
+
+    const existingScore =
+      (existing.item.type === detail.type ? 2 : 0) +
+      (existing.item.posterUrl ? 1 : 0) +
+      (existing.hasExplicitSeason ? 1 : 0);
+    const candidateScore =
+      (candidate.type === detail.type ? 2 : 0) +
+      (candidate.posterUrl ? 1 : 0) +
+      (matching.hasExplicitSeason ? 1 : 0);
+    if (candidateScore > existingScore) {
+      bySeason.set(matching.seasonNumber, {
+        item: candidate,
+        seasonNumber: matching.seasonNumber,
+        hasExplicitSeason: matching.hasExplicitSeason,
+        isCurrent: false,
+      });
+    }
+  }
+
+  const entries = Array.from(bySeason.values());
+  const hasAnyExplicit = entries.some((entry) => entry.hasExplicitSeason);
+  if (!hasAnyExplicit || entries.length < 2) {
+    return [];
+  }
+
+  entries.sort((a, b) => a.seasonNumber - b.seasonNumber);
+  return entries.map(({ item, seasonNumber }) => ({
+    slug: item.slug,
+    title: item.title,
+    seasonNumber,
+    releaseYear: item.releaseYear ?? null,
+    posterUrl: item.posterUrl ?? null,
+  }));
+}
+
 async function finalizeTitleDetail(rawDetail) {
   const enriched = await enrichTitleDetailMetadata(rawDetail);
   const withRelated = populateRelatedTitlesFallback(enriched);
@@ -339,14 +513,17 @@ async function finalizeTitleDetail(rawDetail) {
   });
   const localized = await localizeTitleDetail(normalized);
   indexTitleDetail(localized);
+  const relatedSeasons = collectRelatedSeasons(localized);
+  if (relatedSeasons.length >= 2) {
+    return {
+      ...localized,
+      relatedSeasons,
+    };
+  }
   return localized;
 }
 
-export async function getAggregatedTitleBySlug(slug) {
-  if (!slug || typeof slug !== 'string') {
-    throw new HttpError(400, 'Title slug is required');
-  }
-  const cleanSlug = slug.trim();
+async function loadAggregatedTitleBySlug(cleanSlug) {
 
   for (const [pattern, loadDetail] of [
     [/^ia:/i, getArchiveTitleBySlug],
@@ -463,6 +640,36 @@ export async function getAggregatedTitleBySlug(slug) {
   }
 
   throw new HttpError(404, 'Title not found');
+}
+
+export async function getAggregatedTitleBySlug(slug) {
+  if (!slug || typeof slug !== 'string') {
+    throw new HttpError(400, 'Title slug is required');
+  }
+  const cleanSlug = slug.trim();
+  if (!cleanSlug) {
+    throw new HttpError(400, 'Title slug is required');
+  }
+
+  const existing = detailInFlight.get(cleanSlug);
+  if (existing) {
+    return existing;
+  }
+
+  let promise;
+  const run = async () => {
+    try {
+      return await loadAggregatedTitleBySlug(cleanSlug);
+    } finally {
+      if (detailInFlight.get(cleanSlug) === promise) {
+        detailInFlight.delete(cleanSlug);
+      }
+    }
+  };
+
+  promise = run();
+  detailInFlight.set(cleanSlug, promise);
+  return promise;
 }
 
 function buildCachedEpisodeCurrentLookup() {

@@ -13,6 +13,7 @@ import {
 } from '../../integrations/ratings/ratings-dataset.service.js';
 import { clearArchiveCache } from '../../integrations/video-provider/internet-archive.live.js';
 import { clearAggregatorCache } from '../../integrations/video-provider/multi-source.aggregator.js';
+import { listNotifications } from '../notifications/notifications.service.js';
 import {
   createEpisodeComment,
   deleteEpisodeComment,
@@ -277,6 +278,67 @@ test('reviews.service supports multi-comment per episode, optional rating, all-e
     });
     assert.equal(afterDelete.total, 1);
     assert.equal(afterDelete.comments[0].id, second.comment.id);
+  } finally {
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalSupabaseRest;
+    env.dataDir = originalDataDir;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('createEpisodeComment notifies parent author with comment_reply notification on cross-user reply but skips self-reply', async () => {
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSupabaseRest = env.supabaseRestEnabled;
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'episode-comment-reply-notif-'));
+
+  try {
+    env.dataDir = tempDir;
+    env.hasDatabaseUrl = false;
+    env.supabaseRestEnabled = false;
+
+    const parent = await createEpisodeComment({
+      slug: 'phim-hanh-dong',
+      episodeId: 'ep/12?raw',
+      episodeNumber: 12,
+      userId: 'user-parent-1',
+      authorName: 'An',
+      comment: 'Cảnh chiến đấu đỉnh quá!',
+    });
+
+    await createEpisodeComment({
+      slug: 'phim-hanh-dong',
+      episodeId: 'ep/12?raw',
+      parentId: parent.comment.id,
+      userId: 'user-parent-1',
+      authorName: 'An',
+      comment: 'Tự bổ sung thêm ý kiến',
+    });
+
+    const afterSelfReply = await listNotifications({ userId: 'user-parent-1' });
+    assert.equal(afterSelfReply.items.length, 0);
+
+    await createEpisodeComment({
+      slug: 'phim-hanh-dong',
+      episodeId: 'ep/12?raw',
+      parentId: parent.comment.id,
+      userId: 'user-replier-2',
+      authorName: 'Bảo Ngọc',
+      comment: 'Đồng ý hoàn toàn!',
+    });
+
+    const parentNotifs = await listNotifications({ userId: 'user-parent-1' });
+    assert.equal(parentNotifs.items.length, 1);
+    assert.equal(parentNotifs.items[0].category, 'comment_reply');
+    assert.equal(parentNotifs.items[0].title, 'Có phản hồi bình luận mới');
+    assert.equal(parentNotifs.items[0].body, 'Bảo Ngọc đã trả lời bình luận của bạn');
+    assert.equal(
+      parentNotifs.items[0].actionUrl,
+      `/watch/phim-hanh-dong?episodeId=${encodeURIComponent('ep/12?raw')}`
+    );
+
+    const replierNotifs = await listNotifications({ userId: 'user-replier-2' });
+    assert.equal(replierNotifs.items.length, 0);
   } finally {
     env.hasDatabaseUrl = originalHasDb;
     env.supabaseRestEnabled = originalSupabaseRest;

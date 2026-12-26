@@ -19,6 +19,7 @@ import {
 } from '../../integrations/video-provider/internet-archive.live.js';
 import { getCachedTitleMeta } from '../../integrations/video-provider/multi-source.aggregator.js';
 import { deterministicUuid } from '../../integrations/video-provider/provider-utils.js';
+import { createNotification } from '../notifications/notifications.service.js';
 
 let fileWriteQueue = Promise.resolve();
 let episodeCommentsWriteQueue = Promise.resolve();
@@ -995,6 +996,32 @@ export async function getEpisodeComments({
   };
 }
 
+async function notifyParentCommentAuthor({
+  parentUserId,
+  replierUserId,
+  authorName,
+  titleSlug,
+  episodeId,
+}) {
+  if (!parentUserId || parentUserId === replierUserId) {
+    return;
+  }
+  try {
+    const text = `${authorName} đã trả lời bình luận của bạn`;
+    await createNotification({
+      userId: parentUserId,
+      type: 'comment_reply',
+      category: 'comment_reply',
+      title: 'Có phản hồi bình luận mới',
+      message: text,
+      body: text,
+      actionUrl: `/watch/${titleSlug}?episodeId=${encodeURIComponent(episodeId)}`,
+    });
+  } catch {
+    // Non-fatal: comment creation must succeed even if notification fails
+  }
+}
+
 export async function createEpisodeComment({
   slug,
   titleId = null,
@@ -1049,6 +1076,7 @@ export async function createEpisodeComment({
   const cleanFp = userId ? null : deviceFingerprint;
 
   if (isSupabaseRestEnabled() && accessToken && userId) {
+    let parentUserId = null;
     if (cleanParentId) {
       const parentRows = await supabaseRestRequest('episode_comments', {
         method: 'GET',
@@ -1056,7 +1084,7 @@ export async function createEpisodeComment({
           id: `eq.${cleanParentId}`,
           title_slug: `eq.${cleanSlug}`,
           episode_id: `eq.${cleanEpisodeId}`,
-          select: 'id',
+          select: 'id,user_id',
           limit: '1',
         },
         accessToken,
@@ -1064,6 +1092,7 @@ export async function createEpisodeComment({
       if (!Array.isArray(parentRows) || parentRows.length === 0) {
         throw new HttpError(404, 'Parent comment not found');
       }
+      parentUserId = parentRows[0]?.user_id ?? null;
     }
     const resolvedTitleId =
       typeof titleId === 'string' && /^[0-9a-f-]{36}$/i.test(titleId.trim()) ? titleId.trim() : null;
@@ -1088,6 +1117,15 @@ export async function createEpisodeComment({
       prefer: 'return=representation',
     });
     const saved = mapEpisodeCommentRow(Array.isArray(insertedRows) ? insertedRows[0] : insertedRows);
+    if (cleanParentId && parentUserId) {
+      await notifyParentCommentAuthor({
+        parentUserId,
+        replierUserId: userId,
+        authorName: cleanAuthor,
+        titleSlug: cleanSlug,
+        episodeId: cleanEpisodeId,
+      });
+    }
     const episodeRows = await fetchEpisodeCommentsRows(cleanSlug, cleanEpisodeId);
     return {
       comment: {
@@ -1100,14 +1138,16 @@ export async function createEpisodeComment({
   }
 
   if (env.hasDatabaseUrl) {
+    let parentUserId = null;
     if (cleanParentId) {
       const parentCheck = await query(
-        `SELECT id FROM movie.episode_comments WHERE id = $1 AND title_slug = $2 AND episode_id = $3`,
+        `SELECT id, user_id FROM movie.episode_comments WHERE id = $1 AND title_slug = $2 AND episode_id = $3`,
         [cleanParentId, cleanSlug, cleanEpisodeId]
       );
       if (parentCheck.rowCount === 0) {
         throw new HttpError(404, 'Parent comment not found');
       }
+      parentUserId = parentCheck.rows[0]?.user_id ?? null;
     }
 
     const resolvedTitleId = typeof titleId === 'string' && /^[0-9a-f-]{36}$/i.test(titleId.trim())
@@ -1155,6 +1195,15 @@ export async function createEpisodeComment({
       createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
       updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
     };
+    if (cleanParentId && parentUserId) {
+      await notifyParentCommentAuthor({
+        parentUserId,
+        replierUserId: userId,
+        authorName: cleanAuthor,
+        titleSlug: cleanSlug,
+        episodeId: cleanEpisodeId,
+      });
+    }
     const episodeRows = await fetchEpisodeCommentsRows(cleanSlug, cleanEpisodeId);
     return {
       comment: {
@@ -1166,18 +1215,20 @@ export async function createEpisodeComment({
     };
   }
 
-  return enqueueEpisodeCommentsMutation(async () => {
+  let jsonParentUserId = null;
+  const result = await enqueueEpisodeCommentsMutation(async () => {
     const store = await readJsonEpisodeCommentsStore();
     if (cleanParentId) {
-      const parentExists = store.comments.some(
+      const parentEntry = store.comments.find(
         (entry) =>
           entry.id === cleanParentId &&
           entry.titleSlug === cleanSlug &&
           entry.episodeId === cleanEpisodeId
       );
-      if (!parentExists) {
+      if (!parentEntry) {
         throw new HttpError(404, 'Parent comment not found');
       }
+      jsonParentUserId = parentEntry.userId ?? null;
     }
 
     const saved = {
@@ -1213,6 +1264,16 @@ export async function createEpisodeComment({
       summary: computeEpisodeCommentsSummary(episodeRows),
     };
   });
+  if (cleanParentId && jsonParentUserId) {
+    await notifyParentCommentAuthor({
+      parentUserId: jsonParentUserId,
+      replierUserId: userId,
+      authorName: cleanAuthor,
+      titleSlug: cleanSlug,
+      episodeId: cleanEpisodeId,
+    });
+  }
+  return result;
 }
 
 export async function toggleEpisodeCommentLike({

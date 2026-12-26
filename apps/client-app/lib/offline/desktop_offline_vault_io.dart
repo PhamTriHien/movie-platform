@@ -269,6 +269,7 @@ class DesktopOfflineVault {
     required String episodeId,
     required String manifestUrl,
     Map<String, String> headers = const {},
+    int? maxHeight,
     void Function(int completed, int total)? onProgress,
     bool Function()? isCancelled,
     Future<void> Function()? waitIfPaused,
@@ -292,6 +293,7 @@ class DesktopOfflineVault {
         baseUri: initialUri,
         content: initialPlaylist,
         headers: headers,
+        maxHeight: maxHeight,
         isCancelled: isCancelled,
       );
 
@@ -1239,18 +1241,63 @@ class DesktopOfflineVault {
     return pool.first;
   }
 
+  static _HlsStreamVariant _pickPreferredVariant(
+    List<_HlsStreamVariant> variants, {
+    int? maxHeight,
+  }) {
+    if (maxHeight != null && maxHeight > 0) {
+      final withResolution =
+          variants.where((v) => v.height != null).toList(growable: false);
+      if (withResolution.isNotEmpty) {
+        final eligible = withResolution
+            .where((v) => v.height! <= maxHeight)
+            .toList(growable: false);
+        if (eligible.isNotEmpty) {
+          var best = eligible.first;
+          for (final candidate in eligible.skip(1)) {
+            if (candidate.bandwidth > best.bandwidth ||
+                (candidate.bandwidth == best.bandwidth &&
+                    candidate.height! >= best.height!)) {
+              best = candidate;
+            }
+          }
+          return best;
+        }
+        var lowest = withResolution.first;
+        for (final candidate in withResolution.skip(1)) {
+          if (candidate.bandwidth < lowest.bandwidth ||
+              (candidate.bandwidth == lowest.bandwidth &&
+                  candidate.height! < lowest.height!)) {
+            lowest = candidate;
+          }
+        }
+        return lowest;
+      }
+    }
+
+    var best = variants.first;
+    for (final candidate in variants.skip(1)) {
+      if (candidate.bandwidth >= best.bandwidth) {
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
   Future<_ResolvedPlaylist> _resolveMediaPlaylist({
     required Uri baseUri,
     required String content,
     required Map<String, String> headers,
+    int? maxHeight,
     bool Function()? isCancelled,
   }) async {
     final lines = const LineSplitter().convert(content);
-    String? bestVariantUri;
-    String? bestStreamInfLine;
-    var bestBandwidth = -1;
+    final variants = <_HlsStreamVariant>[];
     final audioRenditions = <_HlsMediaRendition>[];
     final subtitleRenditions = <_HlsMediaRendition>[];
+    final bandwidthRegex = RegExp(r'BANDWIDTH=(\d+)');
+    final resolutionRegex =
+        RegExp(r'RESOLUTION=(\d+)x(\d+)', caseSensitive: false);
 
     for (var i = 0; i < lines.length; i++) {
       final line = lines[i].trim();
@@ -1277,26 +1324,31 @@ class DesktopOfflineVault {
       }
 
       if (line.startsWith('#EXT-X-STREAM-INF:')) {
-        final bwMatch = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
+        final bwMatch = bandwidthRegex.firstMatch(line);
         final bw = bwMatch != null ? int.tryParse(bwMatch.group(1)!) ?? 0 : 0;
+        final resMatch = resolutionRegex.firstMatch(line);
+        final height =
+            resMatch != null ? int.tryParse(resMatch.group(2)!) : null;
 
         for (var j = i + 1; j < lines.length; j++) {
           final nextLine = lines[j].trim();
           if (nextLine.isEmpty || nextLine.startsWith('#')) continue;
-          if (bw >= bestBandwidth) {
-            bestBandwidth = bw;
-            bestVariantUri = nextLine;
-            bestStreamInfLine = line;
-          }
+          variants.add(
+            _HlsStreamVariant(
+              uri: nextLine,
+              streamInfTagLine: line,
+              bandwidth: bw,
+              height: height,
+            ),
+          );
           break;
         }
       }
     }
 
-    if (bestVariantUri != null) {
-      final streamAttrs = bestStreamInfLine != null
-          ? _parseHlsAttributes(bestStreamInfLine)
-          : const <String, String>{};
+    if (variants.isNotEmpty) {
+      final selected = _pickPreferredVariant(variants, maxHeight: maxHeight);
+      final streamAttrs = _parseHlsAttributes(selected.streamInfTagLine);
       final audioRendition = _selectPreferredRendition(
         audioRenditions,
         preferredGroupId: streamAttrs['AUDIO'],
@@ -1305,7 +1357,7 @@ class DesktopOfflineVault {
         subtitleRenditions,
         preferredGroupId: streamAttrs['SUBTITLES'],
       );
-      final variantUri = baseUri.resolve(bestVariantUri);
+      final variantUri = baseUri.resolve(selected.uri);
       final variantContent = await _fetchText(
         variantUri,
         headers,
@@ -1314,7 +1366,7 @@ class DesktopOfflineVault {
       return _ResolvedPlaylist(
         uri: variantUri,
         content: variantContent,
-        streamInfTagLine: bestStreamInfLine,
+        streamInfTagLine: selected.streamInfTagLine,
         audioRendition: audioRendition,
         subtitleRendition: subtitleRendition,
       );
@@ -1438,6 +1490,20 @@ class _HlsMediaRendition {
   final bool isDefault;
   final Uri uri;
   final String originalTagLine;
+}
+
+class _HlsStreamVariant {
+  const _HlsStreamVariant({
+    required this.uri,
+    required this.streamInfTagLine,
+    required this.bandwidth,
+    this.height,
+  });
+
+  final String uri;
+  final String streamInfTagLine;
+  final int bandwidth;
+  final int? height;
 }
 
 class _ResolvedPlaylist {

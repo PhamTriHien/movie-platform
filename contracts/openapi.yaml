@@ -525,6 +525,10 @@ components:
               type: array
               items:
                 $ref: "#/components/schemas/TitleSummary"
+            relatedSeasons:
+              type: array
+              items:
+                $ref: "#/components/schemas/RelatedSeasonItem"
             seoMeta:
               type: object
               additionalProperties: true
@@ -717,6 +721,8 @@ components:
           type: string
         knownEpisodeCurrent:
           type: [string, "null"]
+        episodeCurrent:
+          type: [string, "null"]
     WatchlistUpdatesRequest:
       type: object
       required: [items]
@@ -738,12 +744,120 @@ components:
           type: boolean
     WatchlistUpdatesResponse:
       type: object
-      required: [updates]
+      required: [updates, items]
       properties:
         updates:
           type: array
           items:
             $ref: "#/components/schemas/WatchlistUpdateItem"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WatchlistUpdateItem"
+    RelatedSeasonItem:
+      type: object
+      required: [slug, title, seasonNumber]
+      properties:
+        slug:
+          type: string
+        title:
+          type: string
+        seasonNumber:
+          type: integer
+        releaseYear:
+          type: [integer, "null"]
+        posterUrl:
+          type: [string, "null"]
+    RandomTitleResponse:
+      type: object
+      required: [item, mood, totalCandidates]
+      properties:
+        item:
+          oneOf:
+            - $ref: "#/components/schemas/TitleSummary"
+            - type: "null"
+        mood:
+          type: [string, "null"]
+        totalCandidates:
+          type: integer
+    PersonFilmographyResponse:
+      type: object
+      required: [name, roles, totalTitles, directed, written, acted, items]
+      properties:
+        name:
+          type: string
+        roles:
+          type: array
+          items:
+            type: string
+            enum: [director, writer, actor]
+        totalTitles:
+          type: integer
+        directed:
+          type: array
+          items:
+            $ref: "#/components/schemas/TitleSummary"
+        written:
+          type: array
+          items:
+            $ref: "#/components/schemas/TitleSummary"
+        acted:
+          type: array
+          items:
+            $ref: "#/components/schemas/TitleSummary"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TitleSummary"
+    UserCollection:
+      type: object
+      required: [id, profileId, name, titleSlugs, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        profileId:
+          type: string
+        name:
+          type: string
+        titleSlugs:
+          type: array
+          items:
+            type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        deletedAt:
+          type: [string, "null"]
+          format: date-time
+    SkipMarkersConsensus:
+      type: object
+      properties:
+        introStartSeconds:
+          type: [number, "null"]
+        introEndSeconds:
+          type: [number, "null"]
+        outroStartSeconds:
+          type: [number, "null"]
+        votes:
+          type: integer
+        source:
+          type: string
+          enum: [admin, community, series_fallback]
+    StoryBibleGlossaryEntry:
+      type: object
+      required: [sourceTerm, targetTerm]
+      properties:
+        sourceTerm:
+          type: string
+        targetTerm:
+          type: string
+        role:
+          type: [string, "null"]
+        notes:
+          type: [string, "null"]
     SitemapEntry:
       type: object
       required: [slug, type, updatedAt]
@@ -1232,6 +1346,10 @@ components:
         reminderType:
           type: string
           enum: [upcoming_premiere, new_episode]
+        lastKnownEpisode:
+          type: [string, "null"]
+        isCompleted:
+          type: boolean
         notifiedAt:
           type: [string, "null"]
           format: date-time
@@ -1256,6 +1374,8 @@ components:
           type: string
           enum: [upcoming_premiere, new_episode]
           default: upcoming_premiere
+        lastKnownEpisode:
+          type: [string, "null"]
     WatchPartyParticipant:
       type: object
       required: [id, name, isHost]
@@ -1601,6 +1721,11 @@ paths:
           schema:
             type: integer
             default: 24
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       responses:
         "200":
           description: Paged latest titles
@@ -1622,6 +1747,11 @@ paths:
           schema:
             type: integer
             default: 24
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       responses:
         "200":
           description: Paged top-rated titles
@@ -1629,6 +1759,66 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PagedTitlesResponse"
+  /v1/catalog/random:
+    get:
+      summary: Pick a random high-rated unseen title optionally filtered by mood, genre, type, country, or Kids mode
+      parameters:
+        - name: mood
+          in: query
+          schema:
+            type: string
+            enum: [hanh-dong, hai-huoc, lang-man, kinh-di, chua-lanh, hack-nao, gia-dinh, hoat-hinh]
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [movie, series]
+        - name: genre
+          in: query
+          schema:
+            type: string
+        - name: country
+          in: query
+          schema:
+            type: string
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
+        - name: excludeSlugs
+          in: query
+          schema:
+            type: string
+          description: Comma-separated title slugs to exclude from candidate pool
+      responses:
+        "200":
+          description: Randomly picked title candidate
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RandomTitleResponse"
+  /v1/catalog/people/{name}:
+    get:
+      summary: Get filmography grouped by role (director, writer, actor) for a person name
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
+      responses:
+        "200":
+          description: Person filmography grouped by credits role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PersonFilmographyResponse"
   /v1/catalog/recommendations:
     post:
       summary: Get personalized title recommendations based on preferred genres and countries
@@ -1636,6 +1826,12 @@ paths:
         - BearerAuth: []
         - CookieAuth: []
         - {}
+      parameters:
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       requestBody:
         required: false
         content:
@@ -1672,6 +1868,17 @@ paths:
   /v1/catalog/home:
     get:
       summary: Get home page rails and featured title
+      parameters:
+        - name: refresh
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       responses:
         "200":
           description: Home catalog
@@ -1726,6 +1933,11 @@ paths:
           schema:
             type: integer
             default: 20
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       responses:
         "200":
           description: Paged titles
@@ -1742,6 +1954,11 @@ paths:
           required: true
           schema:
             type: string
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       responses:
         "200":
           description: Title detail
@@ -1749,6 +1966,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TitleDetail"
+        "403":
+          description: Restricted in Kids mode
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Not found
           content:
@@ -1818,6 +2041,11 @@ paths:
           schema:
             type: integer
             default: 20
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       responses:
         "200":
           description: Search results
@@ -1838,6 +2066,11 @@ paths:
           schema:
             type: integer
             default: 8
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       responses:
         "200":
           description: Search suggestions, trending terms, and optional typo correction
@@ -2364,6 +2597,106 @@ paths:
                 properties:
                   removed:
                     type: boolean
+  /v1/activity/collections:
+    get:
+      summary: List cloud-synced user collections for a profile
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: profileId
+          in: query
+          schema:
+            type: string
+            default: default
+      responses:
+        "200":
+          description: User collections list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/UserCollection"
+  /v1/activity/collections/{collectionId}:
+    put:
+      summary: Create or update a cloud-synced user collection
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: collectionId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: profileId
+          in: query
+          schema:
+            type: string
+            default: default
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                profileId:
+                  type: string
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 80
+                titleSlugs:
+                  type: array
+                  items:
+                    type: string
+                createdAt:
+                  type: string
+                  format: date-time
+                updatedAt:
+                  type: string
+                  format: date-time
+      responses:
+        "200":
+          description: Saved user collection
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserCollection"
+    delete:
+      summary: Delete a cloud-synced user collection and record sync tombstone
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: collectionId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: profileId
+          in: query
+          schema:
+            type: string
+            default: default
+      responses:
+        "200":
+          description: Collection deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: boolean
   /v1/activity/profiles:
     get:
       summary: List viewer profiles for current account
@@ -2399,6 +2732,11 @@ paths:
                   type: integer
                 isKids:
                   type: boolean
+                pinHash:
+                  type: [string, "null"]
+                maxMaturity:
+                  type: string
+                  enum: [kids, teen, adult]
       responses:
         "200":
           description: Saved viewer profile
@@ -2528,6 +2866,10 @@ paths:
                   type: [string, "null"]
                 kidsPinHash:
                   type: [string, "null"]
+                watchHistoryPausedByProfile:
+                  type: object
+                  additionalProperties:
+                    type: boolean
                 watchProgress:
                   type: array
                   items:
@@ -2536,7 +2878,69 @@ paths:
                   type: array
                   items:
                     type: object
+                collections:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/UserCollection"
                 searchHistory:
+                  type: array
+                  items:
+                    type: object
+                tombstones:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        "200":
+          description: Merged cloud bootstrap snapshot
+  /v1/activity/bootstrap-sync:
+    post:
+      summary: Alias for /v1/activity/sync/bootstrap — atomically merges local viewer state, collections, watch history pause flags, and guest coins with cloud
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deviceFingerprint:
+                  type: [string, "null"]
+                activeProfileId:
+                  type: [string, "null"]
+                profiles:
+                  type: array
+                  items:
+                    type: object
+                settings:
+                  type: object
+                settingsUpdatedAt:
+                  type: [string, "null"]
+                kidsPinHash:
+                  type: [string, "null"]
+                watchHistoryPausedByProfile:
+                  type: object
+                  additionalProperties:
+                    type: boolean
+                watchProgress:
+                  type: array
+                  items:
+                    type: object
+                watchlist:
+                  type: array
+                  items:
+                    type: object
+                collections:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/UserCollection"
+                searchHistory:
+                  type: array
+                  items:
+                    type: object
+                tombstones:
                   type: array
                   items:
                     type: object
@@ -2876,6 +3280,11 @@ paths:
           schema:
             type: integer
             default: 24
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       responses:
         "200":
           description: Upcoming premieres grouped by release month
@@ -2892,6 +3301,12 @@ paths:
   /v1/catalog/schedule:
     get:
       summary: Get 7-day release schedule for ongoing series and upcoming premieres grouped by month
+      parameters:
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       responses:
         "200":
           description: Release schedule grouped by day and upcoming premieres grouped by month
@@ -3550,6 +3965,11 @@ paths:
           schema:
             type: string
           description: Comma-separated short IDs already seen by the viewer to deprioritize on refresh
+        - name: kids
+          in: query
+          schema:
+            type: string
+            enum: ["0", "1", "true", "false"]
       responses:
         "200":
           description: Short video feed items with pagination
@@ -3891,3 +4311,212 @@ paths:
       responses:
         "200":
           description: AI dubbing cues payload
+  /v1/playback/skip-markers/{titleSlug}:
+    get:
+      summary: Get crowdsourced or admin-curated intro/outro skip markers for a title episode
+      parameters:
+        - name: titleSlug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: episodeNumber
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: Skip markers consensus for the requested episode or series fallback
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [titleSlug, episodeNumber, skipMarkers]
+                properties:
+                  titleSlug:
+                    type: string
+                  episodeNumber:
+                    type: [integer, "null"]
+                  skipMarkers:
+                    oneOf:
+                      - $ref: "#/components/schemas/SkipMarkersConsensus"
+                      - type: "null"
+  /v1/playback/skip-markers:
+    post:
+      summary: Submit intro/outro skip marker timestamps for an episode or series
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [titleSlug]
+              properties:
+                titleSlug:
+                  type: string
+                episodeNumber:
+                  type: [integer, "null"]
+                introStartSeconds:
+                  type: [number, "null"]
+                introEndSeconds:
+                  type: [number, "null"]
+                outroStartSeconds:
+                  type: [number, "null"]
+                applyToSeries:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: Updated skip marker consensus
+  /v1/playback/subtitles/export:
+    get:
+      summary: Export a cached or signed subtitle track as downloadable SRT or WebVTT file
+      parameters:
+        - name: cacheId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: token
+          in: query
+          schema:
+            type: string
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [srt, vtt]
+            default: srt
+        - name: filename
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Downloadable SRT or WebVTT subtitle file
+        "400":
+          description: Missing cacheId/token or invalid format
+  /v1/playback/story-bible/{titleSlug}:
+    get:
+      summary: Get persisted AI translation story bible glossary for a title
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      parameters:
+        - name: titleSlug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Title story bible glossary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [titleSlug, entries]
+                properties:
+                  titleSlug:
+                    type: string
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/StoryBibleGlossaryEntry"
+                  updatedAt:
+                    type: [string, "null"]
+                    format: date-time
+    put:
+      summary: Save or update AI translation story bible glossary for a title
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: titleSlug
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [entries]
+              properties:
+                entries:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/StoryBibleGlossaryEntry"
+      responses:
+        "200":
+          description: Saved story bible glossary
+  /v1/events/stream:
+    get:
+      summary: Subscribe to authenticated real-time user SSE stream (notifications and cross-device sync invalidations)
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: access_token
+          in: query
+          schema:
+            type: string
+          description: Optional JWT access token for browser EventSource connections without custom headers
+      responses:
+        "200":
+          description: Server-Sent Events stream (`connected`, `notification`, `sync_invalidated`)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          description: Authentication required
+  /v1/admin/diagnostics:
+    get:
+      summary: Get live server diagnostics including providers, caches, SSE stats, playback, and memory (admin only)
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Diagnostics snapshot
+        "403":
+          description: Admin role required
+  /v1/admin/reset-cache:
+    post:
+      summary: Flush aggregator, home, translation, and playback prewarm caches (admin only)
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Cache flush confirmation
+        "403":
+          description: Admin role required
+  /v1/admin/reset-circuits:
+    post:
+      summary: Reset circuit breaker health state for a single provider or all providers (admin only)
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                providerKey:
+                  type: [string, "null"]
+      responses:
+        "200":
+          description: Circuit breaker reset confirmation
+        "403":
+          description: Admin role required

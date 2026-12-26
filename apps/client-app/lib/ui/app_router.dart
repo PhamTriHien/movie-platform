@@ -11,6 +11,8 @@ import 'features/admin/admin_screen.dart' deferred as admin_screen_lib;
 import 'features/home/home_screen.dart';
 import 'features/library/library_screen.dart';
 import 'features/notifications/notifications_screen.dart';
+import 'features/person/person_detail_screen.dart'
+    deferred as person_detail_screen_lib;
 import 'features/plans/plans_screen.dart' deferred as plans_screen_lib;
 import 'features/rewards/rewards_screen.dart' deferred as rewards_screen_lib;
 import 'features/schedule/schedule_screen.dart';
@@ -142,6 +144,9 @@ class _DeferredScreenLoaderState extends State<_DeferredScreenLoader> {
 
 String buildTitleRoute(String slug) => '/title/${Uri.encodeComponent(slug)}';
 
+String buildPersonRoute(String name) =>
+    '/person/${Uri.encodeComponent(name.trim())}';
+
 bool isShellBranchPath(String route) {
   final rawPath = Uri.tryParse(route)?.path ?? route;
   final cleanPath =
@@ -166,11 +171,13 @@ String buildWatchRoute(
   String slug, {
   String? episodeId,
   String? offlineId,
+  String? partyCode,
 }) {
   final base = '/watch/${Uri.encodeComponent(slug)}';
   final params = <String, String>{
     if (episodeId != null && episodeId.isNotEmpty) 'episodeId': episodeId,
     if (offlineId != null && offlineId.isNotEmpty) 'offlineId': offlineId,
+    if (partyCode != null && partyCode.isNotEmpty) 'party': partyCode,
   };
   if (params.isEmpty) return base;
   return Uri(path: base, queryParameters: params).toString();
@@ -194,6 +201,11 @@ String? normalizeDeepLinkUri(Uri uri) {
 
     if (segments.length >= 2 && segments[0] == 'watch') {
       final targetPath = buildWatchRoute(segments[1]);
+      return uri.hasQuery ? '$targetPath?${uri.query}' : targetPath;
+    }
+
+    if (segments.length >= 2 && segments[0] == 'person') {
+      final targetPath = buildPersonRoute(segments[1]);
       return uri.hasQuery ? '$targetPath?${uri.query}' : targetPath;
     }
 
@@ -400,6 +412,8 @@ GoRouter createAppRouter(
                       playerEngineFactory: deps.playerEngineFactory,
                       isTabActiveListenable: shortsActiveSignal,
                       activityBus: deps.activityBus,
+                      settingsRepository: deps.settingsRepository,
+                      profileRepository: deps.profileRepository,
                     ),
                   ),
                 ),
@@ -576,6 +590,25 @@ GoRouter createAppRouter(
         ),
       ),
       GoRoute(
+        path: '/person/:name',
+        parentNavigatorKey: rootNavigatorKey,
+        pageBuilder: (context, state) {
+          final personName = state.pathParameters['name']!;
+          return buildDetailTransitionPage(
+            key: state.pageKey,
+            child: _DeferredScreenLoader(
+              libraryKey: 'person_detail',
+              loadLibrary: person_detail_screen_lib.loadLibrary,
+              builder: (_) => person_detail_screen_lib.PersonDetailScreen(
+                personName: personName,
+                catalogRepository: deps.catalogRepository,
+                profileRepository: deps.profileRepository,
+              ),
+            ),
+          );
+        },
+      ),
+      GoRoute(
         path: '/title/:slug',
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) {
@@ -591,6 +624,8 @@ GoRouter createAppRouter(
                 offlineRepository: deps.offlineRepository,
                 reviewRepository: deps.reviewRepository,
                 authSession: deps.authRepository,
+                profileRepository: deps.profileRepository,
+                settingsRepository: deps.settingsRepository,
                 billingRepository: deps.billingRepository,
                 commercialRepository: deps.commercialRepository,
                 coinRepository: deps.coinRepository,
@@ -615,6 +650,7 @@ GoRouter createAppRouter(
                 slug: slug,
                 episodeId: state.uri.queryParameters['episodeId'],
                 offlineId: state.uri.queryParameters['offlineId'],
+                initialPartyCode: state.uri.queryParameters['party'],
                 catalogRepository: deps.catalogRepository,
                 playbackRepository: deps.playbackRepository,
                 offlineRepository: deps.offlineRepository,
@@ -627,6 +663,7 @@ GoRouter createAppRouter(
                 watchPartyRepository: deps.watchPartyRepository,
                 coinRepository: deps.coinRepository,
                 activityBus: deps.activityBus,
+                profileRepository: deps.profileRepository,
               ),
             ),
           );

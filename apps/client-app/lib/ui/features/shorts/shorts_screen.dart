@@ -11,7 +11,9 @@ import '../../../core/platform/platform_info.dart';
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/playback_repository.dart';
+import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/review_repository.dart';
+import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/shorts_repository.dart';
 import '../../../domain/models/short_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
@@ -36,6 +38,8 @@ class ShortsScreen extends StatefulWidget {
     required this.reviewRepository,
     required this.authSession,
     required this.playerEngineFactory,
+    this.settingsRepository,
+    this.profileRepository,
     this.isTabActiveListenable,
     this.activityBus,
     this.viewModelOverride,
@@ -47,6 +51,8 @@ class ShortsScreen extends StatefulWidget {
   final ReviewRepository reviewRepository;
   final AuthSessionPort authSession;
   final AppPlayerEngine Function() playerEngineFactory;
+  final SettingsRepository? settingsRepository;
+  final ProfileRepository? profileRepository;
   final ValueListenable<bool>? isTabActiveListenable;
   final UserActivityBus? activityBus;
   final ShortsViewModel? viewModelOverride;
@@ -98,10 +104,13 @@ class _ShortsScreenState extends State<ShortsScreen>
         reviewRepository: widget.reviewRepository,
         authSession: widget.authSession,
         playerEngineFactory: widget.playerEngineFactory,
+        settingsRepository: widget.settingsRepository,
+        profileRepository: widget.profileRepository,
         activityBus: widget.activityBus,
       );
       _ownsViewModel = true;
     }
+    _viewModel.onAutoAdvanceToNextShort ??= _handleAutoAdvanceToNextShort;
     widget.isTabActiveListenable?.addListener(_syncActivation);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -150,6 +159,9 @@ class _ShortsScreenState extends State<ShortsScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.isTabActiveListenable?.removeListener(_syncActivation);
+    if (_viewModel.onAutoAdvanceToNextShort == _handleAutoAdvanceToNextShort) {
+      _viewModel.onAutoAdvanceToNextShort = null;
+    }
     _pageController.dispose();
     _stageFocusNode.dispose();
     _railFirstFocusNode.dispose();
@@ -161,16 +173,81 @@ class _ShortsScreenState extends State<ShortsScreen>
     super.dispose();
   }
 
-  void _goToPage(int targetIndex) {
+  void _goToPage(int targetIndex, {Duration duration = const Duration(milliseconds: 260)}) {
     if (!_pageController.hasClients) return;
     if (targetIndex < 0 || targetIndex >= _viewModel.items.length) return;
     unawaited(
       _pageController.animateToPage(
         targetIndex,
-        duration: const Duration(milliseconds: 260),
+        duration: duration,
         curve: Curves.easeOutCubic,
       ),
     );
+  }
+
+  void _handleAutoAdvanceToNextShort() {
+    if (!mounted) return;
+    _goToPage(
+      _viewModel.currentIndex + 1,
+      duration: const Duration(milliseconds: 280),
+    );
+  }
+
+  bool _isTypingInTextInput() {
+    final focusContext = FocusManager.instance.primaryFocus?.context;
+    if (focusContext == null) return false;
+    if (focusContext.widget is EditableText) return true;
+    return focusContext.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  bool _hasBlockingKeyModifier() {
+    final keyboard = HardwareKeyboard.instance;
+    return keyboard.isControlPressed ||
+        keyboard.isMetaPressed ||
+        keyboard.isAltPressed;
+  }
+
+  KeyEventResult _handleCommonShortcutKey(LogicalKeyboardKey key) {
+    if (_sheetOpen || _isTypingInTextInput() || _hasBlockingKeyModifier()) {
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.keyM) {
+      unawaited(_viewModel.toggleMute());
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyH) {
+      _toggleCleanMode();
+      return KeyEventResult.handled;
+    }
+    final item = _viewModel.currentItem;
+    if (item == null) return KeyEventResult.ignored;
+    if (key == LogicalKeyboardKey.keyL) {
+      unawaited(_handleToggleLike());
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyC) {
+      unawaited(_handleOpenComments(item));
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyB || key == LogicalKeyboardKey.keyS) {
+      unawaited(_handleToggleBookmark());
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyV) {
+      if (item.supportsAiSubtitles) {
+        unawaited(_viewModel.toggleVietsub());
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.keyE) {
+      if (item.hasMultipleEpisodes) {
+        unawaited(_handleOpenEpisodes(item));
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.ignored;
   }
 
   void _handlePointerSignal(PointerSignalEvent event) {
@@ -199,7 +276,9 @@ class _ShortsScreenState extends State<ShortsScreen>
   }
 
   KeyEventResult _handleStageKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent || _sheetOpen) return KeyEventResult.ignored;
+    if (event is! KeyDownEvent || _sheetOpen || _isTypingInTextInput()) {
+      return KeyEventResult.ignored;
+    }
     final key = event.logicalKey;
 
     if (key == LogicalKeyboardKey.arrowDown ||
@@ -226,30 +305,24 @@ class _ShortsScreenState extends State<ShortsScreen>
       _viewModel.togglePlayPause();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyM) {
-      unawaited(_viewModel.toggleMute());
-      return KeyEventResult.handled;
-    }
     if (key == LogicalKeyboardKey.arrowRight) {
       if (_viewModel.currentItem != null) {
         _railFirstFocusNode.requestFocus();
         return KeyEventResult.handled;
       }
     }
-    return KeyEventResult.ignored;
+    return _handleCommonShortcutKey(key);
   }
 
   KeyEventResult _handleRailKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (event is! KeyDownEvent || _sheetOpen || _isTypingInTextInput()) {
+      return KeyEventResult.ignored;
+    }
     if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
       _stageFocusNode.requestFocus();
       return KeyEventResult.handled;
     }
-    if (event.logicalKey == LogicalKeyboardKey.keyM) {
-      unawaited(_viewModel.toggleMute());
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
+    return _handleCommonShortcutKey(event.logicalKey);
   }
 
   void _showToast(String message) {
@@ -300,6 +373,60 @@ class _ShortsScreenState extends State<ShortsScreen>
 
   void _toggleCleanMode() {
     setState(() => _isCleanMode = !_isCleanMode);
+    if (mounted && !_sheetOpen && (widget.isTabActiveListenable?.value ?? true)) {
+      _stageFocusNode.requestFocus();
+    }
+  }
+
+  Future<void> _handleToggleAutoAdvance() async {
+    await _viewModel.toggleAutoAdvance();
+    _showToast(
+      _viewModel.autoAdvanceEnabled
+          ? 'Đã bật tự chuyển video tiếp theo'
+          : 'Đã tắt tự chuyển video tiếp theo',
+    );
+  }
+
+  Future<void> _handleOpenAiOptions() async {
+    if (_sheetOpen) return;
+    _sheetOpen = true;
+    try {
+      await showShortsAiOptionsSheet(
+        context: context,
+        viewModel: _viewModel,
+      );
+    } finally {
+      _sheetOpen = false;
+      if (mounted && (widget.isTabActiveListenable?.value ?? true)) {
+        _stageFocusNode.requestFocus();
+      }
+    }
+  }
+
+  Future<void> _handleOpenSpeedSheet() async {
+    if (_sheetOpen) return;
+    _sheetOpen = true;
+    try {
+      await showShortsSpeedSheet(
+        context: context,
+        viewModel: _viewModel,
+      );
+    } finally {
+      _sheetOpen = false;
+      if (mounted && (widget.isTabActiveListenable?.value ?? true)) {
+        _stageFocusNode.requestFocus();
+      }
+    }
+  }
+
+  Future<void> _handleOpenFullWatch(ShortVideoItem item) async {
+    if (item.titleSlug.isEmpty || item.episodeId.isEmpty) return;
+    await _viewModel.saveCurrentProgressForFullWatch(item: item);
+    if (!mounted) return;
+    navigateAppRoute(
+      context,
+      buildWatchRoute(item.titleSlug, episodeId: item.episodeId),
+    );
   }
 
   Future<void> _handleOpenEpisodes(ShortVideoItem item) async {
@@ -1105,12 +1232,18 @@ class _ShortsScreenState extends State<ShortsScreen>
       isMuted: vm.isMuted,
       isAiEnabled: isActivePage ? vm.isAiEnabled : false,
       isAiLoading: isActivePage ? vm.isAiLoading : false,
+      aiMode: isActivePage ? vm.vietsubMode : ShortsViewModel.vietsubModeOff,
+      onOpenAiOptions: () => unawaited(_handleOpenAiOptions()),
+      playbackSpeed: vm.playbackSpeed,
+      onTapSpeed: () => unawaited(_handleOpenSpeedSheet()),
+      autoAdvanceEnabled: vm.autoAdvanceEnabled,
+      onToggleAutoAdvance: () => unawaited(_handleToggleAutoAdvance()),
       firstFocusNode: isActivePage ? _railFirstFocusNode : null,
       onToggleLike: () => unawaited(_handleToggleLike()),
       onOpenComments: () => unawaited(_handleOpenComments(item)),
       onToggleBookmark: () => unawaited(_handleToggleBookmark()),
       onOpenEpisodes: () => unawaited(_handleOpenEpisodes(item)),
-      onToggleAi: () => unawaited(vm.toggleAiSubtitlesAndDubbing()),
+      onToggleAi: () => unawaited(vm.toggleVietsub()),
       onToggleMute: () => unawaited(vm.toggleMute()),
       onShare: () => unawaited(_handleShare(item)),
       isCleanMode: _isCleanMode,
@@ -1162,6 +1295,70 @@ class _ShortsScreenState extends State<ShortsScreen>
                 ),
               );
             },
+          ),
+        if (isActivePage && vm.aiError != null && vm.aiError!.isNotEmpty)
+          Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: const Color(0xD91F1608),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: AppTheme.accent.withValues(alpha: 0.78),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.warning_amber_rounded,
+                  size: 16,
+                  color: AppTheme.accent,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    vm.aiError!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () {
+                    unawaited(vm.retryAi());
+                    _stageFocusNode.requestFocus();
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppTheme.accent.withValues(alpha: 0.22),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: AppTheme.accent.withValues(alpha: 0.65),
+                      ),
+                    ),
+                    child: const Text(
+                      'Thử lại',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.accent,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         Text(
           item.title,
@@ -1224,14 +1421,13 @@ class _ShortsScreenState extends State<ShortsScreen>
             ),
           ),
         ],
-        if (item.hasMultipleEpisodes) ...[
+        if (item.titleSlug.isNotEmpty && item.episodeId.isNotEmpty) ...[
           const SizedBox(height: 10),
           TvFocusable(
             borderRadius: BorderRadius.circular(999),
             ensureVisible: false,
-            semanticLabel: 'Xem trọn bộ',
-            onTap: () =>
-                navigateAppRoute(context, buildTitleRoute(item.titleSlug)),
+            semanticLabel: 'Xem bản đầy đủ',
+            onTap: () => unawaited(_handleOpenFullWatch(item)),
             builder: (_, _, isHovered) => Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               decoration: BoxDecoration(
@@ -1244,8 +1440,14 @@ class _ShortsScreenState extends State<ShortsScreen>
               child: const Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  Icon(
+                    Icons.play_circle_outline_rounded,
+                    size: 15,
+                    color: AppTheme.primary,
+                  ),
+                  SizedBox(width: 5),
                   Text(
-                    'Xem trọn bộ',
+                    'Xem bản đầy đủ',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,

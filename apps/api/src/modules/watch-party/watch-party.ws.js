@@ -2,14 +2,20 @@ import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { env } from '../../config/env.js';
 import {
+  WATCH_PARTY_REACTION_COOLDOWN_MS,
   appendWatchPartyChat,
+  formatRoomParticipants,
   formatRoomSnapshot,
   getInternalWatchPartyRoom,
+  isAllowedWatchPartyReaction,
+  rotateWatchPartyHostToken,
   verifyWatchPartyHostToken,
 } from './watch-party.service.js';
 
 const MAX_ROOM_CLIENTS = 50;
 const HEARTBEAT_INTERVAL_MS = 30_000;
+const KICKED_CLOSE_CODE = 4003;
+const KICKED_REASON_MESSAGE = 'Chủ phòng đã mời bạn khỏi phòng xem chung.';
 
 function safeSend(ws, payload) {
   if (ws.readyState === 1) {
@@ -20,7 +26,7 @@ function safeSend(ws, payload) {
 function broadcastRoom(room, payload, excludeClientId = null) {
   const serialized = JSON.stringify(payload);
   for (const client of room.clients.values()) {
-    if (excludeClientId && client.id === excludeClientId) continue;
+    if (excludeClientId && client.clientId === excludeClientId) continue;
     if (client.ws.readyState === 1) {
       client.ws.send(serialized);
     }
@@ -114,7 +120,10 @@ export function attachWatchPartyWebSocketServer(httpServer) {
       ws.isAlive = true;
     });
 
-    const clientId = crypto.randomUUID();
+    let clientId = crypto.randomUUID().slice(0, 12);
+    while (room.clients.has(clientId)) {
+      clientId = crypto.randomUUID().slice(0, 12);
+    }
     const rawName = (url.searchParams.get('name') || '').trim();
     const hasTokenParam = url.searchParams.has('hostToken');
     const hasValidHostToken = verifyWatchPartyHostToken(room, url.searchParams.get('hostToken'));
@@ -126,17 +135,47 @@ export function attachWatchPartyWebSocketServer(httpServer) {
     if (isHost) {
       room.hostClientClaimed = true;
     }
-    const name = rawName ? rawName.slice(0, 40) : isHost ? room.hostName : `Khách ${room.clients.size + 1}`;
+    const displayName = rawName
+      ? rawName.slice(0, 40)
+      : isHost
+        ? room.hostName
+        : `Khách ${room.clients.size + 1}`;
+    const joinedAt = new Date().toISOString();
 
-    const clientRecord = { id: clientId, name, isHost, ws, lastChatAt: 0 };
+    const clientRecord = {
+      clientId,
+      id: clientId,
+      displayName,
+      name: displayName,
+      isHost,
+      joinedAt,
+      ws,
+      lastChatAt: 0,
+      lastReactionAt: 0,
+      kicked: false,
+    };
     room.clients.set(clientId, clientRecord);
     room.updatedAtMs = Date.now();
 
+    const initialSnapshot = formatRoomSnapshot(room);
     safeSend(ws, {
       type: 'room_snapshot',
       selfClientId: clientId,
       selfIsHost: isHost,
-      room: formatRoomSnapshot(room),
+      serverTimeMs: initialSnapshot.serverTimeMs,
+      participants: initialSnapshot.participants,
+      state: initialSnapshot.state,
+      room: initialSnapshot,
+    });
+    safeSend(ws, {
+      type: 'room_state',
+      selfClientId: clientId,
+      selfIsHost: isHost,
+      serverTimeMs: initialSnapshot.serverTimeMs,
+      participantCount: initialSnapshot.participantCount,
+      participants: initialSnapshot.participants,
+      state: initialSnapshot.state,
+      room: initialSnapshot,
     });
 
     broadcastRoom(
@@ -144,7 +183,7 @@ export function attachWatchPartyWebSocketServer(httpServer) {
       {
         type: 'participants_update',
         participantCount: room.clients.size,
-        participants: formatRoomSnapshot(room).participants,
+        participants: initialSnapshot.participants,
       },
       clientId
     );
@@ -163,10 +202,26 @@ export function attachWatchPartyWebSocketServer(httpServer) {
         return;
       }
 
+      if (msg.type === 'room_state' || msg.type === 'request_sync') {
+        const snapshot = formatRoomSnapshot(room);
+        safeSend(ws, {
+          type: 'room_state',
+          selfClientId: clientId,
+          selfIsHost: clientRecord.isHost,
+          serverTimeMs: snapshot.serverTimeMs,
+          participantCount: snapshot.participantCount,
+          participants: snapshot.participants,
+          state: snapshot.state,
+          room: snapshot,
+        });
+        return;
+      }
+
       if (msg.type === 'state_sync') {
         if (!clientRecord.isHost) {
           return;
         }
+        const isPlaying = Boolean(msg.isPlaying !== undefined ? msg.isPlaying : msg.playing);
         const positionSeconds = Number.isFinite(Number(msg.positionSeconds))
           ? Math.max(0, Number(msg.positionSeconds))
           : room.state.positionSeconds;
@@ -177,26 +232,167 @@ export function attachWatchPartyWebSocketServer(httpServer) {
           typeof msg.episodeId === 'string' && msg.episodeId.trim()
             ? msg.episodeId.trim()
             : room.state.episodeId;
+        const nowMs = Date.now();
 
         room.episodeId = nextEpisodeId;
         room.state = {
-          playing: Boolean(msg.playing),
+          playing: isPlaying,
+          isPlaying,
           positionSeconds,
           playbackRate,
           episodeId: nextEpisodeId,
-          updatedBy: clientRecord.name,
-          serverTimeMs: Date.now(),
+          updatedBy: clientRecord.displayName,
+          serverTimeMs: nowMs,
         };
-        room.updatedAtMs = Date.now();
+        room.updatedAtMs = nowMs;
 
         broadcastRoom(
           room,
           {
             type: 'state_sync',
+            serverTimeMs: nowMs,
+            playing: isPlaying,
+            isPlaying,
+            positionSeconds,
+            playbackRate,
+            episodeId: nextEpisodeId,
             state: room.state,
           },
           clientId
         );
+        return;
+      }
+
+      if (msg.type === 'reaction') {
+        const emoji = typeof msg.emoji === 'string' ? msg.emoji.trim() : '';
+        if (!isAllowedWatchPartyReaction(emoji)) {
+          safeSend(ws, {
+            type: 'error',
+            code: 'INVALID_REACTION',
+            message: 'Biểu cảm không được hỗ trợ.',
+          });
+          return;
+        }
+        const nowMs = Date.now();
+        if (nowMs - clientRecord.lastReactionAt < WATCH_PARTY_REACTION_COOLDOWN_MS) {
+          safeSend(ws, {
+            type: 'error',
+            code: 'REACTION_RATE_LIMITED',
+            message: 'Bạn đang gửi biểu cảm quá nhanh.',
+          });
+          return;
+        }
+        clientRecord.lastReactionAt = nowMs;
+        room.updatedAtMs = nowMs;
+        broadcastRoom(room, {
+          type: 'reaction',
+          clientId: clientRecord.clientId,
+          displayName: clientRecord.displayName,
+          emoji,
+          serverTimeMs: nowMs,
+        });
+        return;
+      }
+
+      if (msg.type === 'kick_participant') {
+        if (!clientRecord.isHost) {
+          safeSend(ws, {
+            type: 'error',
+            code: 'HOST_ONLY',
+            message: 'Chỉ chủ phòng mới có quyền mời thành viên ra khỏi phòng.',
+          });
+          return;
+        }
+        const targetClientId =
+          typeof msg.targetClientId === 'string' ? msg.targetClientId.trim() : '';
+        const target = targetClientId ? room.clients.get(targetClientId) : null;
+        if (!target) {
+          safeSend(ws, {
+            type: 'error',
+            code: 'PARTICIPANT_NOT_FOUND',
+            message: 'Không tìm thấy thành viên trong phòng.',
+          });
+          return;
+        }
+        if (target.clientId === clientRecord.clientId || target.isHost) {
+          safeSend(ws, {
+            type: 'error',
+            code: 'CANNOT_KICK_HOST',
+            message: 'Không thể mời chủ phòng ra khỏi phòng.',
+          });
+          return;
+        }
+
+        target.kicked = true;
+        room.clients.delete(target.clientId);
+        room.updatedAtMs = Date.now();
+
+        safeSend(target.ws, {
+          type: 'kicked',
+          reason: KICKED_REASON_MESSAGE,
+        });
+        target.ws.close(KICKED_CLOSE_CODE, 'Kicked by host');
+
+        broadcastRoom(room, {
+          type: 'participants_update',
+          participantCount: room.clients.size,
+          participants: formatRoomParticipants(room),
+        });
+        return;
+      }
+
+      if (msg.type === 'transfer_host') {
+        if (!clientRecord.isHost) {
+          safeSend(ws, {
+            type: 'error',
+            code: 'HOST_ONLY',
+            message: 'Chỉ chủ phòng mới có quyền chuyển quyền chủ phòng.',
+          });
+          return;
+        }
+        const targetClientId =
+          typeof msg.targetClientId === 'string' ? msg.targetClientId.trim() : '';
+        const target = targetClientId ? room.clients.get(targetClientId) : null;
+        if (!target) {
+          safeSend(ws, {
+            type: 'error',
+            code: 'PARTICIPANT_NOT_FOUND',
+            message: 'Không tìm thấy thành viên trong phòng.',
+          });
+          return;
+        }
+        if (target.clientId === clientRecord.clientId) {
+          safeSend(ws, {
+            type: 'error',
+            code: 'ALREADY_HOST',
+            message: 'Bạn đã là chủ phòng.',
+          });
+          return;
+        }
+
+        clientRecord.isHost = false;
+        target.isHost = true;
+        room.hostName = target.displayName;
+        const freshHostToken = rotateWatchPartyHostToken(room);
+
+        safeSend(target.ws, {
+          type: 'host_promoted',
+          isHost: true,
+          hostToken: freshHostToken,
+        });
+
+        broadcastRoom(room, {
+          type: 'host_changed',
+          newHostClientId: target.clientId,
+          newHostName: target.displayName,
+          serverTimeMs: Date.now(),
+        });
+
+        broadcastRoom(room, {
+          type: 'participants_update',
+          participantCount: room.clients.size,
+          participants: formatRoomParticipants(room),
+        });
         return;
       }
 
@@ -209,7 +405,7 @@ export function attachWatchPartyWebSocketServer(httpServer) {
         clientRecord.lastChatAt = now;
         try {
           const saved = appendWatchPartyChat(room, {
-            senderName: clientRecord.name,
+            senderName: clientRecord.displayName,
             text: msg.text,
           });
           broadcastRoom(room, {
@@ -223,6 +419,9 @@ export function attachWatchPartyWebSocketServer(httpServer) {
     });
 
     ws.on('close', () => {
+      if (clientRecord.kicked) {
+        return;
+      }
       const wasHost = clientRecord.isHost;
       room.clients.delete(clientId);
       room.updatedAtMs = Date.now();
@@ -231,15 +430,26 @@ export function attachWatchPartyWebSocketServer(httpServer) {
         const nextHost = room.clients.values().next().value;
         if (nextHost) {
           nextHost.isHost = true;
-          room.hostName = nextHost.name;
-          safeSend(nextHost.ws, { type: 'host_promoted', isHost: true });
+          room.hostName = nextHost.displayName;
+          const freshHostToken = rotateWatchPartyHostToken(room);
+          safeSend(nextHost.ws, {
+            type: 'host_promoted',
+            isHost: true,
+            hostToken: freshHostToken,
+          });
+          broadcastRoom(room, {
+            type: 'host_changed',
+            newHostClientId: nextHost.clientId,
+            newHostName: nextHost.displayName,
+            serverTimeMs: Date.now(),
+          });
         }
       }
 
       broadcastRoom(room, {
         type: 'participants_update',
         participantCount: room.clients.size,
-        participants: formatRoomSnapshot(room).participants,
+        participants: formatRoomParticipants(room),
       });
     });
   });

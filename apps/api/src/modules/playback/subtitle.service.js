@@ -19,6 +19,10 @@ import {
   verifySubtitleProxyToken,
 } from './playback-token.service.js';
 import {
+  applyUserGlossaryToStoryBible,
+  loadUserStoryBibleGlossary,
+} from './story-bible-store.service.js';
+import {
   applyConsistentTermsFromBible,
   createEpisodeStoryBible,
   detectFilmRegister,
@@ -632,6 +636,105 @@ export function serializeWebVttCues(cues) {
   return blocks.length > 0 ? `WEBVTT\n\n${blocks.join('\n\n')}\n` : 'WEBVTT\n\n';
 }
 
+function formatSrtTimestampFromVtt(rawTs) {
+  const normalized = normalizeCueTimestamp(rawTs);
+  return normalized ? normalized.replace('.', ',') : null;
+}
+
+export function convertWebVttToSrt(vttText) {
+  if (typeof vttText !== 'string') {
+    return '';
+  }
+  const normalized = vttText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  if (!normalized.trim()) {
+    return '';
+  }
+
+  const lines = normalized.split('\n');
+  const cues = [];
+  let idx = 0;
+
+  if (/^WEBVTT(?:\s|$)/i.test(lines[0].trim())) {
+    idx = 1;
+    while (idx < lines.length && lines[idx].trim() !== '' && !lines[idx].includes('-->')) {
+      idx += 1;
+    }
+  }
+
+  let inMetadataBlock = false;
+  let currentCue = null;
+
+  const flushCue = () => {
+    if (!currentCue) return;
+    const text = currentCue.lines.join('\n').trim();
+    if (text) {
+      cues.push({
+        start: currentCue.start,
+        end: currentCue.end,
+        text,
+      });
+    }
+    currentCue = null;
+  };
+
+  for (; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx];
+    const trimmed = rawLine.trim();
+
+    if (!trimmed) {
+      flushCue();
+      inMetadataBlock = false;
+      continue;
+    }
+
+    if (!currentCue) {
+      if (inMetadataBlock) {
+        continue;
+      }
+      if (/^(?:NOTE|STYLE|REGION)(?:\s|$)/i.test(trimmed)) {
+        inMetadataBlock = true;
+        continue;
+      }
+      if (/^X-TIMESTAMP-MAP\s*=/i.test(trimmed)) {
+        continue;
+      }
+
+      const arrowIdx = trimmed.indexOf('-->');
+      if (arrowIdx > 0) {
+        const startPart = formatSrtTimestampFromVtt(trimmed.slice(0, arrowIdx));
+        const restPart = trimmed.slice(arrowIdx + 3).trim();
+        const endToken = restPart.split(/\s+/)[0];
+        const endPart = formatSrtTimestampFromVtt(endToken);
+        if (startPart && endPart) {
+          const startSec = parseVttTimestampToSeconds(startPart);
+          const endSec = parseVttTimestampToSeconds(endPart);
+          if (startSec !== null && endSec !== null && endSec > startSec) {
+            currentCue = { start: startPart, end: endPart, lines: [] };
+          }
+        }
+        continue;
+      }
+
+      continue;
+    }
+
+    const cleaned = rawLine.replace(/\{\\[^}]*\}/g, '').replace(/[ \t]+$/g, '');
+    if (cleaned.trim()) {
+      currentCue.lines.push(cleaned);
+    }
+  }
+
+  flushCue();
+
+  if (cues.length === 0) {
+    return '';
+  }
+
+  return `${cues
+    .map((cue, cueIdx) => `${cueIdx + 1}\n${cue.start} --> ${cue.end}\n${cue.text}`)
+    .join('\n\n')}\n`;
+}
+
 function parseRetryAfterMs(headerVal, attempt) {
   const backoff = Math.min(5000, 300 * 2 ** attempt);
   if (!headerVal) return backoff;
@@ -865,13 +968,40 @@ export async function translateTextsWithMeta(texts, context = {}) {
 
   await ensureLineDiskLoaded();
 
+  let effectiveContext = context && typeof context === 'object' ? context : {};
+  if (
+    typeof effectiveContext.titleSlug === 'string' &&
+    effectiveContext.titleSlug.trim() &&
+    !effectiveContext._userGlossaryApplied
+  ) {
+    const userGlossary = await loadUserStoryBibleGlossary(effectiveContext.titleSlug);
+    if (userGlossary.entries.length > 0) {
+      const targetBible =
+        effectiveContext.storyBible && typeof effectiveContext.storyBible === 'object'
+          ? effectiveContext.storyBible
+          : createEpisodeStoryBible();
+      applyUserGlossaryToStoryBible(targetBible, userGlossary);
+      effectiveContext = {
+        ...effectiveContext,
+        storyBible: targetBible,
+        _userGlossaryApplied: true,
+      };
+    }
+  }
+
   const cleanList = texts.map((item) => String(item || '').replace(/[\r\n]+/g, ' ').trim());
-  const register = detectFilmRegister(context, cleanList);
-  const sourceLang = resolveGoogleSourceLang(context.sourceLanguage, cleanList);
+  const register = detectFilmRegister(effectiveContext, cleanList);
+  const sourceLang = resolveGoogleSourceLang(effectiveContext.sourceLanguage, cleanList);
   const preparedList = preprocessSourceLinesForTranslation(cleanList, {
     register,
-    sourceLanguage: context.sourceLanguage,
+    sourceLanguage: effectiveContext.sourceLanguage,
   });
+
+  const userGlossaryHash =
+    typeof effectiveContext.storyBible?._userGlossaryHash === 'string' &&
+    effectiveContext.storyBible._userGlossaryHash
+      ? effectiveContext.storyBible._userGlossaryHash
+      : '';
 
   const engineTag = isLlmTranslationConfigured() && !isLlmCircuitOpen() ? 'llm' : 'mt';
   const output = [...cleanList];
@@ -882,7 +1012,9 @@ export async function translateTextsWithMeta(texts, context = {}) {
   for (let idx = 0; idx < cleanList.length; idx += 1) {
     const rawText = cleanList[idx];
     if (!rawText) continue;
-    const baseSuffix = `${sourceLang}:${register}:${rawText}`;
+    const baseSuffix = userGlossaryHash
+      ? `${sourceLang}:${register}:g=${userGlossaryHash}:${rawText}`
+      : `${sourceLang}:${register}:${rawText}`;
     const lineKey = `v2:${engineTag}:${baseSuffix}`;
     const cachedLine = lineTranslateCache.get(lineKey);
     if (typeof cachedLine === 'string' && cachedLine.trim()) {
@@ -936,7 +1068,9 @@ export async function translateTextsWithMeta(texts, context = {}) {
   let succeededBatches = 0;
   let failedBatches = 0;
   let lastBatchError = null;
-  const initialPrev = Array.isArray(context.previousLines) ? context.previousLines.slice(-4) : [];
+  const initialPrev = Array.isArray(effectiveContext.previousLines)
+    ? effectiveContext.previousLines.slice(-4)
+    : [];
   const batchTranslatedLines = new Array(batches.length).fill(null);
   const batchStoryUpdates = new Array(batches.length).fill(null);
   let nextStoryCommitIdx = 0;
@@ -945,17 +1079,22 @@ export async function translateTextsWithMeta(texts, context = {}) {
     while (nextStoryCommitIdx < batches.length && batchStoryUpdates[nextStoryCommitIdx] !== null) {
       const update = batchStoryUpdates[nextStoryCommitIdx];
       nextStoryCommitIdx += 1;
-      if (!update || update.failed || !context.storyBible || typeof context.storyBible !== 'object') {
+      if (
+        !update ||
+        update.failed ||
+        !effectiveContext.storyBible ||
+        typeof effectiveContext.storyBible !== 'object'
+      ) {
         continue;
       }
       if (update.glossary && Object.keys(update.glossary).length > 0) {
-        mergeStoryBibleGlossary(context.storyBible, update.glossary);
+        mergeStoryBibleGlossary(effectiveContext.storyBible, update.glossary);
       }
       if (Array.isArray(update.pairs) && update.pairs.length > 0) {
-        const existingPairs = Array.isArray(context.storyBible.recentPairs)
-          ? context.storyBible.recentPairs
+        const existingPairs = Array.isArray(effectiveContext.storyBible.recentPairs)
+          ? effectiveContext.storyBible.recentPairs
           : [];
-        context.storyBible.recentPairs = [...existingPairs, ...update.pairs].slice(-4);
+        effectiveContext.storyBible.recentPairs = [...existingPairs, ...update.pairs].slice(-4);
       }
     }
   };
@@ -980,7 +1119,7 @@ export async function translateTextsWithMeta(texts, context = {}) {
         const previousLines = resolvePreviousTranslatedLines(batchIdx);
         try {
           const llmResult = await translateBatchWithLlmResult(rawBatchTexts, {
-            ...context,
+            ...effectiveContext,
             register,
             previousLines,
           });
@@ -1006,11 +1145,11 @@ export async function translateTextsWithMeta(texts, context = {}) {
             finalBatchLines = localizeVietnameseFilmLines(translatedLines, rawBatchTexts, {
               register,
             });
-            if (context.storyBible && typeof context.storyBible === 'object') {
+            if (effectiveContext.storyBible && typeof effectiveContext.storyBible === 'object') {
               finalBatchLines = applyConsistentTermsFromBible(
                 finalBatchLines,
                 rawBatchTexts,
-                context.storyBible
+                effectiveContext.storyBible
               );
             }
             batchStoryUpdates[batchIdx] = { glossary: null, pairs: [] };
@@ -1374,6 +1513,9 @@ export function compactSubtitleContext(rawContext = {}) {
   if (typeof rawContext.countryName === 'string' && rawContext.countryName.trim()) {
     compact.countryName = rawContext.countryName.trim().slice(0, 60);
   }
+  if (typeof rawContext.titleSlug === 'string' && rawContext.titleSlug.trim()) {
+    compact.titleSlug = rawContext.titleSlug.trim().slice(0, 200);
+  }
   return Object.keys(compact).length > 0 ? compact : null;
 }
 
@@ -1434,9 +1576,18 @@ async function convertAndMaybeTranslateToVtt(
     context?.storyBible && typeof context.storyBible === 'object'
       ? context.storyBible
       : createEpisodeStoryBible();
+  let userGlossaryApplied = Boolean(context?._userGlossaryApplied);
+  if (!userGlossaryApplied && typeof context?.titleSlug === 'string' && context.titleSlug.trim()) {
+    const userGlossary = await loadUserStoryBibleGlossary(context.titleSlug);
+    if (userGlossary.entries.length > 0) {
+      applyUserGlossaryToStoryBible(storyBible, userGlossary);
+    }
+    userGlossaryApplied = true;
+  }
   const effectiveContext = {
     ...(context && typeof context === 'object' ? context : {}),
     storyBible,
+    _userGlossaryApplied: userGlossaryApplied,
   };
 
   const headCues = cues.slice(0, MAX_TRANSLATE_CUES);
@@ -1512,13 +1663,18 @@ export async function serveSignedSubtitleVtt(token, { shiftSeconds } = {}) {
     throw new HttpError(400, 'Subtitle token is missing upstream URL');
   }
 
+  const userGlossary =
+    translateToVi && context.titleSlug
+      ? await loadUserStoryBibleGlossary(context.titleSlug)
+      : null;
+  const glossaryKey = userGlossary?.versionHash ? `:g=${userGlossary.versionHash}` : '';
   const ctxKey = Object.keys(context).length > 0
     ? crypto.createHash('sha1').update(JSON.stringify(context)).digest('hex').slice(0, 8)
     : '';
   const hdrKey = safeHeaders
     ? crypto.createHash('sha1').update(JSON.stringify(safeHeaders)).digest('hex').slice(0, 8)
     : '';
-  const cacheKey = `${translateToVi ? 'vi' : 'orig'}:${ctxKey}:${hdrKey}:${candidateUrls.join('|')}`;
+  const cacheKey = `${translateToVi ? 'vi' : 'orig'}:${ctxKey}:${hdrKey}${glossaryKey}:${candidateUrls.join('|')}`;
   const cached = vttCache.get(cacheKey);
   if (cached) {
     return effectiveShift !== 0 ? shiftWebVttText(cached, effectiveShift) : cached;
@@ -2508,6 +2664,7 @@ export async function resolveSubtitlesForEpisode({
     ...(context && typeof context === 'object' ? context : {}),
     ...(titleMeta && typeof titleMeta === 'object' ? titleMeta : {}),
     ...(episode.titleName ? { title: titleMeta?.title || episode.titleName } : {}),
+    ...(episode.titleSlug ? { titleSlug: episode.titleSlug } : {}),
   });
   const lookupMeta = titleMeta || context || null;
 

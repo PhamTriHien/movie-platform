@@ -25,6 +25,33 @@ const PROFILE_ID_RE = /^[a-zA-Z0-9_-]{1,40}$/;
 const DEFAULT_AVATAR_COLOR_HEX = 4293571336;
 const TOMBSTONE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const TOMBSTONE_MAX_ENTRIES = 1000;
+const VALID_MATURITY_LEVELS = new Set(['kids', 'teen', 'adult']);
+const MAX_COLLECTION_SLUGS = 500;
+
+let eventsBusPromise = null;
+
+async function emitUserRealtimeEvent(userId, eventType, payload) {
+  if (!userId) return;
+  try {
+    eventsBusPromise ??= import('../../common/events.bus.js').catch(() => null);
+    const bus = await eventsBusPromise;
+    bus?.publishUserEvent?.(userId, eventType, payload);
+  } catch {
+    // Non-fatal realtime event dispatch
+  }
+}
+
+function isMissingColumnError(err) {
+  if (!err) return false;
+  if (err.code === '42703') return true;
+  return /PGRST204|column .* does not exist|Could not find the .* column/i.test(String(err.message || ''));
+}
+
+function isMissingTableError(err) {
+  if (!err) return false;
+  if (err.code === '42P01' || err.statusCode === 404) return true;
+  return /PGRST205|relation .* does not exist|Could not find the table/i.test(String(err.message || ''));
+}
 
 const activityStore = createJsonStore(
   () => path.join(env.dataDir, 'activity-local.json'),
@@ -34,6 +61,7 @@ const activityStore = createJsonStore(
     searchHistory: {},
     watchProgress: {},
     watchlist: {},
+    collections: {},
     tombstones: {},
   })
 );
@@ -188,13 +216,103 @@ function mapWatchlistRow(row) {
   };
 }
 
+function normalizeMaxMaturity(raw, isKids, { strict = false } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return isKids ? 'kids' : 'adult';
+  }
+  const clean = String(raw).trim().toLowerCase();
+  if (VALID_MATURITY_LEVELS.has(clean)) {
+    return clean;
+  }
+  if (strict) {
+    throw new HttpError(400, 'maxMaturity must be kids, teen, or adult');
+  }
+  return isKids ? 'kids' : 'adult';
+}
+
+function normalizePinHash(raw) {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new HttpError(400, 'Invalid pinHash');
+  }
+  const clean = raw.trim();
+  if (clean.length > 256) {
+    throw new HttpError(400, 'Invalid pinHash');
+  }
+  return clean || null;
+}
+
+function normalizeCollectionId(raw) {
+  const clean = normalizeStringId(raw, 'collectionId');
+  if (clean.length > 100) {
+    throw new HttpError(400, 'collectionId must be at most 100 characters');
+  }
+  return clean;
+}
+
+function normalizeCollectionTitleSlugs(raw) {
+  let list = raw;
+  if (typeof list === 'string') {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const slug = typeof item === 'string' ? item.trim() : String(item ?? '').trim();
+    if (!slug || slug.length > 200 || seen.has(slug)) continue;
+    seen.add(slug);
+    out.push(slug);
+    if (out.length >= MAX_COLLECTION_SLUGS) break;
+  }
+  return out;
+}
+
+function normalizeWatchHistoryPausedMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k).trim();
+    if (!PROFILE_ID_RE.test(key)) continue;
+    out[key] = Boolean(v);
+  }
+  return out;
+}
+
+function mapCollectionRow(row) {
+  const createdAt = toIso(row.created_at ?? row.createdAt, new Date(0).toISOString());
+  const updatedAt = toIso(row.updated_at ?? row.updatedAt, createdAt);
+  return {
+    id: String(row.id ?? row.collection_id ?? '').trim(),
+    profileId: normalizeProfileId(row.profile_id ?? row.profileId),
+    name: typeof row.name === 'string' ? row.name.trim() : '',
+    titleSlugs: normalizeCollectionTitleSlugs(
+      row.title_slugs ?? row.titleSlugs ?? row.title_slugs_json
+    ),
+    createdAt,
+    updatedAt,
+    deletedAt: toIso(row.deleted_at ?? row.deletedAt, null),
+  };
+}
+
 function mapViewerProfileRow(row) {
+  const isKids = Boolean(row.is_kids ?? row.isKids);
+  const rawPin = row.pin_hash ?? row.pinHash;
+  const pinHash = typeof rawPin === 'string' && rawPin.trim() ? rawPin.trim() : null;
+  const maxMaturity = normalizeMaxMaturity(row.max_maturity ?? row.maxMaturity, isKids);
   return {
     id: row.profile_id ?? row.id,
     profileId: row.profile_id ?? row.id,
     name: row.name,
     avatarColorHex: Number(row.avatar_color_hex ?? row.avatarColorHex ?? DEFAULT_AVATAR_COLOR_HEX),
-    isKids: Boolean(row.is_kids ?? row.isKids),
+    isKids,
+    pinHash,
+    maxMaturity,
     createdAt: toIso(row.created_at ?? row.createdAt, new Date(0).toISOString()),
     updatedAt: toIso(row.updated_at ?? row.updatedAt, new Date(0).toISOString()),
   };
@@ -208,11 +326,15 @@ function mapSettingsRow(row) {
         ? row.settings
         : {};
   const kidsPinHash = row?.kids_pin_hash ?? row?.kidsPinHash ?? null;
+  const watchHistoryPausedByProfile = normalizeWatchHistoryPausedMap(
+    settings.watchHistoryPausedByProfile
+  );
   return {
     settings,
     activeProfileId: normalizeProfileId(row?.active_profile_id ?? row?.activeProfileId),
     hasKidsPin: Boolean(kidsPinHash),
     kidsPinHash,
+    watchHistoryPausedByProfile,
     updatedAt: toIso(row?.updated_at ?? row?.updatedAt, null),
   };
 }
@@ -223,11 +345,13 @@ function ensureLocalUserBucket(state, userId) {
   if (!state.searchHistory || typeof state.searchHistory !== 'object') state.searchHistory = {};
   if (!state.watchProgress || typeof state.watchProgress !== 'object') state.watchProgress = {};
   if (!state.watchlist || typeof state.watchlist !== 'object') state.watchlist = {};
+  if (!state.collections || typeof state.collections !== 'object') state.collections = {};
   if (!state.tombstones || typeof state.tombstones !== 'object') state.tombstones = {};
   if (!Array.isArray(state.profiles[userId])) state.profiles[userId] = [];
   if (!Array.isArray(state.searchHistory[userId])) state.searchHistory[userId] = [];
   if (!Array.isArray(state.watchProgress[userId])) state.watchProgress[userId] = [];
   if (!Array.isArray(state.watchlist[userId])) state.watchlist[userId] = [];
+  if (!Array.isArray(state.collections[userId])) state.collections[userId] = [];
   if (!Array.isArray(state.tombstones[userId])) state.tombstones[userId] = [];
 }
 
@@ -506,6 +630,7 @@ export async function upsertWatchProgress({
   completed = null,
   updatedAt = null,
   accessToken = null,
+  emitEvent = true,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
@@ -579,6 +704,12 @@ export async function upsertWatchProgress({
       if (rpcSaved && typeof rpcSaved === 'object') {
         const mapped = mapWatchProgressRow({ ...optionalPresentation, ...rpcSaved });
         const stale = toTimestampMs(mapped.updatedAt) > toTimestampMs(updatedAtIso);
+        if (!stale && emitEvent) {
+          void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+            scope: 'watch_progress',
+            updatedAt: mapped.updatedAt,
+          });
+        }
         return { saved: !stale, ...(stale ? { stale: true } : {}), item: mapped };
       }
     } catch (err) {
@@ -635,9 +766,16 @@ export async function upsertWatchProgress({
       prefer: 'resolution=merge-duplicates,return=representation',
     });
     const saved = Array.isArray(rows) ? rows[0] : rows;
+    const item = mapWatchProgressRow({ ...optionalPresentation, ...(saved || mergedRecord) });
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'watch_progress',
+        updatedAt: item.updatedAt,
+      });
+    }
     return {
       saved: true,
-      item: mapWatchProgressRow({ ...optionalPresentation, ...(saved || mergedRecord) }),
+      item,
     };
   }
 
@@ -747,13 +885,20 @@ export async function upsertWatchProgress({
       }
     }
 
+    const item = mapWatchProgressRow({ ...optionalPresentation, ...upsertRes.rows[0] });
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'watch_progress',
+        updatedAt: item.updatedAt,
+      });
+    }
     return {
       saved: true,
-      item: mapWatchProgressRow({ ...optionalPresentation, ...upsertRes.rows[0] }),
+      item,
     };
   }
 
-  return activityStore.mutate((state) => {
+  const localResult = await activityStore.mutate((state) => {
     ensureLocalUserBucket(state, cleanUserId);
     const list = state.watchProgress[cleanUserId];
     const idx = list.findIndex(
@@ -789,6 +934,13 @@ export async function upsertWatchProgress({
     list.unshift(incoming);
     return { saved: true, item: incoming };
   });
+  if (localResult?.saved && emitEvent) {
+    void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+      scope: 'watch_progress',
+      updatedAt: localResult.item?.updatedAt || updatedAtIso,
+    });
+  }
+  return localResult;
 }
 
 export async function deleteWatchProgress({
@@ -798,6 +950,7 @@ export async function deleteWatchProgress({
   deletedAt = null,
   recordTombstone = true,
   accessToken = null,
+  emitEvent = true,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
@@ -823,6 +976,12 @@ export async function deleteWatchProgress({
     if (recordTombstone) {
       await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry], accessToken });
     }
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'watch_progress',
+        updatedAt: deletedAtIso,
+      });
+    }
     return { removed: true };
   }
 
@@ -841,6 +1000,12 @@ export async function deleteWatchProgress({
     if (recordTombstone) {
       await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry] });
     }
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'watch_progress',
+        updatedAt: deletedAtIso,
+      });
+    }
     return { removed: true };
   }
 
@@ -854,6 +1019,12 @@ export async function deleteWatchProgress({
     }
     return true;
   });
+  if (emitEvent) {
+    void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+      scope: 'watch_progress',
+      updatedAt: deletedAtIso,
+    });
+  }
   return { removed: true };
 }
 
@@ -863,6 +1034,7 @@ export async function clearWatchProgress({
   deletedAt = null,
   recordTombstone = true,
   accessToken = null,
+  emitEvent = true,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
@@ -886,6 +1058,12 @@ export async function clearWatchProgress({
     if (recordTombstone) {
       await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry], accessToken });
     }
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'watch_progress',
+        updatedAt: deletedAtIso,
+      });
+    }
     return { cleared: true };
   }
 
@@ -900,6 +1078,12 @@ export async function clearWatchProgress({
     if (recordTombstone) {
       await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry] });
     }
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'watch_progress',
+        updatedAt: deletedAtIso,
+      });
+    }
     return { cleared: true };
   }
 
@@ -913,6 +1097,12 @@ export async function clearWatchProgress({
     }
     return true;
   });
+  if (emitEvent) {
+    void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+      scope: 'watch_progress',
+      updatedAt: deletedAtIso,
+    });
+  }
   return { cleared: true };
 }
 
@@ -1004,6 +1194,7 @@ export async function addToWatchlist({
   posterUrl = null,
   savedAt = null,
   accessToken = null,
+  emitEvent = true,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
@@ -1050,6 +1241,12 @@ export async function addToWatchlist({
       accessToken,
       prefer: 'resolution=merge-duplicates,return=representation',
     });
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'watchlist',
+        updatedAt: savedAtIso,
+      });
+    }
     return { saved: true };
   }
 
@@ -1080,6 +1277,12 @@ export async function addToWatchlist({
         );
       }
     }
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'watchlist',
+        updatedAt: savedAtIso,
+      });
+    }
     return { saved: true };
   }
 
@@ -1107,6 +1310,12 @@ export async function addToWatchlist({
     return true;
   });
 
+  if (emitEvent) {
+    void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+      scope: 'watchlist',
+      updatedAt: savedAtIso,
+    });
+  }
   return { saved: true };
 }
 
@@ -1117,6 +1326,7 @@ export async function removeFromWatchlist({
   deletedAt = null,
   recordTombstone = true,
   accessToken = null,
+  emitEvent = true,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
@@ -1152,6 +1362,12 @@ export async function removeFromWatchlist({
       }
       await recordSyncTombstones({ userId: cleanUserId, tombstones: entries, accessToken });
     }
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'watchlist',
+        updatedAt: deletedAtIso,
+      });
+    }
     return { removed: true };
   }
 
@@ -1180,6 +1396,12 @@ export async function removeFromWatchlist({
       }
       await recordSyncTombstones({ userId: cleanUserId, tombstones: entries });
     }
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'watchlist',
+        updatedAt: deletedAtIso,
+      });
+    }
     return { removed: true };
   }
 
@@ -1205,7 +1427,349 @@ export async function removeFromWatchlist({
     return true;
   });
 
+  if (emitEvent) {
+    void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+      scope: 'watchlist',
+      updatedAt: deletedAtIso,
+    });
+  }
   return { removed: true };
+}
+
+export async function listUserCollections({
+  userId,
+  profileId = 'default',
+  includeAllProfiles = false,
+  includeDeleted = false,
+  accessToken = null,
+}) {
+  const cleanUserId = normalizeUserId(userId);
+  const cleanProfileId = includeAllProfiles ? null : normalizeProfileId(profileId);
+
+  const filterAndSort = (rows) =>
+    rows
+      .map(mapCollectionRow)
+      .filter((col) => {
+        if (!col.id) return false;
+        if (!includeAllProfiles && col.profileId !== cleanProfileId) return false;
+        if (!includeDeleted && col.deletedAt) return false;
+        return true;
+      })
+      .sort((a, b) => toTimestampMs(b.updatedAt) - toTimestampMs(a.updatedAt));
+
+  if (useSupabaseCloud(accessToken)) {
+    try {
+      const q = {
+        user_id: `eq.${cleanUserId}`,
+        order: 'updated_at.desc',
+        limit: '200',
+      };
+      if (cleanProfileId) {
+        q.profile_id = `eq.${cleanProfileId}`;
+      }
+      const rows = await supabaseRestRequest('user_collections', {
+        method: 'GET',
+        query: q,
+        accessToken,
+      });
+      return filterAndSort(Array.isArray(rows) ? rows : []);
+    } catch (err) {
+      if (!isMissingTableError(err)) {
+        throw err;
+      }
+    }
+  } else if (env.hasDatabaseUrl) {
+    try {
+      const res = cleanProfileId
+        ? await query(
+            `SELECT id, profile_id, name, title_slugs, created_at, updated_at, deleted_at
+             FROM movie.user_collections
+             WHERE user_id = $1 AND profile_id = $2
+             ORDER BY updated_at DESC
+             LIMIT 200`,
+            [cleanUserId, cleanProfileId]
+          )
+        : await query(
+            `SELECT id, profile_id, name, title_slugs, created_at, updated_at, deleted_at
+             FROM movie.user_collections
+             WHERE user_id = $1
+             ORDER BY updated_at DESC
+             LIMIT 200`,
+            [cleanUserId]
+          );
+      return filterAndSort(res.rows || []);
+    } catch (err) {
+      if (!isMissingTableError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  const state = await activityStore.read();
+  const list = Array.isArray(state.collections?.[cleanUserId]) ? state.collections[cleanUserId] : [];
+  return filterAndSort(list);
+}
+
+export async function upsertUserCollection({
+  userId,
+  profileId = 'default',
+  collectionId,
+  name,
+  titleSlugs = [],
+  createdAt = null,
+  updatedAt = null,
+  deletedAt = null,
+  accessToken = null,
+  emitEvent = true,
+}) {
+  const cleanUserId = normalizeUserId(userId);
+  const cleanProfileId = normalizeProfileId(profileId);
+  const cleanId = normalizeCollectionId(collectionId);
+  const cleanDeletedAt = toIso(deletedAt, null);
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  if (!cleanDeletedAt && (cleanName.length < 1 || cleanName.length > 80)) {
+    throw new HttpError(400, 'Collection name must be between 1 and 80 characters');
+  }
+  const safeName = cleanName.slice(0, 80);
+  const cleanSlugs = normalizeCollectionTitleSlugs(titleSlugs);
+  const nowIso = new Date().toISOString();
+  const updatedAtIso = toIso(updatedAt, nowIso);
+  const createdAtIso = toIso(createdAt, updatedAtIso);
+
+  const persistLocal = async () =>
+    activityStore.mutate((state) => {
+      ensureLocalUserBucket(state, cleanUserId);
+      const list = state.collections[cleanUserId];
+      const idx = list.findIndex((c) => c.profileId === cleanProfileId && c.id === cleanId);
+      if (idx >= 0 && toTimestampMs(list[idx].updatedAt) > toTimestampMs(updatedAtIso)) {
+        return mapCollectionRow(list[idx]);
+      }
+      const saved = mapCollectionRow({
+        id: cleanId,
+        profileId: cleanProfileId,
+        name: safeName || list[idx]?.name || '',
+        titleSlugs: cleanSlugs,
+        createdAt: idx >= 0 ? list[idx].createdAt : createdAtIso,
+        updatedAt: updatedAtIso,
+        deletedAt: cleanDeletedAt,
+      });
+      if (idx >= 0) {
+        list[idx] = saved;
+      } else {
+        list.unshift(saved);
+      }
+      return saved;
+    });
+
+  let saved;
+  if (useSupabaseCloud(accessToken)) {
+    if (!UUID_RE.test(cleanId)) {
+      saved = await persistLocal();
+    } else {
+      try {
+        const existingRows = await supabaseRestRequest('user_collections', {
+          method: 'GET',
+          query: {
+            user_id: `eq.${cleanUserId}`,
+            profile_id: `eq.${cleanProfileId}`,
+            id: `eq.${cleanId}`,
+            limit: '1',
+          },
+          accessToken,
+        });
+        const existing = Array.isArray(existingRows) ? existingRows[0] : existingRows;
+        if (existing && toTimestampMs(existing.updated_at) > toTimestampMs(updatedAtIso)) {
+          return mapCollectionRow(existing);
+        }
+        const rows = await supabaseRestRequest('user_collections', {
+          method: 'POST',
+          query: { on_conflict: 'id' },
+          body: {
+            id: cleanId,
+            user_id: cleanUserId,
+            profile_id: cleanProfileId,
+            name: safeName || existing?.name || '',
+            title_slugs: cleanSlugs,
+            created_at: existing?.created_at || createdAtIso,
+            updated_at: updatedAtIso,
+            deleted_at: cleanDeletedAt,
+          },
+          accessToken,
+          prefer: 'resolution=merge-duplicates,return=representation',
+        });
+        saved = mapCollectionRow(Array.isArray(rows) ? rows[0] : rows);
+      } catch (err) {
+        if (!isMissingTableError(err)) {
+          throw err;
+        }
+        saved = await persistLocal();
+      }
+    }
+  } else if (env.hasDatabaseUrl) {
+    if (!UUID_RE.test(cleanId)) {
+      saved = await persistLocal();
+    } else {
+      try {
+        const res = await query(
+          `INSERT INTO movie.user_collections (
+             id, user_id, profile_id, name, title_slugs, created_at, updated_at, deleted_at
+           )
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
+           ON CONFLICT (id)
+           DO UPDATE SET
+             profile_id = EXCLUDED.profile_id,
+             name = EXCLUDED.name,
+             title_slugs = EXCLUDED.title_slugs,
+             updated_at = EXCLUDED.updated_at,
+             deleted_at = EXCLUDED.deleted_at
+           WHERE movie.user_collections.user_id = EXCLUDED.user_id
+             AND movie.user_collections.updated_at <= EXCLUDED.updated_at
+           RETURNING id, profile_id, name, title_slugs, created_at, updated_at, deleted_at`,
+          [
+            cleanId,
+            cleanUserId,
+            cleanProfileId,
+            safeName,
+            JSON.stringify(cleanSlugs),
+            createdAtIso,
+            updatedAtIso,
+            cleanDeletedAt,
+          ]
+        );
+        if (res.rowCount === 0) {
+          const existingRes = await query(
+            `SELECT id, profile_id, name, title_slugs, created_at, updated_at, deleted_at
+             FROM movie.user_collections
+             WHERE user_id = $1 AND id = $2
+             LIMIT 1`,
+            [cleanUserId, cleanId]
+          );
+          if (existingRes.rowCount === 0) {
+            throw new HttpError(403, 'Collection id belongs to another account', 'Forbidden');
+          }
+          return mapCollectionRow(existingRes.rows[0]);
+        }
+        saved = mapCollectionRow(res.rows[0]);
+      } catch (err) {
+        if (!isMissingTableError(err)) {
+          throw err;
+        }
+        saved = await persistLocal();
+      }
+    }
+  } else {
+    saved = await persistLocal();
+  }
+
+  if (emitEvent) {
+    void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+      scope: 'collections',
+      updatedAt: saved.updatedAt,
+    });
+  }
+  return saved;
+}
+
+export async function deleteUserCollection({
+  userId,
+  profileId = 'default',
+  collectionId,
+  deletedAt = null,
+  recordTombstone = true,
+  accessToken = null,
+  emitEvent = true,
+}) {
+  const cleanUserId = normalizeUserId(userId);
+  const cleanProfileId = normalizeProfileId(profileId);
+  const cleanId = normalizeCollectionId(collectionId);
+  const deletedAtIso = toIso(deletedAt, new Date().toISOString());
+  const tombstoneEntry = {
+    entityType: 'collection',
+    profileId: cleanProfileId,
+    entityId: cleanId,
+    deletedAt: deletedAtIso,
+  };
+
+  const deleteLocal = async () => {
+    await activityStore.mutate((state) => {
+      ensureLocalUserBucket(state, cleanUserId);
+      state.collections[cleanUserId] = state.collections[cleanUserId].filter(
+        (c) => !(c.profileId === cleanProfileId && c.id === cleanId)
+      );
+      if (recordTombstone) {
+        upsertLocalTombstones(state, cleanUserId, [tombstoneEntry]);
+      }
+      return true;
+    });
+  };
+
+  if (useSupabaseCloud(accessToken)) {
+    if (!UUID_RE.test(cleanId)) {
+      await deleteLocal();
+      if (recordTombstone) {
+        await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry], accessToken });
+      }
+    } else {
+      try {
+        await supabaseRestRequest('user_collections', {
+          method: 'DELETE',
+          query: {
+            user_id: `eq.${cleanUserId}`,
+            profile_id: `eq.${cleanProfileId}`,
+            id: `eq.${cleanId}`,
+          },
+          accessToken,
+        });
+        if (recordTombstone) {
+          await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry], accessToken });
+        }
+      } catch (err) {
+        if (!isMissingTableError(err)) {
+          throw err;
+        }
+        await deleteLocal();
+        if (recordTombstone) {
+          await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry], accessToken });
+        }
+      }
+    }
+  } else if (env.hasDatabaseUrl) {
+    if (!UUID_RE.test(cleanId)) {
+      await deleteLocal();
+      if (recordTombstone) {
+        await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry] });
+      }
+    } else {
+      try {
+        await query(
+          `DELETE FROM movie.user_collections
+           WHERE user_id = $1 AND profile_id = $2 AND id = $3`,
+          [cleanUserId, cleanProfileId, cleanId]
+        );
+        if (recordTombstone) {
+          await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry] });
+        }
+      } catch (err) {
+        if (!isMissingTableError(err)) {
+          throw err;
+        }
+        await deleteLocal();
+        if (recordTombstone) {
+          await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry] });
+        }
+      }
+    }
+  } else {
+    await deleteLocal();
+  }
+
+  if (emitEvent) {
+    void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+      scope: 'collections',
+      updatedAt: deletedAtIso,
+    });
+  }
+  return { deleted: true };
 }
 
 function sortProfilesList(profiles) {
@@ -1243,7 +1807,7 @@ export async function listViewerProfiles({ userId, accessToken = null }) {
 
   if (env.hasDatabaseUrl) {
     let res = await query(
-      `SELECT profile_id, name, avatar_color_hex, is_kids, created_at, updated_at
+      `SELECT *
        FROM movie.viewer_profiles
        WHERE user_id = $1
        ORDER BY created_at ASC`,
@@ -1258,7 +1822,7 @@ export async function listViewerProfiles({ userId, accessToken = null }) {
         [cleanUserId, def.profile_id, def.name, def.avatar_color_hex, def.is_kids]
       );
       res = await query(
-        `SELECT profile_id, name, avatar_color_hex, is_kids, created_at, updated_at
+        `SELECT *
          FROM movie.viewer_profiles
          WHERE user_id = $1
          ORDER BY created_at ASC`,
@@ -1283,8 +1847,11 @@ export async function upsertViewerProfile({
   name,
   avatarColorHex = DEFAULT_AVATAR_COLOR_HEX,
   isKids = false,
+  pinHash = undefined,
+  maxMaturity = undefined,
   updatedAt = null,
   accessToken = null,
+  emitEvent = true,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
@@ -1295,44 +1862,109 @@ export async function upsertViewerProfile({
   const colorNum = Number(avatarColorHex);
   const safeColor = Number.isFinite(colorNum) ? Math.trunc(colorNum) : DEFAULT_AVATAR_COLOR_HEX;
   const safeKids = Boolean(isKids);
+  const normalizedPinHash = normalizePinHash(pinHash);
+  const safeMaturity = normalizeMaxMaturity(maxMaturity, safeKids, { strict: maxMaturity !== undefined && maxMaturity !== null });
   const updatedAtIso = toIso(updatedAt, new Date().toISOString());
 
+  let savedProfile;
   if (useSupabaseCloud(accessToken)) {
-    const rows = await supabaseRestRequest('viewer_profiles', {
-      method: 'POST',
-      query: { on_conflict: 'user_id,profile_id' },
-      body: {
-        user_id: cleanUserId,
-        profile_id: cleanProfileId,
-        name: cleanName,
-        avatar_color_hex: safeColor,
-        is_kids: safeKids,
-        updated_at: updatedAtIso,
-      },
-      accessToken,
-      prefer: 'resolution=merge-duplicates,return=representation',
-    });
+    const baseBody = {
+      user_id: cleanUserId,
+      profile_id: cleanProfileId,
+      name: cleanName,
+      avatar_color_hex: safeColor,
+      is_kids: safeKids,
+      updated_at: updatedAtIso,
+    };
+    const extendedBody = {
+      ...baseBody,
+      max_maturity: safeMaturity,
+      ...(normalizedPinHash !== undefined ? { pin_hash: normalizedPinHash } : {}),
+    };
+    let rows;
+    try {
+      rows = await supabaseRestRequest('viewer_profiles', {
+        method: 'POST',
+        query: { on_conflict: 'user_id,profile_id' },
+        body: extendedBody,
+        accessToken,
+        prefer: 'resolution=merge-duplicates,return=representation',
+      });
+    } catch (err) {
+      if (!isMissingColumnError(err)) throw err;
+      rows = await supabaseRestRequest('viewer_profiles', {
+        method: 'POST',
+        query: { on_conflict: 'user_id,profile_id' },
+        body: baseBody,
+        accessToken,
+        prefer: 'resolution=merge-duplicates,return=representation',
+      });
+    }
     const saved = Array.isArray(rows) ? rows[0] : rows;
-    return mapViewerProfileRow(saved);
-  }
+    savedProfile = mapViewerProfileRow({
+      ...saved,
+      ...(saved?.max_maturity === undefined ? { maxMaturity: safeMaturity } : {}),
+      ...(saved?.pin_hash === undefined && normalizedPinHash !== undefined
+        ? { pinHash: normalizedPinHash }
+        : {}),
+    });
+  } else if (env.hasDatabaseUrl) {
+    const runPgUpsert = (withExtended) => {
+      if (withExtended) {
+        const hasPinArg = normalizedPinHash !== undefined;
+        return query(
+          `INSERT INTO movie.viewer_profiles (
+             user_id, profile_id, name, avatar_color_hex, is_kids, pin_hash, max_maturity, updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           ON CONFLICT (user_id, profile_id)
+           DO UPDATE SET
+             name = EXCLUDED.name,
+             avatar_color_hex = EXCLUDED.avatar_color_hex,
+             is_kids = EXCLUDED.is_kids,
+             pin_hash = CASE WHEN $9 THEN EXCLUDED.pin_hash ELSE movie.viewer_profiles.pin_hash END,
+             max_maturity = EXCLUDED.max_maturity,
+             updated_at = EXCLUDED.updated_at
+           WHERE movie.viewer_profiles.updated_at <= EXCLUDED.updated_at
+           RETURNING *`,
+          [
+            cleanUserId,
+            cleanProfileId,
+            cleanName,
+            safeColor,
+            safeKids,
+            hasPinArg ? normalizedPinHash : null,
+            safeMaturity,
+            updatedAtIso,
+            hasPinArg,
+          ]
+        );
+      }
+      return query(
+        `INSERT INTO movie.viewer_profiles (user_id, profile_id, name, avatar_color_hex, is_kids, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (user_id, profile_id)
+         DO UPDATE SET
+           name = EXCLUDED.name,
+           avatar_color_hex = EXCLUDED.avatar_color_hex,
+           is_kids = EXCLUDED.is_kids,
+           updated_at = EXCLUDED.updated_at
+         WHERE movie.viewer_profiles.updated_at <= EXCLUDED.updated_at
+         RETURNING *`,
+        [cleanUserId, cleanProfileId, cleanName, safeColor, safeKids, updatedAtIso]
+      );
+    };
 
-  if (env.hasDatabaseUrl) {
-    const res = await query(
-      `INSERT INTO movie.viewer_profiles (user_id, profile_id, name, avatar_color_hex, is_kids, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (user_id, profile_id)
-       DO UPDATE SET
-         name = EXCLUDED.name,
-         avatar_color_hex = EXCLUDED.avatar_color_hex,
-         is_kids = EXCLUDED.is_kids,
-         updated_at = EXCLUDED.updated_at
-       WHERE movie.viewer_profiles.updated_at <= EXCLUDED.updated_at
-       RETURNING profile_id, name, avatar_color_hex, is_kids, created_at, updated_at`,
-      [cleanUserId, cleanProfileId, cleanName, safeColor, safeKids, updatedAtIso]
-    );
+    let res;
+    try {
+      res = await runPgUpsert(true);
+    } catch (err) {
+      if (!isMissingColumnError(err)) throw err;
+      res = await runPgUpsert(false);
+    }
     if (res.rowCount === 0) {
       const existingRes = await query(
-        `SELECT profile_id, name, avatar_color_hex, is_kids, created_at, updated_at
+        `SELECT *
          FROM movie.viewer_profiles
          WHERE user_id = $1 AND profile_id = $2
          LIMIT 1`,
@@ -1340,32 +1972,45 @@ export async function upsertViewerProfile({
       );
       return mapViewerProfileRow(existingRes.rows[0]);
     }
-    return mapViewerProfileRow(res.rows[0]);
+    savedProfile = mapViewerProfileRow(res.rows[0]);
+  } else {
+    savedProfile = await activityStore.mutate((state) => {
+      ensureLocalUserBucket(state, cleanUserId);
+      const list = state.profiles[cleanUserId];
+      const idx = list.findIndex((p) => (p.profileId || p.id) === cleanProfileId);
+      if (idx >= 0 && toTimestampMs(list[idx].updatedAt) > toTimestampMs(updatedAtIso)) {
+        return mapViewerProfileRow(list[idx]);
+      }
+      const existing = idx >= 0 ? list[idx] : null;
+      const createdAt = existing ? existing.createdAt : updatedAtIso;
+      const nextPinHash =
+        normalizedPinHash !== undefined ? normalizedPinHash : existing?.pinHash ?? null;
+      const saved = mapViewerProfileRow({
+        profile_id: cleanProfileId,
+        name: cleanName,
+        avatar_color_hex: safeColor,
+        is_kids: safeKids,
+        pin_hash: nextPinHash,
+        max_maturity: safeMaturity,
+        created_at: createdAt,
+        updated_at: updatedAtIso,
+      });
+      if (idx >= 0) {
+        list[idx] = saved;
+      } else {
+        list.push(saved);
+      }
+      return saved;
+    });
   }
 
-  return activityStore.mutate((state) => {
-    ensureLocalUserBucket(state, cleanUserId);
-    const list = state.profiles[cleanUserId];
-    const idx = list.findIndex((p) => (p.profileId || p.id) === cleanProfileId);
-    if (idx >= 0 && toTimestampMs(list[idx].updatedAt) > toTimestampMs(updatedAtIso)) {
-      return mapViewerProfileRow(list[idx]);
-    }
-    const createdAt = idx >= 0 ? list[idx].createdAt : updatedAtIso;
-    const saved = mapViewerProfileRow({
-      profile_id: cleanProfileId,
-      name: cleanName,
-      avatar_color_hex: safeColor,
-      is_kids: safeKids,
-      created_at: createdAt,
-      updated_at: updatedAtIso,
+  if (emitEvent) {
+    void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+      scope: 'profiles',
+      updatedAt: savedProfile.updatedAt,
     });
-    if (idx >= 0) {
-      list[idx] = saved;
-    } else {
-      list.push(saved);
-    }
-    return saved;
-  });
+  }
+  return savedProfile;
 }
 
 export async function deleteViewerProfile({
@@ -1374,6 +2019,7 @@ export async function deleteViewerProfile({
   deletedAt = null,
   recordTombstone = true,
   accessToken = null,
+  emitEvent = true,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const cleanProfileId = normalizeProfileId(profileId);
@@ -1414,9 +2060,22 @@ export async function deleteViewerProfile({
         query: { user_id: `eq.${cleanUserId}`, profile_id: `eq.${cleanProfileId}` },
         accessToken,
       }),
+      supabaseRestRequest('user_collections', {
+        method: 'DELETE',
+        query: { user_id: `eq.${cleanUserId}`, profile_id: `eq.${cleanProfileId}` },
+        accessToken,
+      }).catch((err) => {
+        if (!isMissingTableError(err)) throw err;
+      }),
     ]);
     if (recordTombstone) {
       await recordSyncTombstones({ userId: cleanUserId, tombstones: [tombstoneEntry], accessToken });
+    }
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'profiles',
+        updatedAt: deletedAtIso,
+      });
     }
     return { deleted: true };
   }
@@ -1442,6 +2101,19 @@ export async function deleteViewerProfile({
         cleanUserId,
         cleanProfileId,
       ]);
+      await client
+        .query(`SAVEPOINT sp_del_collections`)
+        .then(() =>
+          client.query(`DELETE FROM movie.user_collections WHERE user_id = $1 AND profile_id = $2`, [
+            cleanUserId,
+            cleanProfileId,
+          ])
+        )
+        .then(() => client.query(`RELEASE SAVEPOINT sp_del_collections`))
+        .catch(async (err) => {
+          await client.query(`ROLLBACK TO SAVEPOINT sp_del_collections`).catch(() => {});
+          if (!isMissingTableError(err)) throw err;
+        });
       if (recordTombstone) {
         await client.query(
           `INSERT INTO movie.sync_tombstones (user_id, entity_type, profile_id, entity_id, deleted_at)
@@ -1453,10 +2125,16 @@ export async function deleteViewerProfile({
       }
       return { deleted: true };
     });
+    if (emitEvent) {
+      void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+        scope: 'profiles',
+        updatedAt: deletedAtIso,
+      });
+    }
     return res;
   }
 
-  return activityStore.mutate((state) => {
+  const localRes = await activityStore.mutate((state) => {
     ensureLocalUserBucket(state, cleanUserId);
     const before = state.profiles[cleanUserId].length;
     state.profiles[cleanUserId] = state.profiles[cleanUserId].filter(
@@ -1474,11 +2152,21 @@ export async function deleteViewerProfile({
     state.searchHistory[cleanUserId] = state.searchHistory[cleanUserId].filter(
       (item) => item.profileId !== cleanProfileId
     );
+    state.collections[cleanUserId] = state.collections[cleanUserId].filter(
+      (item) => item.profileId !== cleanProfileId
+    );
     if (recordTombstone) {
       upsertLocalTombstones(state, cleanUserId, [tombstoneEntry]);
     }
     return { deleted: true };
   });
+  if (emitEvent) {
+    void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+      scope: 'profiles',
+      updatedAt: deletedAtIso,
+    });
+  }
+  return localRes;
 }
 
 export async function getUserAppSettings({ userId, accessToken = null }) {
@@ -1513,8 +2201,10 @@ export async function updateUserAppSettings({
   settings = undefined,
   activeProfileId = undefined,
   kidsPinHash = undefined,
+  watchHistoryPausedByProfile = undefined,
   updatedAt = null,
   accessToken = null,
+  emitEvent = true,
 }) {
   const cleanUserId = normalizeUserId(userId);
   const current = await getUserAppSettings({ userId: cleanUserId, accessToken });
@@ -1522,7 +2212,10 @@ export async function updateUserAppSettings({
   if (settings !== undefined && (settings === null || typeof settings !== 'object' || Array.isArray(settings))) {
     throw new HttpError(400, 'settings must be a JSON object');
   }
-  const nextSettings = settings !== undefined ? { ...current.settings, ...settings } : current.settings;
+  const nextSettings = settings !== undefined ? { ...current.settings, ...settings } : { ...current.settings };
+  if (watchHistoryPausedByProfile !== undefined) {
+    nextSettings.watchHistoryPausedByProfile = normalizeWatchHistoryPausedMap(watchHistoryPausedByProfile);
+  }
   const nextActiveProfileId =
     activeProfileId !== undefined ? normalizeProfileId(activeProfileId) : current.activeProfileId;
 
@@ -1538,6 +2231,7 @@ export async function updateUserAppSettings({
 
   const updatedAtIso = toIso(updatedAt, new Date().toISOString());
 
+  let saved;
   if (useSupabaseCloud(accessToken)) {
     const rows = await supabaseRestRequest('user_app_settings', {
       method: 'POST',
@@ -1552,10 +2246,8 @@ export async function updateUserAppSettings({
       accessToken,
       prefer: 'resolution=merge-duplicates,return=representation',
     });
-    return mapSettingsRow(Array.isArray(rows) ? rows[0] : rows);
-  }
-
-  if (env.hasDatabaseUrl) {
+    saved = mapSettingsRow(Array.isArray(rows) ? rows[0] : rows);
+  } else if (env.hasDatabaseUrl) {
     const res = await query(
       `INSERT INTO movie.user_app_settings (user_id, settings_json, active_profile_id, kids_pin_hash, updated_at)
        VALUES ($1, $2::jsonb, $3, $4, $5)
@@ -1579,24 +2271,32 @@ export async function updateUserAppSettings({
       );
       return mapSettingsRow(existingRes.rows[0]);
     }
-    return mapSettingsRow(res.rows[0]);
+    saved = mapSettingsRow(res.rows[0]);
+  } else {
+    saved = await activityStore.mutate((state) => {
+      ensureLocalUserBucket(state, cleanUserId);
+      const existing = state.settings?.[cleanUserId];
+      if (existing && toTimestampMs(existing.updatedAt) > toTimestampMs(updatedAtIso)) {
+        return mapSettingsRow(existing);
+      }
+      const next = mapSettingsRow({
+        settings: nextSettings,
+        activeProfileId: nextActiveProfileId,
+        kidsPinHash: nextKidsPinHash,
+        updatedAt: updatedAtIso,
+      });
+      state.settings[cleanUserId] = next;
+      return next;
+    });
   }
 
-  return activityStore.mutate((state) => {
-    ensureLocalUserBucket(state, cleanUserId);
-    const existing = state.settings?.[cleanUserId];
-    if (existing && toTimestampMs(existing.updatedAt) > toTimestampMs(updatedAtIso)) {
-      return mapSettingsRow(existing);
-    }
-    const saved = mapSettingsRow({
-      settings: nextSettings,
-      activeProfileId: nextActiveProfileId,
-      kidsPinHash: nextKidsPinHash,
-      updatedAt: updatedAtIso,
+  if (emitEvent) {
+    void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+      scope: 'settings',
+      updatedAt: saved.updatedAt || updatedAtIso,
     });
-    state.settings[cleanUserId] = saved;
-    return saved;
-  });
+  }
+  return saved;
 }
 
 export async function listSearchHistory({
@@ -1789,7 +2489,7 @@ export async function clearSearchHistory({
 
 async function fetchAllUserCloudData(userId, accessToken) {
   if (useSupabaseCloud(accessToken)) {
-    const [profiles, settingsRows, progressRows, watchlistRows, historyRows, tombstoneRows] =
+    const [profiles, settingsRows, progressRows, watchlistRows, historyRows, tombstoneRows, collections] =
       await Promise.all([
         listViewerProfiles({ userId, accessToken }),
         supabaseRestRequest('user_app_settings', {
@@ -1824,6 +2524,7 @@ async function fetchAllUserCloudData(userId, accessToken) {
           if (err?.statusCode === 404) return [];
           throw err;
         }),
+        listUserCollections({ userId, includeAllProfiles: true, includeDeleted: true, accessToken }),
       ]);
 
     return {
@@ -1836,12 +2537,13 @@ async function fetchAllUserCloudData(userId, accessToken) {
         query: r.query,
         searchedAt: toIso(r.searched_at, new Date(0).toISOString()),
       })),
+      collections,
       tombstones: pruneTombstones(Array.isArray(tombstoneRows) ? tombstoneRows : []),
     };
   }
 
   if (env.hasDatabaseUrl) {
-    const [profiles, settingsRes, progressRes, watchlistRes, historyRes, tombstonesRes] =
+    const [profiles, settingsRes, progressRes, watchlistRes, historyRes, tombstonesRes, collections] =
       await Promise.all([
         listViewerProfiles({ userId }),
         query(
@@ -1873,6 +2575,7 @@ async function fetchAllUserCloudData(userId, accessToken) {
            LIMIT $2`,
           [userId, TOMBSTONE_MAX_ENTRIES]
         ),
+        listUserCollections({ userId, includeAllProfiles: true, includeDeleted: true }),
       ]);
 
     return {
@@ -1885,6 +2588,7 @@ async function fetchAllUserCloudData(userId, accessToken) {
         query: r.query,
         searchedAt: toIso(r.searched_at, new Date(0).toISOString()),
       })),
+      collections,
       tombstones: pruneTombstones(tombstonesRes.rows),
     };
   }
@@ -1905,6 +2609,9 @@ async function fetchAllUserCloudData(userId, accessToken) {
       query: r.query,
       searchedAt: toIso(r.searchedAt, new Date(0).toISOString()),
     })),
+    collections: (Array.isArray(state.collections?.[userId]) ? state.collections[userId] : []).map(
+      mapCollectionRow
+    ),
     tombstones: pruneTombstones(Array.isArray(state.tombstones?.[userId]) ? state.tombstones[userId] : []),
   };
 }
@@ -1937,8 +2644,10 @@ export async function syncUserBootstrap({
   settings = null,
   settingsUpdatedAt = null,
   kidsPinHash = undefined,
+  watchHistoryPausedByProfile = undefined,
   watchProgress = [],
   watchlist = [],
+  collections = [],
   searchHistory = [],
   tombstones = [],
   accessToken = null,
@@ -1946,10 +2655,52 @@ export async function syncUserBootstrap({
   const cleanUserId = normalizeUserId(userId);
   const cloud = await fetchAllUserCloudData(cleanUserId, accessToken);
 
+  const localCollectionItems = flattenProfileScopedItems(collections, (entry, profileHint) => {
+    if (!entry || typeof entry !== 'object') return null;
+    const rawId = typeof (entry.id ?? entry.collectionId ?? entry.collection_id) === 'string'
+      ? String(entry.id ?? entry.collectionId ?? entry.collection_id).trim()
+      : '';
+    if (!rawId || rawId.length > 100) return null;
+    let pid = 'default';
+    try {
+      pid = normalizeProfileId(entry.profileId ?? entry.profile_id ?? profileHint);
+    } catch {
+      return null;
+    }
+    const deletedAt = toIso(entry.deletedAt ?? entry.deleted_at, null);
+    const name = typeof entry.name === 'string' ? entry.name.trim().slice(0, 80) : '';
+    if (!deletedAt && !name) return null;
+    const updatedAt = toIso(entry.updatedAt ?? entry.updated_at ?? deletedAt, new Date(0).toISOString());
+    const createdAt = toIso(entry.createdAt ?? entry.created_at, updatedAt);
+    return {
+      id: rawId,
+      profileId: pid,
+      name,
+      titleSlugs: normalizeCollectionTitleSlugs(
+        entry.titleSlugs ?? entry.title_slugs ?? entry.title_slugs_json
+      ),
+      createdAt,
+      updatedAt,
+      deletedAt,
+    };
+  });
+
+  const softDeletedCollectionTombstones = localCollectionItems
+    .filter((col) => Boolean(col.deletedAt))
+    .map((col) => ({
+      entityType: 'collection',
+      profileId: col.profileId,
+      entityId: col.id,
+      deletedAt: col.deletedAt,
+    }));
+
   const cloudTombstonesMap = new Map(
     (cloud.tombstones || []).map((t) => [tombstoneKey(t), t])
   );
-  const localTombstones = pruneTombstones(tombstones);
+  const localTombstones = pruneTombstones([
+    ...(Array.isArray(tombstones) ? tombstones : []),
+    ...softDeletedCollectionTombstones,
+  ]);
   const newerLocalTombstones = localTombstones.filter((localT) => {
     const existingCloudT = cloudTombstonesMap.get(tombstoneKey(localT));
     return !existingCloudT || toTimestampMs(localT.deletedAt) > toTimestampMs(existingCloudT.deletedAt);
@@ -1996,6 +2747,7 @@ export async function syncUserBootstrap({
         profileId: cp.profileId,
         recordTombstone: false,
         accessToken,
+        emitEvent: false,
       }).catch(() => {});
       continue;
     }
@@ -2013,6 +2765,7 @@ export async function syncUserBootstrap({
         episodeId: wp.episodeId,
         recordTombstone: false,
         accessToken,
+        emitEvent: false,
       }).catch(() => {});
       continue;
     }
@@ -2033,12 +2786,34 @@ export async function syncUserBootstrap({
         titleId: wl.id,
         recordTombstone: false,
         accessToken,
+        emitEvent: false,
       }).catch(() => {});
       continue;
     }
     survivingCloudWatchlist.push(wl);
   }
   cloud.watchlist = survivingCloudWatchlist;
+
+  const survivingCloudCollections = [];
+  for (const col of cloud.collections || []) {
+    const delTs = Math.max(
+      getDeletionTs('collection', col.profileId, col.id),
+      toTimestampMs(col.deletedAt)
+    );
+    if (delTs > toTimestampMs(col.updatedAt) || Boolean(col.deletedAt)) {
+      await deleteUserCollection({
+        userId: cleanUserId,
+        profileId: col.profileId,
+        collectionId: col.id,
+        recordTombstone: false,
+        accessToken,
+        emitEvent: false,
+      }).catch(() => {});
+      continue;
+    }
+    survivingCloudCollections.push(col);
+  }
+  cloud.collections = survivingCloudCollections;
 
   const survivingCloudHistory = [];
   for (const hist of cloud.searchHistory) {
@@ -2073,14 +2848,20 @@ export async function syncUserBootstrap({
       continue;
     }
     if (!existing || localTs > cloudTs) {
+      const hasPinField = 'pinHash' in rawProfile || 'pin_hash' in rawProfile;
+      const incomingPin = hasPinField ? (rawProfile.pinHash ?? rawProfile.pin_hash ?? null) : undefined;
+      const incomingMaturity = rawProfile.maxMaturity ?? rawProfile.max_maturity;
       await upsertViewerProfile({
         userId: cleanUserId,
         profileId: pid,
         name: cleanName,
         avatarColorHex: rawProfile.avatarColorHex ?? rawProfile.avatar_color_hex ?? DEFAULT_AVATAR_COLOR_HEX,
         isKids: rawProfile.isKids ?? rawProfile.is_kids ?? false,
+        pinHash: incomingPin,
+        maxMaturity: incomingMaturity,
         updatedAt: rawProfile.updatedAt ?? rawProfile.updated_at ?? new Date().toISOString(),
         accessToken,
+        emitEvent: false,
       });
     }
   }
@@ -2108,6 +2889,29 @@ export async function syncUserBootstrap({
 
   const finalProfiles = await listViewerProfiles({ userId: cleanUserId, accessToken });
   const validProfileIds = new Set(finalProfiles.map((p) => p.profileId));
+
+  const cloudPausedMap = normalizeWatchHistoryPausedMap(
+    cloud.appSettings.settings?.watchHistoryPausedByProfile
+  );
+  const localPausedMap = normalizeWatchHistoryPausedMap(
+    watchHistoryPausedByProfile ?? localSettingsObj.watchHistoryPausedByProfile
+  );
+  const rawMergedPaused = localSettingsNewer
+    ? { ...cloudPausedMap, ...localPausedMap }
+    : { ...localPausedMap, ...cloudPausedMap };
+  const mergedWatchHistoryPausedByProfile = {};
+  for (const [pid, paused] of Object.entries(rawMergedPaused)) {
+    if (validProfileIds.has(pid)) {
+      mergedWatchHistoryPausedByProfile[pid] = Boolean(paused);
+    }
+  }
+  if (
+    Object.keys(mergedWatchHistoryPausedByProfile).length > 0 ||
+    'watchHistoryPausedByProfile' in mergedSettingsObj
+  ) {
+    mergedSettingsObj.watchHistoryPausedByProfile = mergedWatchHistoryPausedByProfile;
+  }
+
   const candidateLocalActive =
     typeof activeProfileId === 'string' && validProfileIds.has(activeProfileId.trim())
       ? activeProfileId.trim()
@@ -2130,6 +2934,7 @@ export async function syncUserBootstrap({
         ? toIso(settingsUpdatedAt, new Date().toISOString())
         : cloud.appSettings.updatedAt || new Date().toISOString(),
     accessToken,
+    emitEvent: false,
   });
 
   const cloudProgressMap = new Map(
@@ -2180,6 +2985,7 @@ export async function syncUserBootstrap({
         userId: cleanUserId,
         ...item,
         accessToken,
+        emitEvent: false,
       });
     }
   }
@@ -2232,6 +3038,35 @@ export async function syncUserBootstrap({
         userId: cleanUserId,
         ...item,
         accessToken,
+        emitEvent: false,
+      });
+    }
+  }
+
+  const cloudCollectionsMap = new Map(
+    (cloud.collections || []).map((col) => [`${col.profileId}::${col.id}`, col])
+  );
+  for (const col of localCollectionItems) {
+    if (col.deletedAt) continue;
+    const localTs = toTimestampMs(col.updatedAt);
+    if (getDeletionTs('collection', col.profileId, col.id) > localTs) {
+      continue;
+    }
+    const key = `${col.profileId}::${col.id}`;
+    const existing = cloudCollectionsMap.get(key);
+    const cloudTs = toTimestampMs(existing?.updatedAt);
+    if (!existing || localTs > cloudTs) {
+      await upsertUserCollection({
+        userId: cleanUserId,
+        profileId: col.profileId,
+        collectionId: col.id,
+        name: col.name,
+        titleSlugs: col.titleSlugs,
+        createdAt: col.createdAt,
+        updatedAt: col.updatedAt,
+        deletedAt: null,
+        accessToken,
+        emitEvent: false,
       });
     }
   }
@@ -2312,15 +3147,25 @@ export async function syncUserBootstrap({
     list.sort((a, b) => toTimestampMs(b.searchedAt) - toTimestampMs(a.searchedAt));
   }
 
+  const activeCollections = (refreshed.collections || []).filter((c) => !c.deletedAt);
+  const syncedAt = new Date().toISOString();
+
+  void emitUserRealtimeEvent(cleanUserId, 'sync_invalidated', {
+    scope: 'bootstrap',
+    updatedAt: syncedAt,
+  });
+
   return {
-    syncedAt: new Date().toISOString(),
+    syncedAt,
     activeProfileId: savedSettings.activeProfileId,
     profiles: refreshed.profiles,
     settings: savedSettings.settings,
     hasKidsPin: savedSettings.hasKidsPin,
     kidsPinHash: savedSettings.kidsPinHash,
+    watchHistoryPausedByProfile: mergedWatchHistoryPausedByProfile,
     watchProgress: normalizedProgress,
     watchlist: normalizedWatchlist,
+    collections: activeCollections,
     searchHistoryByProfile,
     tombstones: refreshed.tombstones,
     wallet: walletMergeResult.wallet,
@@ -2359,6 +3204,13 @@ export async function purgeUserActivityData({ userId, accessToken = null }) {
         query: { user_id: `eq.${cleanUserId}` },
         accessToken,
       }),
+      supabaseRestRequest('user_collections', {
+        method: 'DELETE',
+        query: { user_id: `eq.${cleanUserId}` },
+        accessToken,
+      }).catch((err) => {
+        if (!isMissingTableError(err)) throw err;
+      }),
       supabaseRestRequest('sync_tombstones', {
         method: 'DELETE',
         query: { user_id: `eq.${cleanUserId}` },
@@ -2367,6 +3219,10 @@ export async function purgeUserActivityData({ userId, accessToken = null }) {
         if (err?.statusCode !== 404) throw err;
       }),
     ]);
+    await activityStore.mutate((state) => {
+      if (state.collections && typeof state.collections === 'object') delete state.collections[cleanUserId];
+      return true;
+    });
     return;
   }
 
@@ -2377,9 +3233,21 @@ export async function purgeUserActivityData({ userId, accessToken = null }) {
       await client.query(`DELETE FROM movie.user_search_history WHERE user_id = $1`, [cleanUserId]);
       await client.query(`DELETE FROM movie.live_watch_progress WHERE user_id = $1`, [cleanUserId]);
       await client.query(`DELETE FROM movie.live_watchlist WHERE user_id = $1`, [cleanUserId]);
+      await client
+        .query(`SAVEPOINT sp_purge_collections`)
+        .then(() => client.query(`DELETE FROM movie.user_collections WHERE user_id = $1`, [cleanUserId]))
+        .then(() => client.query(`RELEASE SAVEPOINT sp_purge_collections`))
+        .catch(async (err) => {
+          await client.query(`ROLLBACK TO SAVEPOINT sp_purge_collections`).catch(() => {});
+          if (!isMissingTableError(err)) throw err;
+        });
       await client.query(`DELETE FROM movie.sync_tombstones WHERE user_id = $1`, [cleanUserId]);
       await client.query(`DELETE FROM movie.watch_progress WHERE user_id = $1`, [cleanUserId]);
       await client.query(`DELETE FROM movie.watchlist WHERE user_id = $1`, [cleanUserId]);
+    });
+    await activityStore.mutate((state) => {
+      if (state.collections && typeof state.collections === 'object') delete state.collections[cleanUserId];
+      return true;
     });
     return;
   }
@@ -2390,6 +3258,7 @@ export async function purgeUserActivityData({ userId, accessToken = null }) {
     if (state.searchHistory && typeof state.searchHistory === 'object') delete state.searchHistory[cleanUserId];
     if (state.watchProgress && typeof state.watchProgress === 'object') delete state.watchProgress[cleanUserId];
     if (state.watchlist && typeof state.watchlist === 'object') delete state.watchlist[cleanUserId];
+    if (state.collections && typeof state.collections === 'object') delete state.collections[cleanUserId];
     if (state.tombstones && typeof state.tombstones === 'object') delete state.tombstones[cleanUserId];
     return true;
   });

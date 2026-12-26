@@ -94,8 +94,58 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
     onUserInteraction();
     await _playerEngine.addExternalSubtitle(track);
     await _playerEngine.setSubtitleDelay(0.0);
+    _updateSecondarySubtitleText(playerSnapshot.position);
+    _persistEpisodeSubtitleDelay(0.0, immediate: true);
+    unawaited(_loadPrimarySubtitleCues(track));
     if (!_disposed) {
       _notifyStateChanged();
+    }
+  }
+
+  String? get _currentDelayEpisodeKey =>
+      currentEpisode?.id ?? offlineRecord?.episodeId;
+
+  double _savedDelaySecondsForEpisode(String? episodeId) {
+    if (episodeId == null || episodeId.isEmpty) return 0.0;
+    final savedMap = settingsRepository?.current.episodeSubtitleDelayMs;
+    if (savedMap != null && savedMap.containsKey(episodeId)) {
+      final sec = (savedMap[episodeId]! / 1000.0).clamp(-10.0, 10.0).toDouble();
+      _episodeSubtitleDelayCache[episodeId] = sec;
+      return sec;
+    }
+    return _episodeSubtitleDelayCache[episodeId] ?? 0.0;
+  }
+
+  void _persistEpisodeSubtitleDelay(
+    double delaySeconds, {
+    required bool immediate,
+  }) {
+    final epId = _currentDelayEpisodeKey;
+    if (epId == null || epId.isEmpty) return;
+    final delayMs = (delaySeconds * 1000).round().clamp(-10000, 10000);
+    if (delayMs == 0) {
+      _episodeSubtitleDelayCache.remove(epId);
+    } else {
+      _episodeSubtitleDelayCache[epId] = delayMs / 1000.0;
+    }
+    AppSettings updater(AppSettings s) {
+      final nextMap = Map<String, int>.from(s.episodeSubtitleDelayMs);
+      if (delayMs == 0) {
+        nextMap.remove(epId);
+      } else {
+        nextMap.remove(epId);
+        nextMap[epId] = delayMs;
+        while (nextMap.length > 100) {
+          nextMap.remove(nextMap.keys.first);
+        }
+      }
+      return s.copyWith(episodeSubtitleDelayMs: nextMap);
+    }
+
+    if (immediate) {
+      _saveSettingsImmediate(updater);
+    } else {
+      _scheduleSettingsSave(updater);
     }
   }
 
@@ -110,9 +160,8 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
     }
     onUserInteraction();
     await _playerEngine.setSubtitleDelay(subtitleDelaySeconds);
-    _scheduleSettingsSave(
-      (s) => s.copyWith(subtitleDelayMs: (subtitleDelaySeconds * 1000).round()),
-    );
+    _updateSecondarySubtitleText(playerSnapshot.position);
+    _persistEpisodeSubtitleDelay(subtitleDelaySeconds, immediate: false);
     if (!_disposed) {
       _notifyStateChanged();
     }
@@ -128,10 +177,125 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
     }
     onUserInteraction();
     await _playerEngine.setSubtitleDelay(0.0);
-    _saveSettingsImmediate((s) => s.copyWith(subtitleDelayMs: 0));
+    _updateSecondarySubtitleText(playerSnapshot.position);
+    _persistEpisodeSubtitleDelay(0.0, immediate: true);
     if (!_disposed) {
       _notifyStateChanged();
     }
+  }
+
+  void _clearSecondarySubtitleState() {
+    _secondarySubtitleEpoch += 1;
+    secondarySubtitle = null;
+    _secondarySubtitleCues = const [];
+    _secondarySubtitleMaxDurationSec = 0.0;
+    if (secondarySubtitleTextNotifier.value != null) {
+      secondarySubtitleTextNotifier.value = null;
+    }
+  }
+
+  void _clearPrimarySubtitleCues() {
+    _primarySubtitleCuesEpoch += 1;
+    primarySubtitleCues = const [];
+    isLoadingPrimarySubtitleCues = false;
+  }
+
+  void _updateSecondarySubtitleText(Duration position) {
+    if (secondarySubtitle == null || _secondarySubtitleCues.isEmpty) {
+      if (secondarySubtitleTextNotifier.value != null) {
+        secondarySubtitleTextNotifier.value = null;
+      }
+      return;
+    }
+    final effectiveSec =
+        (position.inMilliseconds / 1000.0) - subtitleDelaySeconds;
+    final nextText = findActiveSubtitleCueText(
+      _secondarySubtitleCues,
+      effectiveSec,
+      maxCueDurationSeconds: _secondarySubtitleMaxDurationSec,
+    );
+    if (secondarySubtitleTextNotifier.value != nextText) {
+      secondarySubtitleTextNotifier.value = nextText;
+    }
+  }
+
+  Future<void> selectSecondarySubtitle(SubtitleTrack? track) async {
+    if (!capabilities.supportsSubtitles) return;
+    final epoch = ++_secondarySubtitleEpoch;
+    if (track == null) {
+      secondarySubtitle = null;
+      _secondarySubtitleCues = const [];
+      _secondarySubtitleMaxDurationSec = 0.0;
+      secondarySubtitleTextNotifier.value = null;
+      if (!_disposed) _notifyStateChanged();
+      return;
+    }
+    secondarySubtitle = track;
+    _secondarySubtitleCues = const [];
+    _secondarySubtitleMaxDurationSec = 0.0;
+    secondarySubtitleTextNotifier.value = null;
+    onUserInteraction();
+    if (!_disposed) _notifyStateChanged();
+
+    final raw = await _playbackRepository.fetchRawSubtitleVtt(track.url);
+    if (_disposed ||
+        epoch != _secondarySubtitleEpoch ||
+        secondarySubtitle?.url != track.url) {
+      return;
+    }
+    if (raw == null || raw.trim().isEmpty) {
+      _secondarySubtitleCues = const [];
+      secondarySubtitleTextNotifier.value = null;
+      _notifyStateChanged();
+      return;
+    }
+    final cues = parseSubtitleCues(raw);
+    var maxDur = 0.0;
+    for (final cue in cues) {
+      final dur = cue.endSeconds - cue.startSeconds;
+      if (dur > maxDur) maxDur = dur;
+    }
+    _secondarySubtitleCues = cues;
+    _secondarySubtitleMaxDurationSec = maxDur;
+    _updateSecondarySubtitleText(playerSnapshot.position);
+    if (!_disposed) {
+      _notifyStateChanged();
+    }
+  }
+
+  Future<void> _loadPrimarySubtitleCues(SubtitleTrack? track) async {
+    final epoch = ++_primarySubtitleCuesEpoch;
+    if (track == null || track.url.trim().isEmpty) {
+      primarySubtitleCues = const [];
+      isLoadingPrimarySubtitleCues = false;
+      return;
+    }
+    isLoadingPrimarySubtitleCues = true;
+    final raw = await _playbackRepository.fetchRawSubtitleVtt(track.url);
+    if (_disposed ||
+        epoch != _primarySubtitleCuesEpoch ||
+        selectedSubtitle?.url != track.url) {
+      return;
+    }
+    primarySubtitleCues =
+        (raw != null && raw.trim().isNotEmpty) ? parseSubtitleCues(raw) : const [];
+    isLoadingPrimarySubtitleCues = false;
+    if (!_disposed) {
+      _notifyStateChanged();
+    }
+  }
+
+  List<SubtitleCue> searchPrimarySubtitleCues(String query) {
+    final clean = normalizeViText(query);
+    if (clean.isEmpty) return primarySubtitleCues;
+    return primarySubtitleCues
+        .where((cue) => normalizeViText(cue.text).contains(clean))
+        .toList(growable: false);
+  }
+
+  Future<void> jumpToSubtitleCue(SubtitleCue cue) async {
+    final ms = (cue.startSeconds * 1000).round();
+    await seekTo(Duration(milliseconds: ms < 0 ? 0 : ms));
   }
 
   String _subtitleIdentityKey(SubtitleTrack track) =>
@@ -190,6 +354,7 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
       if (preferred != null) {
         selectedSubtitle = preferred;
         await _playerEngine.selectSubtitle(preferred);
+        unawaited(_loadPrimarySubtitleCues(preferred));
         if (subtitleDelaySeconds.abs() >= 0.01) {
           await _playerEngine.setSubtitleDelay(subtitleDelaySeconds);
         }
@@ -351,6 +516,8 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
         return track;
       }
       await _playerEngine.setSubtitleDelay(0.0);
+      _persistEpisodeSubtitleDelay(0.0, immediate: true);
+      unawaited(_loadPrimarySubtitleCues(track));
       if (_disposed ||
           epoch != _subtitleImportEpoch ||
           currentEpisode?.id != targetEpisodeId) {
@@ -679,6 +846,19 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
       subtitleDelaySeconds = preservedDelay;
       await _playerEngine.addExternalSubtitle(track);
       await _playerEngine.setSubtitleDelay(preservedDelay);
+      if (snapshot.cues.isNotEmpty) {
+        primarySubtitleCues = [
+          for (var i = 0; i < snapshot.cues.length; i += 1)
+            SubtitleCue(
+              index: i,
+              startSeconds: snapshot.cues[i].startSeconds,
+              endSeconds: snapshot.cues[i].endSeconds,
+              text: snapshot.cues[i].text,
+            ),
+        ];
+      } else {
+        unawaited(_loadPrimarySubtitleCues(track));
+      }
 
       if (!_disposed && isAiDubbingEnabled && snapshot.cues.isNotEmpty) {
         _setAiDubCues(snapshot.cues);
