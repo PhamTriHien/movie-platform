@@ -10,6 +10,7 @@ import 'core/platform/platform_info.dart';
 import 'domain/models/viewer_profile.dart';
 import 'ui/app_router.dart';
 import 'ui/core/app_theme.dart';
+import 'ui/core/tv_focus_utils.dart';
 import 'ui/core/user_error_formatter.dart';
 
 class AppScrollBehavior extends MaterialScrollBehavior {
@@ -126,10 +127,51 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
   ViewerProfile? _pendingPinProfile;
   String? _pinGateError;
   bool _verifyingGatePin = false;
+  late String _themeSurfaceMode;
+  late String _accentColorKey;
+  late ThemeData _cachedTheme;
+
+  static String _themeColorHexFor(String surfaceMode) =>
+      surfaceMode.trim().toLowerCase() == 'oled' ? '#000000' : '#0B0D14';
+
+  void _syncBrowserThemeColor(String surfaceMode) {
+    unawaited(
+      widget.dependencies.windowControl.syncThemeColor(
+        _themeColorHexFor(surfaceMode),
+      ),
+    );
+  }
+
+  void _handleSettingsChanged() {
+    final settings = widget.dependencies.settingsRepository.current;
+    if (settings.themeSurfaceMode == _themeSurfaceMode &&
+        settings.accentColorKey == _accentColorKey) {
+      return;
+    }
+    _themeSurfaceMode = settings.themeSurfaceMode;
+    _accentColorKey = settings.accentColorKey;
+    _cachedTheme = AppTheme.dark(
+      surfaceMode: _themeSurfaceMode,
+      accentColorKey: _accentColorKey,
+    );
+    _syncBrowserThemeColor(_themeSurfaceMode);
+    if (mounted) {
+      setState(() {});
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    final initialSettings = widget.dependencies.settingsRepository.current;
+    _themeSurfaceMode = initialSettings.themeSurfaceMode;
+    _accentColorKey = initialSettings.accentColorKey;
+    _cachedTheme = AppTheme.dark(
+      surfaceMode: _themeSurfaceMode,
+      accentColorKey: _accentColorKey,
+    );
+    widget.dependencies.settingsRepository.addListener(_handleSettingsChanged);
+    _syncBrowserThemeColor(_themeSurfaceMode);
     WidgetsBinding.instance.addObserver(this);
     _stopWebStorageListener = PlatformInfo.listenWebStorageChanges(
       _handleWebStorageChange,
@@ -139,6 +181,19 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _handleInitialDeepLink();
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant MoviePlatformApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.dependencies.settingsRepository !=
+        widget.dependencies.settingsRepository) {
+      oldWidget.dependencies.settingsRepository
+          .removeListener(_handleSettingsChanged);
+      widget.dependencies.settingsRepository
+          .addListener(_handleSettingsChanged);
+      _handleSettingsChanged();
+    }
   }
 
   void _handleWebStorageChange(String? key) {
@@ -339,12 +394,18 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
 
   Widget _buildProfileGateOverlay(BuildContext context) {
     final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final secondaryTextColor = textTheme.bodySmall?.color ??
+        colorScheme.onSurface.withValues(alpha: 0.72);
     final profiles = widget.dependencies.profileRepository.profiles;
     final pendingTarget = _pendingPinProfile;
 
     return Positioned.fill(
-      child: Material(
-        color: colors.background.withValues(alpha: 0.98),
+      child: FocusScope(
+        autofocus: true,
+        child: Material(
+          color: colors.background.withValues(alpha: 0.98),
         child: SafeArea(
           child: Center(
             child: SingleChildScrollView(
@@ -385,26 +446,30 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
                                     ? 'Nhập mã PIN 4 chữ số để mở hồ sơ này'
                                     : 'Nhập mã PIN phụ huynh để chuyển hồ sơ',
                                 textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  color: AppTheme.textSecondary,
+                                style: TextStyle(
+                                  color: secondaryTextColor,
                                   fontSize: 13,
                                 ),
                               ),
                               const SizedBox(height: 18),
                               SizedBox(
                                 width: 220,
-                                child: TextField(
+                                child: TvTextFieldEscape(
                                   controller: _pinGateController,
-                                  obscureText: true,
-                                  maxLength: 4,
-                                  autofocus: true,
-                                  textAlign: TextAlign.center,
-                                  keyboardType: TextInputType.number,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Mã PIN',
-                                    counterText: '',
+                                  builder: (context, focusNode) => TextField(
+                                    controller: _pinGateController,
+                                    focusNode: focusNode,
+                                    obscureText: true,
+                                    maxLength: 4,
+                                    autofocus: true,
+                                    textAlign: TextAlign.center,
+                                    keyboardType: TextInputType.number,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Mã PIN',
+                                      counterText: '',
+                                    ),
+                                    onSubmitted: (_) => _submitGatePin(),
                                   ),
-                                  onSubmitted: (_) => _submitGatePin(),
                                 ),
                               ),
                               if (_pinGateError != null) ...[
@@ -412,8 +477,8 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
                                 Text(
                                   _pinGateError!,
                                   textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                    color: AppTheme.danger,
+                                  style: TextStyle(
+                                    color: colorScheme.error,
                                     fontSize: 13,
                                   ),
                                 ),
@@ -471,96 +536,119 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
                             spacing: 20,
                             runSpacing: 20,
                             children: [
-                              for (final p in profiles)
-                                InkWell(
-                                  borderRadius: BorderRadius.circular(16),
-                                  onTap: () => _selectProfileFromGate(p),
-                                  child: Container(
-                                    width: 128,
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 16,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: colors.surface,
+                              for (var i = 0; i < profiles.length; i++)
+                                Builder(
+                                  builder: (context) {
+                                    final p = profiles[i];
+                                    final isActive = widget.dependencies
+                                            .profileRepository
+                                            .activeProfileId ==
+                                        p.id;
+                                    return TvFocusable(
+                                      autofocus: i == 0,
                                       borderRadius: BorderRadius.circular(16),
-                                      border: Border.all(
-                                        color: widget.dependencies
-                                                    .profileRepository
-                                                    .activeProfileId ==
-                                                p.id
-                                            ? colors.primary
-                                                .withValues(alpha: 0.75)
-                                            : AppTheme.borderSubtle,
-                                      ),
-                                    ),
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Stack(
-                                          clipBehavior: Clip.none,
-                                          children: [
-                                            CircleAvatar(
-                                              radius: 30,
-                                              backgroundColor:
-                                                  Color(p.avatarColorHex),
-                                              child: Icon(
-                                                p.isKids
-                                                    ? Icons.child_care
-                                                    : Icons.person,
-                                                size: 30,
-                                                color: Colors.black,
-                                              ),
+                                      scaleOnFocus: 1.04,
+                                      scaleOnHover: 1.03,
+                                      semanticLabel: p.name,
+                                      onTap: () => _selectProfileFromGate(p),
+                                      builder: (context, isFocused, isHovered) {
+                                        return Container(
+                                          width: 128,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 16,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: isHovered
+                                                ? colors.surfaceElevated
+                                                : colors.surface,
+                                            borderRadius:
+                                                BorderRadius.circular(16),
+                                            border: Border.all(
+                                              color: isActive || isHovered
+                                                  ? colorScheme.primary
+                                                      .withValues(alpha: 0.75)
+                                                  : colorScheme.outline,
                                             ),
-                                            if (p.hasPin)
-                                              Positioned(
-                                                right: -2,
-                                                bottom: -2,
-                                                child: Container(
-                                                  padding:
-                                                      const EdgeInsets.all(4),
-                                                  decoration: BoxDecoration(
-                                                    color: colors.surfaceElevated,
-                                                    shape: BoxShape.circle,
-                                                    border: Border.all(
-                                                      color: colors.primary,
+                                          ),
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Stack(
+                                                clipBehavior: Clip.none,
+                                                children: [
+                                                  CircleAvatar(
+                                                    radius: 30,
+                                                    backgroundColor: Color(
+                                                      p.avatarColorHex,
+                                                    ),
+                                                    child: Icon(
+                                                      p.isKids
+                                                          ? Icons.child_care
+                                                          : Icons.person,
+                                                      size: 30,
+                                                      color: Colors.black,
                                                     ),
                                                   ),
-                                                  child: Icon(
-                                                    Icons.lock_rounded,
-                                                    size: 12,
-                                                    color: colors.primary,
-                                                  ),
+                                                  if (p.hasPin)
+                                                    Positioned(
+                                                      right: -2,
+                                                      bottom: -2,
+                                                      child: Container(
+                                                        padding:
+                                                            const EdgeInsets
+                                                                .all(4),
+                                                        decoration:
+                                                            BoxDecoration(
+                                                          color: colors
+                                                              .surfaceElevated,
+                                                          shape:
+                                                              BoxShape.circle,
+                                                          border: Border.all(
+                                                            color: colorScheme
+                                                                .primary,
+                                                          ),
+                                                        ),
+                                                        child: Icon(
+                                                          Icons.lock_rounded,
+                                                          size: 12,
+                                                          color: colorScheme
+                                                              .primary,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 10),
+                                              Text(
+                                                p.name,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                textAlign: TextAlign.center,
+                                                style: TextStyle(
+                                                  fontWeight: FontWeight.w700,
+                                                  fontSize: 14,
+                                                  color: colorScheme.onSurface,
                                                 ),
                                               ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 10),
-                                        Text(
-                                          p.name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          textAlign: TextAlign.center,
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.w700,
-                                            fontSize: 14,
+                                              if (_maturityBadgeLabel(p)
+                                                  .isNotEmpty) ...[
+                                                const SizedBox(height: 4),
+                                                Text(
+                                                  _maturityBadgeLabel(p),
+                                                  style: TextStyle(
+                                                    color: colorScheme.primary,
+                                                    fontSize: 11,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
                                           ),
-                                        ),
-                                        if (_maturityBadgeLabel(p)
-                                            .isNotEmpty) ...[
-                                          const SizedBox(height: 4),
-                                          Text(
-                                            _maturityBadgeLabel(p),
-                                            style: TextStyle(
-                                              color: colors.primary,
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                  ),
+                                        );
+                                      },
+                                    );
+                                  },
                                 ),
                             ],
                           ),
@@ -569,7 +657,7 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
                             Text(
                               _pinGateError!,
                               textAlign: TextAlign.center,
-                              style: const TextStyle(color: AppTheme.danger),
+                              style: TextStyle(color: colorScheme.error),
                             ),
                           ],
                         ],
@@ -579,11 +667,14 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
           ),
         ),
       ),
+      ),
     );
   }
 
   @override
   void dispose() {
+    widget.dependencies.settingsRepository
+        .removeListener(_handleSettingsChanged);
     _webAuthStorageDebounce?.cancel();
     _pinGateController.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -597,47 +688,47 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: widget.dependencies.settingsRepository,
-      builder: (context, _) {
-        final settings = widget.dependencies.settingsRepository.current;
-        return MaterialApp.router(
-          title: 'Rạp Phim Trực Tuyến',
-          debugShowCheckedModeBanner: false,
-          scaffoldMessengerKey: _scaffoldMessengerKey,
-          scrollBehavior: const AppScrollBehavior(),
-          shortcuts: <ShortcutActivator, Intent>{
-            ...WidgetsApp.defaultShortcuts,
-            const SingleActivator(LogicalKeyboardKey.select):
-                const ActivateIntent(),
-            const SingleActivator(LogicalKeyboardKey.gameButtonA):
-                const ActivateIntent(),
-            const SingleActivator(LogicalKeyboardKey.goBack):
-                const DismissIntent(),
-            const SingleActivator(LogicalKeyboardKey.browserBack):
-                const DismissIntent(),
-          },
-          theme: AppTheme.dark(
-            surfaceMode: settings.themeSurfaceMode,
-            accentColorKey: settings.accentColorKey,
-          ),
-          routerConfig: _router,
-          builder: (context, child) {
-            return ListenableBuilder(
-              listenable: widget.dependencies.profileRepository,
-              builder: (context, _) {
-                final content = child ?? const SizedBox.shrink();
-                if (!_shouldShowProfileGate()) {
-                  return content;
-                }
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    content,
-                    _buildProfileGateOverlay(context),
-                  ],
-                );
-              },
+    return MaterialApp.router(
+      title: 'Rạp Phim Trực Tuyến',
+      debugShowCheckedModeBanner: false,
+      scaffoldMessengerKey: _scaffoldMessengerKey,
+      scrollBehavior: const AppScrollBehavior(),
+      shortcuts: <ShortcutActivator, Intent>{
+        ...WidgetsApp.defaultShortcuts,
+        const SingleActivator(LogicalKeyboardKey.select):
+            const ActivateIntent(),
+        const SingleActivator(LogicalKeyboardKey.gameButtonA):
+            const ActivateIntent(),
+        const SingleActivator(LogicalKeyboardKey.goBack):
+            const DismissIntent(),
+        const SingleActivator(LogicalKeyboardKey.browserBack):
+            const DismissIntent(),
+      },
+      theme: _cachedTheme,
+      routerConfig: _router,
+      builder: (context, child) {
+        return ListenableBuilder(
+          listenable: widget.dependencies.profileRepository,
+          builder: (context, _) {
+            final content = child ?? const SizedBox.shrink();
+            if (!_shouldShowProfileGate()) {
+              return content;
+            }
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                ExcludeFocus(
+                  excluding: true,
+                  child: ExcludeSemantics(
+                    excluding: true,
+                    child: IgnorePointer(
+                      ignoring: true,
+                      child: content,
+                    ),
+                  ),
+                ),
+                _buildProfileGateOverlay(context),
+              ],
             );
           },
         );

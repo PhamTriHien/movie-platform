@@ -13,6 +13,7 @@ import 'package:movie_client_app/data/repositories/offline_repository.dart';
 import 'package:movie_client_app/data/services/api_client.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
 import 'package:movie_client_app/data/services/platform_window_service_io.dart';
+import 'package:movie_client_app/data/services/pwa_install_service.dart';
 import 'package:movie_client_app/data/services/secure_key_value_store.dart';
 import 'package:movie_client_app/domain/models/auth_models.dart';
 import 'package:movie_client_app/domain/models/offline_models.dart';
@@ -284,6 +285,155 @@ void main() {
       expect(pipTransitions, [true, false]);
       expect(receivedCommands, ['togglePlayPause', 'seekForward', 'next']);
     });
+
+    test(
+      'forwards optional PiP geometry/title, artist/album metadata, and handles web-only no-ops safely',
+      () async {
+        final supportsPip = Platform.isAndroid || Platform.isWindows;
+        expect(
+          await service.enterPictureInPicture(
+            aspectWidth: 16,
+            aspectHeight: 9,
+            sourceRect: const Rect.fromLTRB(10, 20, 650, 380),
+            title: 'Siêu Phẩm',
+            subtitle: 'Tập 5',
+          ),
+          supportsPip,
+        );
+        expect(
+          await service.setPipPlaybackState(
+            isPlaying: true,
+            autoEnterEnabled: true,
+            aspectWidth: 16,
+            aspectHeight: 9,
+            sourceRect: const Rect.fromLTRB(0, 0, 1280, 720),
+            title: 'Siêu Phẩm',
+            subtitle: 'Tập 5',
+          ),
+          supportsPip,
+        );
+        expect(
+          await service.updateMediaMetadata(
+            title: 'Siêu Phẩm',
+            subtitle: 'Tập 5',
+            artist: 'Đạo diễn A',
+            album: 'Mùa 1',
+            artworkUrl: 'https://cdn.example.com/art.jpg',
+            isPlaying: true,
+            canGoNext: true,
+            canGoPrevious: true,
+          ),
+          isTrue,
+        );
+        await service.updateMediaPositionState(
+          durationSeconds: 1800,
+          positionSeconds: 420,
+          playbackRate: 1.25,
+        );
+        await service.syncThemeColor('#0A0A0A');
+
+        if (supportsPip) {
+          final enterCall = recordedCalls
+              .firstWhere((c) => c.method == 'enterPictureInPicture');
+          final enterArgs = enterCall.arguments as Map<Object?, Object?>;
+          expect(enterArgs['aspectWidth'], 16.0);
+          expect(enterArgs['aspectHeight'], 9.0);
+          expect(enterArgs['sourceRect'], {
+            'left': 10,
+            'top': 20,
+            'right': 650,
+            'bottom': 380,
+          });
+          expect(enterArgs['title'], 'Siêu Phẩm');
+          expect(enterArgs['subtitle'], 'Tập 5');
+        }
+
+        final metaCall = recordedCalls
+            .firstWhere((c) => c.method == 'updateMediaMetadata');
+        final metaArgs = metaCall.arguments as Map<Object?, Object?>;
+        expect(metaArgs['artist'], 'Đạo diễn A');
+        expect(metaArgs['album'], 'Mùa 1');
+      },
+    );
+  });
+
+  group('PwaInstallService update hooks & OfflineDownloadStatus', () {
+    test(
+      'exposes updateAvailableListenable and applyAppUpdate on IO and overrides',
+      () {
+        final defaultPwa = PwaInstallService();
+        addTearDown(defaultPwa.dispose);
+        expect(defaultPwa.updateAvailableListenable.value, isFalse);
+        expect(defaultPwa.applyAppUpdate(), isFalse);
+
+        final updateNotifier = ValueNotifier<bool>(true);
+        var applied = false;
+        final overridePwa = PwaInstallService(
+          updateAvailableOverride: updateNotifier,
+          applyAppUpdateOverride: () {
+            applied = true;
+            updateNotifier.value = false;
+            return true;
+          },
+        );
+        addTearDown(() {
+          overridePwa.dispose();
+          updateNotifier.dispose();
+        });
+        expect(overridePwa.updateAvailableListenable.value, isTrue);
+        expect(overridePwa.applyAppUpdate(), isTrue);
+        expect(applied, isTrue);
+        expect(overridePwa.updateAvailableListenable.value, isFalse);
+      },
+    );
+
+    test(
+      'OfflineDownloadStatus parses downloading/failed and gates LocalOfflineRecord.isPlayable',
+      () {
+        expect(
+          OfflineDownloadStatus.fromString('downloading'),
+          OfflineDownloadStatus.downloading,
+        );
+        expect(
+          OfflineDownloadStatus.fromString('failed'),
+          OfflineDownloadStatus.failed,
+        );
+        final futureExpiry = DateTime.now().toUtc().add(const Duration(days: 5));
+        final base = LocalOfflineRecord(
+          id: 'dl-check',
+          episodeId: 'ep-check',
+          titleSlug: 'phim',
+          titleName: 'Phim',
+          episodeTitle: 'Tập 1',
+          localManifestPath: '/tmp/playlist.m3u8',
+          drmMode: OfflineDrmMode.widevineOffline,
+          licenseExpiresAt: futureExpiry,
+          status: OfflineDownloadStatus.downloading,
+          progressPercent: 0,
+          createdAt: DateTime.utc(2026, 1, 1),
+        );
+        expect(base.isPlayable, isFalse);
+        expect(
+          base.copyWith(status: OfflineDownloadStatus.failed).isPlayable,
+          isFalse,
+        );
+        expect(
+          base
+              .copyWith(status: OfflineDownloadStatus.active, progressPercent: 50)
+              .isPlayable,
+          isFalse,
+        );
+        expect(
+          base
+              .copyWith(
+                status: OfflineDownloadStatus.active,
+                progressPercent: 100,
+              )
+              .isPlayable,
+          isTrue,
+        );
+      },
+    );
   });
 
   group('ConnectivityMonitor & AppShell offline banner', () {
@@ -660,5 +810,125 @@ void main() {
       }
       }, _PassthroughHttpOverrides());
     });
+
+    test(
+      'authorizeAndDownload fetches offline VTT subtitle, forwards it on playback, and deletes it on removeDownload',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          const vttText =
+              'WEBVTT\n\n00:00:00.000 --> 00:00:04.000\nPhụ đề ngoại tuyến\n';
+          final segBytes =
+              Uint8List.fromList([0x47, 0x40, 0x00, 0x10, 1, 2, 3, 4]);
+          final mediaServer =
+              await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          mediaServer.listen((request) async {
+            if (request.uri.path == '/hls/playlist.m3u8') {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..write('#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n');
+            } else if (request.uri.path == '/hls/seg0.ts') {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..add(segBytes);
+            } else if (request.uri.path == '/subs/vi.vtt') {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..write(vttText);
+            } else {
+              request.response.statusCode = HttpStatus.notFound;
+            }
+            await request.response.close();
+          });
+
+          final mockApiClient = ApiClient(
+            baseUrl: 'http://localhost:4000',
+            httpClient: MockClient((request) async {
+              if (request.url.path == '/v1/offline/authorize') {
+                return http.Response(
+                  jsonEncode({
+                    'id': 'dl-sub-1',
+                    'episodeId': 'ep-sub-repo',
+                    'deviceId': 'dev-1',
+                    'drmMode': 'desktop_aes256',
+                    'licenseExpiresAt': DateTime.now()
+                        .toUtc()
+                        .add(const Duration(days: 7))
+                        .toIso8601String(),
+                    'status': 'active',
+                    'streamType': 'hls',
+                    'manifestUrl':
+                        'http://127.0.0.1:${mediaServer.port}/hls/playlist.m3u8',
+                    'createdAt': DateTime.now().toUtc().toIso8601String(),
+                  }),
+                  200,
+                );
+              }
+              return http.Response('{}', 200);
+            }),
+          );
+
+          final db = LocalOfflineDb(
+            databaseFactoryOverride: databaseFactoryFfi,
+            databasePathOverride: p.join(tempDir.path, 'offline_sub.db'),
+          );
+          addTearDown(db.close);
+
+          final repo = OfflineRepository(
+            apiClient: mockApiClient,
+            authSession: _StubAuthSession(),
+            localDb: db,
+            desktopVault: vault,
+            androidBridge: AndroidMedia3OfflineBridge(),
+          );
+          addTearDown(repo.dispose);
+
+          const episode = EpisodeItem(
+            id: 'ep-sub-repo',
+            slug: 'tap-1',
+            episodeNumber: 1,
+            title: 'Tập 1',
+            durationSeconds: 1200,
+            isFreePreview: true,
+            drmProtected: false,
+          );
+          const title = TitleDetail(
+            id: 't-sub',
+            slug: 'phim-co-phu-de',
+            type: TitleType.movie,
+            title: 'Phim Có Phụ Đề',
+            genres: [],
+            seasons: [],
+            episodes: [episode],
+          );
+
+          try {
+            final record = await repo.authorizeAndDownload(
+              title: title,
+              episode: episode,
+              subtitleUrl: 'http://127.0.0.1:${mediaServer.port}/subs/vi.vtt',
+              subtitleLanguage: 'vi',
+              subtitleLabel: 'Tiếng Việt',
+            );
+            expect(record.isPlayable, isTrue);
+            expect(record.localSubtitlePath, isNotNull);
+            expect(record.subtitleLanguage, 'vi');
+            expect(record.subtitleLabel, 'Tiếng Việt');
+            expect(await File(record.localSubtitlePath!).exists(), isTrue);
+
+            final prepared = await repo.prepareOfflinePlayback(record);
+            expect(prepared.localSubtitlePath, record.localSubtitlePath);
+            expect(prepared.subtitleLanguage, 'vi');
+            expect(prepared.subtitleLabel, 'Tiếng Việt');
+            await prepared.vaultSession?.close();
+
+            await repo.removeDownload(record);
+            expect(await File(record.localSubtitlePath!).exists(), isFalse);
+            expect(await db.getById(record.id), isNull);
+          } finally {
+            await mediaServer.close(force: true);
+          }
+        }, _PassthroughHttpOverrides());
+      },
+    );
   });
 }

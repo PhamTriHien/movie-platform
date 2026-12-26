@@ -112,10 +112,18 @@ test('security middleware adds headers and rate limiter enforces 429', () => {
     makeRes(),
     () => trustedPasses.push(1)
   );
+  const trustedSpoofBlocked = makeRes();
   trustedLimiter(
     { ip: '10.0.0.1', app: trustedApp, get: (h) => (h === 'x-forwarded-for' ? '2.2.2.2' : '') },
-    makeRes(),
+    trustedSpoofBlocked,
     () => trustedPasses.push(2)
+  );
+  assert.equal(trustedPasses.length, 1);
+  assert.equal(trustedSpoofBlocked.code, 429);
+  trustedLimiter(
+    { ip: '10.0.0.2', app: trustedApp, get: () => '' },
+    makeRes(),
+    () => trustedPasses.push(3)
   );
   assert.equal(trustedPasses.length, 2);
 });
@@ -333,43 +341,47 @@ test('watch-party REST and WebSocket server sync state and chat cleanly', async 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
 
-  const hostWs = new WebSocket(`ws://127.0.0.1:${port}/v1/watch-party/ws?code=${room.code}&name=Host&role=host`);
+  const hostWs = new WebSocket(
+    `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${room.code}&name=Host&role=host&hostToken=${encodeURIComponent(room.hostToken)}`
+  );
   const guestWs = new WebSocket(`ws://127.0.0.1:${port}/v1/watch-party/ws?code=${room.code}&name=Guest`);
 
   const guestMessages = [];
-  await new Promise((resolve) => {
-    let openCount = 0;
-    const onOpen = () => {
-      openCount += 1;
-      if (openCount === 2) resolve();
-    };
-    hostWs.on('open', onOpen);
-    guestWs.on('open', onOpen);
-    guestWs.on('message', (data) => {
-      guestMessages.push(JSON.parse(data.toString()));
+  try {
+    await new Promise((resolve) => {
+      let openCount = 0;
+      const onOpen = () => {
+        openCount += 1;
+        if (openCount === 2) resolve();
+      };
+      hostWs.on('open', onOpen);
+      guestWs.on('open', onOpen);
+      guestWs.on('message', (data) => {
+        guestMessages.push(JSON.parse(data.toString()));
+      });
     });
-  });
 
-  hostWs.send(
-    JSON.stringify({
-      type: 'state_sync',
-      playing: true,
-      positionSeconds: 42.5,
-      playbackRate: 1.25,
-      episodeId: 'ep-1',
-    })
-  );
-  hostWs.send(JSON.stringify({ type: 'chat_message', text: 'Chào cả nhà!' }));
+    hostWs.send(
+      JSON.stringify({
+        type: 'state_sync',
+        playing: true,
+        positionSeconds: 42.5,
+        playbackRate: 1.25,
+        episodeId: 'ep-1',
+      })
+    );
+    hostWs.send(JSON.stringify({ type: 'chat_message', text: 'Chào cả nhà!' }));
 
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  assert.ok(guestMessages.some((m) => m.type === 'state_sync' && m.state.positionSeconds === 42.5));
-  assert.ok(guestMessages.some((m) => m.type === 'chat_message' && m.message.text === 'Chào cả nhà!'));
-  assert.equal(getWatchPartyStats().activeRooms, 1);
-
-  hostWs.close();
-  guestWs.close();
-  wsBridge.close();
-  await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.ok(guestMessages.some((m) => m.type === 'state_sync' && m.state.positionSeconds === 42.5));
+    assert.ok(guestMessages.some((m) => m.type === 'chat_message' && m.message.text === 'Chào cả nhà!'));
+    assert.equal(getWatchPartyStats().activeRooms, 1);
+  } finally {
+    hostWs.close();
+    guestWs.close();
+    wsBridge.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('watch-party blocks ?role=host hijack without hostToken, allows valid hostToken, and enforces 50-client limit', async () => {

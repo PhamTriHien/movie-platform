@@ -231,17 +231,17 @@ async function searchWithMeilisearch({ q, type, genre, country, year, category, 
   };
 }
 
-function getPostgresOrderClause(sort, hasQuery) {
+function getPostgresOrderClause(sort, hasQuery, alias = 't') {
   if (sort === 'rating') {
-    return `CASE WHEN (t.seo_meta->>'rating') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (t.seo_meta->>'rating')::numeric ELSE NULL END DESC NULLS LAST, t.release_year DESC NULLS LAST, t.created_at DESC`;
+    return `CASE WHEN (${alias}.seo_meta->>'rating') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (${alias}.seo_meta->>'rating')::numeric ELSE NULL END DESC NULLS LAST, ${alias}.release_year DESC NULLS LAST, ${alias}.created_at DESC`;
   }
   if (sort === 'year') {
-    return `t.release_year DESC NULLS LAST, t.created_at DESC`;
+    return `${alias}.release_year DESC NULLS LAST, ${alias}.created_at DESC`;
   }
   if (!hasQuery) {
-    return `t.created_at DESC, t.release_year DESC NULLS LAST`;
+    return `${alias}.created_at DESC, ${alias}.release_year DESC NULLS LAST`;
   }
-  return `rank_score DESC, t.release_year DESC NULLS LAST, t.created_at DESC`;
+  return `rank_score DESC, ${alias}.release_year DESC NULLS LAST, ${alias}.created_at DESC`;
 }
 
 function buildPostgresCategoryClause(category) {
@@ -290,7 +290,7 @@ function buildPostgresCategoryClause(category) {
 function isWordSimilarityUnavailableError(err) {
   if (!err) return false;
   if (err.code === '42883') return true;
-  return /word_similarity/i.test(String(err.message || ''));
+  return /word_similarity|<%/i.test(String(err.message || ''));
 }
 
 async function runPostgresSearchQueries({
@@ -300,48 +300,40 @@ async function runPostgresSearchQueries({
   country,
   year,
   categoryClause,
-  orderClause,
+  innerOrderClause,
+  outerOrderClause,
   limit,
   offset,
   useWordSimilarity,
   kids = false,
 }) {
   const similarityCondition = useWordSimilarity
-    ? `extensions.word_similarity(n.q, t.search_text) > 0.3`
-    : `extensions.similarity(t.search_text, n.q) > 0.15`;
+    ? `n.q OPERATOR(extensions.<%) t.search_text`
+    : `t.search_text OPERATOR(extensions.%) n.q`;
   const rankExpr = useWordSimilarity
     ? `GREATEST(extensions.word_similarity(n.q, t.search_text), extensions.similarity(t.search_text, n.q))`
     : `extensions.similarity(t.search_text, n.q)`;
   const kidsClause = kids ? ` AND ${buildPostgresKidsSafeSqlCondition('t')}` : '';
 
-  const countResult = await query(
-    `WITH normalized AS (
-       SELECT trim(movie.immutable_unaccent(coalesce($1, ''))) AS q
-     )
-     SELECT count(*)::int AS total
-     FROM movie.titles t
-     CROSS JOIN normalized n
-     WHERE t.status = 'published'
-       AND ${categoryClause}${kidsClause}
-       AND ($2::text IS NULL OR t.type = $2)
-       AND ($4::int IS NULL OR t.release_year = $4)
-       AND ($5::text IS NULL OR t.country_code = $5)
-       AND (
-         $3::text IS NULL
-         OR EXISTS (
-           SELECT 1
-           FROM movie.title_genres tg
-           JOIN movie.genres g ON g.id = tg.genre_id
-           WHERE tg.title_id = t.id AND g.slug = $3
+  const whereClause = `WHERE t.status = 'published'
+         AND ${categoryClause}${kidsClause}
+         AND ($2::text IS NULL OR t.type = $2)
+         AND ($4::int IS NULL OR t.release_year = $4)
+         AND ($5::text IS NULL OR t.country_code = $5)
+         AND (
+           $3::text IS NULL
+           OR EXISTS (
+             SELECT 1
+             FROM movie.title_genres tg
+             JOIN movie.genres g ON g.id = tg.genre_id
+             WHERE tg.title_id = t.id AND g.slug = $3
+           )
          )
-       )
-       AND (
-         n.q = ''
-         OR t.search_text ILIKE '%' || n.q || '%'
-         OR ${similarityCondition}
-       )`,
-    [q || '', type || null, genre || null, year ?? null, country || null]
-  );
+         AND (
+           n.q = ''
+           OR t.search_text ILIKE '%' || n.q || '%'
+           OR ${similarityCondition}
+         )`;
 
   const searchResult = await query(
     `WITH normalized AS (
@@ -365,29 +357,12 @@ async function runPostgresSearchQueries({
          CASE
            WHEN n.q = '' THEN 1.0::real
            ELSE ${rankExpr}
-         END AS rank_score
+         END AS rank_score,
+         count(*) OVER()::int AS total_count
        FROM movie.titles t
        CROSS JOIN normalized n
-       WHERE t.status = 'published'
-         AND ${categoryClause}${kidsClause}
-         AND ($2::text IS NULL OR t.type = $2)
-         AND ($4::int IS NULL OR t.release_year = $4)
-         AND ($5::text IS NULL OR t.country_code = $5)
-         AND (
-           $3::text IS NULL
-           OR EXISTS (
-             SELECT 1
-             FROM movie.title_genres tg
-             JOIN movie.genres g ON g.id = tg.genre_id
-             WHERE tg.title_id = t.id AND g.slug = $3
-           )
-         )
-         AND (
-           n.q = ''
-           OR t.search_text ILIKE '%' || n.q || '%'
-           OR ${similarityCondition}
-         )
-       ORDER BY ${orderClause}
+       ${whereClause}
+       ORDER BY ${innerOrderClause}
        LIMIT $6
        OFFSET $7
      )
@@ -404,6 +379,7 @@ async function runPostgresSearchQueries({
        h.poster_url,
        h.backdrop_url,
        h.seo_meta,
+       h.total_count,
        EXISTS (
          SELECT 1
          FROM movie.episodes e
@@ -426,15 +402,29 @@ async function runPostgresSearchQueries({
          '[]'::jsonb
        ) AS genres
      FROM hits h
-     JOIN movie.titles t ON t.id = h.id
-     ORDER BY ${orderClause}`,
+     ORDER BY ${outerOrderClause}`,
     [q || '', type || null, genre || null, year ?? null, country || null, limit, offset]
   );
+
+  let total = searchResult.rows[0]?.total_count ?? 0;
+  if (searchResult.rows.length === 0 && offset > 0) {
+    const countResult = await query(
+      `WITH normalized AS (
+         SELECT trim(movie.immutable_unaccent(coalesce($1, ''))) AS q
+       )
+       SELECT count(*)::int AS total
+       FROM movie.titles t
+       CROSS JOIN normalized n
+       ${whereClause}`,
+      [q || '', type || null, genre || null, year ?? null, country || null]
+    );
+    total = countResult.rows[0]?.total ?? 0;
+  }
 
   const mapped = searchResult.rows.map(mapTitleSummaryRow);
   return {
     items: kids ? mapped.filter(isKidsSafeTitle) : mapped,
-    total: countResult.rows[0]?.total ?? 0,
+    total,
   };
 }
 
@@ -443,7 +433,8 @@ async function searchWithPostgres({ q, type, genre, country, year, category, sor
   const hasQuery = Boolean(typeof q === 'string' && q.trim());
   const categoryClause = buildPostgresCategoryClause(category);
   const effectiveSort = category === 'top-rated' && sort === 'latest' && !hasQuery ? 'rating' : sort;
-  const orderClause = getPostgresOrderClause(effectiveSort, hasQuery);
+  const innerOrderClause = getPostgresOrderClause(effectiveSort, hasQuery, 't');
+  const outerOrderClause = getPostgresOrderClause(effectiveSort, hasQuery, 'h');
 
   let rowsResult;
   try {
@@ -454,7 +445,8 @@ async function searchWithPostgres({ q, type, genre, country, year, category, sor
       country,
       year,
       categoryClause,
-      orderClause,
+      innerOrderClause,
+      outerOrderClause,
       limit,
       offset,
       useWordSimilarity: true,
@@ -471,7 +463,8 @@ async function searchWithPostgres({ q, type, genre, country, year, category, sor
       country,
       year,
       categoryClause,
-      orderClause,
+      innerOrderClause,
+      outerOrderClause,
       limit,
       offset,
       useWordSimilarity: false,
@@ -711,7 +704,7 @@ async function getDbSuggestionPool(rawQuery, { kids = false } = {}) {
          AND n.q <> ''
          AND (
            t.search_text ILIKE '%' || n.q || '%'
-           OR extensions.word_similarity(n.q, t.search_text) > 0.25
+           OR n.q OPERATOR(extensions.<%) t.search_text
          )
        ORDER BY extensions.word_similarity(n.q, t.search_text) DESC, t.release_year DESC NULLS LAST
        LIMIT 25`,

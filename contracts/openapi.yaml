@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Movie Platform API
-  version: 1.0.0
-  description: Cross-platform streaming backend supporting SEO catalog, Widevine DRM proxy, PayOS billing, and offline downloads.
+  version: 1.0.29
+  description: Cross-platform streaming backend supporting SEO catalog, Widevine DRM proxy, PayOS billing, realtime presence/handoff, trickplay previews, and offline downloads.
 servers:
   - url: http://localhost:4000
     description: Local API server
@@ -839,6 +839,10 @@ components:
           type: [number, "null"]
         introEndSeconds:
           type: [number, "null"]
+        recapStartSeconds:
+          type: [number, "null"]
+        recapEndSeconds:
+          type: [number, "null"]
         outroStartSeconds:
           type: [number, "null"]
         votes:
@@ -846,6 +850,229 @@ components:
         source:
           type: string
           enum: [admin, community, series_fallback]
+    AiDubCue:
+      type: object
+      required: [startSeconds, endSeconds, text]
+      properties:
+        index:
+          type: integer
+        startSeconds:
+          type: number
+        endSeconds:
+          type: number
+        text:
+          type: string
+        speaker:
+          type: [string, "null"]
+          description: Normalized speaker identifier detected from cue diarization or prefix tags
+        speakerName:
+          type: [string, "null"]
+          description: Human-readable character or speaker name when identified
+        suggestedVoice:
+          type: [string, "null"]
+          description: Recommended AI dubbing voice ID mapped to the detected speaker
+    AiDubCuesResponse:
+      type: object
+      required: [cues, totalCues]
+      properties:
+        cues:
+          type: array
+          items:
+            $ref: "#/components/schemas/AiDubCue"
+        totalCues:
+          type: integer
+        track:
+          type: [object, "null"]
+        progressiveJob:
+          type: [object, "null"]
+    TrickplayGenerateRequest:
+      type: object
+      required: [streamUrl]
+      properties:
+        streamUrl:
+          type: string
+          format: uri
+        episodeId:
+          type: [string, "null"]
+        titleSlug:
+          type: [string, "null"]
+        durationSeconds:
+          type: [number, "null"]
+          minimum: 1
+        intervalSeconds:
+          type: number
+          minimum: 1
+          default: 10
+        columns:
+          type: integer
+          minimum: 1
+          default: 5
+        rows:
+          type: integer
+          minimum: 1
+          default: 5
+        thumbWidth:
+          type: integer
+          minimum: 64
+          default: 160
+        thumbHeight:
+          type: integer
+          minimum: 36
+          default: 90
+    TrickplayGenerateResponse:
+      type: object
+      required: [cacheId, status, vttUrl]
+      properties:
+        cacheId:
+          type: string
+        status:
+          type: string
+          enum: [queued, processing, ready, failed]
+        vttUrl:
+          type: string
+        sheetCount:
+          type: integer
+        readySheets:
+          type: integer
+        totalSheets:
+          type: integer
+        intervalSeconds:
+          type: number
+        columns:
+          type: integer
+        rows:
+          type: integer
+        thumbWidth:
+          type: integer
+        thumbHeight:
+          type: integer
+    SseTicketResponse:
+      type: object
+      required: [ticket, expiresInSeconds]
+      properties:
+        ticket:
+          type: string
+          description: Single-use opaque SSE connection ticket
+        expiresInSeconds:
+          type: integer
+          example: 30
+    OnlineDevice:
+      type: object
+      required: [deviceId, deviceName, platform, isOnline]
+      properties:
+        deviceId:
+          type: string
+        registeredDeviceId:
+          type: [string, "null"]
+          format: uuid
+        deviceFingerprint:
+          type: [string, "null"]
+        deviceName:
+          type: string
+        platform:
+          type: string
+          enum: [web, android, ios, windows, macos, linux, desktop, tv, android_tv]
+        isOnline:
+          type: boolean
+        connectedAt:
+          type: [string, "null"]
+          format: date-time
+        lastSeenAt:
+          type: [string, "null"]
+          format: date-time
+        connectionCount:
+          type: integer
+          minimum: 0
+    OnlineDevicesResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/OnlineDevice"
+    DeviceHandoffRequest:
+      type: object
+      required: [targetDeviceId, titleSlug]
+      properties:
+        targetDeviceId:
+          type: string
+        titleSlug:
+          type: string
+        titleName:
+          type: [string, "null"]
+        episodeId:
+          type: [string, "null"]
+        episodeLabel:
+          type: [string, "null"]
+        sourceId:
+          type: [string, "null"]
+        positionSeconds:
+          type: number
+          minimum: 0
+          default: 0
+        durationSeconds:
+          type: [number, "null"]
+          minimum: 0
+        isPlaying:
+          type: boolean
+          default: true
+        playbackSpeed:
+          type: number
+          minimum: 0.25
+          maximum: 4.0
+          default: 1.0
+        subtitleLanguage:
+          type: [string, "null"]
+        aiDubVoice:
+          type: [string, "null"]
+        senderDeviceId:
+          type: [string, "null"]
+        senderDeviceName:
+          type: [string, "null"]
+    DeviceHandoffResponse:
+      type: object
+      required: [handoffId, targetDeviceId, delivered, online, expiresInSeconds]
+      properties:
+        handoffId:
+          type: string
+          format: uuid
+        targetDeviceId:
+          type: string
+        delivered:
+          type: integer
+          minimum: 0
+        online:
+          type: boolean
+        expiresInSeconds:
+          type: integer
+          example: 60
+    DeviceRemoteCommandRequest:
+      type: object
+      required: [command]
+      properties:
+        command:
+          type: string
+          enum: [play, pause, toggle_play, seek, seek_delta, volume, next_episode, prev_episode, stop]
+        value:
+          type: [number, string, boolean, "null"]
+          description: Optional numeric payload (target seconds for seek, delta seconds for seek_delta, 0-100 for volume)
+        senderDeviceId:
+          type: [string, "null"]
+        senderDeviceName:
+          type: [string, "null"]
+    DeviceRemoteCommandResponse:
+      type: object
+      required: [deviceId, command, delivered]
+      properties:
+        deviceId:
+          type: string
+        command:
+          type: string
+          enum: [play, pause, toggle_play, seek, seek_delta, volume, next_episode, prev_episode, stop]
+        delivered:
+          type: integer
+          minimum: 0
     StoryBibleGlossaryEntry:
       type: object
       required: [sourceTerm, targetTerm]
@@ -906,7 +1133,7 @@ components:
           type: string
         platform:
           type: string
-          enum: [android, windows, macos, linux, web]
+          enum: [web, android, ios, windows, macos, linux, desktop, tv, android_tv]
         deviceName:
           type: string
         lastActiveAt:
@@ -924,7 +1151,7 @@ components:
           minLength: 4
         platform:
           type: string
-          enum: [android, windows, macos, linux, web]
+          enum: [web, android, ios, windows, macos, linux, desktop, tv, android_tv]
         deviceName:
           type: string
           minLength: 1
@@ -939,7 +1166,7 @@ components:
           type: string
         platform:
           type: string
-          enum: [android, windows, macos, linux, web]
+          enum: [web, android, ios, windows, macos, linux, desktop, tv, android_tv]
         deviceName:
           type: string
         sourceId:
@@ -1584,6 +1811,73 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/UserDevice"
+  /v1/devices/online:
+    get:
+      summary: List registered and live-connected user devices with realtime SSE online presence
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Merged registered devices and active SSE presence
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OnlineDevicesResponse"
+        "401":
+          description: Authentication required
+  /v1/devices/handoff:
+    post:
+      summary: Push a 60-second playback handoff payload to another device owned by the authenticated user
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceHandoffRequest"
+      responses:
+        "200":
+          description: Playback handoff delivery result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceHandoffResponse"
+        "400":
+          description: Invalid handoff payload
+        "403":
+          description: Target device has been revoked
+  /v1/devices/{deviceId}/remote-command:
+    post:
+      summary: Send an owner-only remote playback transport command to a connected device via SSE
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceRemoteCommandRequest"
+      responses:
+        "200":
+          description: Remote command delivery result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceRemoteCommandResponse"
+        "400":
+          description: Invalid command or payload value
+        "403":
+          description: Target device has been revoked
   /v1/devices/{deviceId}:
     delete:
       summary: Revoke a device
@@ -4310,7 +4604,76 @@ paths:
                   type: number
       responses:
         "200":
-          description: AI dubbing cues payload
+          description: AI dubbing cues payload with optional speaker diarization metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AiDubCuesResponse"
+  /v1/playback/trickplay/generate:
+    post:
+      summary: Generate or fetch cached WebVTT trickplay thumbnail storyboard sprites for a stream
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrickplayGenerateRequest"
+      responses:
+        "200":
+          description: Trickplay storyboard generation status and VTT endpoint metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrickplayGenerateResponse"
+        "400":
+          description: Invalid streamUrl or generation parameters
+  /v1/playback/trickplay/{cacheId}/storyboard.vtt:
+    get:
+      summary: Serve generated WebVTT trickplay storyboard cue manifest referencing sprite sheets
+      parameters:
+        - name: cacheId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: WebVTT storyboard manifest
+          content:
+            text/vtt:
+              schema:
+                type: string
+        "404":
+          description: Storyboard not found or expired
+  /v1/playback/trickplay/{cacheId}/sheet-{index}.webp:
+    get:
+      summary: Serve an individual WebP trickplay thumbnail sprite sheet by zero-based index
+      parameters:
+        - name: cacheId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: index
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        "200":
+          description: WebP sprite sheet image
+          content:
+            image/webp:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: Sprite sheet not found or expired
   /v1/playback/skip-markers/{titleSlug}:
     get:
       summary: Get crowdsourced or admin-curated intro/outro skip markers for a title episode
@@ -4363,6 +4726,10 @@ paths:
                 introStartSeconds:
                   type: [number, "null"]
                 introEndSeconds:
+                  type: [number, "null"]
+                recapStartSeconds:
+                  type: [number, "null"]
+                recapEndSeconds:
                   type: [number, "null"]
                 outroStartSeconds:
                   type: [number, "null"]
@@ -4457,27 +4824,73 @@ paths:
       responses:
         "200":
           description: Saved story bible glossary
+  /v1/events/ticket:
+    post:
+      summary: Mint a single-use, 30-second opaque ticket for authenticated SSE stream connections
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Short-lived single-use SSE ticket
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SseTicketResponse"
+        "401":
+          description: Authentication required
   /v1/events/stream:
     get:
-      summary: Subscribe to authenticated real-time user SSE stream (notifications and cross-device sync invalidations)
+      summary: Subscribe to authenticated real-time user SSE stream with device presence and Last-Event-ID replay
       security:
         - BearerAuth: []
         - CookieAuth: []
       parameters:
+        - name: ticket
+          in: query
+          schema:
+            type: string
+          description: Preferred single-use opaque ticket obtained from POST /v1/events/ticket
         - name: access_token
           in: query
           schema:
             type: string
-          description: Optional JWT access token for browser EventSource connections without custom headers
+          description: Legacy JWT access token fallback for EventSource connections without custom headers
+        - name: deviceId
+          in: query
+          schema:
+            type: string
+          description: Client device identifier used for live online presence and targeted device events
+        - name: deviceName
+          in: query
+          schema:
+            type: string
+          description: Human-readable device label for presence UI
+        - name: platform
+          in: query
+          schema:
+            type: string
+            enum: [web, android, ios, windows, macos, linux, desktop, tv, android_tv]
+          description: Device platform identifier
+        - name: lastEventId
+          in: query
+          schema:
+            type: string
+          description: Optional query fallback for Last-Event-ID replay
+        - name: Last-Event-ID
+          in: header
+          schema:
+            type: string
+          description: Standard SSE Last-Event-ID header to replay missed events from the per-user 50-event ring buffer
       responses:
         "200":
-          description: Server-Sent Events stream (`connected`, `notification`, `sync_invalidated`)
+          description: Server-Sent Events stream (`connected`, `notification`, `sync_invalidated`, `playback_handoff`, `remote_command`)
           content:
             text/event-stream:
               schema:
                 type: string
         "401":
-          description: Authentication required
+          description: Authentication required or invalid/expired ticket
   /v1/admin/diagnostics:
     get:
       summary: Get live server diagnostics including providers, caches, SSE stats, playback, and memory (admin only)

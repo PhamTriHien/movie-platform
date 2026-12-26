@@ -103,6 +103,9 @@ class _PerfTestPlayerEngine implements AppPlayerEngine {
   Future<void> stepFrame({required bool forward}) async {}
 
   @override
+  Future<void> setPrimary(bool isPrimary) async {}
+
+  @override
   Future<void> setSubtitleDelay(double delaySeconds) async {}
 
   @override
@@ -183,7 +186,14 @@ class _PerfTestWindowControl implements WindowControlPort {
   Stream<String> get mediaCommands => const Stream<String>.empty();
 
   @override
-  Future<bool> enterPictureInPicture() async => false;
+  Future<bool> enterPictureInPicture({
+    double? aspectWidth,
+    double? aspectHeight,
+    Rect? sourceRect,
+    String? title,
+    String? subtitle,
+  }) async =>
+      false;
 
   @override
   Future<bool> exitPictureInPicture() async => false;
@@ -195,6 +205,11 @@ class _PerfTestWindowControl implements WindowControlPort {
   Future<bool> setPipPlaybackState({
     required bool isPlaying,
     bool autoEnterEnabled = false,
+    double? aspectWidth,
+    double? aspectHeight,
+    Rect? sourceRect,
+    String? title,
+    String? subtitle,
   }) async =>
       false;
 
@@ -202,12 +217,24 @@ class _PerfTestWindowControl implements WindowControlPort {
   Future<bool> updateMediaMetadata({
     required String title,
     String? subtitle,
+    String? artist,
+    String? album,
     String? artworkUrl,
     required bool isPlaying,
     bool canGoNext = false,
     bool canGoPrevious = false,
   }) async =>
       false;
+
+  @override
+  Future<void> updateMediaPositionState({
+    required double durationSeconds,
+    required double positionSeconds,
+    double playbackRate = 1.0,
+  }) async {}
+
+  @override
+  Future<void> syncThemeColor(String hex) async {}
 
   @override
   Future<void> setAlwaysOnTop(bool enabled) async {}

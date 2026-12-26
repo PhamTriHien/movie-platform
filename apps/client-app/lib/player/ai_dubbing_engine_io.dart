@@ -16,6 +16,10 @@ class _IoCachedAudio {
 }
 
 class IoAiDubbingEngine implements AiDubbingEngine {
+  IoAiDubbingEngine({
+    @visibleForTesting this._useAndroidNativeChannelOverride,
+  });
+
   static const int _maxCachedFiles = 32;
   static const int _maxConcurrentPrefetches = 3;
   static const List<Duration> _retryDelays = <Duration>[
@@ -26,7 +30,10 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     'com.movieplatform/android_dub_audio',
   );
 
-  bool get _useAndroidNativeChannel => PlatformInfo.isAndroid;
+  final bool? _useAndroidNativeChannelOverride;
+
+  bool get _useAndroidNativeChannel =>
+      _useAndroidNativeChannelOverride ?? PlatformInfo.isAndroid;
 
   mk.Player? _player;
   StreamSubscription<bool>? _completedSub;
@@ -45,6 +52,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   final List<String> _prefetchQueue = <String>[];
   final Set<String> _queuedPrefetchUrls = <String>{};
   final Set<String> _activePrefetchUrls = <String>{};
+  final Set<String> _promotedPrefetchUrls = <String>{};
   final Map<String, io.HttpClientRequest> _activePrefetchRequests =
       <String, io.HttpClientRequest>{};
   final Set<String> _pendingDeleteFilePaths = <String>{};
@@ -219,12 +227,15 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     }
   }
 
-  void _promoteInFlightFetch(String url) {
+  void _promoteInFlightFetch(String url, {bool markPromoted = false}) {
     if (_queuedPrefetchUrls.remove(url)) {
       _prefetchQueue.remove(url);
     }
     _activePrefetchUrls.remove(url);
     _activePrefetchRequests.remove(url);
+    if (markPromoted) {
+      _promotedPrefetchUrls.add(url);
+    }
   }
 
   void _pumpPrefetchQueue() {
@@ -255,7 +266,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     final inFlight = _inFlightPrefetch[url];
     if (inFlight != null) {
       if (!isPrefetch) {
-        _promoteInFlightFetch(url);
+        _promoteInFlightFetch(url, markPromoted: true);
       }
       return inFlight;
     }
@@ -266,6 +277,11 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     if (isPrefetch) {
       _activePrefetchUrls.add(url);
     }
+    bool isCancelledPrefetch() =>
+        isPrefetch &&
+        !_promotedPrefetchUrls.contains(url) &&
+        myCancelEpoch != _prefetchCancelEpoch;
+
     late final Future<_IoCachedAudio?> task;
     task = () async {
       io.HttpClientRequest? activeReq;
@@ -284,10 +300,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
           ..connectionTimeout = const Duration(seconds: 6));
 
         for (var attempt = 0; attempt <= _retryDelays.length; attempt += 1) {
-          final stillTrackedPrefetch =
-              isPrefetch && _activePrefetchUrls.contains(url);
-          if (_disposed ||
-              (stillTrackedPrefetch && myCancelEpoch != _prefetchCancelEpoch)) {
+          if (_disposed || isCancelledPrefetch()) {
             return null;
           }
 
@@ -296,22 +309,26 @@ class IoAiDubbingEngine implements AiDubbingEngine {
             final req =
                 await client.getUrl(uri).timeout(const Duration(seconds: 18));
             activeReq = req;
-            final trackedAfterConnect =
-                isPrefetch && _activePrefetchUrls.contains(url);
-            if (_disposed ||
-                (trackedAfterConnect && myCancelEpoch != _prefetchCancelEpoch)) {
+            if (_disposed || isCancelledPrefetch()) {
               try {
                 req.abort();
               } catch (_) {}
               return null;
             }
-            if (trackedAfterConnect) {
+            if (isPrefetch && !_promotedPrefetchUrls.contains(url)) {
               _activePrefetchRequests[url] = req;
             }
             final res = await req.close().timeout(const Duration(seconds: 18));
+            if (_disposed || isCancelledPrefetch()) {
+              unawaited(res.drain<void>().catchError((_) {}));
+              return null;
+            }
             final status = res.statusCode;
             if (status < 200 || status >= 300) {
               await res.drain<void>();
+              if (_disposed || isCancelledPrefetch()) {
+                return null;
+              }
               if ((status == 429 || status == 408 || status >= 500) &&
                   attempt < _retryDelays.length) {
                 shouldRetry = true;
@@ -328,20 +345,20 @@ class IoAiDubbingEngine implements AiDubbingEngine {
 
               final bytes = await consolidateHttpClientResponseBytes(res)
                   .timeout(const Duration(seconds: 18));
-              if (_disposed ||
-                  bytes.isEmpty ||
-                  (isPrefetch &&
-                      _activePrefetchUrls.contains(url) &&
-                      myCancelEpoch != _prefetchCancelEpoch)) {
+              if (_disposed || bytes.isEmpty || isCancelledPrefetch()) {
                 return null;
               }
 
               final dir = await _ensureCacheDir();
-              if (_disposed) return null;
+              if (_disposed || isCancelledPrefetch()) return null;
               _fileSeq += 1;
               final sep = io.Platform.pathSeparator;
               final outFile = io.File('${dir.path}${sep}cue_$_fileSeq.mp3');
               await outFile.writeAsBytes(bytes, flush: false);
+              if (_disposed || isCancelledPrefetch()) {
+                unawaited(_deleteFileQuietly(outFile.path));
+                return null;
+              }
 
               _fileCache.remove(url);
               if (_fileCache.length >= _maxCachedFiles) {
@@ -360,6 +377,9 @@ class IoAiDubbingEngine implements AiDubbingEngine {
               return entry;
             }
           } catch (e) {
+            if (_disposed || isCancelledPrefetch()) {
+              return null;
+            }
             if (attempt < _retryDelays.length && _isTransientFetchError(e)) {
               shouldRetry = true;
             } else {
@@ -374,7 +394,9 @@ class IoAiDubbingEngine implements AiDubbingEngine {
           }
 
           if (shouldRetry) {
+            if (_disposed || isCancelledPrefetch()) return null;
             await Future<void>.delayed(_retryDelays[attempt]);
+            if (_disposed || isCancelledPrefetch()) return null;
           }
         }
         return null;
@@ -390,6 +412,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
         }
         if (identical(_inFlightPrefetch[url], task)) {
           _inFlightPrefetch.remove(url);
+          _promotedPrefetchUrls.remove(url);
         }
         if (isPrefetch) {
           _pumpPrefetchQueue();
@@ -589,6 +612,12 @@ class IoAiDubbingEngine implements AiDubbingEngine {
         _androidPausedMidCue = true;
       }
       try {
+        final paused = await _androidDubChannel.invokeMethod<bool>('pause');
+        if (paused == true) {
+          return;
+        }
+      } catch (_) {}
+      try {
         await _androidDubChannel.invokeMethod<void>('stop');
       } catch (_) {}
       return;
@@ -600,9 +629,19 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   Future<void> resume() async {
     _isPaused = false;
     if (_useAndroidNativeChannel) {
-      if (_androidPausedMidCue) {
+      if (_androidPausedMidCue &&
+          _activeToken != 0 &&
+          _activeToken == _playToken) {
         _androidPausedMidCue = false;
+        try {
+          final resumed = await _androidDubChannel.invokeMethod<bool>('resume');
+          if (resumed == true) {
+            return;
+          }
+        } catch (_) {}
         _handlePlaybackCompleted();
+      } else {
+        _androidPausedMidCue = false;
       }
       return;
     }
@@ -611,6 +650,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
 
   @override
   Future<void> stop() async {
+    _promotedPrefetchUrls.clear();
     cancelPrefetches();
     _isPaused = false;
     _androidPausedMidCue = false;
@@ -658,6 +698,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   @override
   Future<void> dispose() async {
     _disposed = true;
+    _promotedPrefetchUrls.clear();
     cancelPrefetches();
     _isPaused = false;
     _androidPausedMidCue = false;

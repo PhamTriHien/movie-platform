@@ -79,6 +79,7 @@ class ShortsActionRail extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
     return FocusTraversalGroup(
       policy: OrderedTraversalPolicy(),
       child: Column(
@@ -106,7 +107,7 @@ class ShortsActionRail extends StatelessWidget {
             icon: isSaved
                 ? Icons.bookmark_rounded
                 : Icons.bookmark_border_rounded,
-            iconColor: isSaved ? AppTheme.primary : Colors.white,
+            iconColor: isSaved ? primary : Colors.white,
             label: isSaved ? 'Đã lưu' : 'Lưu',
             semanticLabel: isSaved ? 'Bỏ lưu' : 'Lưu vào thư viện',
             onTap: onToggleBookmark,
@@ -133,8 +134,8 @@ class ShortsActionRail extends StatelessWidget {
             const SizedBox(height: 10),
             _RailActionButton(
               icon: Icons.subtitles_rounded,
-              iconColor: isAiEnabled ? AppTheme.primary : Colors.white,
-              borderColor: isAiEnabled ? AppTheme.primary : null,
+              iconColor: isAiEnabled ? primary : Colors.white,
+              borderColor: isAiEnabled ? primary : null,
               isLoading: isAiLoading,
               label: aiMode == 'sub_only'
                   ? 'Phụ đề'
@@ -159,11 +160,11 @@ class ShortsActionRail extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w800,
-                  color: playbackSpeed != 1.0 ? AppTheme.primary : Colors.white,
+                  color: playbackSpeed != 1.0 ? primary : Colors.white,
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
-              borderColor: playbackSpeed != 1.0 ? AppTheme.primary : null,
+              borderColor: playbackSpeed != 1.0 ? primary : null,
               label: 'Tốc độ',
               semanticLabel: 'Tốc độ phát ${formatShortSpeed(playbackSpeed)}',
               onTap: onTapSpeed!,
@@ -173,8 +174,8 @@ class ShortsActionRail extends StatelessWidget {
             const SizedBox(height: 10),
             _RailActionButton(
               icon: Icons.skip_next_rounded,
-              iconColor: autoAdvanceEnabled ? AppTheme.primary : Colors.white,
-              borderColor: autoAdvanceEnabled ? AppTheme.primary : null,
+              iconColor: autoAdvanceEnabled ? primary : Colors.white,
+              borderColor: autoAdvanceEnabled ? primary : null,
               label: 'Tự chuyển',
               semanticLabel: autoAdvanceEnabled
                   ? 'Tắt tự chuyển video tiếp theo'
@@ -196,7 +197,7 @@ class ShortsActionRail extends StatelessWidget {
               icon: isCleanMode
                   ? Icons.visibility_rounded
                   : Icons.visibility_off_outlined,
-              iconColor: isCleanMode ? AppTheme.primary : Colors.white,
+              iconColor: isCleanMode ? primary : Colors.white,
               label: 'Chế độ gọn',
               semanticLabel:
                   isCleanMode ? 'Thoát chế độ gọn' : 'Bật chế độ gọn',
@@ -242,6 +243,8 @@ class _RailActionButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final primary = Theme.of(context).colorScheme.primary;
     Widget button = TvFocusable(
       focusNode: focusNode,
       borderRadius: BorderRadius.circular(999),
@@ -291,13 +294,13 @@ class _RailActionButton extends StatelessWidget {
               );
             },
             child: isLoading
-                ? const SizedBox(
-                    key: ValueKey('rail-loading'),
+                ? SizedBox(
+                    key: const ValueKey('rail-loading'),
                     width: 20,
                     height: 20,
                     child: CircularProgressIndicator(
                       strokeWidth: 2,
-                      color: AppTheme.primary,
+                      color: primary,
                     ),
                   )
                 : (customChild ??
@@ -341,7 +344,7 @@ class _RailActionButton extends StatelessWidget {
                     height: 20,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      color: AppTheme.surfaceElevated,
+                      color: colors.surfaceElevated,
                       border: Border.all(
                         color: Colors.white.withValues(alpha: 0.35),
                       ),

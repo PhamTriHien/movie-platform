@@ -28,6 +28,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       <String, Future<_CachedWebAudio?>>{};
   final List<String> _prefetchQueue = <String>[];
   final Set<String> _queuedPrefetchUrls = <String>{};
+  final Set<String> _promotedPrefetchUrls = <String>{};
   final Map<String, web.AbortController> _activePrefetchControllers =
       <String, web.AbortController>{};
   final List<String> _deferredRevokeUrls = <String>[];
@@ -129,11 +130,14 @@ class WebAiDubbingEngine implements AiDubbingEngine {
     return existing;
   }
 
-  void _promoteInFlightFetch(String url) {
+  void _promoteInFlightFetch(String url, {bool markPromoted = false}) {
     if (_queuedPrefetchUrls.remove(url)) {
       _prefetchQueue.remove(url);
     }
     _activePrefetchControllers.remove(url);
+    if (markPromoted) {
+      _promotedPrefetchUrls.add(url);
+    }
   }
 
   void _pumpPrefetchQueue() {
@@ -161,7 +165,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
     final inFlight = _inFlightPrefetch[url];
     if (inFlight != null) {
       if (!isPrefetch) {
-        _promoteInFlightFetch(url);
+        _promoteInFlightFetch(url, markPromoted: true);
       }
       return inFlight;
     }
@@ -174,6 +178,11 @@ class WebAiDubbingEngine implements AiDubbingEngine {
     if (isPrefetch) {
       _activePrefetchControllers[url] = abortController;
     }
+    bool isCancelledPrefetch() =>
+        isPrefetch &&
+        !_promotedPrefetchUrls.contains(url) &&
+        myCancelEpoch != _prefetchCancelEpoch;
+
     late final Future<_CachedWebAudio?> task;
     task = () async {
       final timeoutTimer = Timer(const Duration(seconds: 15), () {
@@ -182,6 +191,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
         } catch (_) {}
       });
       try {
+        if (_disposed || isCancelledPrefetch()) return null;
         final response = await web.window
             .fetch(
               fetchUrl.toJS,
@@ -189,10 +199,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
             )
             .toDart;
         if (!response.ok) return null;
-        if (_disposed ||
-            (isPrefetch &&
-                _activePrefetchControllers[url] == abortController &&
-                myCancelEpoch != _prefetchCancelEpoch)) {
+        if (_disposed || isCancelledPrefetch()) {
           return null;
         }
         final rawRate = response.headers.get('x-tts-applied-rate');
@@ -201,10 +208,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
             ? parsedRate.clamp(0.5, 2.5).toDouble()
             : 1.0;
         final blob = await response.blob().toDart;
-        if (_disposed ||
-            (isPrefetch &&
-                _activePrefetchControllers[url] == abortController &&
-                myCancelEpoch != _prefetchCancelEpoch)) {
+        if (_disposed || isCancelledPrefetch()) {
           return null;
         }
         final objectUrl = web.URL.createObjectURL(blob);
@@ -234,6 +238,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
         }
         if (identical(_inFlightPrefetch[url], task)) {
           _inFlightPrefetch.remove(url);
+          _promotedPrefetchUrls.remove(url);
         }
         if (isPrefetch) {
           _pumpPrefetchQueue();
@@ -430,6 +435,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
 
   @override
   Future<void> stop() async {
+    _promotedPrefetchUrls.clear();
     cancelPrefetches();
     _isPaused = false;
     _playToken += 1;

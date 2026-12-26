@@ -156,8 +156,18 @@ class PlayerSnapshot {
 }
 
 enum PlayerBufferProfile {
-  standard,
-  shorts,
+  standard('default'),
+  shorts('shorts');
+
+  const PlayerBufferProfile(this.wireValue);
+
+  final String wireValue;
+
+  static PlayerBufferProfile fromWireValue(String? raw) {
+    return raw?.trim().toLowerCase() == 'shorts'
+        ? PlayerBufferProfile.shorts
+        : PlayerBufferProfile.standard;
+  }
 }
 
 class PlayerMediaSource {
@@ -192,6 +202,40 @@ class PlayerMediaSource {
   final String? title;
   final String? subtitle;
   final String? artworkUrl;
+
+  PlayerMediaSource copyWith({
+    String? uri,
+    String? streamType,
+    Map<String, String>? headers,
+    String? drmLicenseUrl,
+    String? drmToken,
+    bool? isOffline,
+    String? offlineKeySetId,
+    List<SubtitleTrack>? subtitles,
+    Duration? initialPosition,
+    PlayerBufferProfile? bufferProfile,
+    bool? autoPlay,
+    String? title,
+    String? subtitle,
+    String? artworkUrl,
+  }) {
+    return PlayerMediaSource(
+      uri: uri ?? this.uri,
+      streamType: streamType ?? this.streamType,
+      headers: headers ?? this.headers,
+      drmLicenseUrl: drmLicenseUrl ?? this.drmLicenseUrl,
+      drmToken: drmToken ?? this.drmToken,
+      isOffline: isOffline ?? this.isOffline,
+      offlineKeySetId: offlineKeySetId ?? this.offlineKeySetId,
+      subtitles: subtitles ?? this.subtitles,
+      initialPosition: initialPosition ?? this.initialPosition,
+      bufferProfile: bufferProfile ?? this.bufferProfile,
+      autoPlay: autoPlay ?? this.autoPlay,
+      title: title ?? this.title,
+      subtitle: subtitle ?? this.subtitle,
+      artworkUrl: artworkUrl ?? this.artworkUrl,
+    );
+  }
 }
 
 abstract class AppPlayerEngine {
@@ -213,6 +257,7 @@ abstract class AppPlayerEngine {
   Future<void> setAspectRatioPreset(String preset) async {}
   Future<PlaybackStats?> getPlaybackStats() async => null;
   Future<void> stepFrame({required bool forward}) async {}
+  Future<void> setPrimary(bool isPrimary) async {}
   Future<void> dispose();
 
   Stream<PlayerSnapshot> get snapshotStream;

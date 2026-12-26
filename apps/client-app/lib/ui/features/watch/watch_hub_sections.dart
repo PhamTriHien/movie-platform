@@ -8,12 +8,13 @@ extension _WatchHubSections on _WatchScreenState {
         detail.rating;
     final synopsis = detail.synopsis?.trim() ?? '';
     final canExpandSynopsis = synopsis.length > 180;
+    final colors = AppThemeColors.of(context);
     final sources = _viewModel.availableSources;
 
     return RepaintBoundary(
       child: Container(
         decoration: BoxDecoration(
-          color: AppTheme.surface,
+          color: colors.surface,
           borderRadius: BorderRadius.circular(16),
           border: Border.all(color: AppTheme.borderSubtle),
         ),
@@ -125,32 +126,36 @@ extension _WatchHubSections on _WatchScreenState {
                 label: Text(_viewModel.isInWatchlist ? 'Đã lưu' : 'Lưu phim'),
               ),
               if (capabilities.supportsDownload && currentEp != null)
-                OutlinedButton.icon(
-                  onPressed: _viewModel.isDownloadingCurrentEpisode ||
-                          _viewModel.isCurrentEpisodeDownloaded
-                      ? null
-                      : _handleDownloadCurrentEpisode,
-                  icon: _viewModel.isDownloadingCurrentEpisode
-                      ? const SizedBox(
-                          width: 15,
-                          height: 15,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : Icon(
-                          _viewModel.isCurrentEpisodeDownloaded
-                              ? Icons.download_done_rounded
-                              : Icons.download_rounded,
-                          size: 18,
-                          color: _viewModel.isCurrentEpisodeDownloaded
-                              ? AppTheme.primary
-                              : null,
-                        ),
-                  label: Text(
-                    _viewModel.isDownloadingCurrentEpisode
-                        ? 'Đang tải ${((_viewModel.currentEpisodeDownloadProgress ?? 0) * 100).round()}%'
-                        : _viewModel.isCurrentEpisodeDownloaded
-                            ? 'Đã tải tập này'
-                            : 'Tải tập này',
+                ValueListenableBuilder<double?>(
+                  valueListenable:
+                      _viewModel.currentEpisodeDownloadProgressNotifier,
+                  builder: (context, progress, _) => OutlinedButton.icon(
+                    onPressed: _viewModel.isDownloadingCurrentEpisode ||
+                            _viewModel.isCurrentEpisodeDownloaded
+                        ? null
+                        : _handleDownloadCurrentEpisode,
+                    icon: _viewModel.isDownloadingCurrentEpisode
+                        ? const SizedBox(
+                            width: 15,
+                            height: 15,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Icon(
+                            _viewModel.isCurrentEpisodeDownloaded
+                                ? Icons.download_done_rounded
+                                : Icons.download_rounded,
+                            size: 18,
+                            color: _viewModel.isCurrentEpisodeDownloaded
+                                ? colors.primary
+                                : null,
+                          ),
+                    label: Text(
+                      _viewModel.isDownloadingCurrentEpisode
+                          ? 'Đang tải ${((progress ?? 0) * 100).round()}%'
+                          : _viewModel.isCurrentEpisodeDownloaded
+                              ? 'Đã tải tập này'
+                              : 'Tải tập này',
+                    ),
                   ),
                 ),
               OutlinedButton.icon(
@@ -303,10 +308,11 @@ extension _WatchHubSections on _WatchScreenState {
             ? rangeSlice.take(previewLimit).toList(growable: false)
             : rangeSlice);
 
+    final colors = AppThemeColors.of(context);
     return RepaintBoundary(
       child: Container(
         decoration: BoxDecoration(
-          color: AppTheme.surface,
+          color: colors.surface,
           borderRadius: BorderRadius.circular(16),
           border: Border.all(color: AppTheme.borderSubtle),
         ),
@@ -449,10 +455,11 @@ extension _WatchHubSections on _WatchScreenState {
   Widget _buildRelatedTitlesCard(TitleDetail detail) {
     if (detail.relatedTitles.isEmpty) return const SizedBox.shrink();
 
+    final colors = AppThemeColors.of(context);
     return RepaintBoundary(
       child: Container(
         decoration: BoxDecoration(
-          color: AppTheme.surface,
+          color: colors.surface,
           borderRadius: BorderRadius.circular(16),
           border: Border.all(color: AppTheme.borderSubtle),
         ),
@@ -596,6 +603,7 @@ extension _WatchHubSections on _WatchScreenState {
   }
 
   Widget _buildWindowedWatchHub(BuildContext context, Size screenSize) {
+    final colors = AppThemeColors.of(context);
     final playerHeight =
         math.min(screenSize.height * 0.72, screenSize.width * 9 / 16).clamp(
               240.0,
@@ -604,19 +612,91 @@ extension _WatchHubSections on _WatchScreenState {
     final detail = _viewModel.detail;
     final isWide = screenSize.width >= 1000;
     final horizontalPadding = screenSize.width >= 900 ? 24.0 : 14.0;
+    final showAmbientGlow = _viewModel.ambientCinemaGlow &&
+        !_viewModel.isOledSurface &&
+        !AppMotion.isReduced(context);
+    final glowArtworkUrl = showAmbientGlow
+        ? resolveDisplayImageUrl(
+            detail?.backdropUrl ?? detail?.posterUrl,
+            apiBaseUrl: widget.authSession.apiBaseUrl,
+            maxWidth: kIsWeb ? 160 : null,
+            fit: kIsWeb ? 'inside' : null,
+          )
+        : null;
 
     return SingleChildScrollView(
       controller: _hubScrollController,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SizedBox(
-            width: double.infinity,
-            height: playerHeight,
-            child: _buildPlayerCanvas(
-              context,
-              Size(screenSize.width, playerHeight),
-            ),
+          Stack(
+            clipBehavior: Clip.none,
+            children: [
+              if (showAmbientGlow)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  bottom: -64,
+                  child: IgnorePointer(
+                    child: RepaintBoundary(
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          if (glowArtworkUrl != null)
+                            Opacity(
+                              opacity: 0.22,
+                              child: FadeInNetworkImage(
+                                url: glowArtworkUrl,
+                                fit: BoxFit.cover,
+                                cacheWidth: kIsWeb ? null : 96,
+                                filterQuality: FilterQuality.low,
+                                errorBuilder: (_, _, _) =>
+                                    const SizedBox.shrink(),
+                              ),
+                            ),
+                          DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: RadialGradient(
+                                center: const Alignment(0.0, 0.35),
+                                radius: 1.05,
+                                colors: [
+                                  colors.primary.withValues(alpha: 0.14),
+                                  colors.background.withValues(alpha: 0.72),
+                                  colors.background,
+                                ],
+                                stops: const [0.0, 0.58, 1.0],
+                              ),
+                            ),
+                          ),
+                          DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  Colors.transparent,
+                                  colors.background.withValues(alpha: 0.5),
+                                  colors.background,
+                                ],
+                                stops: const [0.45, 0.82, 1.0],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              SizedBox(
+                width: double.infinity,
+                height: playerHeight,
+                child: _buildPlayerCanvas(
+                  context,
+                  Size(screenSize.width, playerHeight),
+                ),
+              ),
+            ],
           ),
           if (detail != null)
             Center(
@@ -718,7 +798,7 @@ class _MetaBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
       decoration: BoxDecoration(
-        color: AppTheme.surfaceElevated,
+        color: AppThemeColors.of(context).surfaceElevated,
         borderRadius: BorderRadius.circular(999),
         border: Border.all(color: AppTheme.borderSubtle),
       ),
@@ -753,11 +833,14 @@ class _EpisodeTileButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
     return SizedBox(
       width: width,
       height: 40,
       child: Material(
-        color: selected ? AppTheme.navIndicator : AppTheme.surfaceElevated,
+        color: selected
+            ? colors.primary.withValues(alpha: 0.18)
+            : colors.surfaceElevated,
         borderRadius: BorderRadius.circular(10),
         child: InkWell(
           borderRadius: BorderRadius.circular(10),
@@ -766,7 +849,7 @@ class _EpisodeTileButton extends StatelessWidget {
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(10),
               border: Border.all(
-                color: selected ? AppTheme.primary : AppTheme.borderSubtle,
+                color: selected ? colors.primary : AppTheme.borderSubtle,
                 width: selected ? 1.4 : 1.0,
               ),
             ),
@@ -775,17 +858,17 @@ class _EpisodeTileButton extends StatelessWidget {
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 if (selected) ...[
-                  const Icon(
+                  Icon(
                     Icons.play_arrow_rounded,
                     size: 15,
-                    color: AppTheme.primary,
+                    color: colors.primary,
                   ),
                   const SizedBox(width: 2),
                 ] else if (isLocked) ...[
-                  const Icon(
+                  Icon(
                     Icons.lock_outline,
                     size: 13,
-                    color: AppTheme.primary,
+                    color: colors.primary,
                   ),
                   const SizedBox(width: 3),
                 ] else if (isUnlockedByCoins) ...[
@@ -804,8 +887,7 @@ class _EpisodeTileButton extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                      color:
-                          selected ? AppTheme.primary : AppTheme.textPrimary,
+                      color: selected ? colors.primary : AppTheme.textPrimary,
                     ),
                   ),
                 ),

@@ -200,6 +200,8 @@ class _ShortsEpisodesSheetContentState
         final ep = episodes[index];
         final isActive = ep.episodeId == current.episodeId ||
             ep.episodeNumber == current.episodeNumber;
+        final colors = AppThemeColors.of(context);
+        final primary = Theme.of(context).colorScheme.primary;
         return TvFocusable(
           borderRadius: BorderRadius.circular(10),
           semanticLabel: 'Tập ${ep.episodeNumber}',
@@ -210,15 +212,15 @@ class _ShortsEpisodesSheetContentState
           builder: (_, isFocused, isHovered) => Container(
             decoration: BoxDecoration(
               color: isActive
-                  ? AppTheme.navIndicator
+                  ? primary.withValues(alpha: 0.18)
                   : (isHovered
-                      ? AppTheme.surfaceElevated
-                      : AppTheme.background),
+                      ? colors.surfaceElevated
+                      : colors.background),
               borderRadius: BorderRadius.circular(10),
               border: Border.all(
-                color: isActive
-                    ? AppTheme.primary
-                    : (isFocused ? AppTheme.primary : AppTheme.borderSubtle),
+                color: isActive || isFocused
+                    ? primary
+                    : AppTheme.borderSubtle,
                 width: isActive ? 1.8 : 1.0,
               ),
             ),
@@ -228,7 +230,7 @@ class _ShortsEpisodesSheetContentState
               style: TextStyle(
                 fontSize: 14,
                 fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
-                color: isActive ? AppTheme.primary : AppTheme.textPrimary,
+                color: isActive ? primary : AppTheme.textPrimary,
               ),
             ),
           ),
@@ -524,6 +526,8 @@ class _ShortsCommentsSheetContentState
   @override
   Widget build(BuildContext context) {
     final total = _response?.total ?? 0;
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
     return SafeArea(
       top: true,
       bottom: true,
@@ -568,16 +572,16 @@ class _ShortsCommentsSheetContentState
                       vertical: 6,
                     ),
                     decoration: BoxDecoration(
-                      color: AppTheme.surfaceElevated,
+                      color: colors.surfaceElevated,
                       borderRadius: BorderRadius.circular(8),
                       border: Border.all(color: AppTheme.borderSubtle),
                     ),
                     child: Row(
                       children: [
-                        const Icon(
+                        Icon(
                           Icons.reply_rounded,
                           size: 14,
-                          color: AppTheme.primary,
+                          color: colorScheme.primary,
                         ),
                         const SizedBox(width: 6),
                         Expanded(
@@ -680,12 +684,12 @@ class _ShortsCommentsSheetContentState
                       tooltip: 'Gửi bình luận',
                       onPressed: _isSubmitting ? null : _submitComment,
                       icon: _isSubmitting
-                          ? const SizedBox(
+                          ? SizedBox(
                               width: 18,
                               height: 18,
                               child: CircularProgressIndicator(
                                 strokeWidth: 2,
-                                color: AppTheme.onPrimary,
+                                color: colorScheme.onPrimary,
                               ),
                             )
                           : const Icon(Icons.send_rounded, size: 18),
@@ -780,13 +784,14 @@ class _ShortCommentTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
     final hideSpoiler =
         comment.isSpoiler && !revealedSpoilerIds.contains(comment.id);
 
     return Container(
       padding: EdgeInsets.all(isReply ? 10 : 12),
       decoration: BoxDecoration(
-        color: isReply ? AppTheme.surface : AppTheme.surfaceElevated,
+        color: isReply ? colors.surface : colors.surfaceElevated,
         borderRadius: BorderRadius.circular(isReply ? 10 : 12),
         border: Border.all(color: AppTheme.borderSubtle),
       ),
@@ -854,7 +859,7 @@ class _ShortCommentTile extends StatelessWidget {
                   vertical: 9,
                 ),
                 decoration: BoxDecoration(
-                  color: AppTheme.background.withValues(alpha: 0.72),
+                  color: colors.background.withValues(alpha: 0.72),
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
                     color: AppTheme.accent.withValues(alpha: 0.45),
@@ -1256,6 +1261,8 @@ class _SelectableSheetRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final primary = Theme.of(context).colorScheme.primary;
     return TvFocusable(
       borderRadius: BorderRadius.circular(12),
       semanticLabel: label,
@@ -1264,13 +1271,11 @@ class _SelectableSheetRow extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         decoration: BoxDecoration(
           color: selected
-              ? AppTheme.navIndicator
-              : (isHovered ? AppTheme.surfaceElevated : AppTheme.background),
+              ? primary.withValues(alpha: 0.18)
+              : (isHovered ? colors.surfaceElevated : colors.background),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: selected || isFocused
-                ? AppTheme.primary
-                : AppTheme.borderSubtle,
+            color: selected || isFocused ? primary : AppTheme.borderSubtle,
             width: selected ? 1.5 : 1.0,
           ),
         ),
@@ -1279,7 +1284,7 @@ class _SelectableSheetRow extends StatelessWidget {
             Icon(
               icon,
               size: 18,
-              color: selected ? AppTheme.primary : AppTheme.textSecondary,
+              color: selected ? primary : AppTheme.textSecondary,
             ),
             const SizedBox(width: 12),
             Expanded(
@@ -1288,15 +1293,15 @@ class _SelectableSheetRow extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 14,
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                  color: selected ? AppTheme.primary : AppTheme.textPrimary,
+                  color: selected ? primary : AppTheme.textPrimary,
                 ),
               ),
             ),
             if (selected)
-              const Icon(
+              Icon(
                 Icons.check_rounded,
                 size: 18,
-                color: AppTheme.primary,
+                color: primary,
               ),
           ],
         ),
@@ -1332,6 +1337,7 @@ class _ShortsCommentsSkeleton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
     return SkeletonPulseScope(
       child: ListView.separated(
         padding: const EdgeInsets.all(14),
@@ -1341,7 +1347,7 @@ class _ShortsCommentsSkeleton extends StatelessWidget {
         itemBuilder: (_, _) => Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: AppTheme.surfaceElevated,
+            color: colors.surfaceElevated,
             borderRadius: BorderRadius.circular(12),
             border: Border.all(color: AppTheme.borderSubtle),
           ),

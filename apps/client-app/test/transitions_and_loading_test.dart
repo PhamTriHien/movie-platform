@@ -597,7 +597,10 @@ void main() {
             );
 
             expect(find.byType(Image), findsOneWidget);
-            expect(find.byType(AnimatedOpacity), findsNothing);
+            final initialFade = tester.widget<AnimatedOpacity>(
+              find.byType(AnimatedOpacity),
+            );
+            expect(initialFade.opacity, 0.0);
             expect(
               find.descendant(
                 of: find.byType(FadeInNetworkImage),
@@ -611,13 +614,11 @@ void main() {
             );
             await tester.pump();
             await tester.pump();
-            final loadedImage = tester.widget<Image>(find.byType(Image));
-            expect(loadedImage.opacity, isNotNull);
-            expect(loadedImage.opacity!.value, lessThan(1.0));
+            final loadedFade = tester.widget<AnimatedOpacity>(
+              find.byType(AnimatedOpacity),
+            );
+            expect(loadedFade.opacity, 1.0);
             await tester.pumpAndSettle();
-            final settledImage = tester.widget<Image>(find.byType(Image));
-            expect(settledImage.opacity, isNull);
-            expect(find.byType(AnimatedOpacity), findsNothing);
 
             // Second mount with a distinct key hits imageCache synchronously
             // (wasSynchronouslyLoaded == true) with zero AnimatedOpacity.

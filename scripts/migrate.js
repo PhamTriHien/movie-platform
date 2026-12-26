@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -11,6 +12,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_MIGRATIONS_DIR = path.join(REPO_ROOT, 'infra', 'supabase', 'migrations');
+const MIGRATION_ADVISORY_LOCK_CLASS_ID = 1836021349;
+const MIGRATION_ADVISORY_LOCK_OBJ_ID = 1001;
+
+export function computeMigrationChecksum(sql) {
+  return crypto.createHash('sha256').update(String(sql), 'utf8').digest('hex');
+}
 
 function loadEnvFileIfPresent(filePath) {
   if (!fs.existsSync(filePath)) {
@@ -103,12 +110,17 @@ async function ensureMigrationsTable(client) {
   await client.query(`
     CREATE TABLE IF NOT EXISTS movie.schema_migrations (
       filename text PRIMARY KEY,
-      applied_at timestamptz NOT NULL DEFAULT now()
+      applied_at timestamptz NOT NULL DEFAULT now(),
+      checksum text
     )
   `);
+  await client.query(
+    'ALTER TABLE movie.schema_migrations ADD COLUMN IF NOT EXISTS checksum text'
+  );
 }
 
 async function fetchAppliedMigrations(client, { createIfMissing }) {
+  let hasChecksumColumn = true;
   if (createIfMissing) {
     await ensureMigrationsTable(client);
   } else {
@@ -116,13 +128,26 @@ async function fetchAppliedMigrations(client, { createIfMissing }) {
     if (!existsRes.rows[0]?.reg) {
       return new Map();
     }
+    const colRes = await client.query(
+      `SELECT 1
+       FROM information_schema.columns
+       WHERE table_schema = 'movie'
+         AND table_name = 'schema_migrations'
+         AND column_name = 'checksum'`
+    );
+    hasChecksumColumn = colRes.rowCount > 0;
   }
   const result = await client.query(
-    'SELECT filename, applied_at FROM movie.schema_migrations ORDER BY filename ASC'
+    hasChecksumColumn
+      ? 'SELECT filename, applied_at, checksum FROM movie.schema_migrations ORDER BY filename ASC'
+      : 'SELECT filename, applied_at FROM movie.schema_migrations ORDER BY filename ASC'
   );
   const map = new Map();
   for (const row of result.rows) {
-    map.set(row.filename, row.applied_at);
+    map.set(row.filename, {
+      appliedAt: row.applied_at,
+      checksum: hasChecksumColumn ? row.checksum ?? null : null,
+    });
   }
   return map;
 }
@@ -158,8 +183,17 @@ export async function runMigrations({
   });
 
   await client.connect();
+  let advisoryLockAcquired = false;
   try {
     const readOnlyMode = status || dryRun;
+    if (!readOnlyMode) {
+      await client.query('SELECT pg_advisory_lock($1, $2)', [
+        MIGRATION_ADVISORY_LOCK_CLASS_ID,
+        MIGRATION_ADVISORY_LOCK_OBJ_ID,
+      ]);
+      advisoryLockAcquired = true;
+    }
+
     const appliedMap = await fetchAppliedMigrations(client, { createIfMissing: !readOnlyMode });
     const pending = computePendingMigrations(allFiles, appliedMap);
 
@@ -167,8 +201,14 @@ export async function runMigrations({
       console.log(`Migrations directory: ${migrationsDir}`);
       console.log(`Total: ${allFiles.length} | Applied: ${appliedMap.size} | Pending: ${pending.length}`);
       for (const file of allFiles) {
-        const appliedAt = appliedMap.get(file);
-        const marker = appliedAt ? `APPLIED (${new Date(appliedAt).toISOString()})` : 'PENDING';
+        const record = appliedMap.get(file);
+        let marker = 'PENDING';
+        if (record) {
+          const sql = await fsp.readFile(path.join(migrationsDir, file), 'utf8');
+          const actualChecksum = computeMigrationChecksum(sql);
+          const mismatch = record.checksum && record.checksum !== actualChecksum;
+          marker = `APPLIED (${new Date(record.appliedAt).toISOString()})${mismatch ? ' [CHECKSUM MISMATCH]' : ''}`;
+        }
         console.log(`  [${marker}] ${file}`);
       }
       return { total: allFiles.length, applied: appliedMap.size, pending };
@@ -182,6 +222,24 @@ export async function runMigrations({
       return { total: allFiles.length, applied: appliedMap.size, pending, dryRun: true };
     }
 
+    for (const filename of allFiles) {
+      const record = appliedMap.get(filename);
+      if (!record) continue;
+      const sql = await fsp.readFile(path.join(migrationsDir, filename), 'utf8');
+      const actualChecksum = computeMigrationChecksum(sql);
+      if (record.checksum && record.checksum !== actualChecksum) {
+        throw new Error(
+          `Migration checksum mismatch for ${filename}: expected ${record.checksum}, got ${actualChecksum}`
+        );
+      }
+      if (!record.checksum) {
+        await client.query(
+          'UPDATE movie.schema_migrations SET checksum = $2 WHERE filename = $1 AND checksum IS NULL',
+          [filename, actualChecksum]
+        );
+      }
+    }
+
     if (pending.length === 0) {
       console.log(`Database is up to date (${allFiles.length} migrations applied).`);
       return { total: allFiles.length, applied: appliedMap.size, newlyApplied: [] };
@@ -191,13 +249,17 @@ export async function runMigrations({
     for (const filename of pending) {
       const fullPath = path.join(migrationsDir, filename);
       const sql = await fsp.readFile(fullPath, 'utf8');
+      const checksum = computeMigrationChecksum(sql);
       console.log(`Applying ${filename}...`);
       await client.query('BEGIN');
       try {
         await client.query(sql);
         await client.query(
-          'INSERT INTO movie.schema_migrations (filename) VALUES ($1) ON CONFLICT (filename) DO NOTHING',
-          [filename]
+          `INSERT INTO movie.schema_migrations (filename, checksum)
+           VALUES ($1, $2)
+           ON CONFLICT (filename)
+           DO UPDATE SET checksum = COALESCE(movie.schema_migrations.checksum, EXCLUDED.checksum)`,
+          [filename, checksum]
         );
         await client.query('COMMIT');
         newlyApplied.push(filename);
@@ -218,6 +280,14 @@ export async function runMigrations({
       newlyApplied,
     };
   } finally {
+    if (advisoryLockAcquired) {
+      await client
+        .query('SELECT pg_advisory_unlock($1, $2)', [
+          MIGRATION_ADVISORY_LOCK_CLASS_ID,
+          MIGRATION_ADVISORY_LOCK_OBJ_ID,
+        ])
+        .catch(() => {});
+    }
     await client.end();
   }
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
+import 'dart:ui' show Rect;
 
 import 'package:flutter/foundation.dart';
 import 'package:web/web.dart' as web;
@@ -74,8 +75,6 @@ class PlatformWindowService implements WindowControlPort {
       final actions = <String, String>{
         'play': 'play',
         'pause': 'pause',
-        'previoustrack': 'previous',
-        'nexttrack': 'next',
         'seekbackward': 'seekBackward',
         'seekforward': 'seekForward',
       };
@@ -119,7 +118,13 @@ class PlatformWindowService implements WindowControlPort {
   }
 
   @override
-  Future<bool> enterPictureInPicture() async {
+  Future<bool> enterPictureInPicture({
+    double? aspectWidth,
+    double? aspectHeight,
+    Rect? sourceRect,
+    String? title,
+    String? subtitle,
+  }) async {
     try {
       final video = web.document.querySelector('video');
       if (video == null) return false;
@@ -171,6 +176,11 @@ class PlatformWindowService implements WindowControlPort {
   Future<bool> setPipPlaybackState({
     required bool isPlaying,
     bool autoEnterEnabled = false,
+    double? aspectWidth,
+    double? aspectHeight,
+    Rect? sourceRect,
+    String? title,
+    String? subtitle,
   }) async {
     try {
       final navObj = web.window.navigator as JSObject;
@@ -187,6 +197,8 @@ class PlatformWindowService implements WindowControlPort {
   Future<bool> updateMediaMetadata({
     required String title,
     String? subtitle,
+    String? artist,
+    String? album,
     String? artworkUrl,
     required bool isPlaying,
     bool canGoNext = false,
@@ -201,18 +213,78 @@ class PlatformWindowService implements WindowControlPort {
       final artwork = (trimmedArtwork != null && trimmedArtwork.isNotEmpty)
           ? <web.MediaImage>[web.MediaImage(src: trimmedArtwork)].toJS
           : <web.MediaImage>[].toJS;
+      final resolvedArtist = (artist?.trim().isNotEmpty == true)
+          ? artist!.trim()
+          : (subtitle?.trim() ?? '');
+      final resolvedAlbum = album?.trim() ?? '';
       session.metadata = web.MediaMetadata(
         web.MediaMetadataInit(
           title: title,
-          artist: subtitle?.trim() ?? '',
+          artist: resolvedArtist,
+          album: resolvedAlbum,
           artwork: artwork,
         ),
       );
       session.playbackState = isPlaying ? 'playing' : 'paused';
+      try {
+        session.setActionHandler(
+          'nexttrack',
+          canGoNext ? ((JSAny? _) => _emitMediaCommand('next')).toJS : null,
+        );
+      } catch (_) {}
+      try {
+        session.setActionHandler(
+          'previoustrack',
+          canGoPrevious
+              ? ((JSAny? _) => _emitMediaCommand('previous')).toJS
+              : null,
+        );
+      } catch (_) {}
       return true;
     } catch (_) {
       return false;
     }
+  }
+
+  @override
+  Future<void> updateMediaPositionState({
+    required double durationSeconds,
+    required double positionSeconds,
+    double playbackRate = 1.0,
+  }) async {
+    if (_disposed) return;
+    if (!durationSeconds.isFinite || durationSeconds <= 0) return;
+    try {
+      final navObj = web.window.navigator as JSObject;
+      if (!navObj.hasProperty('mediaSession'.toJS).toDart) return;
+      final session = web.window.navigator.mediaSession;
+      final sessionObj = session as JSObject;
+      if (!sessionObj.hasProperty('setPositionState'.toJS).toDart) return;
+      final safeRate =
+          (playbackRate.isFinite && playbackRate > 0) ? playbackRate : 1.0;
+      final safePos = positionSeconds.isFinite
+          ? positionSeconds.clamp(0.0, durationSeconds).toDouble()
+          : 0.0;
+      session.setPositionState(
+        web.MediaPositionState(
+          duration: durationSeconds,
+          playbackRate: safeRate,
+          position: safePos,
+        ),
+      );
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> syncThemeColor(String hex) async {
+    if (_disposed) return;
+    final trimmed = hex.trim();
+    if (trimmed.isEmpty) return;
+    try {
+      final win = web.window as JSObject;
+      if (!win.has('__movieSetThemeColor')) return;
+      win.callMethod<JSAny?>('__movieSetThemeColor'.toJS, trimmed.toJS);
+    } catch (_) {}
   }
 
   @override

@@ -1,0 +1,581 @@
+part of 'search_screen.dart';
+
+class _AdvancedFilterSheet extends StatefulWidget {
+  const _AdvancedFilterSheet({
+    required this.scrollController,
+    required this.viewModel,
+    required this.yearOptions,
+    required this.onSelectHistoryTerm,
+  });
+
+  final ScrollController? scrollController;
+  final SearchViewModel viewModel;
+  final List<int> yearOptions;
+  final ValueChanged<String> onSelectHistoryTerm;
+
+  @override
+  State<_AdvancedFilterSheet> createState() => _AdvancedFilterSheetState();
+}
+
+class _AdvancedFilterSheetState extends State<_AdvancedFilterSheet> {
+  static const List<({String key, String label})> _typeOptions = [
+    (key: 'movie', label: 'Phim lẻ'),
+    (key: 'series', label: 'Phim bộ'),
+  ];
+
+  final TextEditingController _searchController = TextEditingController();
+  String _unifiedQuery = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  List<Widget> _buildUnifiedSection(String title, List<Widget> chips) {
+    if (chips.isEmpty) return const [];
+    return [
+      const SizedBox(height: 18),
+      _FilterSectionTitle(title),
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: chips,
+      ),
+    ];
+  }
+
+  List<Widget> _buildUnifiedMatches(
+    SearchViewModel viewModel,
+    List<Genre> safeGenres,
+    List<({String key, String label})> safeCategories,
+  ) {
+    final matchingGenres = safeGenres
+        .where((g) => matchesViQuery(_unifiedQuery, [g.name, g.slug]))
+        .toList(growable: false);
+    final matchingCountries = viewModel.countries
+        .where((c) => matchesViQuery(_unifiedQuery, [c.name, c.slug]))
+        .toList(growable: false);
+    final matchingCategories = safeCategories
+        .where((c) => matchesViQuery(_unifiedQuery, [c.label, c.key]))
+        .toList(growable: false);
+    final matchingTypes = _typeOptions
+        .where((t) => matchesViQuery(_unifiedQuery, [t.label, t.key]))
+        .toList(growable: false);
+    final matchingYears = widget.yearOptions
+        .where((y) => matchesViQuery(_unifiedQuery, ['$y']))
+        .take(16)
+        .toList(growable: false);
+
+    final sections = <Widget>[
+      ..._buildUnifiedSection('Thể loại', [
+        for (final genre in matchingGenres)
+          ChoiceChip(
+            label: Text(genre.name),
+            selected: viewModel.selectedGenre == genre.slug,
+            onSelected: (_) => viewModel.setGenreFilter(genre.slug),
+          ),
+      ]),
+      ..._buildUnifiedSection('Quốc gia', [
+        for (final country in matchingCountries)
+          ChoiceChip(
+            label: Text(country.name),
+            selected: viewModel.selectedCountry == country.slug,
+            onSelected: (_) => viewModel.setCountryFilter(
+              viewModel.selectedCountry == country.slug ? null : country.slug,
+            ),
+          ),
+      ]),
+      ..._buildUnifiedSection('Danh mục', [
+        for (final cat in matchingCategories)
+          ChoiceChip(
+            label: Text(cat.label),
+            selected: viewModel.selectedCategory == cat.key,
+            onSelected: (_) => viewModel.setCategoryFilter(
+              viewModel.selectedCategory == cat.key ? null : cat.key,
+            ),
+          ),
+      ]),
+      ..._buildUnifiedSection('Định dạng', [
+        for (final type in matchingTypes)
+          ChoiceChip(
+            label: Text(type.label),
+            selected: viewModel.selectedType == type.key,
+            onSelected: (_) => viewModel.setTypeFilter(
+              viewModel.selectedType == type.key ? null : type.key,
+            ),
+          ),
+      ]),
+      ..._buildUnifiedSection('Năm phát hành', [
+        for (final year in matchingYears)
+          ChoiceChip(
+            label: Text('$year'),
+            selected: viewModel.selectedYear == year,
+            onSelected: (_) => viewModel.setYearFilter(
+              viewModel.selectedYear == year ? null : year,
+            ),
+          ),
+      ]),
+    ];
+
+    if (sections.isEmpty) {
+      return const [
+        Padding(
+          padding: EdgeInsets.symmetric(vertical: 28),
+          child: Center(
+            child: Text(
+              'Không tìm thấy mục lọc phù hợp',
+              style: TextStyle(color: AppTheme.textSecondary),
+            ),
+          ),
+        ),
+      ];
+    }
+    return sections;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final viewModel = widget.viewModel;
+    final hasUnifiedQuery = normalizeViText(_unifiedQuery).isNotEmpty;
+
+    return ListenableBuilder(
+      listenable: viewModel,
+      builder: (context, _) {
+        final safeGenres = viewModel.isKidsMode
+            ? viewModel.genres.where(isKidsSafeGenre).toList(growable: false)
+            : viewModel.genres;
+        final safeCategories = viewModel.isKidsMode
+            ? SearchViewModel.categoryOptions
+                .where((c) => c.key != 'archive')
+                .toList(growable: false)
+            : SearchViewModel.categoryOptions;
+        final selectedYear = viewModel.selectedYear;
+        final dropdownYears = selectedYear != null &&
+                !widget.yearOptions.contains(selectedYear)
+            ? [selectedYear, ...widget.yearOptions]
+            : widget.yearOptions;
+
+        return ListView(
+          key: const ValueKey('search-filter-list'),
+          controller: widget.scrollController,
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Bộ lọc nâng cao',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                  ),
+                ),
+                if (viewModel.activeFilterCount > 0)
+                  TextButton(
+                    onPressed: viewModel.clearAllFilters,
+                    child: const Text('Xóa lọc'),
+                  ),
+                IconButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TvTextFieldEscape(
+              controller: _searchController,
+              builder: (context, focusNode) => TextField(
+                focusNode: focusNode,
+                controller: _searchController,
+                onChanged: (value) => setState(() => _unifiedQuery = value),
+                decoration: InputDecoration(
+                  isDense: true,
+                  prefixIcon: const Icon(Icons.search),
+                  hintText: 'Tìm thể loại, danh mục, quốc gia, năm...',
+                  suffixIcon: _unifiedQuery.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() => _unifiedQuery = '');
+                          },
+                        )
+                      : null,
+                ),
+              ),
+            ),
+            if (hasUnifiedQuery)
+              ..._buildUnifiedMatches(viewModel, safeGenres, safeCategories)
+            else ...[
+              ValueListenableBuilder<List<String>>(
+                valueListenable: viewModel.searchHistoryNotifier,
+                builder: (context, history, _) {
+                  if (history.isEmpty) {
+                    return const SizedBox.shrink();
+                  }
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          const Text(
+                            'Tìm kiếm gần đây',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                          const Spacer(),
+                          TextButton(
+                            onPressed: viewModel.clearHistory,
+                            child: const Text('Xóa lịch sử'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final term in history)
+                            InputChip(
+                              label: Text(term),
+                              onPressed: () {
+                                widget.onSelectHistoryTerm(term);
+                                Navigator.of(context).pop();
+                              },
+                              onDeleted: () =>
+                                  viewModel.removeHistoryQuery(term),
+                            ),
+                        ],
+                      ),
+                    ],
+                  );
+                },
+              ),
+              const SizedBox(height: 18),
+              const _FilterSectionTitle('Danh mục'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Tất cả danh mục'),
+                    selected: viewModel.selectedCategory == null,
+                    onSelected: (_) => viewModel.setCategoryFilter(null),
+                  ),
+                  for (final cat in safeCategories)
+                    ChoiceChip(
+                      label: Text(cat.label),
+                      selected: viewModel.selectedCategory == cat.key,
+                      onSelected: (_) => viewModel.setCategoryFilter(cat.key),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              const _FilterSectionTitle('Định dạng'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Tất cả'),
+                    selected: viewModel.selectedType == null,
+                    onSelected: (_) => viewModel.setTypeFilter(null),
+                  ),
+                  for (final type in _typeOptions)
+                    ChoiceChip(
+                      label: Text(type.label),
+                      selected: viewModel.selectedType == type.key,
+                      onSelected: (_) => viewModel.setTypeFilter(type.key),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              const _FilterSectionTitle('Năm phát hành'),
+              const SizedBox(height: 10),
+              DropdownButtonFormField<int?>(
+                key: ValueKey('year-${viewModel.selectedYear}'),
+                initialValue: viewModel.selectedYear,
+                isDense: true,
+                decoration: const InputDecoration(
+                  labelText: 'Năm phát hành',
+                ),
+                items: [
+                  const DropdownMenuItem<int?>(
+                    value: null,
+                    child: Text('Mọi năm'),
+                  ),
+                  for (final year in dropdownYears)
+                    DropdownMenuItem<int?>(
+                      value: year,
+                      child: Text('$year'),
+                    ),
+                ],
+                onChanged: viewModel.setYearFilter,
+              ),
+              if (viewModel.countries.isNotEmpty) ...[
+                const SizedBox(height: 18),
+                const _FilterSectionTitle('Quốc gia'),
+                const SizedBox(height: 8),
+                _FilterableChoiceChips<CountryOption>(
+                  items: viewModel.countries,
+                  collapsedLimit: 12,
+                  allLabel: 'Mọi quốc gia',
+                  expandUnitLabel: 'quốc gia',
+                  searchHint: 'Lọc quốc gia...',
+                  emptyLabel: 'Không tìm thấy quốc gia phù hợp',
+                  maxExpandedHeight: 200,
+                  hasSelection: viewModel.selectedCountry != null,
+                  isSelected: (c) => c.slug == viewModel.selectedCountry,
+                  labelOf: (c) => c.name,
+                  searchFieldsOf: (c) => [c.name, c.slug],
+                  onSelect: (c) => viewModel.setCountryFilter(
+                    c == null || c.slug == viewModel.selectedCountry
+                        ? null
+                        : c.slug,
+                  ),
+                ),
+              ],
+              if (safeGenres.isNotEmpty) ...[
+                const SizedBox(height: 18),
+                const _FilterSectionTitle('Thể loại'),
+                const SizedBox(height: 8),
+                _FilterableChoiceChips<Genre>(
+                  items: safeGenres,
+                  collapsedLimit: 18,
+                  allLabel: 'Mọi thể loại',
+                  expandUnitLabel: 'thể loại',
+                  searchHint: 'Lọc thể loại...',
+                  emptyLabel: 'Không tìm thấy thể loại phù hợp',
+                  maxExpandedHeight: 220,
+                  hasSelection: viewModel.selectedGenre != null,
+                  isSelected: (g) => g.slug == viewModel.selectedGenre,
+                  labelOf: (g) => g.name,
+                  searchFieldsOf: (g) => [g.name, g.slug],
+                  onSelect: (g) => g == null
+                      ? viewModel.clearGenre()
+                      : viewModel.setGenreFilter(g.slug),
+                ),
+              ],
+            ],
+            const SizedBox(height: 24),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Áp dụng'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _FilterableChoiceChips<T> extends StatefulWidget {
+  const _FilterableChoiceChips({
+    required this.items,
+    required this.collapsedLimit,
+    required this.allLabel,
+    required this.expandUnitLabel,
+    required this.searchHint,
+    required this.emptyLabel,
+    required this.maxExpandedHeight,
+    required this.hasSelection,
+    required this.isSelected,
+    required this.labelOf,
+    required this.searchFieldsOf,
+    required this.onSelect,
+    this.isEnabled,
+  });
+
+  final List<T> items;
+  final int collapsedLimit;
+  final String allLabel;
+  final String expandUnitLabel;
+  final String searchHint;
+  final String emptyLabel;
+  final double maxExpandedHeight;
+  final bool hasSelection;
+  final bool Function(T item) isSelected;
+  final bool Function(T item)? isEnabled;
+  final String Function(T item) labelOf;
+  final Iterable<String> Function(T item) searchFieldsOf;
+  final ValueChanged<T?> onSelect;
+
+  @override
+  State<_FilterableChoiceChips<T>> createState() =>
+      _FilterableChoiceChipsState<T>();
+}
+
+class _FilterableChoiceChipsState<T> extends State<_FilterableChoiceChips<T>> {
+  bool _expanded = false;
+  final TextEditingController _filterController = TextEditingController();
+  String _filterQuery = '';
+
+  @override
+  void dispose() {
+    _filterController.dispose();
+    super.dispose();
+  }
+
+  List<T> _collapsedItems() {
+    final selectedIndex = widget.items.indexWhere(widget.isSelected);
+    if (selectedIndex >= widget.collapsedLimit) {
+      return [
+        widget.items[selectedIndex],
+        ...widget.items.take(widget.collapsedLimit - 1),
+      ];
+    }
+    return widget.items.take(widget.collapsedLimit).toList(growable: false);
+  }
+
+  List<T> _filteredItems() {
+    if (normalizeViText(_filterQuery).isEmpty) {
+      return widget.items;
+    }
+    return widget.items
+        .where(
+          (item) => matchesViQuery(_filterQuery, widget.searchFieldsOf(item)),
+        )
+        .toList(growable: false);
+  }
+
+  void _collapse() {
+    _filterController.clear();
+    setState(() {
+      _filterQuery = '';
+      _expanded = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canCollapse = widget.items.length > widget.collapsedLimit;
+    final visibleItems = !canCollapse
+        ? widget.items
+        : (_expanded ? _filteredItems() : _collapsedItems());
+
+    final chipsWrap = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        ChoiceChip(
+          label: Text(widget.allLabel),
+          selected: !widget.hasSelection,
+          onSelected: (_) => widget.onSelect(null),
+        ),
+        for (final item in visibleItems)
+          ChoiceChip(
+            label: Text(widget.labelOf(item)),
+            selected: widget.isSelected(item),
+            onSelected: (widget.isEnabled?.call(item) ?? true)
+                ? (_) => widget.onSelect(item)
+                : null,
+          ),
+        if (canCollapse && !_expanded)
+          ActionChip(
+            avatar: const Icon(Icons.expand_more, size: 16),
+            label: Text(
+              '+${widget.items.length - visibleItems.length} ${widget.expandUnitLabel}',
+            ),
+            onPressed: () => setState(() => _expanded = true),
+          ),
+        if (canCollapse && _expanded)
+          ActionChip(
+            avatar: const Icon(Icons.expand_less, size: 16),
+            label: const Text('Thu gọn'),
+            onPressed: _collapse,
+          ),
+      ],
+    );
+
+    final Widget content = (!canCollapse || !_expanded)
+        ? chipsWrap
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: TvTextFieldEscape(
+                  controller: _filterController,
+                  builder: (context, focusNode) => TextField(
+                    focusNode: focusNode,
+                    controller: _filterController,
+                    onChanged: (v) => setState(() => _filterQuery = v),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      prefixIcon: const Icon(Icons.search, size: 18),
+                      hintText: widget.searchHint,
+                      suffixIcon: _filterQuery.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(Icons.close, size: 16),
+                              onPressed: () {
+                                _filterController.clear();
+                                setState(() => _filterQuery = '');
+                              },
+                            )
+                          : null,
+                    ),
+                  ),
+                ),
+              ),
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: widget.maxExpandedHeight),
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      chipsWrap,
+                      if (visibleItems.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 10),
+                          child: Text(
+                            widget.emptyLabel,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          );
+
+    return AnimatedSize(
+      duration: AppMotion.duration(context, AppMotion.medium),
+      curve: AppMotion.easeOut,
+      alignment: Alignment.topLeft,
+      child: content,
+    );
+  }
+}
+
+class _FilterSectionTitle extends StatelessWidget {
+  const _FilterSectionTitle(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      text,
+      style: const TextStyle(
+        fontSize: 13,
+        fontWeight: FontWeight.w700,
+        color: AppTheme.textSecondary,
+      ),
+    );
+  }
+}

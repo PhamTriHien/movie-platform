@@ -1,0 +1,1003 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:movie_client_app/core/user_activity_bus.dart';
+import 'package:movie_client_app/data/repositories/catalog_repository.dart';
+import 'package:movie_client_app/data/repositories/playback_repository.dart';
+import 'package:movie_client_app/data/repositories/settings_repository.dart';
+import 'package:movie_client_app/data/repositories/watch_party_repository.dart';
+import 'package:movie_client_app/data/services/api_client.dart';
+import 'package:movie_client_app/data/services/local_offline_db.dart';
+import 'package:movie_client_app/data/services/realtime_events_service.dart';
+import 'package:movie_client_app/domain/models/app_settings.dart';
+import 'package:movie_client_app/domain/models/auth_models.dart';
+import 'package:movie_client_app/domain/models/playback_models.dart';
+import 'package:movie_client_app/domain/models/title_models.dart';
+import 'package:movie_client_app/domain/ports/auth_session_port.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _TestAuthSession extends ChangeNotifier implements AuthSessionPort {
+  _TestAuthSession({
+    this.apiBaseUrl = 'http://127.0.0.1:4000',
+    this.isSignedIn = true,
+    this.accessToken = 'jwt-token-v1029',
+  });
+
+  @override
+  final String apiBaseUrl;
+
+  @override
+  bool isSignedIn;
+
+  String accessToken;
+  static const String _deviceFingerprint = 'fp-living-room-tv';
+  static const String _deviceName = 'Living Room TV';
+  static const String _platformName = 'windows';
+
+  @override
+  AuthSession? get currentSession => isSignedIn
+      ? AuthSession(
+          accessToken: accessToken,
+          refreshToken: 'refresh-v1029',
+          expiresAt: DateTime.utc(2030, 1, 1),
+          userId: 'user-v1029',
+          email: 'viewer@example.com',
+        )
+      : null;
+
+  @override
+  String? get currentUserId => isSignedIn ? 'user-v1029' : null;
+
+  @override
+  String? get currentEmail => isSignedIn ? 'viewer@example.com' : null;
+
+  @override
+  bool get pendingPasswordRecovery => false;
+
+  @override
+  Future<void> initialize() async {}
+
+  @override
+  Future<void> reloadFromStorage() async {}
+
+  @override
+  void clearPendingPasswordRecovery() {}
+
+  @override
+  Future<String> getOrCreateDeviceFingerprint() async => _deviceFingerprint;
+
+  @override
+  String getPlatformName() => _platformName;
+
+  @override
+  String getDeviceName() => _deviceName;
+
+  @override
+  Future<String?> getValidAccessToken() async =>
+      isSignedIn ? accessToken : null;
+
+  @override
+  Future<AuthSession> signInWithPassword({
+    required String email,
+    required String password,
+  }) =>
+      throw UnimplementedError();
+
+  @override
+  Future<AuthSession?> signUp({
+    required String email,
+    required String password,
+    String? displayName,
+  }) async =>
+      null;
+
+  @override
+  Future<void> resendConfirmationEmail(String email) async {}
+
+  @override
+  Future<void> signOut() async {
+    isSignedIn = false;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> deleteAccount() async {}
+
+  @override
+  Future<void> sendPasswordResetEmail(String email) async {}
+
+  @override
+  Future<void> updatePassword(String newPassword) async {}
+
+  @override
+  Future<Set<String>> fetchEnabledOAuthProviders({
+    bool forceRefresh = false,
+  }) async =>
+      const {};
+
+  @override
+  Future<Uri> startOAuthSignIn(String provider, {String? redirectTo}) async =>
+      Uri.parse(apiBaseUrl);
+
+  @override
+  Future<AuthSession> completeOAuthCallback(Uri callbackUri) =>
+      throw UnimplementedError();
+
+  @override
+  Future<OAuthSignInResult> signInWithOAuthProvider(
+    String provider, {
+    Future<bool> Function(Uri uri)? openExternalUrl,
+    void Function(Uri authorizeUri)? onAuthorizeUriReady,
+  }) async =>
+      const OAuthSignInResult(status: OAuthSignInStatus.cancelled);
+
+  @override
+  Future<void> cancelPendingOAuth() async {}
+
+  @override
+  Future<void> updateApiBaseUrl(String url) async {}
+}
+
+http.Response _jsonResp(Object data, [int statusCode = 200]) {
+  return http.Response.bytes(
+    utf8.encode(jsonEncode(data)),
+    statusCode,
+    headers: const {'content-type': 'application/json; charset=utf-8'},
+  );
+}
+
+void main() {
+  sqfliteFfiInit();
+
+  group('Trickplay VTT parser & binary search', () {
+    test(
+      'parseTrickplayVtt resolves relative sheet URLs, parses #xywh, sorts cues, and skips invalid blocks',
+      () {
+        const vtt = '''\uFEFFWEBVTT
+
+NOTE generated storyboard
+
+00:00:20.000 --> 00:00:30.000
+sheet-1.webp#xywh=0,90,160,90
+
+1
+00:00:00.000 --> 00:00:10.000
+sheet-0.webp#xywh=0,0,160,90
+
+00:00:10.000 --> 00:00:20.000
+sheet-0.webp#xywh=160,0,160,90
+
+00:00:30.000 --> 00:00:40.000
+https://cdn.example.com/custom/sheet-2.webp#xywh=320,180,160,90
+
+00:00:40.000 --> 00:00:50.000
+sheet-broken.webp
+
+00:00:50.000 --> 00:01:00.000
+sheet-zero.webp#xywh=0,0,0,90
+''';
+
+        const vttUrl =
+            'https://api.example.com/v1/playback/trickplay/abc123/storyboard.vtt';
+        final cues = parseTrickplayVtt(vtt, vttUrl);
+
+        expect(cues, hasLength(4));
+        expect(cues[0].startSeconds, 0.0);
+        expect(cues[0].endSeconds, 10.0);
+        expect(
+          cues[0].sheetUrl,
+          'https://api.example.com/v1/playback/trickplay/abc123/sheet-0.webp',
+        );
+        expect(cues[0].x, 0);
+        expect(cues[0].y, 0);
+        expect(cues[0].width, 160);
+        expect(cues[0].height, 90);
+
+        expect(cues[1].startSeconds, 10.0);
+        expect(cues[1].x, 160);
+        expect(cues[1].y, 0);
+
+        expect(cues[2].startSeconds, 20.0);
+        expect(
+          cues[2].sheetUrl,
+          'https://api.example.com/v1/playback/trickplay/abc123/sheet-1.webp',
+        );
+        expect(cues[2].y, 90);
+
+        expect(cues[3].startSeconds, 30.0);
+        expect(
+          cues[3].sheetUrl,
+          'https://cdn.example.com/custom/sheet-2.webp',
+        );
+        expect(cues[3].x, 320);
+        expect(cues[3].y, 180);
+
+        // Binary search boundary checks
+        expect(findTrickplayCueAt(cues, -1.0), isNull);
+        expect(findTrickplayCueAt(cues, double.nan), isNull);
+        expect(findTrickplayCueAt(cues, 0.0), cues[0]);
+        expect(findTrickplayCueAt(cues, 9.99), cues[0]);
+        expect(findTrickplayCueAt(cues, 10.0), cues[1]);
+        expect(findTrickplayCueAt(cues, 25.5), cues[2]);
+        expect(findTrickplayCueAt(cues, 40.0), cues[3]);
+        expect(findTrickplayCueAt(cues, 40.1), isNull);
+        expect(findTrickplayCueAt(const <TrickplayCue>[], 5.0), isNull);
+      },
+    );
+
+    test('findTrickplayCueAt returns null inside gaps between cues', () {
+      const cues = [
+        TrickplayCue(
+          startSeconds: 0,
+          endSeconds: 10,
+          sheetUrl: 'https://cdn.example.com/sheet-0.webp',
+          x: 0,
+          y: 0,
+          width: 160,
+          height: 90,
+        ),
+        TrickplayCue(
+          startSeconds: 20,
+          endSeconds: 30,
+          sheetUrl: 'https://cdn.example.com/sheet-0.webp',
+          x: 160,
+          y: 0,
+          width: 160,
+          height: 90,
+        ),
+      ];
+
+      expect(findTrickplayCueAt(cues, 5.0), cues[0]);
+      expect(findTrickplayCueAt(cues, 15.0), isNull);
+      expect(findTrickplayCueAt(cues, 20.0), cues[1]);
+    });
+  });
+
+  group('SkipMarkers recap, PlaybackSession trickplayUrl, Handoff & AppSettings', () {
+    test('SkipMarkers parses, validates, checks bounds, and serializes recap markers', () {
+      const legacy = SkipMarkers(
+        introStartSeconds: 5,
+        introEndSeconds: 85,
+        outroStartSeconds: 1320,
+      );
+      expect(legacy.hasRecap, isFalse);
+      expect(legacy.isInRecap(10), isFalse);
+      expect(legacy.toJson().containsKey('recapStartSeconds'), isFalse);
+
+      final parsed = SkipMarkers.fromJson({
+        'introStartSeconds': 70,
+        'introEndSeconds': 155,
+        'recapStartSeconds': 5,
+        'recapEndSeconds': 65,
+        'outroStartSeconds': 1320,
+        'source': 'community',
+      });
+      expect(parsed.hasRecap, isTrue);
+      expect(parsed.recapStartSeconds, 5);
+      expect(parsed.recapEndSeconds, 65);
+      expect(parsed.isInRecap(4), isFalse);
+      expect(parsed.isInRecap(5), isTrue);
+      expect(parsed.isInRecap(64), isTrue);
+      expect(parsed.isInRecap(65), isFalse);
+
+      final json = parsed.toJson();
+      expect(json['recapStartSeconds'], 5);
+      expect(json['recapEndSeconds'], 65);
+
+      const invalidRecap = SkipMarkers(
+        recapStartSeconds: 50,
+        recapEndSeconds: 40,
+      );
+      expect(invalidRecap.hasRecap, isFalse);
+      expect(invalidRecap.isInRecap(45), isFalse);
+    });
+
+    test('PlaybackSession parses, copies, and clears trickplayUrl', () {
+      final session = PlaybackSession.fromJson({
+        'sessionId': 'sess-1',
+        'episodeId': 'ep-1',
+        'streamType': 'hls',
+        'manifestUrl': 'http://localhost:4000/v1/playback/hls-proxy?token=a',
+        'directManifestUrl': 'https://cdn.example.com/a.m3u8',
+        'maxResolution': '1080p',
+        'resumePositionSeconds': 0,
+        'subtitles': const [],
+        'trickplayUrl':
+            'http://localhost:4000/v1/playback/trickplay/abc/storyboard.vtt',
+        'expiresAt': '2027-01-01T00:00:00.000Z',
+      });
+      expect(
+        session.trickplayUrl,
+        'http://localhost:4000/v1/playback/trickplay/abc/storyboard.vtt',
+      );
+      expect(
+        session.toJson()['trickplayUrl'],
+        'http://localhost:4000/v1/playback/trickplay/abc/storyboard.vtt',
+      );
+
+      final updated = session.copyWith(
+        trickplayUrl: 'https://api.example.com/v1/playback/trickplay/abc/storyboard.vtt',
+      );
+      expect(
+        updated.trickplayUrl,
+        'https://api.example.com/v1/playback/trickplay/abc/storyboard.vtt',
+      );
+
+      final cleared = updated.copyWith(clearTrickplayUrl: true);
+      expect(cleared.trickplayUrl, isNull);
+    });
+
+    test('OnlineDevice, PlaybackHandoffEvent & RemoteControlCommand roundtrip cleanly', () {
+      final device = OnlineDevice.fromJson({
+        'deviceId': 'fp-tv-1',
+        'deviceName': 'Smart TV Phòng Khách',
+        'platform': 'android_tv',
+        'isOnline': true,
+        'connectedAt': '2026-12-26T10:00:00.000Z',
+        'lastSeenAt': '2026-12-26T10:05:00.000Z',
+      });
+      expect(device.deviceId, 'fp-tv-1');
+      expect(device.deviceName, 'Smart TV Phòng Khách');
+      expect(device.platform, 'android_tv');
+      expect(device.isOnline, isTrue);
+      expect(device.connectedAt, DateTime.utc(2026, 12, 26, 10, 0, 0));
+      expect(device.lastSeenAt, DateTime.utc(2026, 12, 26, 10, 5, 0));
+      expect(OnlineDevice.fromJson(device.toJson()).deviceId, 'fp-tv-1');
+
+      final handoff = PlaybackHandoffEvent.fromJson({
+        'handoffId': 'hf-123',
+        'titleSlug': 'dao-hai-tac',
+        'titleName': 'Đảo Hải Tặc',
+        'episodeId': 'ep-1100',
+        'episodeLabel': 'Tập 1100',
+        'sourceId': 'src-vietsub',
+        'positionSeconds': 612.5,
+        'durationSeconds': 1440.0,
+        'isPlaying': true,
+        'playbackSpeed': 1.25,
+        'subtitleLanguage': 'vi',
+        'aiDubVoice': 'female_story',
+        'senderDeviceId': 'fp-phone-1',
+        'senderDeviceName': 'Pixel 9',
+      });
+      expect(handoff.handoffId, 'hf-123');
+      expect(handoff.titleSlug, 'dao-hai-tac');
+      expect(handoff.titleName, 'Đảo Hải Tặc');
+      expect(handoff.episodeId, 'ep-1100');
+      expect(handoff.episodeLabel, 'Tập 1100');
+      expect(handoff.sourceId, 'src-vietsub');
+      expect(handoff.positionSeconds, 612.5);
+      expect(handoff.durationSeconds, 1440.0);
+      expect(handoff.isPlaying, isTrue);
+      expect(handoff.playbackSpeed, 1.25);
+      expect(handoff.subtitleLanguage, 'vi');
+      expect(handoff.aiDubVoice, 'female_story');
+      expect(handoff.senderDeviceId, 'fp-phone-1');
+      expect(handoff.senderDeviceName, 'Pixel 9');
+      expect(
+        PlaybackHandoffEvent.fromJson(handoff.toJson()).positionSeconds,
+        612.5,
+      );
+
+      final cmd = RemoteControlCommand.fromJson({
+        'command': 'SEEK_DELTA',
+        'value': 15,
+        'senderDeviceId': 'fp-phone-1',
+        'senderDeviceName': 'Pixel 9',
+      });
+      expect(cmd.command, 'seek_delta');
+      expect(cmd.value, 15);
+      expect(cmd.senderDeviceId, 'fp-phone-1');
+      expect(cmd.senderDeviceName, 'Pixel 9');
+      expect(RemoteControlCommand.fromJson(cmd.toJson()).value, 15);
+    });
+
+    test('AppSettings supports autoSkipRecap, multiSpeakerDubbing, and ambientCinemaGlow', () {
+      const defaults = AppSettings();
+      expect(defaults.autoSkipRecap, isFalse);
+      expect(defaults.multiSpeakerDubbing, isTrue);
+      expect(defaults.ambientCinemaGlow, isTrue);
+
+      final updated = defaults.copyWith(
+        autoSkipRecap: true,
+        multiSpeakerDubbing: false,
+        ambientCinemaGlow: false,
+      );
+      expect(updated, isNot(equals(defaults)));
+      expect(updated.autoSkipRecap, isTrue);
+      expect(updated.multiSpeakerDubbing, isFalse);
+      expect(updated.ambientCinemaGlow, isFalse);
+
+      final roundTrip = AppSettings.fromJson(updated.toJson());
+      expect(roundTrip, equals(updated));
+      expect(roundTrip.hashCode, equals(updated.hashCode));
+
+      final fromLegacy = AppSettings.fromJson(const <String, dynamic>{});
+      expect(fromLegacy.autoSkipRecap, isFalse);
+      expect(fromLegacy.multiSpeakerDubbing, isTrue);
+      expect(fromLegacy.ambientCinemaGlow, isTrue);
+    });
+  });
+
+  group('CatalogRepository, PlaybackRepository & SettingsRepository upgrades', () {
+    test('CatalogRepository.clearAllWatchHistory clears both local DB and cloud endpoint', () async {
+      final tempDir = await Directory.systemTemp.createTemp('catalog_clear_');
+      final db = LocalOfflineDb(
+        databaseFactoryOverride: databaseFactoryFfi,
+        databasePathOverride: p.join(tempDir.path, 'vault.db'),
+      );
+      addTearDown(() async {
+        await db.close();
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final remoteDeletes = <Uri>[];
+      final mockHttp = MockClient((request) async {
+        if (request.method == 'DELETE' &&
+            request.url.path == '/v1/activity/progress') {
+          remoteDeletes.add(request.url);
+          return _jsonResp({'cleared': true});
+        }
+        return _jsonResp({});
+      });
+
+      final auth = _TestAuthSession(isSignedIn: true);
+      final api = ApiClient(
+        baseUrl: 'http://127.0.0.1:4000',
+        httpClient: mockHttp,
+        tokenProvider: auth.getValidAccessToken,
+      );
+      final catalogRepo = CatalogRepository(
+        apiClient: api,
+        localDb: db,
+        activeProfileIdProvider: () => 'profile-main',
+        authSession: auth,
+      );
+
+      await db.upsertWatchProgress(
+        ContinueWatchingItem(
+          episodeId: 'ep-99',
+          titleId: 't-99',
+          titleSlug: 'phim-test',
+          episodeSlug: 'tap-1',
+          title: 'Phim Test',
+          episodeTitle: 'Tập 1',
+          positionSeconds: 120,
+          durationSeconds: 1200,
+          completed: false,
+          updatedAt: DateTime.utc(2026, 12, 26),
+        ),
+        profileId: 'profile-main',
+      );
+
+      await catalogRepo.clearAllWatchHistory();
+
+      expect(
+        await db.listContinueWatching(profileId: 'profile-main'),
+        isEmpty,
+      );
+      expect(remoteDeletes, hasLength(1));
+      expect(remoteDeletes.single.queryParameters['profileId'], 'profile-main');
+    });
+
+    test(
+      'PlaybackRepository handles trickplay generate/fetch, online devices, handoff, remote command, and recap skip markers',
+      () async {
+        Map<String, dynamic>? capturedSkipBody;
+        Map<String, dynamic>? capturedHandoffBody;
+        Map<String, dynamic>? capturedRemoteBody;
+        String? vttAuthHeader;
+
+        final mockHttp = MockClient((request) async {
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/playback/session') {
+            return _jsonResp({
+              'sessionId': 'sess-9',
+              'episodeId': 'ep-1',
+              'streamType': 'hls',
+              'manifestUrl':
+                  'http://localhost:4000/v1/playback/hls-proxy?token=x',
+              'directManifestUrl': 'https://cdn.example.com/ep1.m3u8',
+              'maxResolution': '1080p',
+              'resumePositionSeconds': 0,
+              'subtitles': const [],
+              'trickplayUrl':
+                  '/v1/playback/trickplay/${'a' * 40}/storyboard.vtt',
+              'expiresAt': '2027-01-01T00:00:00.000Z',
+            });
+          }
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/playback/ai-dub/cues') {
+            return _jsonResp({
+              'cues': [
+                {
+                  'index': 0,
+                  'startSeconds': 1.0,
+                  'endSeconds': 3.5,
+                  'text': 'Xin chào!',
+                  'speaker': 'spk_1',
+                  'speakerName': 'Luffy',
+                  'gender': 'male',
+                  'suggestedVoice': 'male_youth',
+                },
+              ],
+            });
+          }
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/playback/trickplay/generate') {
+            return _jsonResp({
+              'cacheId': 'a' * 40,
+              'status': 'ready',
+              'trickplayUrl':
+                  'http://localhost:4000/v1/playback/trickplay/${'a' * 40}/storyboard.vtt',
+              'sheetCount': 1,
+              'tileCount': 2,
+            });
+          }
+          if (request.method == 'GET' &&
+              request.url.path ==
+                  '/v1/playback/trickplay/${'a' * 40}/storyboard.vtt') {
+            vttAuthHeader = request.headers['Authorization'];
+            return http.Response(
+              'WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nsheet-0.webp#xywh=0,0,160,90\n\n00:00:10.000 --> 00:00:20.000\nsheet-0.webp#xywh=160,0,160,90\n',
+              200,
+              headers: const {'content-type': 'text/vtt; charset=utf-8'},
+            );
+          }
+          if (request.method == 'GET' &&
+              request.url.path == '/v1/devices/online') {
+            return _jsonResp({
+              'items': [
+                {
+                  'deviceId': 'fp-tv-1',
+                  'deviceName': 'TV Phòng Khách',
+                  'platform': 'android_tv',
+                  'isOnline': true,
+                  'connectedAt': '2026-12-26T10:00:00.000Z',
+                  'lastSeenAt': '2026-12-26T10:01:00.000Z',
+                },
+              ],
+            });
+          }
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/devices/handoff') {
+            capturedHandoffBody =
+                jsonDecode(request.body) as Map<String, dynamic>;
+            return _jsonResp({
+              'handoffId': 'hf-1',
+              'targetDeviceId': 'fp-tv-1',
+              'delivered': 1,
+              'online': true,
+              'expiresInSeconds': 60,
+            });
+          }
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/devices/fp-tv-1/remote-command') {
+            capturedRemoteBody =
+                jsonDecode(request.body) as Map<String, dynamic>;
+            return _jsonResp({
+              'deviceId': 'fp-tv-1',
+              'command': 'volume',
+              'delivered': 1,
+            });
+          }
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/playback/skip-markers') {
+            capturedSkipBody =
+                jsonDecode(request.body) as Map<String, dynamic>;
+            return _jsonResp({
+              'skipMarkers': {
+                'introStartSeconds': 70,
+                'introEndSeconds': 155,
+                'recapStartSeconds': 5,
+                'recapEndSeconds': 65,
+                'source': 'community',
+              },
+            });
+          }
+          return _jsonResp({});
+        });
+
+        final auth = _TestAuthSession(apiBaseUrl: 'https://stream.example.com');
+        final api = ApiClient(
+          baseUrl: 'https://stream.example.com',
+          httpClient: mockHttp,
+          tokenProvider: auth.getValidAccessToken,
+        );
+        final repo = PlaybackRepository(
+          apiClient: api,
+          authSession: auth,
+          httpClient: mockHttp,
+        );
+        addTearDown(repo.dispose);
+
+        final session = await repo.createSession('ep-1');
+        expect(
+          session.trickplayUrl,
+          'https://stream.example.com/v1/playback/trickplay/${'a' * 40}/storyboard.vtt',
+        );
+
+        final dubCues = await repo.fetchAiDubCues(
+          vttText: 'WEBVTT\n\n00:00:01.000 --> 00:00:03.500\nXin chào!\n',
+        );
+        expect(dubCues, hasLength(1));
+        expect(dubCues.single.speakerId, 'spk_1');
+        expect(dubCues.single.speakerName, 'Luffy');
+        expect(dubCues.single.gender, 'male');
+        expect(dubCues.single.suggestedVoiceId, 'male_youth');
+
+        final generated = await repo.requestTrickplay(
+          episodeId: 'ep-1',
+          streamUrl: 'https://cdn.example.com/ep1.m3u8',
+          intervalSeconds: 10,
+        );
+        expect(generated.status, 'ready');
+        expect(generated.tileCount, 2);
+        expect(
+          generated.trickplayUrl,
+          'https://stream.example.com/v1/playback/trickplay/${'a' * 40}/storyboard.vtt',
+        );
+
+        final cues = await repo.fetchTrickplayCues(generated.trickplayUrl!);
+        expect(vttAuthHeader, 'Bearer jwt-token-v1029');
+        expect(cues, hasLength(2));
+        expect(
+          cues.first.sheetUrl,
+          'https://stream.example.com/v1/playback/trickplay/${'a' * 40}/sheet-0.webp',
+        );
+
+        final onlineDevices = await repo.listOnlineDevices();
+        expect(onlineDevices, hasLength(1));
+        expect(onlineDevices.single.deviceId, 'fp-tv-1');
+        expect(onlineDevices.single.isOnline, isTrue);
+
+        final handoffRes = await repo.sendPlaybackHandoff(
+          targetDeviceId: 'fp-tv-1',
+          titleSlug: 'dao-hai-tac',
+          titleName: 'Đảo Hải Tặc',
+          episodeId: 'ep-1',
+          positionSeconds: 120.5,
+          isPlaying: true,
+        );
+        expect(handoffRes.handoffId, 'hf-1');
+        expect(handoffRes.online, isTrue);
+        expect(handoffRes.delivered, 1);
+        expect(capturedHandoffBody?['senderDeviceId'], 'fp-living-room-tv');
+        expect(capturedHandoffBody?['senderDeviceName'], 'Living Room TV');
+
+        final cmdRes = await repo.sendRemoteCommand(
+          deviceId: 'fp-tv-1',
+          command: 'volume',
+          value: 75,
+        );
+        expect(cmdRes.delivered, 1);
+        expect(capturedRemoteBody?['command'], 'volume');
+        expect(capturedRemoteBody?['value'], 75);
+
+        final markers = await repo.submitSkipMarkers(
+          titleSlug: 'dao-hai-tac',
+          episodeNumber: 1,
+          introStartSeconds: 70,
+          introEndSeconds: 155,
+          recapStartSeconds: 5,
+          recapEndSeconds: 65,
+        );
+        expect(capturedSkipBody?['recapStartSeconds'], 5);
+        expect(capturedSkipBody?['recapEndSeconds'], 65);
+        expect(markers?.hasRecap, isTrue);
+        expect(markers?.recapEndSeconds, 65);
+      },
+    );
+
+    test('SettingsRepository exportUserBackupJson & importUserBackupJson validate JSON and roundtrip', () async {
+      final tempDir = await Directory.systemTemp.createTemp('settings_backup_');
+      final db = LocalOfflineDb(
+        databaseFactoryOverride: databaseFactoryFfi,
+        databasePathOverride: p.join(tempDir.path, 'vault.db'),
+      );
+      addTearDown(() async {
+        await db.close();
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final repo = SettingsRepository(localDb: db);
+      await repo.load();
+      await repo.update(
+        repo.current.copyWith(
+          autoSkipRecap: true,
+          multiSpeakerDubbing: false,
+          ambientCinemaGlow: false,
+        ),
+      );
+
+      final exported = await repo.exportUserBackupJson();
+      final decoded = jsonDecode(exported);
+      expect(decoded, isA<Map<String, dynamic>>());
+
+      await expectLater(
+        repo.importUserBackupJson('   '),
+        throwsFormatException,
+      );
+      await expectLater(
+        repo.importUserBackupJson('[1, 2, 3]'),
+        throwsFormatException,
+      );
+
+      await repo.update(const AppSettings());
+      expect(repo.current.autoSkipRecap, isFalse);
+
+      var notified = 0;
+      repo.addListener(() => notified += 1);
+      final imported = await repo.importUserBackupJson(exported);
+      expect(imported, greaterThanOrEqualTo(0));
+      expect(notified, greaterThan(0));
+      expect(repo.current.autoSkipRecap, isTrue);
+      expect(repo.current.multiSpeakerDubbing, isFalse);
+      expect(repo.current.ambientCinemaGlow, isFalse);
+    });
+  });
+
+  group('RealtimeEventsService SSE ticket, Last-Event-ID, handoff & remote command', () {
+    test(
+      'mints single-use SSE ticket, attaches device presence, parses id:/handoff/remote_command, and sends Last-Event-ID on reconnect',
+      () async {
+        final streamRequests = <http.BaseRequest>[];
+        var ticketCallCount = 0;
+        var streamCallCount = 0;
+
+        final mockClient = MockClient.streaming((request, _) async {
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/events/ticket') {
+            ticketCallCount += 1;
+            return http.StreamedResponse(
+              Stream<List<int>>.value(
+                utf8.encode(
+                  jsonEncode({
+                    'ticket': 'sse-ticket-$ticketCallCount',
+                    'expiresInSeconds': 30,
+                  }),
+                ),
+              ),
+              200,
+              headers: const {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (request.method == 'GET' &&
+              request.url.path == '/v1/events/stream') {
+            streamCallCount += 1;
+            streamRequests.add(request);
+            if (streamCallCount == 1) {
+              final payload = [
+                'event: connected\ndata: {"ok":true}\n\n',
+                'id: 41\nevent: playback_handoff\ndata: {"handoffId":"hf-41","titleSlug":"one-piece","titleName":"One Piece","episodeId":"ep-10","positionSeconds":320.5,"isPlaying":true,"senderDeviceName":"Phone"}\n\n',
+                'id: 42\nevent: remote_command\ndata: {"command":"seek","value":450,"senderDeviceId":"fp-phone","senderDeviceName":"Phone"}\n\n',
+              ].join();
+              return http.StreamedResponse(
+                Stream<List<int>>.value(utf8.encode(payload)),
+                200,
+                headers: const {
+                  'content-type': 'text/event-stream; charset=utf-8',
+                },
+              );
+            }
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              200,
+              headers: const {
+                'content-type': 'text/event-stream; charset=utf-8',
+              },
+            );
+          }
+          return http.StreamedResponse(
+            const Stream<List<int>>.empty(),
+            404,
+          );
+        });
+
+        final auth = _TestAuthSession();
+        final bus = UserActivityBus();
+        final service = RealtimeEventsService(
+          authSession: auth,
+          activityBus: bus,
+          enableRealtimeEvents: true,
+          httpClientFactory: () => mockClient,
+          deviceIdProvider: () async => 'fp-desktop-main',
+          deviceNameProvider: () => 'Desktop Workstation',
+          platformProvider: () => 'windows',
+        );
+        addTearDown(() async {
+          await service.dispose();
+          bus.dispose();
+        });
+
+        final events = <RealtimeEvent>[];
+        final handoffs = <PlaybackHandoffEvent>[];
+        final commands = <RemoteControlCommand>[];
+        final s1 = service.events.listen(events.add);
+        final s2 = service.handoffEvents.listen(handoffs.add);
+        final s3 = service.remoteCommands.listen(commands.add);
+        addTearDown(() async {
+          await s1.cancel();
+          await s2.cancel();
+          await s3.cancel();
+        });
+
+        service.start();
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+
+        expect(ticketCallCount, greaterThanOrEqualTo(1));
+        expect(streamRequests, isNotEmpty);
+        final firstReq = streamRequests.first;
+        expect(firstReq.url.queryParameters['ticket'], 'sse-ticket-1');
+        expect(firstReq.url.queryParameters.containsKey('access_token'), isFalse);
+        expect(firstReq.url.queryParameters['deviceId'], 'fp-desktop-main');
+        expect(
+          firstReq.url.queryParameters['deviceName'],
+          'Desktop Workstation',
+        );
+        expect(firstReq.url.queryParameters['platform'], 'windows');
+
+        expect(service.lastEventId, '42');
+        expect(handoffs, hasLength(1));
+        expect(handoffs.single.handoffId, 'hf-41');
+        expect(handoffs.single.titleSlug, 'one-piece');
+        expect(handoffs.single.positionSeconds, 320.5);
+        expect(commands, hasLength(1));
+        expect(commands.single.command, 'seek');
+        expect(commands.single.value, 450);
+
+        final handoffEvt = events.firstWhere((e) => e.type == 'playback_handoff');
+        expect(handoffEvt.eventId, '41');
+        expect(handoffEvt.handoffEvent?.episodeId, 'ep-10');
+
+        // Wait for automatic reconnect after stream 1 ends (initialReconnectDelay = 3s)
+        await Future<void>.delayed(const Duration(milliseconds: 3300));
+        expect(streamRequests.length, greaterThanOrEqualTo(2));
+        final secondReq = streamRequests[1];
+        expect(secondReq.url.queryParameters['ticket'], 'sse-ticket-2');
+        expect(secondReq.url.queryParameters['lastEventId'], '42');
+        expect(secondReq.headers['Last-Event-ID'], '42');
+      },
+    );
+
+    test('falls back to access_token when POST /v1/events/ticket returns 404', () async {
+      http.BaseRequest? seenStreamReq;
+      final mockClient = MockClient.streaming((request, _) async {
+        if (request.url.path == '/v1/events/ticket') {
+          return http.StreamedResponse(
+            Stream<List<int>>.value(utf8.encode('{"message":"Not Found"}')),
+            404,
+          );
+        }
+        if (request.url.path == '/v1/events/stream') {
+          seenStreamReq = request;
+          return http.StreamedResponse(
+            Stream<List<int>>.value(
+              utf8.encode('event: connected\ndata: {"ok":true}\n\n'),
+            ),
+            200,
+            headers: const {'content-type': 'text/event-stream; charset=utf-8'},
+          );
+        }
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+      });
+
+      final auth = _TestAuthSession(accessToken: 'legacy-jwt-token');
+      final service = RealtimeEventsService(
+        authSession: auth,
+        enableRealtimeEvents: true,
+        httpClientFactory: () => mockClient,
+      );
+      addTearDown(service.dispose);
+
+      service.start();
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      expect(seenStreamReq, isNotNull);
+      expect(
+        seenStreamReq!.url.queryParameters['access_token'],
+        'legacy-jwt-token',
+      );
+      expect(seenStreamReq!.headers['Authorization'], 'Bearer legacy-jwt-token');
+    });
+  });
+
+  group('WatchPartyRepository clock sync, reconnectNow & dispose', () {
+    test('calibrates server clock offset via clock_ping/clock_pong, supports reconnectNow, and disposes cleanly', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var connectionCount = 0;
+      const simulatedOffsetMs = 2500;
+      final sockets = <WebSocket>[];
+
+      server.listen((request) async {
+        if (request.uri.path == '/v1/watch-party/ws') {
+          connectionCount += 1;
+          final ws = await WebSocketTransformer.upgrade(request);
+          sockets.add(ws);
+          ws.listen((raw) {
+            final msg = jsonDecode(raw.toString()) as Map<String, dynamic>;
+            if (msg['type'] == 'clock_ping') {
+              final sentAt = (msg['clientSentAtMs'] as num).toInt();
+              ws.add(
+                jsonEncode({
+                  'type': 'clock_pong',
+                  'clientSentAtMs': sentAt,
+                  'serverTimeMs':
+                      DateTime.now().millisecondsSinceEpoch + simulatedOffsetMs,
+                }),
+              );
+            }
+          });
+        } else {
+          request.response.statusCode = 404;
+          await request.response.close();
+        }
+      });
+
+      addTearDown(() async {
+        for (final ws in sockets) {
+          await ws.close();
+        }
+        await server.close(force: true);
+      });
+
+      final apiClient = ApiClient(baseUrl: 'http://127.0.0.1:${server.port}');
+      final repo = WatchPartyRepository(apiClient: apiClient);
+
+      final stream = await repo.connectToRoom(
+        code: 'SYNC01',
+        name: 'Viewer',
+        isHost: false,
+      );
+      final sub = stream.listen((_) {});
+      addTearDown(sub.cancel);
+
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(connectionCount, 1);
+      expect(repo.isConnected, isTrue);
+      expect(
+        repo.serverClockOffsetMs,
+        inInclusiveRange(simulatedOffsetMs - 250, simulatedOffsetMs + 250),
+      );
+      final diffMs = repo.calibratedServerNow.millisecondsSinceEpoch -
+          DateTime.now().millisecondsSinceEpoch;
+      expect(
+        diffMs,
+        inInclusiveRange(simulatedOffsetMs - 250, simulatedOffsetMs + 250),
+      );
+
+      // Trigger manual reconnectNow()
+      await repo.reconnectNow();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(connectionCount, 2);
+      expect(repo.isConnected, isTrue);
+
+      // Dispose closes reactions stream and prevents future connects
+      var reactionsClosed = false;
+      final rSub = repo.reactions.listen(
+        (_) {},
+        onDone: () => reactionsClosed = true,
+      );
+      addTearDown(rSub.cancel);
+
+      await repo.dispose();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(reactionsClosed, isTrue);
+      expect(repo.isConnected, isFalse);
+      await expectLater(
+        repo.connectToRoom(code: 'SYNC01', name: 'Viewer', isHost: false),
+        throwsStateError,
+      );
+    });
+  });
+}

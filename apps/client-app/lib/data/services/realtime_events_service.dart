@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../../core/user_activity_bus.dart';
+import '../../domain/models/playback_models.dart';
 import '../../domain/ports/auth_session_port.dart';
 import 'realtime_events_service_io.dart'
     if (dart.library.js_interop) 'realtime_events_service_web.dart';
@@ -14,11 +15,17 @@ class RealtimeEvent {
     required this.type,
     required this.data,
     required this.receivedAt,
+    this.eventId,
+    this.handoffEvent,
+    this.remoteCommand,
   });
 
   final String type;
   final Map<String, dynamic> data;
   final DateTime receivedAt;
+  final String? eventId;
+  final PlaybackHandoffEvent? handoffEvent;
+  final RemoteControlCommand? remoteCommand;
 }
 
 class RealtimeEventsService {
@@ -28,6 +35,9 @@ class RealtimeEventsService {
     this.onSyncInvalidated,
     this.enableRealtimeEvents = true,
     this.httpClientFactory,
+    this.deviceIdProvider,
+    this.deviceNameProvider,
+    this.platformProvider,
   });
 
   static const Duration initialReconnectDelay = Duration(seconds: 3);
@@ -50,6 +60,9 @@ class RealtimeEventsService {
   final Future<void> Function()? onSyncInvalidated;
   final bool enableRealtimeEvents;
   final http.Client Function()? httpClientFactory;
+  final Future<String> Function()? deviceIdProvider;
+  final String Function()? deviceNameProvider;
+  final String Function()? platformProvider;
 
   final StreamController<RealtimeEvent> _eventsController =
       StreamController<RealtimeEvent>.broadcast();
@@ -64,8 +77,16 @@ class RealtimeEventsService {
   int _connectEpoch = 0;
   String? _connectedUserId;
   String? _connectedBaseUrl;
+  String? _lastEventId;
 
   Stream<RealtimeEvent> get events => _eventsController.stream;
+  Stream<PlaybackHandoffEvent> get handoffEvents => _eventsController.stream
+      .where((event) => event.handoffEvent != null)
+      .map((event) => event.handoffEvent!);
+  Stream<RemoteControlCommand> get remoteCommands => _eventsController.stream
+      .where((event) => event.remoteCommand != null)
+      .map((event) => event.remoteCommand!);
+  String? get lastEventId => _lastEventId;
   bool get isStarted => _started;
   bool get isConnected => _connected;
 
@@ -93,6 +114,7 @@ class RealtimeEventsService {
     if (!_authSession.isSignedIn) {
       _connectedUserId = null;
       _connectedBaseUrl = null;
+      _lastEventId = null;
       unawaited(_disconnect());
       return;
     }
@@ -102,6 +124,9 @@ class RealtimeEventsService {
         nextUserId == _connectedUserId &&
         nextBaseUrl == _connectedBaseUrl) {
       return;
+    }
+    if (nextUserId != _connectedUserId || nextBaseUrl != _connectedBaseUrl) {
+      _lastEventId = null;
     }
     _connectedUserId = nextUserId;
     _connectedBaseUrl = nextBaseUrl;
@@ -146,22 +171,49 @@ class RealtimeEventsService {
     }
 
     final baseUrl = _normalizeBaseUrl(_authSession.apiBaseUrl);
+    final deviceMeta = await _resolveDeviceMeta();
+    final ticketResult = await _requestSseTicket(baseUrl, cleanToken);
+    if (_disposed ||
+        !_started ||
+        epoch != _connectEpoch ||
+        !_authSession.isSignedIn) {
+      return;
+    }
+    if (ticketResult.unauthorized) {
+      _scheduleReconnect(epoch);
+      return;
+    }
+
+    final ticket = ticketResult.ticket;
+    final replayEventId = _lastEventId;
+    final queryParams = <String, String>{
+      if (ticket != null)
+        'ticket': ticket
+      else
+        'access_token': cleanToken,
+      if (deviceMeta.deviceId != null) 'deviceId': deviceMeta.deviceId!,
+      if (deviceMeta.deviceName != null) 'deviceName': deviceMeta.deviceName!,
+      if (deviceMeta.platform != null) 'platform': deviceMeta.platform!,
+      if (replayEventId != null && replayEventId.isNotEmpty)
+        'lastEventId': replayEventId,
+    };
     final uri = Uri.parse('$baseUrl/v1/events/stream').replace(
-      queryParameters: {'access_token': cleanToken},
+      queryParameters: queryParams,
     );
 
     final conn = await openRealtimeSseConnection(
       uri: uri,
-      accessToken: cleanToken,
+      accessToken: ticket != null ? '' : cleanToken,
+      lastEventId: replayEventId,
       httpClientFactory: httpClientFactory,
       onConnected: () {
         if (_disposed || epoch != _connectEpoch) return;
         _connected = true;
         _reconnectDelay = initialReconnectDelay;
       },
-      onEvent: (eventType, rawData) {
+      onEvent: (eventType, rawData, {String? eventId}) {
         if (_disposed || epoch != _connectEpoch) return;
-        handleRawEvent(eventType, rawData);
+        handleRawEvent(eventType, rawData, eventId: eventId);
       },
       onDisconnected: (_) {
         if (_disposed || epoch != _connectEpoch) return;
@@ -219,8 +271,78 @@ class RealtimeEventsService {
     }
   }
 
-  void handleRawEvent(String eventType, String rawData) {
+  Future<({String? deviceId, String? deviceName, String? platform})>
+      _resolveDeviceMeta() async {
+    String? deviceId;
+    try {
+      final raw = await (deviceIdProvider?.call() ??
+          _authSession.getOrCreateDeviceFingerprint());
+      final clean = raw.trim();
+      if (clean.isNotEmpty) deviceId = clean;
+    } catch (_) {}
+
+    String? deviceName;
+    try {
+      final raw = deviceNameProvider?.call() ?? _authSession.getDeviceName();
+      final clean = raw.trim();
+      if (clean.isNotEmpty) deviceName = clean;
+    } catch (_) {}
+
+    String? platform;
+    try {
+      final raw = platformProvider?.call() ?? _authSession.getPlatformName();
+      final clean = raw.trim().toLowerCase();
+      if (clean.isNotEmpty) platform = clean;
+    } catch (_) {}
+
+    return (deviceId: deviceId, deviceName: deviceName, platform: platform);
+  }
+
+  Future<({String? ticket, bool unauthorized})> _requestSseTicket(
+    String baseUrl,
+    String accessToken,
+  ) async {
+    final client = httpClientFactory?.call() ?? http.Client();
+    try {
+      final response = await client
+          .post(
+            Uri.parse('$baseUrl/v1/events/ticket'),
+            headers: {
+              'Accept': 'application/json',
+              'Authorization': 'Bearer $accessToken',
+            },
+          )
+          .timeout(const Duration(seconds: 10));
+      if (response.statusCode == 401) {
+        return (ticket: null, unauthorized: true);
+      }
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map) {
+          final rawTicket = decoded['ticket']?.toString().trim();
+          if (rawTicket != null && rawTicket.isNotEmpty) {
+            return (ticket: rawTicket, unauthorized: false);
+          }
+        }
+      }
+      return (ticket: null, unauthorized: false);
+    } catch (_) {
+      return (ticket: null, unauthorized: false);
+    } finally {
+      client.close();
+    }
+  }
+
+  void handleRawEvent(
+    String eventType,
+    String rawData, {
+    String? eventId,
+  }) {
     if (_disposed) return;
+    final cleanEventId = eventId?.trim();
+    if (cleanEventId != null && cleanEventId.isNotEmpty) {
+      _lastEventId = cleanEventId;
+    }
     final cleanType = eventType.trim().isEmpty ? 'message' : eventType.trim();
     Map<String, dynamic> payload = const <String, dynamic>{};
     if (rawData.trim().isNotEmpty) {
@@ -243,10 +365,29 @@ class RealtimeEventsService {
       _reconnectDelay = initialReconnectDelay;
     }
 
+    PlaybackHandoffEvent? handoffEvent;
+    RemoteControlCommand? remoteCommand;
+    if (cleanType == 'playback_handoff' && payload.isNotEmpty) {
+      final parsed = PlaybackHandoffEvent.fromJson(payload);
+      if (parsed.titleSlug.isNotEmpty) {
+        handoffEvent = parsed;
+      }
+    } else if (cleanType == 'remote_command' && payload.isNotEmpty) {
+      final parsed = RemoteControlCommand.fromJson(payload);
+      if (parsed.command.isNotEmpty) {
+        remoteCommand = parsed;
+      }
+    }
+
     final event = RealtimeEvent(
       type: cleanType,
       data: payload,
       receivedAt: DateTime.now().toUtc(),
+      eventId: (cleanEventId != null && cleanEventId.isNotEmpty)
+          ? cleanEventId
+          : null,
+      handoffEvent: handoffEvent,
+      remoteCommand: remoteCommand,
     );
     if (!_eventsController.isClosed) {
       _eventsController.add(event);
@@ -262,6 +403,10 @@ class RealtimeEventsService {
   @visibleForTesting
   void emitEventForTesting(RealtimeEvent event) {
     if (_disposed) return;
+    final cleanEventId = event.eventId?.trim();
+    if (cleanEventId != null && cleanEventId.isNotEmpty) {
+      _lastEventId = cleanEventId;
+    }
     if (!_eventsController.isClosed) {
       _eventsController.add(event);
     }

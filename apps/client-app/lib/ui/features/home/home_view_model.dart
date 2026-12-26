@@ -6,6 +6,7 @@ import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
+import '../../../data/repositories/playback_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/title_models.dart';
@@ -17,6 +18,7 @@ class HomeViewModel extends ChangeNotifier {
   HomeViewModel({
     required this._catalogRepository,
     required this._authSession,
+    this.playbackRepository,
     this.profileRepository,
     this.commercialRepository,
     this.coinRepository,
@@ -45,6 +47,7 @@ class HomeViewModel extends ChangeNotifier {
 
   final CatalogRepository _catalogRepository;
   final AuthSessionPort _authSession;
+  final PlaybackRepository? playbackRepository;
   final ProfileRepository? profileRepository;
   final CommercialRepository? commercialRepository;
   final CoinRepository? coinRepository;
@@ -61,6 +64,11 @@ class HomeViewModel extends ChangeNotifier {
   int _lastWatchlistVersion = 0;
   int _lastEntitlementVersion = 0;
   int _lastNotificationsVersion = 0;
+
+  final Map<String, Timer> _pendingDismissTimers = {};
+  final Map<String, ({ContinueWatchingItem item, int index})>
+      _pendingDismissItems = {};
+  final Map<String, String?> _heroTrailerUrlCache = {};
 
   void _onActivityBusChanged() {
     if (_disposed) return;
@@ -99,6 +107,8 @@ class HomeViewModel extends ChangeNotifier {
   Future<void> _refreshActivityAndRecommendations() async {
     await _loadUserActivity();
     if (_disposed) return;
+    _notifyContinueWatching();
+    _notifyWatchlist();
     await _loadRecommendations();
     if (!_disposed) {
       notifyListeners();
@@ -138,16 +148,24 @@ class HomeViewModel extends ChangeNotifier {
     if (nowSignedIn != _wasSignedIn) {
       _wasSignedIn = nowSignedIn;
       _notifyHeaderState();
-      final prevContinueIds =
-          continueWatching.map((item) => item.episodeId).toList(growable: false);
+      final prevContinueIds = continueWatching
+          .map((item) => item.episodeId)
+          .toList(growable: false);
       final prevWatchlistIds = watchlistIds;
       _loadUserActivity().then((_) {
         if (_disposed) return;
-        final nextContinueIds =
-            continueWatching.map((item) => item.episodeId).toList(growable: false);
-        final activityChanged = !listEquals(prevContinueIds, nextContinueIds) ||
-            !setEquals(prevWatchlistIds, watchlistIds);
-        if (activityChanged) {
+        final nextContinueIds = continueWatching
+            .map((item) => item.episodeId)
+            .toList(growable: false);
+        final continueChanged = !listEquals(prevContinueIds, nextContinueIds);
+        final watchlistChanged = !setEquals(prevWatchlistIds, watchlistIds);
+        if (continueChanged) {
+          _notifyContinueWatching();
+        }
+        if (watchlistChanged) {
+          _notifyWatchlist();
+        }
+        if (continueChanged || watchlistChanged) {
           notifyListeners();
         }
       });
@@ -168,7 +186,10 @@ class HomeViewModel extends ChangeNotifier {
       _lastNotificationsVersion = bus.notificationsVersion;
     }
     _loadUserActivity().then((_) {
-      if (!_disposed) notifyListeners();
+      if (_disposed) return;
+      _notifyContinueWatching();
+      _notifyWatchlist();
+      notifyListeners();
     });
     final wallet = coinRepository?.currentWallet;
     if (wallet != null) {
@@ -196,6 +217,7 @@ class HomeViewModel extends ChangeNotifier {
     if (nextProfileId != _lastProfileId || nextIsKids != _lastIsKids) {
       _lastProfileId = nextProfileId;
       _lastIsKids = nextIsKids;
+      _heroTrailerUrlCache.clear();
       if (nextIsKids) {
         selectedLatestCategory = 'animation';
       } else if (selectedLatestCategory == 'animation') {
@@ -348,6 +370,24 @@ class HomeViewModel extends ChangeNotifier {
         forceRefresh: forceRefresh,
         isKids: isKidsMode,
       );
+      final activityFuture = _loadUserActivity().then((_) {
+        if (!_disposed && requestEpoch == _loadEpoch) {
+          _notifyContinueWatching();
+          _notifyWatchlist();
+        }
+      });
+      final remindersFuture = _syncRemindersQuietly();
+      final notificationsFuture =
+          refreshUnreadNotifications(notify: false).then((_) {
+        if (!_disposed && requestEpoch == _loadEpoch) {
+          _notifyHeaderState();
+        }
+      });
+      final coinFuture = refreshCoinBalance(notify: false).then((_) {
+        if (!_disposed && requestEpoch == _loadEpoch) {
+          _notifyHeaderState();
+        }
+      });
       Future<void>? latestFuture;
       if (!shouldCheckHomeLatest) {
         latestFuture = _loadLatestTitles(
@@ -387,12 +427,13 @@ class HomeViewModel extends ChangeNotifier {
 
       await Future.wait([
         ?latestFuture,
-        _loadUserActivity(),
-        _syncRemindersQuietly(),
-        refreshUnreadNotifications(notify: false),
-        refreshCoinBalance(notify: false),
+        activityFuture,
+        remindersFuture,
+        notificationsFuture,
+        coinFuture,
       ]);
       if (!_disposed && requestEpoch == _loadEpoch) {
+        _notifyLatestSection();
         await _loadRecommendations();
       }
     } catch (e) {
@@ -407,6 +448,25 @@ class HomeViewModel extends ChangeNotifier {
         _notifyHeaderState();
         notifyListeners();
       }
+    }
+  }
+
+  Future<String?> resolveHeroTrailerUrl(String slug) async {
+    if (_heroTrailerUrlCache.containsKey(slug)) {
+      return _heroTrailerUrlCache[slug];
+    }
+    try {
+      final detail = await _catalogRepository.fetchTitleDetail(
+        slug,
+        isKids: isKidsMode,
+      );
+      if (_disposed) return null;
+      final rawUrl = detail.trailerUrl?.trim();
+      final resolved = (rawUrl != null && rawUrl.isNotEmpty) ? rawUrl : null;
+      _heroTrailerUrlCache[slug] = resolved;
+      return resolved;
+    } catch (_) {
+      return null;
     }
   }
 
@@ -447,6 +507,7 @@ class HomeViewModel extends ChangeNotifier {
   Future<void> refreshContinueWatching() async {
     await _loadUserActivity();
     if (!_disposed) {
+      _notifyContinueWatching();
       notifyListeners();
     }
   }
@@ -490,12 +551,106 @@ class HomeViewModel extends ChangeNotifier {
   }
 
   Future<void> dismissContinueWatching(String episodeId) async {
+    _pendingDismissTimers.remove(episodeId)?.cancel();
+    _pendingDismissItems.remove(episodeId);
     await _catalogRepository.removeLocalContinueWatching(episodeId);
     continueWatching = continueWatching
         .where((item) => item.episodeId != episodeId)
         .toList(growable: false);
     if (!_disposed) {
       _notifyContinueWatching();
+    }
+  }
+
+  void scheduleDismissContinueWatching(
+    ContinueWatchingItem item, {
+    Duration delay = const Duration(seconds: 4),
+  }) {
+    final index = continueWatching.indexWhere(
+      (entry) => entry.episodeId == item.episodeId,
+    );
+    if (index < 0) return;
+    _pendingDismissTimers.remove(item.episodeId)?.cancel();
+    _pendingDismissItems[item.episodeId] = (item: item, index: index);
+    continueWatching = continueWatching
+        .where((entry) => entry.episodeId != item.episodeId)
+        .toList(growable: false);
+    if (!_disposed) {
+      _notifyContinueWatching();
+    }
+    _pendingDismissTimers[item.episodeId] = Timer(delay, () {
+      unawaited(_commitPendingDismiss(item.episodeId));
+    });
+  }
+
+  void undoDismissContinueWatching(String episodeId) {
+    _pendingDismissTimers.remove(episodeId)?.cancel();
+    final pending = _pendingDismissItems.remove(episodeId);
+    if (pending == null || _disposed) return;
+    if (continueWatching.any((entry) => entry.episodeId == episodeId)) {
+      return;
+    }
+    final updated = List<ContinueWatchingItem>.from(continueWatching);
+    final targetIndex = pending.index.clamp(0, updated.length);
+    updated.insert(targetIndex, pending.item);
+    continueWatching = List<ContinueWatchingItem>.unmodifiable(updated);
+    _notifyContinueWatching();
+  }
+
+  Future<void> _commitPendingDismiss(String episodeId) async {
+    _pendingDismissTimers.remove(episodeId)?.cancel();
+    final pending = _pendingDismissItems.remove(episodeId);
+    if (pending == null) return;
+    await _catalogRepository.removeLocalContinueWatching(episodeId);
+  }
+
+  Future<void> markEpisodeCompleted(ContinueWatchingItem item) async {
+    _pendingDismissTimers.remove(item.episodeId)?.cancel();
+    _pendingDismissItems.remove(item.episodeId);
+    final effectiveDuration = item.durationSeconds > 0
+        ? item.durationSeconds
+        : (item.positionSeconds > 0 ? item.positionSeconds : 1);
+    final completedItem = item.copyWith(
+      positionSeconds: effectiveDuration,
+      durationSeconds: effectiveDuration,
+      completed: true,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    continueWatching = continueWatching
+        .where((entry) => entry.episodeId != item.episodeId)
+        .toList(growable: false);
+    watchHistory = [
+      completedItem,
+      ...watchHistory.where((entry) => entry.episodeId != item.episodeId),
+    ];
+    if (!_disposed) {
+      _notifyContinueWatching();
+    }
+
+    final playback = playbackRepository;
+    if (playback != null) {
+      await playback.saveLocalWatchProgress(completedItem);
+      if (_authSession.isSignedIn) {
+        try {
+          await playback.saveWatchProgress(
+            episodeId: completedItem.episodeId,
+            positionSeconds: completedItem.positionSeconds,
+            durationSeconds: completedItem.durationSeconds,
+            profileId: profileRepository?.activeProfileId,
+            titleId: completedItem.titleId,
+            titleSlug: completedItem.titleSlug,
+            episodeSlug: completedItem.episodeSlug,
+            title: completedItem.title,
+            episodeTitle: completedItem.episodeTitle,
+            posterUrl: completedItem.posterUrl,
+            backdropUrl: completedItem.backdropUrl,
+            posterAspect: completedItem.posterAspect,
+            completed: true,
+          );
+        } catch (_) {}
+      }
+    } else {
+      await _catalogRepository.removeLocalContinueWatching(item.episodeId);
     }
   }
 
@@ -586,16 +741,21 @@ class HomeViewModel extends ChangeNotifier {
       final results = await Future.wait<dynamic>([
         _catalogRepository.fetchContinueWatching(includeRemote: includeRemote),
         _catalogRepository.fetchWatchlist(includeRemote: includeRemote),
+        _catalogRepository.fetchWatchHistory(
+          includeRemote: false,
+          limit: 60,
+        ),
       ]);
       if (_disposed || epoch != _activityEpoch) return;
-      continueWatching = results[0] as List<ContinueWatchingItem>;
+      final fetchedContinue = results[0] as List<ContinueWatchingItem>;
+      continueWatching = _pendingDismissItems.isEmpty
+          ? fetchedContinue
+          : fetchedContinue
+              .where((item) => !_pendingDismissItems.containsKey(item.episodeId))
+              .toList(growable: false);
       watchlist = results[1] as List<TitleSummary>;
       watchlistIds = watchlist.map((t) => t.id).toSet();
-      final history = await _catalogRepository.fetchWatchHistory(
-        includeRemote: false,
-        limit: 60,
-      );
-      if (_disposed || epoch != _activityEpoch) return;
+      final history = results[2] as List<ContinueWatchingItem>;
       watchHistory = history.isNotEmpty ? history : continueWatching;
     } catch (_) {}
   }
@@ -697,6 +857,17 @@ class HomeViewModel extends ChangeNotifier {
     _disposed = true;
     _periodicSyncTimer?.cancel();
     _periodicSyncTimer = null;
+    for (final timer in _pendingDismissTimers.values) {
+      timer.cancel();
+    }
+    _pendingDismissTimers.clear();
+    if (_pendingDismissItems.isNotEmpty) {
+      final pendingIds = _pendingDismissItems.keys.toList(growable: false);
+      _pendingDismissItems.clear();
+      for (final episodeId in pendingIds) {
+        unawaited(_catalogRepository.removeLocalContinueWatching(episodeId));
+      }
+    }
     _authSession.removeListener(_onAuthChanged);
     profileRepository?.removeListener(_onProfileChanged);
     coinRepository?.removeListener(_onCoinChanged);

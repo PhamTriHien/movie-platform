@@ -104,16 +104,58 @@ String? findLocalApiDirectory({
   return _walkUpForApiDirectory(Directory(cwdPath));
 }
 
-String _resolveNodeBinary() {
-  final envBin = Platform.environment['MOVIE_PLATFORM_NODE_BIN']?.trim();
+String resolveNodeBinary({
+  Map<String, String>? environment,
+  bool? isWindowsOverride,
+}) {
+  final env = environment ?? Platform.environment;
+  final envBin = env['MOVIE_PLATFORM_NODE_BIN']?.trim();
   if (envBin != null && envBin.isNotEmpty) {
     return envBin;
   }
-  if (Platform.isWindows) {
-    for (final candidate in const [
+  final isWindows = isWindowsOverride ?? Platform.isWindows;
+  if (isWindows) {
+    final candidates = <String>[];
+    final nvmSymlink = env['NVM_SYMLINK']?.trim();
+    if (nvmSymlink != null && nvmSymlink.isNotEmpty) {
+      candidates.add(_joinPath(nvmSymlink, const ['node.exe']));
+    }
+    final userProfile = env['USERPROFILE']?.trim();
+    if (userProfile != null && userProfile.isNotEmpty) {
+      candidates.add(_joinPath(userProfile, const ['.volta', 'bin', 'node.exe']));
+      candidates.add(_joinPath(userProfile, const ['scoop', 'shims', 'node.exe']));
+    }
+    final localAppData = env['LOCALAPPDATA']?.trim();
+    if (localAppData != null && localAppData.isNotEmpty) {
+      final fnmRoot = Directory(_joinPath(localAppData, const ['fnm_multishells']));
+      if (fnmRoot.existsSync()) {
+        final directFnm = _joinPath(fnmRoot.path, const ['node.exe']);
+        if (File(directFnm).existsSync()) {
+          candidates.add(directFnm);
+        }
+        try {
+          final subDirs = fnmRoot
+              .listSync(followLinks: false)
+              .whereType<Directory>()
+              .toList();
+          subDirs.sort((a, b) {
+            try {
+              return b.statSync().modified.compareTo(a.statSync().modified);
+            } catch (_) {
+              return 0;
+            }
+          });
+          for (final dir in subDirs) {
+            candidates.add(_joinPath(dir.path, const ['node.exe']));
+          }
+        } catch (_) {}
+      }
+    }
+    candidates.addAll(const [
       r'C:\Program Files\nodejs\node.exe',
       r'C:\Program Files (x86)\nodejs\node.exe',
-    ]) {
+    ]);
+    for (final candidate in candidates) {
       if (File(candidate).existsSync()) {
         return candidate;
       }
@@ -121,6 +163,8 @@ String _resolveNodeBinary() {
   }
   return 'node';
 }
+
+String _resolveNodeBinary() => resolveNodeBinary();
 
 Future<bool> _probeApiHealth(Uri healthUri) async {
   HttpClient? client;
@@ -197,6 +241,7 @@ Future<bool> _bootstrapLocalApi(Uri healthUri, int port) async {
     return false;
   }
 
+  int? spawnedPid;
   try {
     final process = await Process.start(
       _resolveNodeBinary(),
@@ -207,7 +252,8 @@ Future<bool> _bootstrapLocalApi(Uri healthUri, int port) async {
       includeParentEnvironment: true,
       environment: {'PORT': '$port'},
     );
-    _spawnedLocalApiPid = process.pid;
+    spawnedPid = process.pid;
+    _spawnedLocalApiPid = spawnedPid;
   } catch (_) {
     return false;
   }
@@ -219,5 +265,11 @@ Future<bool> _bootstrapLocalApi(Uri healthUri, int port) async {
       return true;
     }
   }
+  if (_spawnedLocalApiPid == spawnedPid) {
+    _spawnedLocalApiPid = null;
+  }
+  try {
+    Process.killPid(spawnedPid);
+  } catch (_) {}
   return false;
 }

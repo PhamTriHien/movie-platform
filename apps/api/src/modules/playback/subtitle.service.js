@@ -3,13 +3,17 @@ import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { HttpError } from '../../common/errors.js';
 import { createJsonStore } from '../../common/json-store.js';
-import { assertSafeExternalUrl, clearSsrfDnsCache } from '../../common/ssrf.js';
+import {
+  assertSafeExternalUrl,
+  clearSsrfDnsCache,
+  fetchWithSafeRedirects,
+  readBufferWithLimit,
+} from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
 import {
   isSquashedPinyin,
   VI_DIACRITIC_RE,
 } from '../../integrations/metadata/title-translation.service.js';
-import { fetchWithSafeRedirects } from '../../integrations/video-provider/external-hls.provider.js';
 import {
   createTtlCache,
   deterministicUuid,
@@ -35,6 +39,32 @@ import {
   resolveGoogleSourceLang,
   translateBatchWithLlmResult,
 } from './subtitle-context-translator.js';
+import {
+  assToWebVtt,
+  convertWebVttToSrt,
+  decodeSubtitleBuffer,
+  deduplicateOverlappingCues,
+  formatVttTimestamp,
+  parseVttTimestampToSeconds,
+  parseWebVttCues,
+  parseXTimestampMapOffset,
+  serializeWebVttCues,
+  shiftWebVttCues,
+  shiftWebVttText,
+  srtToWebVtt,
+} from './subtitle-vtt.util.js';
+
+export {
+  assToWebVtt,
+  convertWebVttToSrt,
+  formatVttTimestamp,
+  parseVttTimestampToSeconds,
+  parseWebVttCues,
+  parseXTimestampMapOffset,
+  serializeWebVttCues,
+  shiftWebVttCues,
+  srtToWebVtt,
+};
 
 const DISCOVERY_CACHE_TTL_MS = 30 * 60 * 1000;
 const NEGATIVE_DISCOVERY_CACHE_TTL_MS = 3 * 60 * 1000;
@@ -251,489 +281,6 @@ const SUBTITLE_HEADERS = {
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   accept: 'text/vtt, application/x-subrip, text/plain, */*',
 };
-
-function pad2(value) {
-  return String(value).padStart(2, '0');
-}
-
-function pad3(value) {
-  return String(value).padStart(3, '0');
-}
-
-function normalizeCueTimestamp(rawTs) {
-  const clean = String(rawTs || '').trim().replace(',', '.');
-  const match = clean.match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})(?:\.(\d{1,3}))?$/);
-  if (!match) {
-    return null;
-  }
-  const hasHours = match[1] !== undefined;
-  const hours = hasHours ? Number.parseInt(match[1], 10) : 0;
-  const minutes = Number.parseInt(match[2], 10);
-  const seconds = Number.parseInt(match[3], 10);
-  const millis = Number.parseInt((match[4] || '0').padEnd(3, '0'), 10);
-  if (minutes >= 60 || seconds >= 60) {
-    return null;
-  }
-  return `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}.${pad3(millis)}`;
-}
-
-export function formatVttTimestamp(totalSeconds) {
-  const safeMs = Math.max(0, Math.round(Number(totalSeconds || 0) * 1000));
-  const hours = Math.floor(safeMs / 3600000);
-  const minutes = Math.floor((safeMs % 3600000) / 60000);
-  const seconds = Math.floor((safeMs % 60000) / 1000);
-  const millis = safeMs % 1000;
-  return `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}.${pad3(millis)}`;
-}
-
-export function parseVttTimestampToSeconds(rawTs) {
-  const normalized = normalizeCueTimestamp(rawTs);
-  if (!normalized) {
-    return null;
-  }
-  const [hh, mm, ssMs] = normalized.split(':');
-  const [ss, ms] = ssMs.split('.');
-  return (
-    Number.parseInt(hh, 10) * 3600 +
-    Number.parseInt(mm, 10) * 60 +
-    Number.parseInt(ss, 10) +
-    Number.parseInt(ms, 10) / 1000
-  );
-}
-
-function cleanCueLine(line) {
-  return String(line || '')
-    .replace(/\{\\[^}]*\}/g, '')
-    .replace(/<[^>]+>/g, '')
-    .replace(/[ \t]+/g, ' ')
-    .trim();
-}
-
-function splitAssFields(rawPayload, maxParts) {
-  const parts = [];
-  let start = 0;
-  for (let i = 0; i < maxParts - 1; i += 1) {
-    const commaIdx = rawPayload.indexOf(',', start);
-    if (commaIdx === -1) {
-      parts.push(rawPayload.slice(start));
-      start = rawPayload.length;
-      break;
-    }
-    parts.push(rawPayload.slice(start, commaIdx));
-    start = commaIdx + 1;
-  }
-  if (parts.length < maxParts) {
-    parts.push(rawPayload.slice(start));
-  }
-  return parts;
-}
-
-export function assToWebVtt(rawText) {
-  if (typeof rawText !== 'string') {
-    return 'WEBVTT\n\n';
-  }
-  const normalized = rawText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
-  if (!normalized) {
-    return 'WEBVTT\n\n';
-  }
-
-  const lines = normalized.split('\n');
-  let inEvents = false;
-  let fields = ['layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text'];
-  let startIdx = 1;
-  let endIdx = 2;
-  let textIdx = 9;
-  const blocks = [];
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-
-    if (/^\[[^\]]+\]$/.test(trimmed)) {
-      inEvents = /^\[Events\]$/i.test(trimmed);
-      continue;
-    }
-    if (!inEvents) continue;
-
-    if (/^Format:/i.test(trimmed)) {
-      fields = trimmed
-        .slice(7)
-        .split(',')
-        .map((field) => field.trim().toLowerCase());
-      const sIdx = fields.indexOf('start');
-      const eIdx = fields.indexOf('end');
-      const tIdx = fields.indexOf('text');
-      if (sIdx >= 0) startIdx = sIdx;
-      if (eIdx >= 0) endIdx = eIdx;
-      if (tIdx >= 0) textIdx = tIdx;
-      continue;
-    }
-
-    if (!/^Dialogue:/i.test(trimmed)) continue;
-    const payload = trimmed.slice(9).trimStart();
-    const parts = splitAssFields(payload, Math.max(fields.length, textIdx + 1));
-    const startTs = normalizeCueTimestamp(parts[startIdx]);
-    const endTs = normalizeCueTimestamp(parts[endIdx]);
-    if (!startTs || !endTs) continue;
-
-    const startSec = parseVttTimestampToSeconds(startTs);
-    const endSec = parseVttTimestampToSeconds(endTs);
-    if (startSec === null || endSec === null || endSec <= startSec) continue;
-
-    const rawDialogue = parts[textIdx] || '';
-    if (/\{\\[^}]*p[1-9][^}]*\}/i.test(rawDialogue) && !/\{\\[^}]*p0[^}]*\}/i.test(rawDialogue)) {
-      continue;
-    }
-
-    const cleanedText = rawDialogue
-      .replace(/\{[^}]*\}/g, '')
-      .replace(/\\[Nn]/g, '\n')
-      .replace(/\\h/g, ' ')
-      .split('\n')
-      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
-      .filter(Boolean)
-      .join('\n');
-
-    if (!cleanedText) continue;
-    blocks.push(`${startTs} --> ${endTs}\n${cleanedText}`);
-  }
-
-  return blocks.length > 0 ? `WEBVTT\n\n${blocks.join('\n\n')}\n` : 'WEBVTT\n\n';
-}
-
-export function srtToWebVtt(rawText) {
-  if (typeof rawText !== 'string') {
-    return 'WEBVTT\n\n';
-  }
-  const normalized = rawText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
-  if (!normalized) {
-    return 'WEBVTT\n\n';
-  }
-  if (/\[Events\]/i.test(normalized) && /^Dialogue:/im.test(normalized)) {
-    return assToWebVtt(normalized);
-  }
-
-  const lines = normalized.split('\n');
-  const out = [];
-  let inMetadataBlock = false;
-  let inCue = false;
-
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const rawLine = lines[idx];
-    const trimmed = rawLine.trim();
-
-    if (idx === 0 && /^WEBVTT(?:\s|$)/i.test(trimmed)) {
-      continue;
-    }
-    if (!trimmed) {
-      inMetadataBlock = false;
-      inCue = false;
-      out.push('');
-      continue;
-    }
-    if (!inCue && /^(?:NOTE|STYLE|REGION)(?:\s|$)/i.test(trimmed)) {
-      inMetadataBlock = true;
-      continue;
-    }
-    if (!inCue && /^X-TIMESTAMP-MAP\s*=/i.test(trimmed)) {
-      continue;
-    }
-    if (inMetadataBlock) {
-      continue;
-    }
-
-    const nextTrimmed = (lines[idx + 1] || '').trim();
-    if (/^\d+$/.test(trimmed) && nextTrimmed.includes('-->')) {
-      continue;
-    }
-
-    const tsMatch = trimmed.match(
-      /^(\d{1,2}:)?\d{1,2}:\d{1,2}[,.]\d{1,3}\s*-->\s*(\d{1,2}:)?\d{1,2}:\d{1,2}[,.]\d{1,3}(.*)$/
-    );
-    if (tsMatch) {
-      const arrowIdx = trimmed.indexOf('-->');
-      const startPart = normalizeCueTimestamp(trimmed.slice(0, arrowIdx));
-      const restPart = trimmed.slice(arrowIdx + 3).trim();
-      const restTokens = restPart.split(/\s+/);
-      const endPart = normalizeCueTimestamp(restTokens[0]);
-      if (startPart && endPart) {
-        inCue = true;
-        inMetadataBlock = false;
-        const settings = restTokens.slice(1).join(' ');
-        out.push(settings ? `${startPart} --> ${endPart} ${settings}` : `${startPart} --> ${endPart}`);
-        continue;
-      }
-    }
-
-    out.push(rawLine.replace(/\{\\[^}]*\}/g, ''));
-  }
-
-  const body = out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-  return body ? `WEBVTT\n\n${body}\n` : 'WEBVTT\n\n';
-}
-
-export function parseWebVttCues(vttText) {
-  const safeVtt = srtToWebVtt(vttText);
-  const blocks = safeVtt
-    .replace(/^WEBVTT[^\n]*\n+/i, '')
-    .split(/\n{2,}/)
-    .map((block) => block.trim())
-    .filter(Boolean);
-
-  const cues = [];
-  for (const block of blocks) {
-    const lines = block.split('\n').map((line) => line.trim());
-    const timingIdx = lines.findIndex((line) => line.includes('-->'));
-    if (timingIdx < 0) {
-      continue;
-    }
-
-    const timingLine = lines[timingIdx];
-    const arrowIdx = timingLine.indexOf('-->');
-    const startSeconds = parseVttTimestampToSeconds(timingLine.slice(0, arrowIdx));
-    const endToken = timingLine.slice(arrowIdx + 3).trim().split(/\s+/)[0];
-    const endSeconds = parseVttTimestampToSeconds(endToken);
-    if (startSeconds === null || endSeconds === null || endSeconds <= startSeconds) {
-      continue;
-    }
-
-    const text = lines
-      .slice(timingIdx + 1)
-      .map(cleanCueLine)
-      .filter(Boolean)
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (!text) {
-      continue;
-    }
-
-    const prev = cues[cues.length - 1];
-    if (prev && prev.text === text && Math.abs(startSeconds - prev.endSeconds) <= 0.15) {
-      prev.endSeconds = Math.max(prev.endSeconds, endSeconds);
-      continue;
-    }
-
-    cues.push({
-      index: cues.length,
-      startSeconds,
-      endSeconds,
-      text,
-    });
-  }
-
-  cues.sort((a, b) => a.startSeconds - b.startSeconds);
-  return cues.map((cue, idx) => ({ ...cue, index: idx }));
-}
-
-export function parseXTimestampMapOffset(vttText) {
-  if (typeof vttText !== 'string' || !vttText) return 0;
-  const head = vttText.slice(0, 1024);
-  const match = head.match(/^X-TIMESTAMP-MAP\s*=\s*(.+)$/im);
-  if (!match) return 0;
-  const value = match[1];
-  const mpegtsMatch = value.match(/MPEGTS\s*:\s*(-?\d+)/i);
-  if (!mpegtsMatch) return 0;
-  const mpegtsTicks = Number(mpegtsMatch[1]);
-  if (!Number.isFinite(mpegtsTicks)) return 0;
-  const localMatch = value.match(
-    /LOCAL\s*:\s*(\d{1,2}:\d{2}:\d{2}(?:[.,]\d{1,3})?|\d{1,2}:\d{2}(?:[.,]\d{1,3})?)/i
-  );
-  const localSec = localMatch ? parseVttTimestampToSeconds(localMatch[1]) ?? 0 : 0;
-  return mpegtsTicks / 90000 - localSec;
-}
-
-export function shiftWebVttCues(cues, shiftSeconds = 0) {
-  if (!Array.isArray(cues) || cues.length === 0) {
-    return [];
-  }
-  const shift = Number(shiftSeconds);
-  if (!Number.isFinite(shift) || shift === 0) {
-    return cues;
-  }
-  const shifted = [];
-  for (const cue of cues) {
-    const rawStart = Number(cue.startSeconds || 0) + shift;
-    const rawEnd = Number(cue.endSeconds || 0) + shift;
-    if (rawEnd <= 0) {
-      continue;
-    }
-    const startSeconds = Math.max(0, Math.round(rawStart * 1000) / 1000);
-    const endSeconds = Math.max(startSeconds + 0.05, Math.round(rawEnd * 1000) / 1000);
-    shifted.push({
-      ...cue,
-      index: shifted.length,
-      startSeconds,
-      endSeconds,
-    });
-  }
-  return shifted;
-}
-
-function shiftWebVttText(vttText, shiftSeconds = 0) {
-  const shift = Number(shiftSeconds);
-  if (!Number.isFinite(shift) || shift === 0) {
-    return vttText;
-  }
-  const cues = parseWebVttCues(vttText);
-  return serializeWebVttCues(shiftWebVttCues(cues, shift));
-}
-
-function deduplicateOverlappingCues(cues) {
-  if (!Array.isArray(cues) || cues.length <= 1) {
-    return Array.isArray(cues) ? cues : [];
-  }
-  const sorted = [...cues].sort(
-    (a, b) => a.startSeconds - b.startSeconds || a.endSeconds - b.endSeconds
-  );
-  const deduped = [];
-  for (const cue of sorted) {
-    const normText = String(cue.text || '').replace(/\s+/g, ' ').trim().toLowerCase();
-    if (!normText) continue;
-    let merged = false;
-    const checkStart = Math.max(0, deduped.length - 6);
-    for (let i = deduped.length - 1; i >= checkStart; i -= 1) {
-      const existing = deduped[i];
-      if (
-        existing._norm === normText &&
-        cue.startSeconds <= existing.endSeconds + 0.25 &&
-        cue.endSeconds >= existing.startSeconds - 0.25
-      ) {
-        existing.startSeconds = Math.min(existing.startSeconds, cue.startSeconds);
-        existing.endSeconds = Math.max(existing.endSeconds, cue.endSeconds);
-        merged = true;
-        break;
-      }
-    }
-    if (!merged) {
-      deduped.push({
-        startSeconds: cue.startSeconds,
-        endSeconds: cue.endSeconds,
-        text: cue.text,
-        _norm: normText,
-      });
-    }
-  }
-  return deduped.map(({ startSeconds, endSeconds, text }, idx) => ({
-    index: idx,
-    startSeconds,
-    endSeconds,
-    text,
-  }));
-}
-
-export function serializeWebVttCues(cues) {
-  if (!Array.isArray(cues) || cues.length === 0) {
-    return 'WEBVTT\n\n';
-  }
-  const blocks = cues
-    .filter((cue) => cue && typeof cue.text === 'string' && cue.text.trim())
-    .map((cue) => {
-      const start = formatVttTimestamp(cue.startSeconds);
-      const end = formatVttTimestamp(cue.endSeconds);
-      return `${start} --> ${end}\n${cue.text.trim()}`;
-    });
-  return blocks.length > 0 ? `WEBVTT\n\n${blocks.join('\n\n')}\n` : 'WEBVTT\n\n';
-}
-
-function formatSrtTimestampFromVtt(rawTs) {
-  const normalized = normalizeCueTimestamp(rawTs);
-  return normalized ? normalized.replace('.', ',') : null;
-}
-
-export function convertWebVttToSrt(vttText) {
-  if (typeof vttText !== 'string') {
-    return '';
-  }
-  const normalized = vttText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-  if (!normalized.trim()) {
-    return '';
-  }
-
-  const lines = normalized.split('\n');
-  const cues = [];
-  let idx = 0;
-
-  if (/^WEBVTT(?:\s|$)/i.test(lines[0].trim())) {
-    idx = 1;
-    while (idx < lines.length && lines[idx].trim() !== '' && !lines[idx].includes('-->')) {
-      idx += 1;
-    }
-  }
-
-  let inMetadataBlock = false;
-  let currentCue = null;
-
-  const flushCue = () => {
-    if (!currentCue) return;
-    const text = currentCue.lines.join('\n').trim();
-    if (text) {
-      cues.push({
-        start: currentCue.start,
-        end: currentCue.end,
-        text,
-      });
-    }
-    currentCue = null;
-  };
-
-  for (; idx < lines.length; idx += 1) {
-    const rawLine = lines[idx];
-    const trimmed = rawLine.trim();
-
-    if (!trimmed) {
-      flushCue();
-      inMetadataBlock = false;
-      continue;
-    }
-
-    if (!currentCue) {
-      if (inMetadataBlock) {
-        continue;
-      }
-      if (/^(?:NOTE|STYLE|REGION)(?:\s|$)/i.test(trimmed)) {
-        inMetadataBlock = true;
-        continue;
-      }
-      if (/^X-TIMESTAMP-MAP\s*=/i.test(trimmed)) {
-        continue;
-      }
-
-      const arrowIdx = trimmed.indexOf('-->');
-      if (arrowIdx > 0) {
-        const startPart = formatSrtTimestampFromVtt(trimmed.slice(0, arrowIdx));
-        const restPart = trimmed.slice(arrowIdx + 3).trim();
-        const endToken = restPart.split(/\s+/)[0];
-        const endPart = formatSrtTimestampFromVtt(endToken);
-        if (startPart && endPart) {
-          const startSec = parseVttTimestampToSeconds(startPart);
-          const endSec = parseVttTimestampToSeconds(endPart);
-          if (startSec !== null && endSec !== null && endSec > startSec) {
-            currentCue = { start: startPart, end: endPart, lines: [] };
-          }
-        }
-        continue;
-      }
-
-      continue;
-    }
-
-    const cleaned = rawLine.replace(/\{\\[^}]*\}/g, '').replace(/[ \t]+$/g, '');
-    if (cleaned.trim()) {
-      currentCue.lines.push(cleaned);
-    }
-  }
-
-  flushCue();
-
-  if (cues.length === 0) {
-    return '';
-  }
-
-  return `${cues
-    .map((cue, cueIdx) => `${cueIdx + 1}\n${cue.start} --> ${cue.end}\n${cue.text}`)
-    .join('\n\n')}\n`;
-}
 
 function parseRetryAfterMs(headerVal, attempt) {
   const backoff = Math.min(5000, 300 * 2 ** attempt);
@@ -1036,6 +583,7 @@ export async function translateTextsWithMeta(texts, context = {}) {
       mtKey: `v2:mt:${baseSuffix}`,
       rawText,
       prepText: preparedList[idx] || rawText,
+      speaker: Array.isArray(effectiveContext.speakers) ? effectiveContext.speakers[idx] || null : null,
       indices: [idx],
     });
   }
@@ -1109,76 +657,126 @@ export async function translateTextsWithMeta(texts, context = {}) {
     return initialPrev;
   };
 
-  await Promise.all(
-    Array.from({ length: Math.min(TRANSLATE_CONCURRENCY, batches.length) }, async () => {
-      while (cursor < batches.length) {
-        const batchIdx = cursor;
-        cursor += 1;
-        const batch = batches[batchIdx];
-        const rawBatchTexts = batch.map((entry) => entry.rawText);
-        const previousLines = resolvePreviousTranslatedLines(batchIdx);
-        try {
-          const llmResult = await translateBatchWithLlmResult(rawBatchTexts, {
-            ...effectiveContext,
-            register,
-            previousLines,
-          });
-          let finalBatchLines;
-          let batchUsedLlm = false;
-          if (llmResult) {
-            finalBatchLines = llmResult.lines;
-            batchUsedLlm = true;
-            usedLlmCount += 1;
-            const nextPairs = rawBatchTexts
-              .map((raw, i) => ({ raw, vi: String(finalBatchLines[i] || '').trim() }))
-              .filter((pair) => pair.raw && pair.vi);
-            batchStoryUpdates[batchIdx] = {
-              glossary: llmResult.glossary || null,
-              pairs: nextPairs,
-            };
-          } else {
-            usedMtCount += 1;
-            const translatedLines = await translateLineGroup(
-              batch.map((entry) => entry.prepText),
-              sourceLang
-            );
-            finalBatchLines = localizeVietnameseFilmLines(translatedLines, rawBatchTexts, {
+  const processSingleBatch = async (batchIdx) => {
+    const batch = batches[batchIdx];
+    const rawBatchTexts = batch.map((entry) => entry.rawText);
+    const batchSpeakers = batch.some((entry) => entry.speaker)
+      ? batch.map((entry) => entry.speaker || null)
+      : null;
+    const previousLines = resolvePreviousTranslatedLines(batchIdx);
+    try {
+      const llmResult = await translateBatchWithLlmResult(rawBatchTexts, {
+        ...effectiveContext,
+        register,
+        previousLines,
+        ...(batchSpeakers ? { speakers: batchSpeakers } : {}),
+      });
+      let finalBatchLines;
+      let batchUsedLlm = false;
+      const missingSet = new Set();
+
+      if (llmResult) {
+        finalBatchLines = [...llmResult.lines];
+        batchUsedLlm = true;
+        usedLlmCount += 1;
+
+        if (Array.isArray(llmResult.missingIndices) && llmResult.missingIndices.length > 0) {
+          for (const mIdx of llmResult.missingIndices) {
+            missingSet.add(mIdx);
+          }
+          try {
+            const missingPrep = llmResult.missingIndices.map((mIdx) => batch[mIdx].prepText);
+            const missingRaw = llmResult.missingIndices.map((mIdx) => batch[mIdx].rawText);
+            const fallbackTranslated = await translateLineGroup(missingPrep, sourceLang);
+            let localizedMissing = localizeVietnameseFilmLines(fallbackTranslated, missingRaw, {
               register,
             });
             if (effectiveContext.storyBible && typeof effectiveContext.storyBible === 'object') {
-              finalBatchLines = applyConsistentTermsFromBible(
-                finalBatchLines,
-                rawBatchTexts,
+              localizedMissing = applyConsistentTermsFromBible(
+                localizedMissing,
+                missingRaw,
                 effectiveContext.storyBible
               );
             }
-            batchStoryUpdates[batchIdx] = { glossary: null, pairs: [] };
-          }
-          batchTranslatedLines[batchIdx] = finalBatchLines
-            .map((line) => String(line || '').trim())
-            .filter(Boolean);
-          flushStoryBibleCommits();
-          for (let i = 0; i < batch.length; i += 1) {
-            const entry = batch[i];
-            const translated = String(finalBatchLines[i] || '').trim();
-            const resolved = translated || entry.rawText;
-            for (const targetIdx of entry.indices) {
-              output[targetIdx] = resolved;
+            usedMtCount += 1;
+            for (let pos = 0; pos < llmResult.missingIndices.length; pos += 1) {
+              const targetSlot = llmResult.missingIndices[pos];
+              finalBatchLines[targetSlot] = localizedMissing[pos] || batch[targetSlot].rawText;
             }
-            if (translated) {
-              setLineCacheEntry(batchUsedLlm ? entry.llmKey : entry.mtKey, translated);
+          } catch {
+            for (const mIdx of llmResult.missingIndices) {
+              finalBatchLines[mIdx] = batch[mIdx].rawText;
             }
           }
-          succeededBatches += 1;
-        } catch (err) {
-          batchStoryUpdates[batchIdx] = { failed: true };
-          flushStoryBibleCommits();
-          failedBatches += 1;
-          lastBatchError = err;
+        }
+
+        const nextPairs = rawBatchTexts
+          .map((raw, i) => ({ raw, vi: String(finalBatchLines[i] || '').trim() }))
+          .filter((pair) => pair.raw && pair.vi);
+        batchStoryUpdates[batchIdx] = {
+          glossary: llmResult.glossary || null,
+          pairs: nextPairs,
+        };
+      } else {
+        usedMtCount += 1;
+        const translatedLines = await translateLineGroup(
+          batch.map((entry) => entry.prepText),
+          sourceLang
+        );
+        finalBatchLines = localizeVietnameseFilmLines(translatedLines, rawBatchTexts, {
+          register,
+        });
+        if (effectiveContext.storyBible && typeof effectiveContext.storyBible === 'object') {
+          finalBatchLines = applyConsistentTermsFromBible(
+            finalBatchLines,
+            rawBatchTexts,
+            effectiveContext.storyBible
+          );
+        }
+        batchStoryUpdates[batchIdx] = { glossary: null, pairs: [] };
+      }
+
+      batchTranslatedLines[batchIdx] = finalBatchLines
+        .map((line) => String(line || '').trim())
+        .filter(Boolean);
+      flushStoryBibleCommits();
+      for (let i = 0; i < batch.length; i += 1) {
+        const entry = batch[i];
+        const translated = String(finalBatchLines[i] || '').trim();
+        const resolved = translated || entry.rawText;
+        for (const targetIdx of entry.indices) {
+          output[targetIdx] = resolved;
+        }
+        if (translated) {
+          const usedLlmForLine = batchUsedLlm && !missingSet.has(i);
+          setLineCacheEntry(usedLlmForLine ? entry.llmKey : entry.mtKey, translated);
         }
       }
-    })
-  );
+      succeededBatches += 1;
+    } catch (err) {
+      batchStoryUpdates[batchIdx] = { failed: true };
+      flushStoryBibleCommits();
+      failedBatches += 1;
+      lastBatchError = err;
+    }
+  };
+
+  if (batches.length > 0) {
+    await processSingleBatch(0);
+    cursor = 1;
+  }
+
+  if (batches.length > 1) {
+    await Promise.all(
+      Array.from({ length: Math.min(TRANSLATE_CONCURRENCY, batches.length - 1) }, async () => {
+        while (cursor < batches.length) {
+          const batchIdx = cursor;
+          cursor += 1;
+          await processSingleBatch(batchIdx);
+        }
+      })
+    );
+  }
   flushStoryBibleCommits();
 
   const engine = usedLlmCount > 0 ? (usedMtCount > 0 ? 'mixed' : 'llm') : 'google-fallback';
@@ -1293,64 +891,6 @@ export function buildProgressiveWindowOrder(cues, startSeconds = 0, windowSize =
   return windows;
 }
 
-function decodeSubtitleBuffer(buf, contentType = '') {
-  if (!Buffer.isBuffer(buf) || buf.length === 0) {
-    return '';
-  }
-  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
-    return new TextDecoder('utf-8').decode(buf.subarray(3));
-  }
-  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
-    return new TextDecoder('utf-16le').decode(buf.subarray(2));
-  }
-  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-    return new TextDecoder('utf-16be').decode(buf.subarray(2));
-  }
-
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
-  } catch {
-    // Non-UTF-8 payload; try declared charset or legacy encodings
-  }
-
-  const charsetMatch = String(contentType || '').match(/charset\s*=\s*["']?([^;"'\s]+)/i);
-  const declaredCharset = charsetMatch ? charsetMatch[1].trim().toLowerCase() : '';
-  if (declaredCharset && declaredCharset !== 'utf-8' && declaredCharset !== 'utf8') {
-    try {
-      return new TextDecoder(declaredCharset, { fatal: true }).decode(buf);
-    } catch {
-      try {
-        return new TextDecoder(declaredCharset).decode(buf);
-      } catch {
-        // Unsupported charset label
-      }
-    }
-  }
-
-  let highBytes = 0;
-  let consecutiveHighPairs = 0;
-  for (let i = 0; i < buf.length; i += 1) {
-    if (buf[i] >= 0x80) {
-      highBytes += 1;
-      if (i + 1 < buf.length && buf[i + 1] >= 0x80) {
-        consecutiveHighPairs += 1;
-        i += 1;
-        highBytes += 1;
-      }
-    }
-  }
-
-  if (highBytes > 0 && (consecutiveHighPairs >= 4 || consecutiveHighPairs * 2 >= highBytes * 0.5)) {
-    try {
-      return new TextDecoder('gb18030', { fatal: true }).decode(buf);
-    } catch {
-      // Fall back to windows-1252 below
-    }
-  }
-
-  return new TextDecoder('windows-1252').decode(buf);
-}
-
 function sanitizeSubtitleProxyHeaders(rawHeaders) {
   if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) {
     return null;
@@ -1390,12 +930,11 @@ function mergeSubtitleHeaders(extraHeaders = {}) {
 }
 
 async function fetchSingleSubtitlePayload(rawUrl, extraHeaders = {}) {
-  const { response, finalUrl } = await fetchWithSafeRedirects(
-    rawUrl,
-    mergeSubtitleHeaders(extraHeaders),
-    3,
-    { timeoutMs: UPSTREAM_TIMEOUT_MS }
-  );
+  const { response, finalUrl } = await fetchWithSafeRedirects(rawUrl, {
+    headers: mergeSubtitleHeaders(extraHeaders),
+    maxRedirects: 3,
+    timeoutMs: UPSTREAM_TIMEOUT_MS,
+  });
   if (response.status === 404) {
     throw new HttpError(404, 'Subtitle file not found');
   }
@@ -1403,10 +942,7 @@ async function fetchSingleSubtitlePayload(rawUrl, extraHeaders = {}) {
     throw new HttpError(502, `Subtitle upstream returned HTTP ${response.status}`, 'Bad Gateway');
   }
 
-  const rawBuf = Buffer.from(await response.arrayBuffer());
-  if (rawBuf.byteLength > MAX_SUBTITLE_BYTES) {
-    throw new HttpError(413, 'Subtitle file exceeds size limit');
-  }
+  const rawBuf = await readBufferWithLimit(response, MAX_SUBTITLE_BYTES);
 
   let decodedBuf = rawBuf;
   if (rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b) {
@@ -1592,9 +1128,22 @@ async function convertAndMaybeTranslateToVtt(
 
   const headCues = cues.slice(0, MAX_TRANSLATE_CUES);
   const tailCues = cues.slice(MAX_TRANSLATE_CUES);
+  const headSpeakers = headCues.some((cue) => cue.speaker || cue.gender)
+    ? headCues.map((cue) =>
+        cue.speaker || cue.gender
+          ? {
+              ...(cue.speaker ? { speaker: cue.speaker } : {}),
+              ...(cue.gender ? { gender: cue.gender } : {}),
+            }
+          : null
+      )
+    : null;
   const { lines: translatedTexts, partialFailure } = await translateTextsWithMeta(
     headCues.map((c) => c.text),
-    effectiveContext
+    {
+      ...effectiveContext,
+      ...(headSpeakers ? { speakers: headSpeakers } : {}),
+    }
   );
   const mergedCues = [
     ...headCues.map((cue, idx) => ({
@@ -2284,12 +1833,11 @@ async function discoverHlsManifestSubtitles({
   let entries = Array.isArray(cachedEntries) ? cachedEntries : null;
 
   if (!entries) {
-    const { response, finalUrl } = await fetchWithSafeRedirects(
-      manifestUrl,
-      mergeSubtitleHeaders(safeHeaders || headers),
-      3,
-      { timeoutMs: 3500 }
-    );
+    const { response, finalUrl } = await fetchWithSafeRedirects(manifestUrl, {
+      headers: mergeSubtitleHeaders(safeHeaders || headers),
+      maxRedirects: 3,
+      timeoutMs: 3500,
+    });
     if (!response.ok) {
       return [];
     }

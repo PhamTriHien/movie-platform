@@ -1,5 +1,6 @@
-const APP_SHELL_CACHE = 'mp-app-shell-v1.0.28';
-const RUNTIME_CACHE = 'mp-runtime-v1.0.28';
+const CACHE_VERSION = 'movie-platform-v2';
+const APP_SHELL_CACHE = `${CACHE_VERSION}-shell`;
+const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 const ACTIVE_CACHES = new Set([APP_SHELL_CACHE, RUNTIME_CACHE]);
 
 const PRECACHE_URLS = [
@@ -9,13 +10,22 @@ const PRECACHE_URLS = [
   './vendor/hls.min.js',
 ];
 
+const NETWORK_FIRST_PATHS = new Set([
+  '/main.dart.mjs',
+  '/main.dart.wasm',
+  '/main.dart.js',
+  '/flutter_bootstrap.js',
+  '/manifest.json',
+  '/assets/assetmanifest.bin.json',
+  '/assets/fontmanifest.json',
+]);
+
 function isExcludedRequest(url) {
   const lowerPath = url.pathname.toLowerCase();
   const lowerHref = url.href.toLowerCase();
   if (
     lowerPath === '/sw.js' ||
-    lowerPath === '/flutter_service_worker.js' ||
-    lowerPath === '/flutter_bootstrap.js'
+    lowerPath === '/flutter_service_worker.js'
   ) {
     return true;
   }
@@ -28,8 +38,14 @@ function isExcludedRequest(url) {
   return (
     lowerPath.endsWith('.m3u8') ||
     lowerPath.endsWith('.ts') ||
-    lowerPath.endsWith('.mp4')
+    lowerPath.endsWith('.mp4') ||
+    lowerPath.endsWith('.m4s') ||
+    lowerPath.endsWith('.map')
   );
+}
+
+function isNetworkFirstEntrypoint(pathname) {
+  return NETWORK_FIRST_PATHS.has(pathname.toLowerCase());
 }
 
 function isCacheFirstStaticAsset(pathname) {
@@ -37,14 +53,35 @@ function isCacheFirstStaticAsset(pathname) {
   if (
     lower.startsWith('/canvaskit/') ||
     lower.startsWith('/vendor/') ||
-    lower.startsWith('/assets/fonts/')
+    lower.startsWith('/assets/fonts/') ||
+    lower.startsWith('/assets/assets/fonts/') ||
+    lower.startsWith('/icons/') ||
+    lower === '/favicon.png'
   ) {
     return true;
   }
-  if (lower === '/main.dart.wasm') {
+  if (lower.endsWith('.part.js')) {
     return true;
   }
-  return lower.startsWith('/main.dart.js') && !lower.endsWith('.map');
+  return /^\/main\.dart\.[^/]+\.wasm$/.test(lower);
+}
+
+function cacheIfValid(cacheName, cacheKey, response) {
+  if (response && response.status === 200 && response.type === 'basic') {
+    const copy = response.clone();
+    caches
+      .open(cacheName)
+      .then((cache) => cache.put(cacheKey, copy))
+      .catch(() => undefined);
+  }
+}
+
+function offlineResponse() {
+  return new Response('Offline', {
+    status: 503,
+    statusText: 'Service Unavailable',
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+  });
 }
 
 self.addEventListener('install', (event) => {
@@ -105,30 +142,29 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (
-            response &&
-            response.status === 200 &&
-            response.type === 'basic' &&
-            (url.pathname === '/' || url.pathname === '/index.html')
-          ) {
-            const copy = response.clone();
-            caches
-              .open(APP_SHELL_CACHE)
-              .then((cache) => cache.put('./index.html', copy))
-              .catch(() => undefined);
+          if (url.pathname === '/' || url.pathname === '/index.html') {
+            cacheIfValid(APP_SHELL_CACHE, './index.html', response);
           }
           return response;
         })
         .catch(async () => {
           const cached = await caches.match('./index.html');
-          if (cached) {
-            return cached;
-          }
-          return new Response('Offline', {
-            status: 503,
-            statusText: 'Service Unavailable',
-            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-          });
+          return cached || offlineResponse();
+        })
+    );
+    return;
+  }
+
+  if (isNetworkFirstEntrypoint(url.pathname)) {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          cacheIfValid(RUNTIME_CACHE, request, response);
+          return response;
+        })
+        .catch(async () => {
+          const cached = await caches.match(request);
+          return cached || offlineResponse();
         })
     );
     return;
@@ -141,13 +177,7 @@ self.addEventListener('fetch', (event) => {
           return cached;
         }
         return fetch(request).then((response) => {
-          if (response && response.status === 200 && response.type === 'basic') {
-            const copy = response.clone();
-            caches
-              .open(RUNTIME_CACHE)
-              .then((cache) => cache.put(request, copy))
-              .catch(() => undefined);
-          }
+          cacheIfValid(RUNTIME_CACHE, request, response);
           return response;
         });
       })

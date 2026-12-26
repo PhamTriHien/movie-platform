@@ -15,8 +15,43 @@ external JSFunction? get _hlsConstructor;
 @JS('Hls.isSupported')
 external bool _hlsIsSupported();
 
+@JS('__movieEnsureHlsLoaded')
+external JSFunction? get _ensureHlsLoadedFn;
+
 class WebVideoPlayerEngine implements AppPlayerEngine {
   static int _viewSeq = 0;
+  static const Set<String> _forbiddenBrowserHeaders = <String>{
+    'accept-charset',
+    'accept-encoding',
+    'access-control-request-headers',
+    'access-control-request-method',
+    'connection',
+    'content-length',
+    'cookie',
+    'cookie2',
+    'date',
+    'dnt',
+    'expect',
+    'host',
+    'keep-alive',
+    'origin',
+    'referer',
+    'set-cookie',
+    'te',
+    'trailer',
+    'transfer-encoding',
+    'upgrade',
+    'user-agent',
+    'via',
+  };
+
+  static bool _isForbiddenBrowserHeader(String name) {
+    final lower = name.trim().toLowerCase();
+    return lower.isEmpty ||
+        _forbiddenBrowserHeaders.contains(lower) ||
+        lower.startsWith('proxy-') ||
+        lower.startsWith('sec-');
+  }
 
   final StreamController<PlayerSnapshot> _snapshotController =
       StreamController<PlayerSnapshot>.broadcast();
@@ -33,6 +68,8 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   final List<void Function()> _listenerCleanups = [];
   final Map<web.HTMLTrackElement, VoidCallback> _trackLoadCleanups = {};
   Timer? _positionTicker;
+  Timer? _recoveryResetTimer;
+  int _loadEpoch = 0;
   bool _recoveredNetworkOnce = false;
   int _mediaRecoverAttempts = 0;
   int _lastMediaRecoverAtMs = 0;
@@ -93,12 +130,53 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     );
   }
 
+  Future<bool> _ensureHlsScriptLoaded() async {
+    if (_hlsConstructor != null) return true;
+    final loader = _ensureHlsLoadedFn;
+    if (loader == null) return _hlsConstructor != null;
+    try {
+      final promise = loader.callAsFunction();
+      if (promise != null && promise.isA<JSPromise>()) {
+        final loaded = await (promise as JSPromise<JSAny?>).toDart;
+        if (loaded != null && loaded.isA<JSBoolean>()) {
+          return (loaded as JSBoolean).toDart && _hlsConstructor != null;
+        }
+      }
+    } catch (_) {
+      return _hlsConstructor != null;
+    }
+    return _hlsConstructor != null;
+  }
+
+  void _cancelRecoveryResetTimer() {
+    _recoveryResetTimer?.cancel();
+    _recoveryResetTimer = null;
+  }
+
+  void _scheduleRecoveryBudgetReset() {
+    if (_disposed ||
+        (!_recoveredNetworkOnce && _mediaRecoverAttempts == 0) ||
+        _recoveryResetTimer != null) {
+      return;
+    }
+    _recoveryResetTimer = Timer(const Duration(seconds: 15), () {
+      _recoveryResetTimer = null;
+      if (_disposed) return;
+      final video = _videoElement;
+      if (video == null || video.paused || video.ended) return;
+      _recoveredNetworkOnce = false;
+      _mediaRecoverAttempts = 0;
+      _lastMediaRecoverAtMs = 0;
+    });
+  }
+
   void _startPositionTicker(web.HTMLVideoElement video) {
     _positionTicker?.cancel();
     _positionTicker = Timer.periodic(const Duration(milliseconds: 60), (_) {
       if (_disposed || _videoElement != video || video.paused || video.ended) {
         return;
       }
+      _scheduleRecoveryBudgetReset();
       final posSec = video.currentTime;
       if (!posSec.isFinite || posSec < 0) return;
       final nextMs = (posSec * 1000).round();
@@ -211,6 +289,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
   void _clearMediaElements() {
     _stopPositionTicker();
+    _cancelRecoveryResetTimer();
     _teardownAudioGraph();
     _audioGraphFailed = false;
     for (final cleanup in _listenerCleanups) {
@@ -448,6 +527,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
           unawaited(_audioContext!.resume().toDart.catchError((_) => null));
         } catch (_) {}
       }
+      _scheduleRecoveryBudgetReset();
       _emit(_snapshot.copyWith(status: PlayerStatus.playing, clearError: true));
       _startPositionTicker(video);
     });
@@ -455,6 +535,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     on('pause', (_) {
       if (_disposed) return;
       _stopPositionTicker();
+      _cancelRecoveryResetTimer();
       if (!video.ended) {
         _emit(_snapshot.copyWith(status: PlayerStatus.paused));
       }
@@ -463,26 +544,51 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     on('waiting', (_) {
       if (_disposed) return;
       _stopPositionTicker();
+      _cancelRecoveryResetTimer();
       _emit(_snapshot.copyWith(status: PlayerStatus.buffering));
     });
 
     on('ended', (_) {
       if (_disposed) return;
       _stopPositionTicker();
+      _cancelRecoveryResetTimer();
       _emit(_snapshot.copyWith(status: PlayerStatus.completed));
     });
 
     on('timeupdate', (_) {
       if (_disposed) return;
+      if (!video.paused && !video.ended) {
+        _scheduleRecoveryBudgetReset();
+      }
       final posSec = video.currentTime;
       final durSec = video.duration;
       Duration buffered = _snapshot.bufferedPosition;
       try {
         final ranges = video.buffered;
-        if (ranges.length > 0) {
-          final endSec = ranges.end(ranges.length - 1);
-          if (endSec.isFinite) {
-            buffered = Duration(milliseconds: (endSec * 1000).round());
+        if (ranges.length > 0 && posSec.isFinite && posSec >= 0) {
+          double? matchedEnd;
+          for (var i = 0; i < ranges.length; i += 1) {
+            final start = ranges.start(i);
+            final end = ranges.end(i);
+            if (posSec >= start - 0.1 && posSec <= end + 0.1) {
+              matchedEnd = end;
+              break;
+            }
+          }
+          if (matchedEnd == null) {
+            for (var i = 0; i < ranges.length; i += 1) {
+              final start = ranges.start(i);
+              final end = ranges.end(i);
+              if (start >= posSec && start <= posSec + 0.5) {
+                matchedEnd = end;
+                break;
+              }
+            }
+          }
+          if (matchedEnd != null && matchedEnd.isFinite) {
+            buffered = Duration(milliseconds: (matchedEnd * 1000).round());
+          } else {
+            buffered = Duration(milliseconds: (posSec * 1000).round());
           }
         }
       } catch (_) {}
@@ -503,6 +609,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     on('error', (_) {
       if (_disposed) return;
       _stopPositionTicker();
+      _cancelRecoveryResetTimer();
       _emit(
         _snapshot.copyWith(
           status: PlayerStatus.error,
@@ -518,6 +625,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     await initialize();
     if (_disposed) return;
 
+    final loadEpoch = ++_loadEpoch;
     _clearMediaElements();
     _autoPlay = source.autoPlay;
     _pendingInitialPosition = source.initialPosition;
@@ -560,6 +668,11 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
       return;
     }
 
+    if (streamType != 'mp4') {
+      await _ensureHlsScriptLoaded();
+      if (_disposed || loadEpoch != _loadEpoch) return;
+    }
+
     final video = web.document.createElement('video') as web.HTMLVideoElement
       ..style.width = '100%'
       ..style.height = '100%'
@@ -594,30 +707,53 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
     if (shouldUseHlsJs) {
       final isShortsProfile = source.bufferProfile == PlayerBufferProfile.shorts;
-      final config = (isShortsProfile
-              ? <String, Object?>{
-                  'enableWorker': true,
-                  'lowLatencyMode': false,
-                  'nudgeMaxRetry': 10,
-                  'maxBufferHole': 1.0,
-                  'startFragPrefetch': true,
-                  'backBufferLength': 0,
-                  'maxBufferLength': source.autoPlay ? 8 : 4,
-                  'maxMaxBufferLength': source.autoPlay ? 16 : 6,
-                  'maxBufferSize': (source.autoPlay ? 8 : 4) * 1000 * 1000,
-                  'abrEwmaDefaultEstimate': 2500000,
-                }
-              : <String, Object?>{
-                  'enableWorker': true,
-                  'lowLatencyMode': false,
-                  'nudgeMaxRetry': 10,
-                  'maxBufferHole': 1.0,
-                  'backBufferLength': 30,
-                  'maxBufferLength': 30,
-                  'maxMaxBufferLength': 60,
-                  'maxBufferSize': 30 * 1000 * 1000,
-                })
-          .jsify();
+      final configMap = isShortsProfile
+          ? <String, Object?>{
+              'enableWorker': true,
+              'lowLatencyMode': false,
+              'nudgeMaxRetry': 10,
+              'maxBufferHole': 1.0,
+              'manifestLoadingMaxRetry': 4,
+              'fragLoadingMaxRetry': 4,
+              'startFragPrefetch': true,
+              'backBufferLength': 0,
+              'maxBufferLength': source.autoPlay ? 8 : 4,
+              'maxMaxBufferLength': source.autoPlay ? 16 : 6,
+              'maxBufferSize': (source.autoPlay ? 8 : 4) * 1000 * 1000,
+              'abrEwmaDefaultEstimate': 2500000,
+            }
+          : <String, Object?>{
+              'enableWorker': true,
+              'lowLatencyMode': false,
+              'nudgeMaxRetry': 10,
+              'maxBufferHole': 1.0,
+              'manifestLoadingMaxRetry': 4,
+              'fragLoadingMaxRetry': 4,
+              'backBufferLength': 30,
+              'maxBufferLength': 30,
+              'maxMaxBufferLength': 60,
+              'maxBufferSize': 30 * 1000 * 1000,
+            };
+      final config = configMap.jsify() as JSObject;
+      if (source.headers.isNotEmpty) {
+        final safeHeaders = <String, String>{};
+        source.headers.forEach((key, value) {
+          final trimmedKey = key.trim();
+          if (!_isForbiddenBrowserHeader(trimmedKey)) {
+            safeHeaders[trimmedKey] = value;
+          }
+        });
+        if (safeHeaders.isNotEmpty) {
+          void xhrSetup(JSObject xhr, JSAny? _) {
+            safeHeaders.forEach((key, value) {
+              try {
+                xhr.callMethod('setRequestHeader'.toJS, key.toJS, value.toJS);
+              } catch (_) {}
+            });
+          }
+          config.setProperty('xhrSetup'.toJS, xhrSetup.toJS);
+        }
+      }
       final hls = _hlsConstructor!.callAsConstructor<JSObject>(config);
       _hlsInstance = hls;
 
@@ -705,6 +841,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
         if (!isFatal) return;
 
         if (errType == 'networkError' && !_recoveredNetworkOnce) {
+          _cancelRecoveryResetTimer();
           _recoveredNetworkOnce = true;
           hls.callMethod('startLoad'.toJS);
           return;
@@ -714,6 +851,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
           if (_mediaRecoverAttempts < 2 &&
               (nowMs - _lastMediaRecoverAtMs >= 2500 ||
                   _lastMediaRecoverAtMs == 0)) {
+            _cancelRecoveryResetTimer();
             _mediaRecoverAttempts += 1;
             _lastMediaRecoverAtMs = nowMs;
             if (_mediaRecoverAttempts == 2) {
@@ -766,6 +904,10 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     }
     final video = _videoElement;
     if (video != null) {
+      if (_snapshot.volume > 0) {
+        video.muted = false;
+        video.volume = _snapshot.volume.clamp(0.0, 1.0);
+      }
       await video.play().toDart.catchError((_) => null);
     }
   }
@@ -905,11 +1047,13 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
         cue.startTime = shiftedStart;
         cue.endTime = shiftedEnd;
       }
-      if (_subtitleBottomOffset > 0.5) {
-        try {
+      try {
+        if (_subtitleBottomOffset > 0.5) {
           (cue as JSObject).setProperty('line'.toJS, lineOffset.toJS);
-        } catch (_) {}
-      }
+        } else {
+          (cue as JSObject).setProperty('line'.toJS, 'auto'.toJS);
+        }
+      } catch (_) {}
     }
   }
 
@@ -1279,9 +1423,14 @@ video::cue {
   }
 
   @override
+  Future<void> setPrimary(bool isPrimary) async {}
+
+  @override
   Future<void> dispose() async {
     _disposed = true;
+    _loadEpoch += 1;
     _stopPositionTicker();
+    _cancelRecoveryResetTimer();
     _clearMediaElements();
     _container = null;
     await _snapshotController.close();

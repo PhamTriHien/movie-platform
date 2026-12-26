@@ -2806,11 +2806,11 @@ test('getAggregatedHomeCatalog deduplicates concurrent fetches and jsonCompressi
         },
         json(payload) {
           sentBody = payload;
-          resolve({ usedGzip, headers, sentBody });
+          resolve({ usedGzip: headers.get('content-encoding') === 'gzip', headers, sentBody });
           return this;
         },
         end(buf) {
-          usedGzip = true;
+          usedGzip = headers.get('content-encoding') === 'gzip';
           sentBody = buf;
           resolve({ usedGzip, headers, sentBody });
         },
@@ -2822,7 +2822,10 @@ test('getAggregatedHomeCatalog deduplicates concurrent fetches and jsonCompressi
 
   const smallRes = await runMiddleware({ ok: true });
   assert.equal(smallRes.usedGzip, false);
-  assert.deepEqual(smallRes.sentBody, { ok: true });
+  const smallParsed = Buffer.isBuffer(smallRes.sentBody)
+    ? JSON.parse(smallRes.sentBody.toString('utf8'))
+    : smallRes.sentBody;
+  assert.deepEqual(smallParsed, { ok: true });
 
   const largePayload = { items: Array.from({ length: 120 }, (_, i) => ({ id: i, title: `Item ${i}` })) };
   const largeRes = await runMiddleware(largePayload);

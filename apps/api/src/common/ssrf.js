@@ -78,6 +78,7 @@ function expandIpv6(ip) {
         const [a, b, c, d] = token.split('.').map(Number);
         out.push((a << 8) | b, (c << 8) | d);
       } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(token)) return null;
         out.push(Number.parseInt(token, 16));
       }
     }
@@ -118,9 +119,22 @@ export function isBlockedIpv6(ip) {
     return isBlockedIpv4(`${a}.${b}.${c}.${d}`);
   }
 
+  // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b) {
+    const isWellKnownNat64 =
+      groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0;
+    const isLocalUseNat64 = groups[2] === 0x0001;
+    if (isWellKnownNat64 || isLocalUseNat64) return true;
+  }
+
+  // 6to4 (2002::/16) and Teredo (2001:0000::/32)
+  if (groups[0] === 0x2002) return true;
+  if (groups[0] === 0x2001 && groups[1] === 0x0000) return true;
+
   const first = groups[0];
   if ((first & 0xfe00) === 0xfc00) return true;
   if ((first & 0xffc0) === 0xfe80) return true;
+  if ((first & 0xffc0) === 0xfec0) return true;
   if ((first & 0xff00) === 0xff00) return true;
   if (first === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true;
 
@@ -210,4 +224,193 @@ export async function assertSafeExternalUrl(rawUrl) {
   safeDnsCache.set(hostname, { expiresAt: Date.now() + SAFE_DNS_CACHE_TTL_MS });
 
   return parsed;
+}
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
+const BODY_HEADERS = new Set(['content-length', 'content-type']);
+
+function cloneHeadersEntries(headers) {
+  if (!headers) return null;
+  if (headers instanceof Headers) {
+    return Array.from(headers.entries());
+  }
+  if (Array.isArray(headers)) {
+    return headers.map(([k, v]) => [String(k), String(v)]);
+  }
+  if (typeof headers === 'object') {
+    return Object.entries(headers)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => [String(k), String(v)]);
+  }
+  return null;
+}
+
+function filterHeaderEntries(entries, blockedLowerSet) {
+  if (!entries) return null;
+  return entries.filter(([k]) => !blockedLowerSet.has(k.toLowerCase()));
+}
+
+function entriesToHeadersObject(entries) {
+  if (!entries) return undefined;
+  const obj = {};
+  for (const [k, v] of entries) {
+    obj[k] = v;
+  }
+  return obj;
+}
+
+function buildEffectiveSignal(timeoutMs, signal) {
+  const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+  if (hasTimeout && signal) {
+    return AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  }
+  if (hasTimeout) {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return signal;
+}
+
+export async function fetchWithSafeRedirects(rawUrl, options = {}) {
+  const {
+    maxRedirects = 5,
+    timeoutMs,
+    signal,
+    headers,
+    method = 'GET',
+    body,
+    fetchImpl = null,
+  } = options;
+
+  const safeMaxRedirects =
+    Number.isInteger(maxRedirects) && maxRedirects >= 0 ? maxRedirects : 5;
+  const effectiveSignal = buildEffectiveSignal(timeoutMs, signal);
+  const fetchFn = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
+
+  let currentUrl = String(rawUrl);
+  let currentMethod = String(method || 'GET').toUpperCase();
+  let currentBody = body;
+  let currentHeaderEntries = cloneHeadersEntries(headers);
+
+  for (let hop = 0; hop <= safeMaxRedirects; hop += 1) {
+    const validated = await assertSafeExternalUrl(currentUrl);
+    const fetchInit = {
+      method: currentMethod,
+      redirect: 'manual',
+    };
+    const resolvedHeaders = entriesToHeadersObject(currentHeaderEntries);
+    if (resolvedHeaders !== undefined) {
+      fetchInit.headers = resolvedHeaders;
+    }
+    if (currentBody !== undefined) {
+      fetchInit.body = currentBody;
+    }
+    if (effectiveSignal !== undefined) {
+      fetchInit.signal = effectiveSignal;
+    }
+
+    const response = await fetchFn(validated.toString(), fetchInit);
+    const location = response.headers?.get?.('location');
+    if (REDIRECT_STATUS_CODES.has(response.status) && location) {
+      response.body?.cancel?.().catch(() => {});
+      if (hop >= safeMaxRedirects) {
+        throw new HttpError(502, 'Too many redirects', 'Bad Gateway');
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(location, validated.toString());
+      } catch {
+        throw new HttpError(502, 'Invalid redirect location', 'Bad Gateway');
+      }
+      if (nextUrl.origin !== validated.origin) {
+        currentHeaderEntries = filterHeaderEntries(
+          currentHeaderEntries,
+          SENSITIVE_REDIRECT_HEADERS
+        );
+      }
+      if (
+        response.status === 303 ||
+        ((response.status === 301 || response.status === 302) && currentMethod === 'POST')
+      ) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+        currentHeaderEntries = filterHeaderEntries(currentHeaderEntries, BODY_HEADERS);
+      }
+      currentUrl = nextUrl.toString();
+      continue;
+    }
+
+    return { response, finalUrl: validated.toString() };
+  }
+
+  throw new HttpError(502, 'Too many redirects', 'Bad Gateway');
+}
+
+export async function readBufferWithLimit(response, maxBytes) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new HttpError(400, 'maxBytes must be a positive number');
+  }
+
+  const contentLengthRaw = response?.headers?.get?.('content-length');
+  if (contentLengthRaw !== null && contentLengthRaw !== undefined && contentLengthRaw !== '') {
+    const declaredLength = Number.parseInt(String(contentLengthRaw), 10);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      response.body?.cancel?.().catch(() => {});
+      throw new HttpError(413, 'Upstream response exceeded maximum allowed size', 'Payload Too Large');
+    }
+  }
+
+  if (!response?.body) {
+    if (typeof response?.arrayBuffer === 'function') {
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.length > maxBytes) {
+        throw new HttpError(413, 'Upstream response exceeded maximum allowed size', 'Payload Too Large');
+      }
+      return buf;
+    }
+    return Buffer.alloc(0);
+  }
+
+  const chunks = [];
+  let totalBytes = 0;
+
+  if (typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new HttpError(
+            413,
+            'Upstream response exceeded maximum allowed size',
+            'Payload Too Large'
+          );
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, totalBytes);
+  }
+
+  for await (const rawChunk of response.body) {
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+    if (chunk.length === 0) continue;
+    totalBytes += chunk.length;
+    if (totalBytes > maxBytes) {
+      response.body?.destroy?.();
+      throw new HttpError(
+        413,
+        'Upstream response exceeded maximum allowed size',
+        'Payload Too Large'
+      );
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, totalBytes);
 }

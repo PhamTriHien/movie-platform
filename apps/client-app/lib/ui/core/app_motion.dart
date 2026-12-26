@@ -136,7 +136,7 @@ Future<T?> showAppAdaptiveSheet<T>({
           width: resolvedWidth,
           height: double.infinity,
           child: Material(
-            color: AppTheme.surface,
+            color: AppThemeColors.of(sheetContext).surface,
             borderRadius: const BorderRadius.horizontal(left: Radius.circular(18)),
             clipBehavior: Clip.antiAlias,
             child: DecoratedBox(
@@ -171,7 +171,7 @@ Future<T?> showAppAdaptiveSheet<T>({
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    backgroundColor: AppTheme.surface,
+    backgroundColor: AppThemeColors.of(context).surface,
     barrierColor: AppTheme.scrim,
     sheetAnimationStyle: reduced ? AnimationStyle.noAnimation : null,
     shape: const RoundedRectangleBorder(

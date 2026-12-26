@@ -91,14 +91,26 @@ extension WatchViewModelCommunity on WatchViewModel {
     currentEpisodeDownloadProgress = 0.0;
     _notifyStateChanged();
 
+    final subtitles = allSubtitles;
+    final subToDownload = selectedSubtitle ??
+        subtitles.cast<SubtitleTrack?>().firstWhere(
+              (s) =>
+                  s != null &&
+                  (s.languageCode.toLowerCase().startsWith('vi') ||
+                      s.isDefault),
+              orElse: () => subtitles.isNotEmpty ? subtitles.first : null,
+            );
+
     try {
       await _offlineRepository.authorizeAndDownload(
         title: titleDetail,
         episode: episode,
+        subtitleUrl: subToDownload?.url,
+        subtitleLanguage: subToDownload?.languageCode,
+        subtitleLabel: subToDownload?.label,
         onProgress: (completed, total) {
           if (total > 0 && !_disposed && currentEpisode?.id == episode.id) {
             currentEpisodeDownloadProgress = completed / total;
-            _notifyStateChanged();
           }
         },
       );

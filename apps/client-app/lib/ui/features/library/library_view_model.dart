@@ -1,12 +1,15 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/offline_repository.dart';
+import '../../../data/repositories/playback_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
+import '../../../data/services/api_client.dart';
 import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/user_collection.dart';
@@ -23,6 +26,7 @@ class LibraryViewModel extends ChangeNotifier {
     this.profileRepository,
     this.userSyncRepository,
     this.activityBus,
+    this.playbackRepository,
   }) {
     _wasSignedIn = _authSession.isSignedIn;
     _lastProfileId = profileRepository?.activeProfileId;
@@ -42,6 +46,7 @@ class LibraryViewModel extends ChangeNotifier {
   final ProfileRepository? profileRepository;
   final UserSyncRepository? userSyncRepository;
   final UserActivityBus? activityBus;
+  final PlaybackRepository? playbackRepository;
   int _lastProgressVersion = 0;
   int _lastWatchlistVersion = 0;
   bool _wasSignedIn = false;
@@ -113,6 +118,9 @@ class LibraryViewModel extends ChangeNotifier {
   bool isWatchHistoryPaused = false;
   bool isPurgingExpired = false;
   bool isResumingPendingQueue = false;
+  final Set<String> _retryingDownloadIds = <String>{};
+  final Map<String, ContinueWatchingItem> _pendingDismissContinue =
+      <String, ContinueWatchingItem>{};
   bool _disposed = false;
   int _loadEpoch = 0;
   DateTime? _lastLoadStartedAt;
@@ -120,6 +128,9 @@ class LibraryViewModel extends ChangeNotifier {
 
   ValueListenable<Map<String, ActiveDownloadTask>> get activeDownloads =>
       _offlineRepository.activeDownloads;
+
+  bool isRetryingDownload(String recordId) =>
+      _retryingDownloadIds.contains(recordId);
 
   List<ContinueWatchingItem> get filteredWatchHistory {
     final query = historySearchQuery.trim();
@@ -139,7 +150,7 @@ class LibraryViewModel extends ChangeNotifier {
         (d) =>
             d.status == OfflineDownloadStatus.expired ||
             d.status == OfflineDownloadStatus.revoked ||
-            !d.isPlayable,
+            (d.status == OfflineDownloadStatus.active && d.isExpired),
       )
       .length;
 
@@ -192,6 +203,7 @@ class LibraryViewModel extends ChangeNotifier {
       final rawDownloads = results[3] as List<LocalOfflineRecord>;
       final rawPending = results[7] as List<PendingDownloadQueueEntry>;
 
+      final pendingHidden = _pendingDismissContinue.keys.toSet();
       if (isKidsMode) {
         final unsafeSlugs = <String>{
           for (final title in rawWatchlist)
@@ -199,7 +211,11 @@ class LibraryViewModel extends ChangeNotifier {
         };
         watchlist = rawWatchlist.where(isKidsSafeTitle).toList(growable: false);
         continueWatching = rawContinue
-            .where((item) => !unsafeSlugs.contains(item.titleSlug))
+            .where(
+              (item) =>
+                  !unsafeSlugs.contains(item.titleSlug) &&
+                  !pendingHidden.contains(item.episodeId),
+            )
             .toList(growable: false);
         watchHistory = rawHistory
             .where((item) => !unsafeSlugs.contains(item.titleSlug))
@@ -208,7 +224,11 @@ class LibraryViewModel extends ChangeNotifier {
             .where((item) => !unsafeSlugs.contains(item.titleSlug))
             .toList(growable: false);
       } else {
-        continueWatching = rawContinue;
+        continueWatching = pendingHidden.isEmpty
+            ? rawContinue
+            : rawContinue
+                .where((item) => !pendingHidden.contains(item.episodeId))
+                .toList(growable: false);
         watchHistory = rawHistory;
         watchlist = rawWatchlist;
         downloads = rawDownloads;
@@ -216,32 +236,46 @@ class LibraryViewModel extends ChangeNotifier {
       totalStorageBytes = results[4] as int;
       collections = results[5] as List<UserCollection>;
       isWatchHistoryPaused = results[6] as bool;
-      pendingDownloadQueue = _filterRecoverablePendingQueue(rawPending, downloads);
+      pendingDownloadQueue =
+          _filterRecoverablePendingQueue(rawPending, downloads);
 
       final seriesWatchlist = watchlist
           .where((item) => item.type == TitleType.series)
           .toList(growable: false);
-      if (seriesWatchlist.isNotEmpty) {
-        try {
-          final updates =
-              await _catalogRepository.checkWatchlistUpdates(seriesWatchlist);
-          if (!_disposed && epoch == _loadEpoch) {
-            updatesBySlug = {for (final u in updates) u.slug: u};
-          }
-        } catch (_) {}
-      } else {
+      if (seriesWatchlist.isEmpty) {
         updatesBySlug = const {};
+      }
+
+      _lastLoadCompletedAt = DateTime.now();
+      isLoading = false;
+      notifyListeners();
+
+      if (seriesWatchlist.isNotEmpty) {
+        unawaited(_checkWatchlistUpdatesInBackground(seriesWatchlist, epoch));
       }
     } catch (e) {
       if (_disposed || epoch != _loadEpoch) return;
       errorMessage = formatUserError(e);
     } finally {
-      if (!_disposed && epoch == _loadEpoch) {
+      if (!_disposed && epoch == _loadEpoch && isLoading) {
         _lastLoadCompletedAt = DateTime.now();
         isLoading = false;
         notifyListeners();
       }
     }
+  }
+
+  Future<void> _checkWatchlistUpdatesInBackground(
+    List<TitleSummary> seriesWatchlist,
+    int epoch,
+  ) async {
+    try {
+      final updates =
+          await _catalogRepository.checkWatchlistUpdates(seriesWatchlist);
+      if (_disposed || epoch != _loadEpoch) return;
+      updatesBySlug = {for (final u in updates) u.slug: u};
+      notifyListeners();
+    } catch (_) {}
   }
 
   List<PendingDownloadQueueEntry> _filterRecoverablePendingQueue(
@@ -279,6 +313,57 @@ class LibraryViewModel extends ChangeNotifier {
       );
       notifyListeners();
     } catch (_) {}
+  }
+
+  Future<String?> retryFailedDownload(LocalOfflineRecord record) async {
+    if (_retryingDownloadIds.contains(record.id)) return null;
+    _retryingDownloadIds.add(record.id);
+    notifyListeners();
+    try {
+      final detail = await _catalogRepository.fetchTitleDetail(record.titleSlug);
+      EpisodeItem? matchedEpisode;
+      for (final season in detail.seasons) {
+        for (final ep in season.episodes) {
+          if (ep.id == record.episodeId) {
+            matchedEpisode = ep;
+            break;
+          }
+        }
+        if (matchedEpisode != null) break;
+      }
+      if (matchedEpisode == null) {
+        final targetTitle = record.episodeTitle.trim().toLowerCase();
+        for (final season in detail.seasons) {
+          for (final ep in season.episodes) {
+            if (ep.title.trim().toLowerCase() == targetTitle) {
+              matchedEpisode = ep;
+              break;
+            }
+          }
+          if (matchedEpisode != null) break;
+        }
+      }
+      if (matchedEpisode == null) {
+        return 'Không tìm thấy tập phim để tải lại.';
+      }
+      await _offlineRepository.authorizeAndDownload(
+        title: detail,
+        episode: matchedEpisode,
+      );
+      if (!_disposed) {
+        await refreshDownloads();
+      }
+      return null;
+    } on OfflineWifiOnlyException catch (e) {
+      return e.message;
+    } catch (e) {
+      return formatUserError(e);
+    } finally {
+      _retryingDownloadIds.remove(record.id);
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
   }
 
   Future<({int resumed, String? error})> resumePendingDownloadQueue() async {
@@ -342,6 +427,7 @@ class LibraryViewModel extends ChangeNotifier {
   }
 
   Future<void> clearAllWatchHistory() async {
+    _pendingDismissContinue.clear();
     await _catalogRepository.clearAllWatchHistory();
     if (_disposed) return;
     continueWatching = const [];
@@ -474,7 +560,154 @@ class LibraryViewModel extends ChangeNotifier {
     }
   }
 
+  void stageDismissContinueWatching(ContinueWatchingItem item) {
+    _pendingDismissContinue[item.episodeId] = item;
+    continueWatching = continueWatching
+        .where((entry) => entry.episodeId != item.episodeId)
+        .toList(growable: false);
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void undoDismissContinueWatching(String episodeId) {
+    final restored = _pendingDismissContinue.remove(episodeId);
+    if (restored == null) return;
+    final merged = [
+      restored,
+      ...continueWatching.where((entry) => entry.episodeId != episodeId),
+    ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    continueWatching = merged;
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> commitDismissContinueWatching(String episodeId) async {
+    final removed = _pendingDismissContinue.remove(episodeId);
+    if (removed == null) return;
+    await _catalogRepository.removeLocalContinueWatching(episodeId);
+    watchHistory = watchHistory
+        .where((item) => item.episodeId != episodeId)
+        .toList(growable: false);
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void flushPendingDismissals() {
+    if (_pendingDismissContinue.isEmpty) return;
+    final pendingIds = _pendingDismissContinue.keys.toList(growable: false);
+    _pendingDismissContinue.clear();
+    for (final episodeId in pendingIds) {
+      unawaited(_catalogRepository.removeLocalContinueWatching(episodeId));
+    }
+  }
+
+  Future<String?> markContinueWatchingCompleted(
+    ContinueWatchingItem item,
+  ) async {
+    _pendingDismissContinue.remove(item.episodeId);
+    final completedDuration = item.durationSeconds > 0
+        ? item.durationSeconds
+        : (item.positionSeconds > 0 ? item.positionSeconds : 1);
+    final completedItem = item.copyWith(
+      positionSeconds: completedDuration,
+      durationSeconds: completedDuration,
+      completed: true,
+      updatedAt: DateTime.now().toUtc(),
+    );
+
+    continueWatching = continueWatching
+        .where((entry) => entry.episodeId != item.episodeId)
+        .toList(growable: false);
+    watchHistory = [
+      completedItem,
+      ...watchHistory.where((entry) => entry.episodeId != item.episodeId),
+    ];
+    if (!_disposed) {
+      notifyListeners();
+    }
+
+    try {
+      final playback = playbackRepository;
+      if (playback != null) {
+        await playback.saveLocalWatchProgress(completedItem);
+        if (_authSession.isSignedIn) {
+          await playback.saveWatchProgress(
+            episodeId: completedItem.episodeId,
+            positionSeconds: completedItem.positionSeconds,
+            durationSeconds: completedItem.durationSeconds,
+            profileId: profileRepository?.activeProfileId,
+            titleId: completedItem.titleId,
+            titleSlug: completedItem.titleSlug,
+            episodeSlug: completedItem.episodeSlug,
+            title: completedItem.title,
+            episodeTitle: completedItem.episodeTitle,
+            posterUrl: completedItem.posterUrl,
+            backdropUrl: completedItem.backdropUrl,
+            posterAspect: completedItem.posterAspect,
+            completed: true,
+          );
+        }
+        return null;
+      }
+
+      if (_authSession.isSignedIn) {
+        final httpClient = http.Client();
+        try {
+          final apiClient = ApiClient(
+            baseUrlProvider: () => _authSession.apiBaseUrl,
+            tokenProvider: _authSession.getValidAccessToken,
+            httpClient: httpClient,
+          );
+          final profileId =
+              profileRepository?.activeProfileId ?? ViewerProfile.defaultProfileId;
+          await apiClient.putJson(
+            '/v1/activity/progress',
+            body: {
+              'profileId': profileId,
+              'episodeId': completedItem.episodeId,
+              if (completedItem.titleId.isNotEmpty)
+                'titleId': completedItem.titleId,
+              if (completedItem.titleSlug.isNotEmpty)
+                'titleSlug': completedItem.titleSlug,
+              if (completedItem.episodeSlug.isNotEmpty)
+                'episodeSlug': completedItem.episodeSlug,
+              if (completedItem.title.isNotEmpty) 'title': completedItem.title,
+              if (completedItem.episodeTitle.isNotEmpty)
+                'episodeTitle': completedItem.episodeTitle,
+              if (completedItem.posterUrl != null &&
+                  completedItem.posterUrl!.isNotEmpty)
+                'posterUrl': completedItem.posterUrl,
+              if (completedItem.backdropUrl != null &&
+                  completedItem.backdropUrl!.isNotEmpty)
+                'backdropUrl': completedItem.backdropUrl,
+              if (completedItem.posterAspect != null &&
+                  completedItem.posterAspect!.isNotEmpty)
+                'posterAspect': completedItem.posterAspect,
+              'positionSeconds': completedItem.positionSeconds,
+              'durationSeconds': completedItem.durationSeconds,
+              'completed': true,
+            },
+          );
+          await _catalogRepository.fetchWatchHistory(includeRemote: true);
+          activityBus?.notifyWatchProgressChanged();
+        } finally {
+          httpClient.close();
+        }
+        return null;
+      }
+
+      await _catalogRepository.removeLocalContinueWatching(item.episodeId);
+      return null;
+    } catch (e) {
+      return formatUserError(e);
+    }
+  }
+
   Future<void> dismissContinueWatching(String episodeId) async {
+    _pendingDismissContinue.remove(episodeId);
     await _catalogRepository.removeLocalContinueWatching(episodeId);
     continueWatching = continueWatching
         .where((item) => item.episodeId != episodeId)
@@ -522,6 +755,7 @@ class LibraryViewModel extends ChangeNotifier {
 
   @override
   void dispose() {
+    flushPendingDismissals();
     _disposed = true;
     _authSession.removeListener(_onAuthChanged);
     profileRepository?.removeListener(_onProfileChanged);

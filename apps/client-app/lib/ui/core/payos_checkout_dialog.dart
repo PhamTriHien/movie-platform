@@ -82,8 +82,8 @@ class _PayOsCheckoutDialogState extends State<PayOsCheckoutDialog> {
             const SizedBox(height: 6),
             Text(
               'Số tiền: ${formatCurrencyVnd(widget.checkout.amountVnd)}',
-              style: const TextStyle(
-                color: AppTheme.primary,
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.primary,
                 fontWeight: FontWeight.w700,
               ),
             ),

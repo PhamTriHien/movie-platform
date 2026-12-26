@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { createApp } from '../../app.js';
+import { setRedisClientForTests } from '../../cache/redis.js';
 import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
 import { buildSslConfig } from '../../database/db.js';
@@ -46,6 +47,7 @@ import {
   renewPlaybackSession,
   serveSignedEmbedFrame,
 } from './playback.service.js';
+import { clearHlsPrewarmCache } from './hls-prewarm.cache.js';
 import { submitSkipMarkers } from './skip-markers.service.js';
 import { saveStoryBibleGlossary } from './story-bible-store.service.js';
 import { clearSubtitleCaches, storeCustomVtt } from './subtitle.service.js';
@@ -1867,6 +1869,261 @@ test('playback routes expose skip-markers, story-bible glossary, and subtitle ex
     env.hasDatabaseUrl = origHasDb;
     clearSubtitleCaches();
     await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.29: Redis heartbeat skips double Postgres write until completion, active sessions expose live position, and HLS proxy streams image/* TS + caches VOD playlists', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'playback-v1029-test-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+  const origDbUrl = env.databaseUrl;
+  const origRest = env.supabaseRestEnabled;
+  const origSecret = env.playbackSigningSecret;
+  const origPhimApi = env.phimApiBaseUrl;
+  const origFetch = globalThis.fetch;
+  const origLookup = dns.lookup;
+
+  env.dataDir = tempDir;
+  env.playbackSigningSecret = 'test-v1029-playback-secret-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.v1029-test';
+  clearHlsPrewarmCache();
+  clearPhimApiCache();
+  clearAggregatorCache();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  try {
+    // 1. Redis heartbeat skips Postgres upsertWatchProgress while in-progress, flushes on completion (>= 95%)
+    env.hasDatabaseUrl = true;
+    env.databaseUrl = '';
+    const redisStore = new Map();
+    const redisHashes = new Map();
+    const sessionId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const user = { id: 'user-redis-hb-1', role: 'viewer' };
+    redisStore.set(
+      `playback:session:${sessionId}`,
+      JSON.stringify({
+        sessionId,
+        userId: user.id,
+        deviceId: 'dev-redis-1',
+        deviceName: 'Living Room',
+        platform: 'windows',
+        episodeId: 'ep-redis-1',
+        titleId: 'title-redis-1',
+        titleSlug: 'redis-show',
+        episodeSlug: 'ep-1',
+        title: 'Redis Show',
+        episodeTitle: 'Episode 1',
+        profileId: 'default',
+        durationSeconds: 1000,
+      })
+    );
+
+    setRedisClientForTests({
+      async get(key) {
+        return redisStore.get(key) ?? null;
+      },
+      async eval() {
+        return 1;
+      },
+      async hset(key, field, value) {
+        if (!redisHashes.has(key)) redisHashes.set(key, new Map());
+        redisHashes.get(key).set(field, value);
+        return 1;
+      },
+    });
+
+    // In-progress (< 95%) -> handled ONLY by Redis (if Postgres query() were called it would throw 503!)
+    const inProgressHb = await renewPlaybackSession({
+      user,
+      sessionId,
+      positionSeconds: 420,
+      durationSeconds: 1000,
+      isPlaying: false,
+    });
+    assert.equal(inProgressHb.ok, true);
+    assert.equal(inProgressHb.positionSeconds, 420);
+    const pendingRaw = redisHashes
+      .get('watch_progress:pending')
+      ?.get(`${user.id}:default:ep-redis-1`);
+    assert.ok(pendingRaw);
+    const pending = JSON.parse(pendingRaw);
+    assert.equal(pending.positionSeconds, 420);
+    assert.equal(pending.completed, false);
+
+    // Completed (>= 95%) -> triggers immediate Postgres flush (throws 503 because env.databaseUrl is empty)
+    await assert.rejects(
+      () =>
+        renewPlaybackSession({
+          user,
+          sessionId,
+          positionSeconds: 960,
+          durationSeconds: 1000,
+        }),
+      (err) => err instanceof HttpError && err.statusCode === 503
+    );
+
+    setRedisClientForTests(null);
+
+    // 2. Active live sessions expose latest positionSeconds, durationSeconds, and isPlaying
+    env.hasDatabaseUrl = false;
+    env.supabaseRestEnabled = false;
+    globalThis.fetch = async (url) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/phim/handoff-pos-film') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'handoff-pos-film',
+            name: 'Handoff Film',
+            type: 'single',
+          },
+          episodes: [
+            {
+              server_name: 'Vietsub #1',
+              server_data: [
+                {
+                  slug: 'full',
+                  name: 'Full',
+                  link_m3u8: 'https://cdn.example.com/handoff/master.m3u8',
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const handoffUser = { id: 'handoff-user-1', role: 'viewer' };
+    const detail = await getLiveTitleBySlug('handoff-pos-film');
+    const epId = detail.episodes[0].id;
+    const liveSess = await createPlaybackSession({
+      user: handoffUser,
+      episodeId: epId,
+      deviceFingerprint: 'handoff-dev-1',
+      deviceName: 'Desktop App',
+      platform: 'windows',
+    });
+    await renewPlaybackSession({
+      user: handoffUser,
+      sessionId: liveSess.sessionId,
+      positionSeconds: 512,
+      durationSeconds: 3600,
+      isPlaying: false,
+    });
+    const active = await listActivePlaybackSessions({ user: handoffUser });
+    assert.equal(active.length, 1);
+    assert.equal(active[0].positionSeconds, 512);
+    assert.equal(active[0].durationSeconds, 3600);
+    assert.equal(active[0].isPlaying, false);
+    clearLiveLeasesForUser(handoffUser.id);
+
+    // 3. HLS proxy streams multi-chunk disguised image/png MPEG-TS without buffering entire segment + caches VOD playlist 60s
+    const tsChunk1 = Buffer.alloc(188 * 3, 0xcc);
+    tsChunk1[0] = 0x47;
+    tsChunk1[188] = 0x47;
+    tsChunk1[376] = 0x47;
+    const tsChunk2 = Buffer.alloc(188 * 4, 0xdd);
+    const pngHeader = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('IEND', 'ascii'),
+      Buffer.from([0xae, 0x42, 0x60, 0x82]),
+    ]);
+    const fullDisguisedLen = pngHeader.byteLength + tsChunk1.byteLength + tsChunk2.byteLength;
+    let vodFetchCount = 0;
+    const vodManifest = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXTINF:6.0,', 'seg0.ts', '#EXT-X-ENDLIST'].join('\n');
+
+    globalThis.fetch = async (url) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/hls/streamed-disguised.png') {
+        const multiChunkStream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(Buffer.concat([pngHeader, tsChunk1]));
+            controller.enqueue(tsChunk2);
+            controller.close();
+          },
+        });
+        return new Response(multiChunkStream, {
+          status: 200,
+          headers: {
+            'content-type': 'image/png',
+            'content-length': String(fullDisguisedLen),
+          },
+        });
+      }
+      if (parsed.pathname === '/hls/vod-cached.m3u8') {
+        vodFetchCount += 1;
+        return new Response(vodManifest, {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        });
+      }
+      if (parsed.pathname === '/hls/chunked-huge.txt') {
+        const bigPart1 = Buffer.alloc(300 * 1024, 0x41);
+        const bigPart2 = Buffer.alloc(300 * 1024, 0x42);
+        const chunkedStream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(bigPart1);
+            controller.enqueue(bigPart2);
+            controller.close();
+          },
+        });
+        return new Response(chunkedStream, {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const imgStreamToken = signHlsProxyToken({
+      url: 'https://cdn.example.com/hls/streamed-disguised.png',
+      sessionId: 'sess-img-stream',
+      episodeId: 'ep-img-stream',
+    });
+    const imgStreamRes = await proxyHlsRequest({ token: imgStreamToken, stream: true });
+    assert.equal(imgStreamRes.contentType, 'video/mp2t');
+    assert.ok(imgStreamRes.stream, 'Expected streaming ReadableStream for multi-chunk image/* TS');
+    assert.equal(imgStreamRes.contentLength, String(tsChunk1.byteLength + tsChunk2.byteLength));
+    const streamedBytes = Buffer.from(await new Response(imgStreamRes.stream).arrayBuffer());
+    assert.equal(Buffer.compare(streamedBytes, Buffer.concat([tsChunk1, tsChunk2])), 0);
+
+    // VOD playlist with #EXT-X-ENDLIST cached for 60s -> 2nd fetch hits cache
+    const vodToken = signHlsProxyToken({
+      url: 'https://cdn.example.com/hls/vod-cached.m3u8',
+      sessionId: 'sess-vod-1',
+      episodeId: 'ep-vod-1',
+    });
+    const vod1 = await proxyHlsRequest({ token: vodToken });
+    const vod2 = await proxyHlsRequest({ token: vodToken });
+    assert.equal(vod1.isPlaylist, true);
+    assert.equal(vod2.isPlaylist, true);
+    assert.equal(vodFetchCount, 1);
+
+    // Chunked text/plain >512KB caps sniffing and streams instead of buffering unbounded
+    const chunkedToken = signHlsProxyToken({
+      url: 'https://cdn.example.com/hls/chunked-huge.txt',
+      sessionId: 'sess-chunked-1',
+      episodeId: 'ep-chunked-1',
+    });
+    const chunkedRes = await proxyHlsRequest({ token: chunkedToken, stream: true });
+    assert.ok(chunkedRes.stream, 'Expected capped chunked text/plain >512KB to stream');
+    const chunkedBytes = Buffer.from(await new Response(chunkedRes.stream).arrayBuffer());
+    assert.equal(chunkedBytes.byteLength, 600 * 1024);
+  } finally {
+    setRedisClientForTests(null);
+    clearHlsPrewarmCache();
+    clearPhimApiCache();
+    clearAggregatorCache();
+    dns.lookup = origLookup;
+    globalThis.fetch = origFetch;
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    env.databaseUrl = origDbUrl;
+    env.supabaseRestEnabled = origRest;
+    env.playbackSigningSecret = origSecret;
+    env.phimApiBaseUrl = origPhimApi;
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

@@ -692,7 +692,7 @@ function isInvalidGlossaryPair(key, value) {
 }
 
 export function createEpisodeStoryBible() {
-  return { glossary: {}, recentPairs: [] };
+  return { glossary: {}, glossaryNotes: {}, recentPairs: [] };
 }
 
 export function mergeStoryBibleGlossary(storyBible, incomingGlossary, maxEntries = 40) {
@@ -790,9 +790,41 @@ function buildLlmPrompt(lines, context) {
     context.storyBible?.glossary && typeof context.storyBible.glossary === 'object'
       ? Object.entries(context.storyBible.glossary).slice(0, 40)
       : [];
+  const glossaryNotes =
+    context.storyBible?.glossaryNotes && typeof context.storyBible.glossaryNotes === 'object'
+      ? context.storyBible.glossaryNotes
+      : {};
   const recentPairs = Array.isArray(context.storyBible?.recentPairs)
     ? context.storyBible.recentPairs.slice(-4)
     : [];
+
+  const formattedGlossary = glossaryEntries.map(([source, target]) => {
+    const note = typeof glossaryNotes[source] === 'string' ? glossaryNotes[source].trim() : '';
+    return note ? `${source} => ${target} (${note})` : `${source} => ${target}`;
+  });
+
+  const speakerHints = Array.isArray(context.speakers)
+    ? context.speakers
+        .map((item, idx) => {
+          if (!item) return null;
+          if (typeof item === 'string' && item.trim()) {
+            return { i: idx, speaker: item.trim() };
+          }
+          if (typeof item === 'object' && (item.speaker || item.gender)) {
+            return {
+              i: idx,
+              ...(item.speaker ? { speaker: String(item.speaker).trim() } : {}),
+              ...(item.gender ? { gender: String(item.gender).trim() } : {}),
+            };
+          }
+          return null;
+        })
+        .filter(Boolean)
+    : [];
+
+  const hasGenderNotes = Object.values(glossaryNotes).some(
+    (note) => typeof note === 'string' && note.trim().length > 0
+  );
 
   const parts = [
     'Bạn là biên dịch viên phụ đề & lồng tiếng phim chuyên nghiệp sang tiếng Việt.',
@@ -800,8 +832,11 @@ function buildLlmPrompt(lines, context) {
     Array.isArray(context.genres) && context.genres.length > 0 ? `Thể loại: ${context.genres.join(', ')}` : null,
     context.synopsis ? `Tóm tắt: ${String(context.synopsis).slice(0, 220)}` : null,
     `Phong cách & xưng hô bắt buộc: ${registerDesc}.`,
-    glossaryEntries.length > 0
-      ? `Bảng tên riêng & thuật ngữ bắt buộc giữ nhất quán: ${glossaryEntries.map(([k, v]) => `${k} => ${v}`).join('; ')}`
+    formattedGlossary.length > 0
+      ? `Bảng tên riêng & thuật ngữ bắt buộc giữ nhất quán: ${formattedGlossary.join('; ')}`
+      : null,
+    speakerHints.length > 0
+      ? `Gợi ý người nói theo chỉ số (giữ xưng hô đúng giới tính/vai vế, KHÔNG đưa nhãn người nói vào nội dung câu dịch): ${JSON.stringify(speakerHints)}`
       : null,
     recentPairs.length > 0
       ? `Các cặp thoại liền trước để giữ mạch xưng hô: ${JSON.stringify(recentPairs)}`
@@ -809,7 +844,9 @@ function buildLlmPrompt(lines, context) {
         ? `Các câu liền trước để giữ mạch xưng hô: ${JSON.stringify(context.previousLines.slice(-4))}`
         : null,
     'Chủ động sửa lỗi đồng âm ASR tiếng Trung/Nhật/Hàn dựa trên tên phim, tóm tắt, bảng thuật ngữ và mạch hội thoại trước khi xuất câu tiếng Việt ngắn gọn, tự nhiên, khớp nhịp lồng tiếng và không bịa thêm ý.',
-    `Trả về DUY NHẤT JSON object dạng {"lines":[...],"glossary":{"sourceTerm":"VietnameseTerm"}} có ĐÚNG ${lines.length} phần tử trong "lines" theo đúng thứ tự ("glossary" tùy chọn, tối đa 12 tên riêng/thuật ngữ mới).`,
+    speakerHints.length > 0 || hasGenderNotes
+      ? `Trả về DUY NHẤT JSON object dạng {"items":[{"i":0,"t":"...","s":"tên nhân vật nếu rõ"}],"glossary":{"sourceTerm":"VietnameseTerm"}} với ĐÚNG ${lines.length} mục "items" có chỉ số i từ 0 đến ${lines.length - 1} theo đúng thứ tự đầu vào ("s" và "glossary" tùy chọn, tối đa 12 tên riêng/thuật ngữ mới).`
+      : `Trả về DUY NHẤT JSON object dạng {"items":[{"i":0,"t":"..."}],"glossary":{"sourceTerm":"VietnameseTerm"}} với ĐÚNG ${lines.length} mục "items" có chỉ số i từ 0 đến ${lines.length - 1} theo đúng thứ tự đầu vào ("glossary" tùy chọn, tối đa 12 tên riêng/thuật ngữ mới).`,
     `Đầu vào JSON: ${JSON.stringify(lines)}`,
   ].filter(Boolean);
 
@@ -833,8 +870,8 @@ function sanitizeIncomingGlossary(rawGlossary, maxEntries = 12) {
   return clean;
 }
 
-function parseLlmTranslationResponse(rawText, expectedLength) {
-  if (typeof rawText !== 'string' || !rawText.trim()) return null;
+export function parseLlmTranslationResponse(rawText, expectedLength) {
+  if (typeof rawText !== 'string' || !rawText.trim() || expectedLength <= 0) return null;
   let candidate = rawText.trim();
   const fenced = candidate.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenced) {
@@ -846,12 +883,66 @@ function parseLlmTranslationResponse(rawText, expectedLength) {
   }
   try {
     const parsed = JSON.parse(candidate);
+    const glossary = sanitizeIncomingGlossary(parsed?.glossary, 12);
+
+    const indexedSource = Array.isArray(parsed?.items)
+      ? parsed.items
+      : Array.isArray(parsed?.lines) &&
+          parsed.lines.some((item) => item && typeof item === 'object' && !Array.isArray(item))
+        ? parsed.lines
+        : null;
+
+    if (indexedSource) {
+      const recovered = new Array(expectedLength).fill(null);
+      const speakers = new Array(expectedLength).fill(null);
+      let hasSpeakers = false;
+      let matchedCount = 0;
+
+      for (const item of indexedSource) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const idx = Number(item.i ?? item.index);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= expectedLength) continue;
+        const rawVal = item.t ?? item.text ?? item.line;
+        if (typeof rawVal !== 'string') continue;
+        const cleanVal = rawVal.replace(/[\r\n]+/g, ' ').trim();
+        if (!cleanVal) continue;
+        if (recovered[idx] === null) {
+          matchedCount += 1;
+        }
+        recovered[idx] = cleanVal;
+        const rawSpk = item.s ?? item.speaker;
+        if (typeof rawSpk === 'string' && rawSpk.trim()) {
+          speakers[idx] = rawSpk.replace(/[\r\n<>]+/g, ' ').trim().slice(0, 64);
+          hasSpeakers = true;
+        }
+      }
+
+      const minRecoverable = expectedLength <= 2 ? expectedLength : Math.ceil(expectedLength * 0.6);
+      if (matchedCount < minRecoverable) {
+        return null;
+      }
+
+      const missingIndices = [];
+      for (let i = 0; i < expectedLength; i += 1) {
+        if (recovered[i] === null) {
+          missingIndices.push(i);
+        }
+      }
+
+      return {
+        lines: recovered,
+        glossary,
+        ...(missingIndices.length > 0 ? { missingIndices, partial: true } : {}),
+        ...(hasSpeakers ? { speakers } : {}),
+      };
+    }
+
     if (!Array.isArray(parsed?.lines) || parsed.lines.length !== expectedLength) {
       return null;
     }
     return {
       lines: parsed.lines.map((item) => String(item || '').replace(/[\r\n]+/g, ' ').trim()),
-      glossary: sanitizeIncomingGlossary(parsed.glossary, 12),
+      glossary,
     };
   } catch {
     return null;
@@ -982,5 +1073,9 @@ export async function translateBatchWithLlmResult(lines, context = {}) {
 
 export async function translateBatchWithLlm(lines, context = {}) {
   const result = await translateBatchWithLlmResult(lines, context);
-  return result ? result.lines : null;
+  if (!result) return null;
+  if (result.partial) {
+    return result.lines.map((line, idx) => line ?? lines[idx]);
+  }
+  return result.lines;
 }

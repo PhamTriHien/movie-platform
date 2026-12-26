@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createJsonStore } from './json-store.js';
+import { createJsonStore, flushAllJsonStores } from './json-store.js';
 
 function makeFsErr(code, message = code) {
   const err = new Error(message);
@@ -199,6 +199,64 @@ test('json-store fsyncs writes, retries Windows rename locks up to 5 times, and 
     assert.equal(files.some((name) => name.includes('.tmp.')), false);
     assert.deepEqual(JSON.parse(await fs.readFile(filePath, 'utf8')), { count: 7 });
   } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('json-store caches reads by file stat, invalidates on external edits, and flushes debounced writes via flushAllJsonStores', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'json-store-cache-debounce-'));
+  const filePath = path.join(tmpDir, 'cached.json');
+  const debouncedPath = path.join(tmpDir, 'debounced.json');
+
+  let readCalls = 0;
+  const countingFs = {
+    ...fs,
+    async readFile(target, enc) {
+      if (target === filePath) {
+        readCalls += 1;
+      }
+      return fs.readFile(target, enc);
+    },
+  };
+
+  try {
+    const store = createJsonStore(() => filePath, () => ({ v: 0 }), { fsImpl: countingFs });
+    await store.mutate((state) => {
+      state.v = 1;
+    });
+    assert.equal(readCalls, 1);
+
+    const cached1 = await store.read();
+    const cached2 = await store.read();
+    assert.deepEqual(cached1, { v: 1 });
+    assert.deepEqual(cached2, { v: 1 });
+    assert.equal(readCalls, 1);
+
+    cached1.v = 999;
+    assert.deepEqual(await store.read(), { v: 1 });
+
+    await fs.writeFile(filePath, JSON.stringify({ v: 2, external: true }), 'utf8');
+    const afterExternalEdit = await store.read();
+    assert.deepEqual(afterExternalEdit, { v: 2, external: true });
+    assert.equal(readCalls, 2);
+
+    const debouncedStore = createJsonStore(() => debouncedPath, () => ({ count: 0 }), {
+      debounceMs: 5000,
+    });
+    await debouncedStore.mutate((state) => {
+      state.count = 1;
+    });
+    await debouncedStore.mutate((state) => {
+      state.count = 2;
+    });
+
+    assert.deepEqual(await debouncedStore.read(), { count: 2 });
+    await assert.rejects(() => fs.access(debouncedPath), (err) => err?.code === 'ENOENT');
+
+    await flushAllJsonStores();
+    assert.deepEqual(JSON.parse(await fs.readFile(debouncedPath, 'utf8')), { count: 2 });
+  } finally {
+    await flushAllJsonStores();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

@@ -5,8 +5,9 @@ import 'package:http/http.dart' as http;
 
 typedef RealtimeSseFrameCallback = void Function(
   String eventType,
-  String rawData,
-);
+  String rawData, {
+  String? eventId,
+});
 
 class RealtimeSseConnection {
   RealtimeSseConnection({required this._close});
@@ -19,6 +20,7 @@ class RealtimeSseConnection {
 Future<RealtimeSseConnection> openRealtimeSseConnection({
   required Uri uri,
   required String accessToken,
+  String? lastEventId,
   required void Function() onConnected,
   required RealtimeSseFrameCallback onEvent,
   required void Function(Object? error) onDisconnected,
@@ -43,6 +45,9 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
     if (accessToken.isNotEmpty) {
       request.headers['Authorization'] = 'Bearer $accessToken';
     }
+    if (lastEventId != null && lastEventId.isNotEmpty) {
+      request.headers['Last-Event-ID'] = lastEventId;
+    }
 
     final response = await client.send(request);
     if (closed) {
@@ -60,19 +65,23 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
     onConnected();
 
     var currentEvent = 'message';
+    String? currentEventId;
     final dataLines = <String>[];
 
     void flushFrame() {
+      final eventId = currentEventId;
       if (dataLines.isEmpty) {
         currentEvent = 'message';
+        currentEventId = null;
         return;
       }
       final payload = dataLines.join('\n');
       final eventName = currentEvent.isEmpty ? 'message' : currentEvent;
       dataLines.clear();
       currentEvent = 'message';
+      currentEventId = null;
       if (!closed) {
-        onEvent(eventName, payload);
+        onEvent(eventName, payload, eventId: eventId);
       }
     }
 
@@ -87,6 +96,15 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
           return;
         }
         if (line.startsWith(':')) {
+          return;
+        }
+        if (line.startsWith('id:')) {
+          final rawId = line.substring(3);
+          final parsedId =
+              (rawId.startsWith(' ') ? rawId.substring(1) : rawId).trim();
+          if (!parsedId.contains('\u0000')) {
+            currentEventId = parsedId.isEmpty ? null : parsedId;
+          }
           return;
         }
         if (line.startsWith('event:')) {

@@ -68,6 +68,9 @@ class Win32Window {
   // setup. Subclasses should return false if setup fails.
   virtual bool OnCreate();
 
+  // Called on WM_CLOSE while the window handle is still valid.
+  virtual void OnClose();
+
   // Called when Destroy is called.
   virtual void OnDestroy();
 

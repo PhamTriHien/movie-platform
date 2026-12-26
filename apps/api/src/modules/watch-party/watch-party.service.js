@@ -3,7 +3,10 @@ import { validateAndSanitizeUserText } from '../../common/content-moderation.js'
 import { HttpError } from '../../common/errors.js';
 
 const ROOM_TTL_MS = 2 * 60 * 60 * 1000;
-const MAX_ROOMS = 500;
+export const MAX_WATCH_PARTY_ROOMS = 500;
+export const IDLE_ROOM_EVICTION_MS = 30 * 60 * 1000;
+export const ROOM_EVICTED_CLOSE_CODE = 4004;
+const MAX_ROOMS = MAX_WATCH_PARTY_ROOMS;
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const ALLOWED_WATCH_PARTY_REACTIONS = Object.freeze([
   '🔥',
@@ -27,6 +30,41 @@ function pruneExpiredRooms() {
       rooms.delete(code);
     }
   }
+}
+
+export function evictWatchPartyRoom(room) {
+  if (!room) {
+    return;
+  }
+  rooms.delete(room.code);
+  for (const client of Array.from(room.clients.values())) {
+    client.evicted = true;
+    const ws = client.ws;
+    if (!ws) continue;
+    try {
+      if (ws.readyState === 1) {
+        ws.send(
+          JSON.stringify({
+            type: 'room_evicted',
+            code: room.code,
+            reason: 'room_evicted',
+          })
+        );
+      }
+    } catch {
+      // Ignore send errors on closing socket
+    }
+    try {
+      ws.close(ROOM_EVICTED_CLOSE_CODE, 'room_evicted');
+    } catch {
+      try {
+        ws.terminate?.();
+      } catch {
+        // Ignore terminate errors on already-closed socket
+      }
+    }
+  }
+  room.clients.clear();
 }
 
 function generateRoomCode() {
@@ -60,8 +98,38 @@ export function createWatchPartyRoom({
 
   pruneExpiredRooms();
   if (rooms.size >= MAX_ROOMS) {
-    const oldest = rooms.keys().next().value;
-    if (oldest) rooms.delete(oldest);
+    const nowMs = Date.now();
+    let oldestEmpty = null;
+    for (const candidate of rooms.values()) {
+      if (candidate.clients.size === 0) {
+        if (!oldestEmpty || candidate.updatedAtMs < oldestEmpty.updatedAtMs) {
+          oldestEmpty = candidate;
+        }
+      }
+    }
+
+    if (oldestEmpty) {
+      rooms.delete(oldestEmpty.code);
+    } else {
+      let oldestIdle = null;
+      for (const candidate of rooms.values()) {
+        if (nowMs - candidate.updatedAtMs >= IDLE_ROOM_EVICTION_MS) {
+          if (!oldestIdle || candidate.updatedAtMs < oldestIdle.updatedAtMs) {
+            oldestIdle = candidate;
+          }
+        }
+      }
+
+      if (oldestIdle) {
+        evictWatchPartyRoom(oldestIdle);
+      } else {
+        throw new HttpError(
+          503,
+          'Watch party room capacity reached. Please try again later.',
+          'Service Unavailable'
+        );
+      }
+    }
   }
 
   let code = generateRoomCode();

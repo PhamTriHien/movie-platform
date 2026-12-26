@@ -24,6 +24,9 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   double _subtitleDelaySeconds = 0.0;
   String _audioEnhancementMode = 'normal';
   bool _disposed = false;
+  int _loadEpoch = 0;
+  int _pendingInitialSeekEpoch = 0;
+  bool _loadOpenCompleted = false;
   Duration? _pendingInitialSeek;
   SubtitleTrack? _pendingSubtitleTrack;
   int _subtitleOpSeq = 0;
@@ -97,11 +100,17 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
           _activatePendingSubtitle();
         }
         final initialSeek = _pendingInitialSeek;
-        if (initialSeek != null &&
+        if (_loadOpenCompleted &&
+            initialSeek != null &&
+            _pendingInitialSeekEpoch == _loadEpoch &&
             initialSeek > Duration.zero &&
             duration > Duration.zero) {
           _pendingInitialSeek = null;
-          player.seek(initialSeek);
+          _pendingInitialSeekEpoch = 0;
+          if (player.state.position <
+              initialSeek - const Duration(seconds: 2)) {
+            player.seek(initialSeek);
+          }
         }
       }),
       player.stream.buffer.listen((buffered) {
@@ -267,10 +276,12 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       clearError: true,
     ));
 
+    final loadEpoch = ++_loadEpoch;
+    _loadOpenCompleted = false;
+    _pendingInitialSeek = null;
+    _pendingInitialSeekEpoch = 0;
     _subtitleOpSeq += 1;
     _activeExternalSubUrl = null;
-    _pendingInitialSeek =
-        source.initialPosition > Duration.zero ? source.initialPosition : null;
     _pendingSubtitleTrack = source.subtitles.cast<SubtitleTrack?>().firstWhere(
           (s) => s?.isDefault ?? false,
           orElse: () => null,
@@ -279,6 +290,7 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     if (player.platform is mk.NativePlayer) {
       final platform = player.platform as mk.NativePlayer;
       await platform.setProperty('sub-delay', '0');
+      if (_disposed || loadEpoch != _loadEpoch) return;
       if (source.bufferProfile != _activeBufferProfile) {
         if (source.bufferProfile == PlayerBufferProfile.shorts) {
           await platform.setProperty('demuxer-max-bytes', '8MiB');
@@ -289,6 +301,7 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
           await platform.setProperty('demuxer-max-back-bytes', '12MiB');
           await platform.setProperty('cache-secs', '30');
         }
+        if (_disposed || loadEpoch != _loadEpoch) return;
         _activeBufferProfile = source.bufferProfile;
       }
     }
@@ -296,15 +309,26 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     if (source.bufferProfile == PlayerBufferProfile.shorts &&
         !source.autoPlay) {
       await player.setVolume(0);
+      if (_disposed || loadEpoch != _loadEpoch) return;
     }
 
+    final initialSeek = source.initialPosition > Duration.zero
+        ? source.initialPosition
+        : null;
     await player.open(
       mk.Media(
         source.uri,
         httpHeaders: source.headers.isEmpty ? null : source.headers,
+        start: initialSeek,
       ),
       play: source.autoPlay,
     );
+    if (_disposed || loadEpoch != _loadEpoch) return;
+    _loadOpenCompleted = true;
+    if (initialSeek != null) {
+      _pendingInitialSeek = initialSeek;
+      _pendingInitialSeekEpoch = loadEpoch;
+    }
   }
 
   @override
@@ -319,6 +343,8 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> seekTo(Duration position) async {
+    _pendingInitialSeek = null;
+    _pendingInitialSeekEpoch = 0;
     await _player?.seek(position);
   }
 
@@ -635,9 +661,16 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   }
 
   @override
+  Future<void> setPrimary(bool isPrimary) async {}
+
+  @override
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _loadEpoch += 1;
+    _loadOpenCompleted = false;
+    _pendingInitialSeek = null;
+    _pendingInitialSeekEpoch = 0;
     _subtitleOpSeq += 1;
     _pendingSubtitleTrack = null;
     for (final sub in _subscriptions) {

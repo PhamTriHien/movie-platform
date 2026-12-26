@@ -1,10 +1,18 @@
+import 'dart:async';
+import 'dart:ui' show PointerDeviceKind;
+
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PointerEnterEvent;
+import 'package:go_router/go_router.dart';
 
+import '../../core/platform/platform_info.dart';
 import '../../domain/models/title_models.dart';
+import '../app_router.dart';
 import 'app_motion.dart';
 import 'app_theme.dart';
 import 'fade_in_network_image.dart';
+import 'hover_preview_card.dart';
 import 'proxied_image_url.dart';
 import 'tv_focus_utils.dart';
 
@@ -33,14 +41,15 @@ class FramedBackdropImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
     return DecoratedBox(
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: [
-            Color(0xFF151B28),
-            Color(0xFF0A0D14),
+            colors.surfaceElevated,
+            colors.background,
           ],
         ),
       ),
@@ -64,6 +73,7 @@ class TitleCard extends StatefulWidget {
     this.width = 148,
     this.aspectRatio = 2 / 3,
     this.heroTag,
+    this.enableHoverPreview = true,
   });
 
   final TitleSummary title;
@@ -71,16 +81,93 @@ class TitleCard extends StatefulWidget {
   final double width;
   final double aspectRatio;
   final String? heroTag;
+  final bool enableHoverPreview;
 
   @override
   State<TitleCard> createState() => _TitleCardState();
 }
 
 class _TitleCardState extends State<TitleCard> {
+  static const Duration _hoverPreviewDelay = Duration(milliseconds: 500);
+
   final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
+  final Object _previewOwner = Object();
+  Timer? _hoverDwellTimer;
+
+  void _cancelHoverPreview({bool dismissActive = false}) {
+    _hoverDwellTimer?.cancel();
+    _hoverDwellTimer = null;
+    if (dismissActive) {
+      HoverPreviewController.instance.dismiss(owner: _previewOwner);
+    }
+  }
+
+  void _handleMouseEnter(PointerEnterEvent event) {
+    _hovered.value = true;
+    if (!widget.enableHoverPreview ||
+        PlatformInfo.isAndroidTv ||
+        event.kind != PointerDeviceKind.mouse) {
+      return;
+    }
+    HoverPreviewController.instance.setCardHovering(_previewOwner, true);
+    _hoverDwellTimer?.cancel();
+    _hoverDwellTimer = Timer(_hoverPreviewDelay, _showHoverPreview);
+  }
+
+  void _handleMouseExit() {
+    _hovered.value = false;
+    _hoverDwellTimer?.cancel();
+    _hoverDwellTimer = null;
+    HoverPreviewController.instance.setCardHovering(_previewOwner, false);
+  }
+
+  void _showHoverPreview() {
+    if (!mounted || !_hovered.value) return;
+    HoverPreviewController.instance.show(
+      owner: _previewOwner,
+      anchorContext: context,
+      title: widget.title,
+      onOpenDetail: _handleTap,
+      onWatchNow: _handleWatchNow,
+    );
+  }
+
+  void _handleTap() {
+    _cancelHoverPreview(dismissActive: true);
+    widget.onTap();
+  }
+
+  void _handleWatchNow() {
+    _cancelHoverPreview(dismissActive: true);
+    if (widget.title.isUpcoming) {
+      widget.onTap();
+      return;
+    }
+    if (GoRouter.maybeOf(context) != null) {
+      navigateAppRoute(context, buildWatchRoute(widget.title.slug));
+    } else {
+      widget.onTap();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant TitleCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.title.slug != widget.title.slug ||
+        !widget.enableHoverPreview) {
+      _cancelHoverPreview(dismissActive: true);
+    }
+  }
+
+  @override
+  void deactivate() {
+    _cancelHoverPreview(dismissActive: true);
+    super.deactivate();
+  }
 
   @override
   void dispose() {
+    _cancelHoverPreview(dismissActive: true);
     _hovered.dispose();
     super.dispose();
   }
@@ -103,6 +190,13 @@ class _TitleCardState extends State<TitleCard> {
   @override
   Widget build(BuildContext context) {
     final title = widget.title;
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final primaryColor = colorScheme.primary;
+    final onPrimaryColor = colorScheme.onPrimary;
+    final onSurfaceColor = colorScheme.onSurface;
+    final outlineColor = colorScheme.outline;
+
     final typeLabel = title.type == TitleType.series ? 'Phim bộ' : 'Phim lẻ';
     final bottomBadge = _bottomBadgeText(title);
     final period = title.formattedReleasePeriod;
@@ -157,148 +251,148 @@ class _TitleCardState extends State<TitleCard> {
     }
 
     final posterOverlays = <Widget>[
-        if (bottomBadge != null || title.isUpcoming)
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: 0,
-            height: bottomBadge != null && title.isUpcoming ? 72 : 54,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Colors.transparent,
-                    Colors.black.withValues(alpha: 0.86),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        if (title.rating != null && title.rating! > 0)
-          Positioned(
-            top: 8,
-            left: 8,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.72),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: AppTheme.borderSubtle),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 7,
-                  vertical: 3,
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(
-                      Icons.star_rounded,
-                      size: 12,
-                      color: AppTheme.primary,
-                    ),
-                    const SizedBox(width: 2),
-                    Text(
-                      title.rating!.toStringAsFixed(1),
-                      style: const TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        color: AppTheme.textPrimary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
+      if (bottomBadge != null || title.isUpcoming)
         Positioned(
-          top: 8,
-          right: 8,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: bottomBadge != null && title.isUpcoming ? 72 : 54,
           child: DecoratedBox(
             decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.72),
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: AppTheme.borderSubtle),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 8,
-                vertical: 3,
-              ),
-              child: Text(
-                typeLabel,
-                style: const TextStyle(
-                  fontSize: 10,
-                  fontWeight: FontWeight.w600,
-                  color: AppTheme.textPrimary,
-                ),
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Colors.transparent,
+                  Colors.black.withValues(alpha: 0.86),
+                ],
               ),
             ),
           ),
         ),
-        if (bottomBadge != null || title.isUpcoming)
-          Positioned(
-            left: 8,
-            right: 8,
-            bottom: 8,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (title.isUpcoming)
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: AppTheme.primary,
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: const Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 2,
-                      ),
-                      child: Text(
-                        'Sắp chiếu',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          color: AppTheme.onPrimary,
-                        ),
-                      ),
+      if (title.rating != null && title.rating! > 0)
+        Positioned(
+          top: 8,
+          left: 8,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.72),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: outlineColor),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 7,
+                vertical: 3,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.star_rounded,
+                    size: 12,
+                    color: primaryColor,
+                  ),
+                  const SizedBox(width: 2),
+                  Text(
+                    title.rating!.toStringAsFixed(1),
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: onSurfaceColor,
                     ),
                   ),
-                if (title.isUpcoming && bottomBadge != null)
-                  const SizedBox(height: 4),
-                if (bottomBadge != null)
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.72),
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: AppTheme.borderSubtle),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      child: Text(
-                        bottomBadge,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w600,
-                          color: AppTheme.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
+        ),
+      Positioned(
+        top: 8,
+        right: 8,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.72),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: outlineColor),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 8,
+              vertical: 3,
+            ),
+            child: Text(
+              typeLabel,
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w600,
+                color: onSurfaceColor,
+              ),
+            ),
+          ),
+        ),
+      ),
+      if (bottomBadge != null || title.isUpcoming)
+        Positioned(
+          left: 8,
+          right: 8,
+          bottom: 8,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (title.isUpcoming)
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: primaryColor,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    child: Text(
+                      'Sắp chiếu',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: onPrimaryColor,
+                      ),
+                    ),
+                  ),
+                ),
+              if (title.isUpcoming && bottomBadge != null)
+                const SizedBox(height: 4),
+              if (bottomBadge != null)
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.72),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: outlineColor),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    child: Text(
+                      bottomBadge,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                        color: onSurfaceColor,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
     ];
 
     Widget buildPosterFrame(
@@ -343,15 +437,13 @@ class _TitleCardState extends State<TitleCard> {
                         : Colors.transparent,
                     borderRadius: BorderRadius.circular(10),
                     border: Border.all(
-                      color: isActive
-                          ? AppTheme.primary
-                          : AppTheme.borderSubtle,
+                      color: isActive ? primaryColor : outlineColor,
                       width: isFocused ? 2.5 : 1.5,
                     ),
                     boxShadow: isFocused
                         ? [
                             BoxShadow(
-                              color: AppTheme.primary.withValues(alpha: 0.28),
+                              color: primaryColor.withValues(alpha: 0.28),
                               blurRadius: 10,
                               spreadRadius: 0.5,
                             ),
@@ -388,13 +480,13 @@ class _TitleCardState extends State<TitleCard> {
                                     color: Colors.black.withValues(alpha: 0.76),
                                     shape: BoxShape.circle,
                                     border: Border.all(
-                                      color: AppTheme.primary,
+                                      color: primaryColor,
                                       width: 1.5,
                                     ),
                                   ),
-                                  child: const Icon(
+                                  child: Icon(
                                     Icons.play_arrow_rounded,
-                                    color: AppTheme.primary,
+                                    color: primaryColor,
                                     size: 28,
                                   ),
                                 ),
@@ -416,65 +508,65 @@ class _TitleCardState extends State<TitleCard> {
       return posterFrame;
     }
 
-    return SizedBox(
-      width: widget.width,
-      child: MouseRegion(
-        onEnter: (_) => _hovered.value = true,
-        onExit: (_) => _hovered.value = false,
-        child: TvFocusable(
-          borderRadius: BorderRadius.circular(10),
-          scaleOnFocus: 1.03,
-          semanticLabel: title.title,
-          showFocusRing: false,
-          trackHover: false,
-          onTap: widget.onTap,
-          builder: (context, isFocused, _) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (hasExplicitWidth)
-                  buildPosterFrame(
-                    widget.width,
-                    isFocused: isFocused,
-                  )
-                else
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final resolvedWidth = constraints.maxWidth.isFinite &&
-                              constraints.maxWidth > 0
-                          ? constraints.maxWidth
-                          : 220.0;
-                      return buildPosterFrame(
-                        resolvedWidth,
-                        isFocused: isFocused,
-                      );
-                    },
-                  ),
-                const SizedBox(height: 8),
-                Text(
-                  title.title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.textPrimary,
-                        height: 1.25,
-                      ),
-                ),
-                if (subtitleText.isNotEmpty) ...[
-                  const SizedBox(height: 2),
+    return RepaintBoundary(
+      child: SizedBox(
+        width: widget.width,
+        child: MouseRegion(
+          onEnter: _handleMouseEnter,
+          onExit: (_) => _handleMouseExit(),
+          child: TvFocusable(
+            borderRadius: BorderRadius.circular(10),
+            scaleOnFocus: 1.03,
+            semanticLabel: title.title,
+            showFocusRing: false,
+            trackHover: false,
+            onTap: _handleTap,
+            builder: (context, isFocused, _) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (hasExplicitWidth)
+                    buildPosterFrame(
+                      widget.width,
+                      isFocused: isFocused,
+                    )
+                  else
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        final resolvedWidth = constraints.maxWidth.isFinite &&
+                                constraints.maxWidth > 0
+                            ? constraints.maxWidth
+                            : 220.0;
+                        return buildPosterFrame(
+                          resolvedWidth,
+                          isFocused: isFocused,
+                        );
+                      },
+                    ),
+                  const SizedBox(height: 8),
                   Text(
-                    subtitleText,
-                    maxLines: 1,
+                    title.title,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: AppTheme.textSecondary,
-                        ),
+                    style: textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: onSurfaceColor,
+                      height: 1.25,
+                    ),
                   ),
+                  if (subtitleText.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitleText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.bodySmall,
+                    ),
+                  ],
                 ],
-              ],
-            );
-          },
+              );
+            },
+          ),
         ),
       ),
     );
@@ -486,13 +578,14 @@ class _PosterFallback extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return const ColoredBox(
-      color: AppTheme.surfaceElevated,
+    final colors = AppThemeColors.of(context);
+    return ColoredBox(
+      color: colors.surfaceElevated,
       child: Center(
         child: Icon(
           Icons.movie_outlined,
           size: 36,
-          color: AppTheme.textSecondary,
+          color: Theme.of(context).textTheme.bodySmall?.color,
         ),
       ),
     );

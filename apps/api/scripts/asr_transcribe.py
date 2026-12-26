@@ -157,6 +157,11 @@ except ImportError:
     _MISSING_DEPS.append('faster-whisper')
 
 try:
+    from faster_whisper import BatchedInferencePipeline
+except Exception:
+    BatchedInferencePipeline = None
+
+try:
     sys.stdout.reconfigure(encoding='utf-8')
     sys.stderr.reconfigure(encoding='utf-8')
 except Exception:
@@ -941,6 +946,270 @@ def split_long_segment(start_ts, end_ts, text, max_dur=7.5, max_chars=90):
 
 _SENTENCE_END_CHARS = set('。！？；.!?;')
 _CLAUSE_END_CHARS = set('，,、：:')
+_SAMPLE_RATE = 16000
+_MIN_F0_HZ = 65.0
+_MAX_F0_HZ = 380.0
+_DEFAULT_CUDA_BATCH_SIZE = 8
+_MIN_SMALL_VRAM_BYTES = int(2.2 * 1024 * 1024 * 1024)
+_CUDA_RUNTIME_ERROR_RE = re.compile(
+    r'(?:(?<![a-z0-9_-])cuda(?:error|rt|_|[\s:])|cublas|cudnn|cudart|ctranslate|'
+    r'out\s+of\s+memory|outofmemory|(?<![a-z0-9_])oom(?![a-z0-9_])|device-side\s+assert|'
+    r'nccl|curand|cufft|nvrtc|nvjitlink|gpu\s+memory|illegal\s+memory\s+access|'
+    r'driver\s+shutting\s+down|insufficient\s+driver|no\s+kernel\s+image)',
+    re.IGNORECASE,
+)
+
+
+def _parse_cuda_batch_size():
+    raw = os.environ.get('ASR_CUDA_BATCH_SIZE')
+    if raw is None or not str(raw).strip():
+        return _DEFAULT_CUDA_BATCH_SIZE
+    try:
+        return max(1, min(32, int(str(raw).strip())))
+    except (TypeError, ValueError):
+        return _DEFAULT_CUDA_BATCH_SIZE
+
+
+def _is_cuda_runtime_error(exc):
+    if isinstance(exc, MemoryError):
+        return True
+    cls_name = type(exc).__name__
+    msg = str(exc or '')
+    return bool(_CUDA_RUNTIME_ERROR_RE.search(f'{cls_name} {msg}'))
+
+
+def _build_initial_prompt(locked_lang, title_hint='', source_lang_hint='', glossary_terms=None):
+    clean_terms = []
+    if isinstance(glossary_terms, (list, tuple)):
+        seen_terms = set()
+        for raw_term in glossary_terms:
+            term = str(raw_term or '').strip()
+            term_key = term.lower()
+            if not term or term_key in seen_terms:
+                continue
+            seen_terms.add(term_key)
+            clean_terms.append(term)
+            if len(clean_terms) >= 12:
+                break
+
+    clean_hint = str(title_hint or '').strip()
+    clean_lang_hint = str(source_lang_hint or '').strip().lower()
+    if not clean_hint and not clean_terms:
+        return None
+
+    is_chinese = locked_lang == 'zh' or (
+        locked_lang is None
+        and (bool(CJK_CHAR_RE.search(clean_hint)) or clean_lang_hint.startswith('zh'))
+    )
+    if is_chinese:
+        prompt = f'以下是简体中文影视字幕：{clean_hint[:80]}。' if clean_hint else '以下是简体中文影视字幕：'
+        if clean_terms:
+            prompt += f'专有名词：{", ".join(clean_terms)}。'
+        return prompt[:160]
+
+    effective_lang = (locked_lang or clean_lang_hint or '').split('-', 1)[0].split('_', 1)[0]
+    if effective_lang == 'ja':
+        prompt = f'日本語の映像字幕：{clean_hint[:80]}。' if clean_hint else '日本語の映像字幕：'
+        if clean_terms:
+            prompt += f'固有名詞：{", ".join(clean_terms)}。'
+        return prompt[:160]
+    if effective_lang == 'ko':
+        prompt = f'한국어 영상 자막: {clean_hint[:80]}.' if clean_hint else '한국어 영상 자막:'
+        if clean_terms:
+            prompt += f' 고유명사: {", ".join(clean_terms)}.'
+        return prompt[:160]
+    if effective_lang == 'vi':
+        prompt = f'Phụ đề phim tiếng Việt: {clean_hint[:80]}.' if clean_hint else 'Phụ đề phim tiếng Việt:'
+        if clean_terms:
+            prompt += f' Tên riêng: {", ".join(clean_terms)}.'
+        return prompt[:160]
+
+    if clean_hint and clean_terms:
+        prompt = f'Movie subtitles ({clean_hint[:60]}). Glossary: {", ".join(clean_terms)}.'
+    elif clean_terms:
+        prompt = f'Proper nouns and glossary: {", ".join(clean_terms)}.'
+    else:
+        prompt = f'Movie subtitles: {clean_hint[:80]}.'
+    return prompt[:160]
+
+
+def extract_segment_acoustics(audio, local_start, local_end, sample_rate=_SAMPLE_RATE):
+    if np is None or audio is None or getattr(audio, 'size', 0) < 800:
+        return None
+    try:
+        s_idx = max(0, int(round(float(local_start) * sample_rate)))
+        e_idx = min(int(audio.size), int(round(float(local_end) * sample_rate)))
+    except (TypeError, ValueError):
+        return None
+    if e_idx - s_idx < 800:
+        return None
+
+    clip = audio[s_idx:e_idx]
+    max_samples = int(4.0 * sample_rate)
+    if clip.size > max_samples:
+        offset = (clip.size - max_samples) // 2
+        clip = clip[offset:offset + max_samples]
+
+    frame_len = 512
+    hop = 256
+    if clip.size < frame_len:
+        return None
+
+    n_frames = 1 + (clip.size - frame_len) // hop
+    if n_frames <= 0:
+        return None
+    max_frames = 36
+    if n_frames > max_frames:
+        indices = np.linspace(0, n_frames - 1, max_frames, dtype=np.int32)
+    else:
+        indices = np.arange(n_frames, dtype=np.int32)
+
+    offsets = indices * hop
+    frames = np.stack([clip[off:off + frame_len] for off in offsets], axis=0).astype(np.float32, copy=False)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    max_rms = float(np.max(rms)) if rms.size else 0.0
+    if max_rms < 0.01:
+        return None
+
+    active_mask = rms >= max(0.012, max_rms * 0.25)
+    active_frames = frames[active_mask]
+    active_rms = rms[active_mask]
+    if active_frames.shape[0] == 0:
+        return None
+
+    window = np.hanning(frame_len).astype(np.float32)
+    centered = (active_frames - np.mean(active_frames, axis=1, keepdims=True)) * window[None, :]
+    n_fft = 1024
+    spec = np.fft.rfft(centered, n=n_fft, axis=1)
+    power = (spec.real * spec.real) + (spec.imag * spec.imag)
+    acf = np.fft.irfft(power, n=n_fft, axis=1)[:, :frame_len]
+
+    min_lag = max(2, int(sample_rate / _MAX_F0_HZ))
+    max_lag = min(frame_len - 2, int(sample_rate / _MIN_F0_HZ))
+    if max_lag <= min_lag:
+        return None
+
+    mag = np.sqrt(power + 1e-12)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate).astype(np.float32)
+
+    f0_vals = []
+    centroid_vals = []
+    for i in range(acf.shape[0]):
+        zero_lag = float(acf[i, 0])
+        if zero_lag <= 1e-9:
+            continue
+        region = acf[i, min_lag:max_lag + 1]
+        rel_peak = int(np.argmax(region))
+        peak_lag = min_lag + rel_peak
+        peak_val = float(acf[i, peak_lag]) / zero_lag
+        if peak_val < 0.35:
+            continue
+        refined_lag = float(peak_lag)
+        if 1 <= peak_lag < frame_len - 1:
+            y0 = float(acf[i, peak_lag - 1])
+            y1 = float(acf[i, peak_lag])
+            y2 = float(acf[i, peak_lag + 1])
+            denom = (y0 - 2.0 * y1 + y2)
+            if abs(denom) > 1e-9:
+                delta = 0.5 * (y0 - y2) / denom
+                if -0.5 <= delta <= 0.5:
+                    refined_lag += delta
+        f0 = float(sample_rate) / refined_lag
+        if _MIN_F0_HZ <= f0 <= _MAX_F0_HZ:
+            f0_vals.append(f0)
+            mag_sum = float(np.sum(mag[i]))
+            if mag_sum > 1e-9:
+                centroid_vals.append(float(np.sum(freqs * mag[i]) / mag_sum))
+
+    if len(f0_vals) < 2:
+        return None
+
+    return {
+        'f0': float(np.median(f0_vals)),
+        'centroid': float(np.median(centroid_vals)) if centroid_vals else 1600.0,
+        'energy': float(np.mean(active_rms)),
+    }
+
+
+def classify_acoustic_profile(f0, centroid=1600.0):
+    if f0 < 155.0:
+        gender = 'male'
+    elif f0 >= 175.0:
+        gender = 'female'
+    elif centroid >= 1950.0:
+        gender = 'female'
+    elif centroid <= 1550.0:
+        gender = 'male'
+    else:
+        gender = 'unknown'
+
+    if f0 < 125.0:
+        pitch_band = 'deep'
+    elif f0 < 205.0:
+        pitch_band = 'mid'
+    else:
+        pitch_band = 'high'
+    return gender, pitch_band
+
+
+class EpisodeSpeakerClusterer:
+    def __init__(self, max_speakers=6, merge_threshold=2.8):
+        self.max_speakers = max(1, int(max_speakers))
+        self.merge_threshold = float(merge_threshold)
+        self.clusters = []
+
+    def assign(self, acoustics):
+        if not acoustics:
+            return None
+        f0 = float(acoustics['f0'])
+        centroid = float(acoustics.get('centroid', 1600.0))
+        energy = float(acoustics.get('energy', 0.05))
+        log_f0 = math.log2(max(_MIN_F0_HZ, f0))
+
+        best_idx = -1
+        best_dist = float('inf')
+        for idx, cluster in enumerate(self.clusters):
+            pitch_semitones = abs(12.0 * (log_f0 - cluster['log_f0']))
+            centroid_diff = abs(centroid - cluster['centroid']) / 900.0
+            dist = pitch_semitones + 1.2 * centroid_diff
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = idx
+
+        if best_idx >= 0 and best_dist <= self.merge_threshold:
+            cluster = self.clusters[best_idx]
+            n = cluster['count'] + 1
+            alpha = min(0.35, 1.0 / n)
+            cluster['log_f0'] = (1.0 - alpha) * cluster['log_f0'] + alpha * log_f0
+            cluster['centroid'] = (1.0 - alpha) * cluster['centroid'] + alpha * centroid
+            cluster['energy'] = (1.0 - alpha) * cluster['energy'] + alpha * energy
+            cluster['count'] = n
+            chosen = cluster
+        elif len(self.clusters) < self.max_speakers:
+            chosen = {
+                'id': f'spk_{len(self.clusters) + 1}',
+                'log_f0': log_f0,
+                'centroid': centroid,
+                'energy': energy,
+                'count': 1,
+            }
+            self.clusters.append(chosen)
+        else:
+            chosen = self.clusters[best_idx]
+            if best_dist <= 4.5:
+                n = chosen['count'] + 1
+                alpha = min(0.2, 1.0 / n)
+                chosen['log_f0'] = (1.0 - alpha) * chosen['log_f0'] + alpha * log_f0
+                chosen['centroid'] = (1.0 - alpha) * chosen['centroid'] + alpha * centroid
+                chosen['count'] = n
+
+        center_f0 = 2.0 ** chosen['log_f0']
+        gender, pitch_band = classify_acoustic_profile(center_f0, chosen['centroid'])
+        return {
+            'speaker': chosen['id'],
+            'gender': gender,
+            'pitchBand': pitch_band,
+        }
 
 
 def _extract_valid_words(words):
@@ -985,6 +1254,7 @@ def split_segment_by_words(
     max_chars_cjk=42,
     max_chars_latin=85,
     pause_gap=0.45,
+    include_local_bounds=False,
 ):
     valid = _extract_valid_words(words)
     if not valid:
@@ -1000,7 +1270,11 @@ def split_segment_by_words(
             return
         s = round(float(time_map_fn(chunk[0][0])), 3)
         e = round(max(float(time_map_fn(chunk[-1][1])), s + 0.35), 3)
-        cues.append({'start': s, 'end': e, 'text': text})
+        cue = {'start': s, 'end': e, 'text': text}
+        if include_local_bounds:
+            cue['_local_start'] = float(chunk[0][0])
+            cue['_local_end'] = float(chunk[-1][1])
+        cues.append(cue)
 
     cur_words = []
     for next_w in valid:
@@ -1056,6 +1330,9 @@ def transcribe_audio_chunk(
     source_lang_hint='',
     glossary_terms=None,
     time_map_fn=None,
+    batched_pipeline=None,
+    cuda_batch_size=None,
+    speaker_clusterer=None,
 ):
     if audio.size < 1600:
         return [], locked_lang, locked_lang or 'und'
@@ -1065,31 +1342,12 @@ def transcribe_audio_chunk(
 
     map_fn = time_map_fn if time_map_fn is not None else (lambda t: window_start + float(t))
 
-    clean_terms = []
-    if isinstance(glossary_terms, (list, tuple)):
-        seen_terms = set()
-        for raw_term in glossary_terms:
-            term = str(raw_term or '').strip()
-            term_key = term.lower()
-            if not term or term_key in seen_terms:
-                continue
-            seen_terms.add(term_key)
-            clean_terms.append(term)
-            if len(clean_terms) >= 12:
-                break
-
-    prompt = None
-    clean_hint = str(title_hint or '').strip()
-    clean_lang_hint = str(source_lang_hint or '').strip().lower()
-    if (
-        (clean_hint or clean_terms)
-        and (CJK_CHAR_RE.search(clean_hint) or clean_lang_hint.startswith('zh') or clean_terms)
-        and locked_lang in (None, 'zh')
-    ):
-        prompt = f'以下是简体中文影视字幕：{clean_hint[:80]}。' if clean_hint else '以下是简体中文影视字幕：'
-        if clean_terms:
-            prompt += f'专有名词：{", ".join(clean_terms)}。'
-        prompt = prompt[:160]
+    prompt = _build_initial_prompt(
+        locked_lang,
+        title_hint=title_hint,
+        source_lang_hint=source_lang_hint,
+        glossary_terms=glossary_terms,
+    )
 
     transcribe_kwargs = {
         'language': locked_lang,
@@ -1109,7 +1367,15 @@ def transcribe_audio_chunk(
     if prompt:
         transcribe_kwargs['initial_prompt'] = prompt
 
-    segments_iter, info = model.transcribe(audio, **transcribe_kwargs)
+    if batched_pipeline is not None:
+        batch_sz = max(1, int(cuda_batch_size or _parse_cuda_batch_size()))
+        segments_iter, info = batched_pipeline.transcribe(
+            audio,
+            batch_size=batch_sz,
+            **transcribe_kwargs,
+        )
+    else:
+        segments_iter, info = model.transcribe(audio, **transcribe_kwargs)
 
     out_segments = []
     for seg in segments_iter:
@@ -1129,13 +1395,40 @@ def transcribe_audio_chunk(
         if SILENCE_BOILERPLATE_RE.match(text):
             continue
 
+        seg_local_start = float(getattr(seg, 'start', 0.0) or 0.0)
+        seg_local_end = float(getattr(seg, 'end', seg_local_start + 0.4) or (seg_local_start + 0.4))
         raw_words = getattr(seg, 'words', None)
         if _extract_valid_words(raw_words):
-            out_segments.extend(split_segment_by_words(raw_words, map_fn))
+            produced = split_segment_by_words(
+                raw_words,
+                map_fn,
+                include_local_bounds=(speaker_clusterer is not None),
+            )
         else:
-            start_ts = round(map_fn(float(seg.start)), 3)
-            end_ts = round(max(map_fn(float(seg.end)), start_ts + 0.4), 3)
-            out_segments.extend(split_long_segment(start_ts, end_ts, text))
+            start_ts = round(map_fn(seg_local_start), 3)
+            end_ts = round(max(map_fn(seg_local_end), start_ts + 0.4), 3)
+            produced = split_long_segment(start_ts, end_ts, text)
+            if speaker_clusterer is not None and produced:
+                seg_local_span = max(0.0, seg_local_end - seg_local_start)
+                total_mapped = max(0.001, produced[-1]['end'] - produced[0]['start'])
+                base_mapped = produced[0]['start']
+                for item in produced:
+                    r0 = max(0.0, min(1.0, (item['start'] - base_mapped) / total_mapped))
+                    r1 = max(r0, min(1.0, (item['end'] - base_mapped) / total_mapped))
+                    item['_local_start'] = seg_local_start + r0 * seg_local_span
+                    item['_local_end'] = seg_local_start + r1 * seg_local_span
+
+        for item in produced:
+            l_start = item.pop('_local_start', seg_local_start)
+            l_end = item.pop('_local_end', seg_local_end)
+            if speaker_clusterer is not None:
+                acoustics = extract_segment_acoustics(audio, l_start, l_end)
+                tag = speaker_clusterer.assign(acoustics)
+                if tag:
+                    item['speaker'] = tag['speaker']
+                    item['gender'] = tag['gender']
+                    item['pitchBand'] = tag['pitchBand']
+            out_segments.append(item)
 
     next_lang = locked_lang
     detected_lang = getattr(info, 'language', None)
@@ -1169,6 +1462,28 @@ def transcribe_audio_chunk(
     return out_segments, next_lang, batch_lang
 
 
+def _get_or_create_batched_pipeline(state):
+    if (
+        state.get('device') != 'cuda'
+        or state.get('batched_disabled')
+        or BatchedInferencePipeline is None
+        or state.get('model') is None
+    ):
+        return None
+    cached = state.get('batched_pipeline')
+    if cached is not None and state.get('batched_model_ref') is state.get('model'):
+        return cached
+    try:
+        pipeline = BatchedInferencePipeline(model=state['model'])
+        state['batched_pipeline'] = pipeline
+        state['batched_model_ref'] = state['model']
+        return pipeline
+    except Exception:
+        state['batched_pipeline'] = None
+        state['batched_disabled'] = True
+        return None
+
+
 def _transcribe_with_fallback(
     state,
     audio,
@@ -1181,8 +1496,11 @@ def _transcribe_with_fallback(
     glossary_terms=None,
     time_map_fn=None,
     emit_fn=emit,
+    speaker_clusterer=None,
 ):
     effective_beam = max(1, int(state.get('beam_size') or beam_size or 1))
+    batched_pipeline = _get_or_create_batched_pipeline(state)
+    cuda_batch_size = _parse_cuda_batch_size() if batched_pipeline is not None else None
     try:
         return transcribe_audio_chunk(
             state['model'],
@@ -1195,14 +1513,39 @@ def _transcribe_with_fallback(
             source_lang_hint=source_lang_hint,
             glossary_terms=glossary_terms,
             time_map_fn=time_map_fn,
+            batched_pipeline=batched_pipeline,
+            cuda_batch_size=cuda_batch_size,
+            speaker_clusterer=speaker_clusterer,
         )
-    except Exception:
-        if state.get('device') != 'cuda':
-            raise
+    except Exception as exc:
+        if batched_pipeline is not None and not _is_cuda_runtime_error(exc):
+            state['batched_pipeline'] = None
+            state['batched_disabled'] = True
+            try:
+                return transcribe_audio_chunk(
+                    state['model'],
+                    audio,
+                    window_start,
+                    locked_lang,
+                    title_hint,
+                    beam_size=effective_beam,
+                    consecutive_mid_lang=consecutive_mid_lang,
+                    source_lang_hint=source_lang_hint,
+                    glossary_terms=glossary_terms,
+                    time_map_fn=time_map_fn,
+                    speaker_clusterer=speaker_clusterer,
+                )
+            except Exception as fallback_exc:
+                exc = fallback_exc
+
+        if state.get('device') != 'cuda' or not _is_cuda_runtime_error(exc):
+            raise exc
         next_model_name = 'base' if state.get('is_auto_model') else state['model_name']
         next_beam = 1 if (state.get('is_auto_model') or state.get('is_auto_beam')) else effective_beam
         old_model = state.get('model')
         state['model'] = None
+        state['batched_pipeline'] = None
+        state['batched_model_ref'] = None
         del old_model
         gc.collect()
         cpu_model, next_dev, next_comp = load_whisper_model(
@@ -1233,6 +1576,7 @@ def _transcribe_with_fallback(
             source_lang_hint=source_lang_hint,
             glossary_terms=glossary_terms,
             time_map_fn=time_map_fn,
+            speaker_clusterer=speaker_clusterer,
         )
 
 
@@ -1288,6 +1632,7 @@ def run_hls_pipeline(
     init_cache = {}
     locked_lang = str(cfg.get('lockedLanguage') or '').strip() or None
     consecutive_mid_lang = {'lang': None, 'count': 0}
+    speaker_clusterer = EpisodeSpeakerClusterer() if np is not None else None
     processed_sec = 0.0
     consecutive_failed_windows = 0
     emitted_transcribing = False
@@ -1424,6 +1769,7 @@ def run_hls_pipeline(
                     glossary_terms=glossary_terms,
                     time_map_fn=time_map_fn,
                     emit_fn=emit_fn,
+                    speaker_clusterer=speaker_clusterer,
                 )
                 if is_cancelled():
                     return
@@ -1502,6 +1848,7 @@ def run_direct_media_pipeline(
 
     locked_lang = str(cfg.get('lockedLanguage') or '').strip() or None
     consecutive_mid_lang = {'lang': None, 'count': 0}
+    speaker_clusterer = EpisodeSpeakerClusterer() if np is not None else None
     processed_sec = 0.0
     chunk_queue = queue.Queue(maxsize=2)
     stop_event = threading.Event()
@@ -1716,6 +2063,7 @@ def run_direct_media_pipeline(
                 glossary_terms=glossary_terms,
                 time_map_fn=None,
                 emit_fn=emit_fn,
+                speaker_clusterer=speaker_clusterer,
             )
             if is_cancelled():
                 stop_event.set()
@@ -1766,6 +2114,72 @@ def _probe_cuda_dlls():
         except OSError:
             continue
     return False
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ('total', ctypes.c_ulonglong),
+        ('free', ctypes.c_ulonglong),
+        ('used', ctypes.c_ulonglong),
+    ]
+
+
+def _probe_cuda_free_vram_bytes():
+    cudart_names = (
+        ('cudart64_12.dll', 'cudart64_110.dll')
+        if os.name == 'nt'
+        else ('libcudart.so.12', 'libcudart.so.11.0', 'libcudart.so')
+    )
+    loader = ctypes.WinDLL if os.name == 'nt' else ctypes.CDLL
+    for lib_name in cudart_names:
+        try:
+            lib = loader(lib_name)
+            fn = getattr(lib, 'cudaMemGetInfo', None)
+            if fn is None:
+                continue
+            free_bytes = ctypes.c_size_t(0)
+            total_bytes = ctypes.c_size_t(0)
+            rc = fn(ctypes.byref(free_bytes), ctypes.byref(total_bytes))
+            if rc == 0 and total_bytes.value > 0:
+                return int(free_bytes.value)
+        except Exception:
+            continue
+
+    nvml_names = (
+        ('nvml.dll', os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'nvml.dll'))
+        if os.name == 'nt'
+        else ('libnvidia-ml.so.1', 'libnvidia-ml.so')
+    )
+    for lib_name in nvml_names:
+        nvml = None
+        initialized = False
+        try:
+            nvml = loader(lib_name)
+            init_fn = getattr(nvml, 'nvmlInit_v2', None) or getattr(nvml, 'nvmlInit', None)
+            get_handle = getattr(nvml, 'nvmlDeviceGetHandleByIndex_v2', None) or getattr(nvml, 'nvmlDeviceGetHandleByIndex', None)
+            get_mem = getattr(nvml, 'nvmlDeviceGetMemoryInfo', None)
+            if not (init_fn and get_handle and get_mem):
+                continue
+            if init_fn() != 0:
+                continue
+            initialized = True
+            handle = ctypes.c_void_p()
+            if get_handle(ctypes.c_uint(0), ctypes.byref(handle)) != 0:
+                continue
+            mem_info = _NvmlMemory()
+            if get_mem(handle, ctypes.byref(mem_info)) == 0 and mem_info.total > 0:
+                return int(mem_info.free)
+        except Exception:
+            continue
+        finally:
+            if initialized and nvml is not None:
+                try:
+                    shutdown_fn = getattr(nvml, 'nvmlShutdown', None)
+                    if shutdown_fn:
+                        shutdown_fn()
+                except Exception:
+                    pass
+    return None
 
 
 def _is_auto_model_spec(raw_model):
@@ -1885,6 +2299,10 @@ def resolve_and_load_whisper_model(
         compute_type = 'int8'
 
     model_name, beam_size = resolve_model_and_beam(raw_model, raw_beam, device)
+    if device == 'cuda' and model_name == 'small':
+        free_vram = _probe_cuda_free_vram_bytes()
+        if free_vram is not None and free_vram < _MIN_SMALL_VRAM_BYTES:
+            model_name = 'base'
     if on_loading is not None:
         on_loading(model_name, device)
 

@@ -18,6 +18,8 @@
 
   <title>Rạp Phim Trực Tuyến</title>
   <link rel="manifest" href="manifest.json">
+  <link rel="preload" href="./assets/assets/fonts/BeVietnamPro-Regular.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="prefetch" href="./vendor/hls.min.js" as="script">
   <style>
     html, body {
       margin: 0;
@@ -49,8 +51,15 @@
     @keyframes app-splash-spin {
       to { transform: rotate(360deg); }
     }
+    @media (prefers-reduced-motion: reduce) {
+      #app-splash {
+        transition: none;
+      }
+      #app-splash-spinner {
+        animation: none;
+      }
+    }
   </style>
-  <script src="./vendor/hls.min.js" defer></script>
 </head>
 <body>
   <div id="app-splash" aria-hidden="true"><div id="app-splash-spinner"></div></div>
@@ -81,14 +90,139 @@
         return 'unavailable';
       }
     };
+
+    window.__movieSetThemeColor = function (hex) {
+      if (typeof hex !== 'string') return false;
+      var value = hex.trim();
+      if (!value) return false;
+      var meta = document.querySelector('meta[name="theme-color"]');
+      if (!meta) {
+        meta = document.createElement('meta');
+        meta.setAttribute('name', 'theme-color');
+        document.head.appendChild(meta);
+      }
+      meta.setAttribute('content', value);
+      document.documentElement.style.backgroundColor = value;
+      if (document.body) {
+        document.body.style.backgroundColor = value;
+      }
+      return true;
+    };
+
+    var hlsLoadPromise = null;
+    window.__movieEnsureHlsLoaded = function () {
+      if (typeof window.Hls !== 'undefined') {
+        return Promise.resolve(true);
+      }
+      if (hlsLoadPromise) {
+        return hlsLoadPromise;
+      }
+      hlsLoadPromise = new Promise(function (resolve) {
+        var existing = document.querySelector('script[data-movie-hls="true"]');
+        if (existing) {
+          existing.addEventListener('load', function () {
+            resolve(typeof window.Hls !== 'undefined');
+          }, { once: true });
+          existing.addEventListener('error', function () {
+            hlsLoadPromise = null;
+            resolve(false);
+          }, { once: true });
+          return;
+        }
+        var script = document.createElement('script');
+        script.src = './vendor/hls.min.js';
+        script.async = true;
+        script.setAttribute('data-movie-hls', 'true');
+        script.onload = function () {
+          resolve(typeof window.Hls !== 'undefined');
+        };
+        script.onerror = function () {
+          hlsLoadPromise = null;
+          script.remove();
+          resolve(false);
+        };
+        document.head.appendChild(script);
+      });
+      return hlsLoadPromise;
+    };
+    if (/^\/(watch|shorts|phim-ngan)(\/|$)/i.test(window.location.pathname)) {
+      window.__movieEnsureHlsLoaded();
+    }
+
+    window.__movieSwUpdateReady = false;
+    var waitingSw = null;
+    var swReloading = false;
+    var swUpdateRequested = false;
+    function notifySwUpdateReady(worker) {
+      if (!worker) return;
+      waitingSw = worker;
+      window.__movieSwUpdateReady = true;
+      window.dispatchEvent(new CustomEvent('movie-sw-update-ready'));
+    }
+    window.__movieApplySwUpdate = function () {
+      swUpdateRequested = true;
+      if (waitingSw) {
+        try {
+          waitingSw.postMessage({ type: 'SKIP_WAITING' });
+          return true;
+        } catch (_) {}
+      }
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.getRegistration().then(function (reg) {
+          if (reg && reg.waiting) {
+            waitingSw = reg.waiting;
+            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          }
+        }).catch(function () {});
+      }
+      return Boolean(waitingSw);
+    };
     if ('serviceWorker' in navigator) {
+      var hadController = Boolean(navigator.serviceWorker.controller);
+      navigator.serviceWorker.addEventListener('controllerchange', function () {
+        if (swReloading || (!hadController && !swUpdateRequested)) return;
+        swReloading = true;
+        window.location.reload();
+      });
       window.addEventListener('load', function () {
-        navigator.serviceWorker.register('./sw.js').catch(function () {});
+        navigator.serviceWorker.register('./sw.js').then(function (reg) {
+          if (reg.waiting && navigator.serviceWorker.controller) {
+            notifySwUpdateReady(reg.waiting);
+          }
+          reg.addEventListener('updatefound', function () {
+            var installing = reg.installing;
+            if (!installing) return;
+            installing.addEventListener('statechange', function () {
+              if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+                notifySwUpdateReady(reg.waiting || installing);
+              }
+            });
+          });
+        }).catch(function () {});
       });
     }
+
     window.addEventListener('flutter-first-frame', function () {
       var splash = document.getElementById('app-splash');
-      if (splash) splash.remove();
+      if (!splash) return;
+      var removed = false;
+      var cleanup = function () {
+        if (removed) return;
+        removed = true;
+        splash.remove();
+      };
+      var reducedMotion = window.matchMedia &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (reducedMotion) {
+        cleanup();
+        return;
+      }
+      splash.addEventListener('transitionend', cleanup, { once: true });
+      requestAnimationFrame(function () {
+        splash.style.opacity = '0';
+        splash.style.pointerEvents = 'none';
+      });
+      setTimeout(cleanup, 250);
     }, { once: true });
   </script>
   <script src="flutter_bootstrap.js" async></script>

@@ -6,8 +6,9 @@ import 'package:web/web.dart' as web;
 
 typedef RealtimeSseFrameCallback = void Function(
   String eventType,
-  String rawData,
-);
+  String rawData, {
+  String? eventId,
+});
 
 class RealtimeSseConnection {
   RealtimeSseConnection({required this._close});
@@ -20,6 +21,7 @@ class RealtimeSseConnection {
 Future<RealtimeSseConnection> openRealtimeSseConnection({
   required Uri uri,
   required String accessToken,
+  String? lastEventId,
   required void Function() onConnected,
   required RealtimeSseFrameCallback onEvent,
   required void Function(Object? error) onDisconnected,
@@ -78,6 +80,8 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
       'connected',
       'notification',
       'sync_invalidated',
+      'playback_handoff',
+      'remote_command',
       'message',
     ]) {
       addListener(
@@ -86,8 +90,13 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
           if (closed) return;
           final msg = event as web.MessageEvent;
           final raw = msg.data?.dartify()?.toString() ?? '';
+          final rawId = msg.lastEventId.trim();
           if (raw.isNotEmpty) {
-            onEvent(eventName, raw);
+            onEvent(
+              eventName,
+              raw,
+              eventId: rawId.isNotEmpty ? rawId : null,
+            );
           }
         }).toJS,
       );

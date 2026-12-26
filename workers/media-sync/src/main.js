@@ -7,6 +7,10 @@ import { runFlushWatchProgressJob } from './jobs/flush-watch-progress.job.js';
 import { runSyncCatalogJob } from './jobs/sync-catalog.job.js';
 
 const QUEUE_NAME = 'movie-media-sync';
+const JOB_RETENTION_OPTS = {
+  removeOnComplete: { count: 100, age: 3600 },
+  removeOnFail: { count: 500, age: 86400 },
+};
 
 async function runSyncOnce() {
   try {
@@ -36,23 +40,32 @@ async function startWorker() {
   const workerConnection = new Redis(config.redisUrl, {
     maxRetriesPerRequest: null,
   });
+  const sharedJobRedis = new Redis(config.redisUrl, {
+    maxRetriesPerRequest: 2,
+  });
+  sharedJobRedis.on('error', (err) => {
+    console.error('Shared job Redis error:', err?.message || err);
+  });
 
-  const queue = new Queue(QUEUE_NAME, { connection: queueConnection });
+  const queue = new Queue(QUEUE_NAME, {
+    connection: queueConnection,
+    defaultJobOptions: JOB_RETENTION_OPTS,
+  });
 
   await queue.upsertJobScheduler(
     'sync-catalog-schedule',
     { every: 15 * 60 * 1000 },
-    { name: 'sync-catalog', data: {} }
+    { name: 'sync-catalog', data: {}, opts: JOB_RETENTION_OPTS }
   );
   await queue.upsertJobScheduler(
     'flush-watch-progress-schedule',
     { every: 30 * 1000 },
-    { name: 'flush-watch-progress', data: {} }
+    { name: 'flush-watch-progress', data: {}, opts: JOB_RETENTION_OPTS }
   );
   await queue.upsertJobScheduler(
     'expire-entitlements-schedule',
     { every: 5 * 60 * 1000 },
-    { name: 'expire-entitlements', data: {} }
+    { name: 'expire-entitlements', data: {}, opts: JOB_RETENTION_OPTS }
   );
 
   const worker = new Worker(
@@ -62,18 +75,24 @@ async function startWorker() {
         case 'sync-catalog':
           return runSyncCatalogJob();
         case 'flush-watch-progress':
-          return runFlushWatchProgressJob();
+          return runFlushWatchProgressJob({ redisClient: sharedJobRedis });
         case 'expire-entitlements':
           return runExpireEntitlementsJob();
         default:
           throw new Error(`Unknown job name: ${job.name}`);
       }
     },
-    { connection: workerConnection }
+    {
+      connection: workerConnection,
+      ...JOB_RETENTION_OPTS,
+    }
   );
 
   worker.on('failed', (job, err) => {
     console.error(`Job ${job?.name || 'unknown'} failed:`, err.message);
+  });
+  worker.on('error', (err) => {
+    console.error('Media-sync BullMQ worker error:', err?.message || err);
   });
 
   console.log('Media-sync BullMQ worker started.');
@@ -83,9 +102,14 @@ async function startWorker() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`Received ${signal}, stopping media-sync worker...`);
+    await worker.close().catch((err) => {
+      console.error('Error closing BullMQ worker:', err?.message || err);
+    });
+    await queue.close().catch((err) => {
+      console.error('Error closing BullMQ queue:', err?.message || err);
+    });
     await Promise.allSettled([
-      worker.close(),
-      queue.close(),
+      sharedJobRedis.quit(),
       queueConnection.quit(),
       workerConnection.quit(),
       closePool(),

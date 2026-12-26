@@ -9,8 +9,9 @@ import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
 import '../../domain/models/user_collection.dart';
 import '../../domain/models/viewer_profile.dart';
+import 'local_offline_store.dart';
 
-class LocalOfflineDb {
+class LocalOfflineDb implements LocalOfflineStore {
   LocalOfflineDb({
     DatabaseFactory? databaseFactoryOverride,
     this._databasePathOverride,
@@ -28,19 +29,67 @@ class LocalOfflineDb {
   final DatabaseFactory? _databaseFactory;
   final String? _databasePathOverride;
   Database? _database;
+  Future<Database>? _openFuture;
+  int _openGeneration = 0;
+  bool _closed = false;
 
-  Future<Database> _getDb() async {
-    if (_database != null && _database!.isOpen) {
-      return _database!;
+  bool get _isInMemory => _databasePathOverride == inMemoryDatabasePath;
+
+  Future<Database> _getDb() {
+    if (_closed) {
+      return Future<Database>.error(
+        StateError('LocalOfflineDb has already been closed'),
+      );
     }
+    final existing = _database;
+    if (existing != null && existing.isOpen) {
+      return Future<Database>.value(existing);
+    }
+    final inFlight = _openFuture;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final generation = _openGeneration;
+    late final Future<Database> future;
+    future = _openDatabaseInternal().then((db) async {
+      if (_closed || generation != _openGeneration) {
+        if (!_isInMemory) {
+          try {
+            await db.rawQuery('PRAGMA wal_checkpoint(TRUNCATE);');
+          } catch (_) {}
+        }
+        try {
+          await db.close();
+        } catch (_) {}
+        return db;
+      }
+      _database = db;
+      return db;
+    }).whenComplete(() {
+      if (identical(_openFuture, future)) {
+        _openFuture = null;
+      }
+    });
+    _openFuture = future;
+    return future;
+  }
 
+  Future<Database> _openDatabaseInternal() async {
     final dbPath = _databasePathOverride ?? await _resolveDefaultDbPath();
     final factory = _databaseFactory ?? databaseFactory;
+    final isInMemory = dbPath == inMemoryDatabasePath;
 
-    _database = await factory.openDatabase(
+    return factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 8,
+        version: 9,
+        singleInstance: !isInMemory,
+        onConfigure: isInMemory
+            ? null
+            : (db) async {
+                await db.rawQuery('PRAGMA journal_mode = WAL;');
+                await db.rawQuery('PRAGMA busy_timeout = 5000;');
+              },
         onCreate: (db, version) async {
           await db.execute('''
             CREATE TABLE $_tableName (
@@ -59,6 +108,9 @@ class LocalOfflineDb {
               drm_license_url TEXT,
               drm_token TEXT,
               offline_key_set_id TEXT,
+              local_subtitle_path TEXT,
+              subtitle_language TEXT,
+              subtitle_label TEXT,
               created_at TEXT NOT NULL
             )
           ''');
@@ -95,10 +147,12 @@ class LocalOfflineDb {
           if (oldVersion < 8) {
             await _migrateToV8(db);
           }
+          if (oldVersion < 9) {
+            await _migrateToV9(db);
+          }
         },
       ),
     );
-    return _database!;
   }
 
   static const String _syncTombstonesTable = 'sync_tombstones';
@@ -223,6 +277,7 @@ class LocalOfflineDb {
     return result;
   }
 
+  @override
   Future<void> markSyncEntityClean(
     String entityType, {
     required String profileId,
@@ -246,6 +301,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> clearSyncDirtyBefore(DateTime cutoff) async {
     final db = await _getDb();
     final cutoffUtc = cutoff.toUtc();
@@ -384,6 +440,25 @@ class LocalOfflineDb {
       );
       await db.execute(
         "UPDATE $_profilesTable SET max_maturity = 'kids' WHERE is_kids != 0",
+      );
+    }
+  }
+
+  Future<void> _migrateToV9(Database db) async {
+    final downloadColumns = await _getTableColumns(db, _tableName);
+    if (!downloadColumns.contains('local_subtitle_path')) {
+      await db.execute(
+        'ALTER TABLE $_tableName ADD COLUMN local_subtitle_path TEXT',
+      );
+    }
+    if (!downloadColumns.contains('subtitle_language')) {
+      await db.execute(
+        'ALTER TABLE $_tableName ADD COLUMN subtitle_language TEXT',
+      );
+    }
+    if (!downloadColumns.contains('subtitle_label')) {
+      await db.execute(
+        'ALTER TABLE $_tableName ADD COLUMN subtitle_label TEXT',
       );
     }
   }
@@ -557,6 +632,7 @@ class LocalOfflineDb {
     return p.join(supportDir.path, _dbFileName);
   }
 
+  @override
   Future<void> upsertDownload(LocalOfflineRecord record) async {
     final db = await _getDb();
     await db.insert(
@@ -566,6 +642,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<List<LocalOfflineRecord>> listDownloads() async {
     final db = await _getDb();
     final rows = await db.query(
@@ -575,6 +652,7 @@ class LocalOfflineDb {
     return rows.map(LocalOfflineRecord.fromDbMap).toList(growable: false);
   }
 
+  @override
   Future<LocalOfflineRecord?> getById(String id) async {
     final db = await _getDb();
     final rows = await db.query(
@@ -587,6 +665,7 @@ class LocalOfflineDb {
     return LocalOfflineRecord.fromDbMap(rows.first);
   }
 
+  @override
   Future<LocalOfflineRecord?> getByEpisodeId(String episodeId) async {
     final db = await _getDb();
     final rows = await db.query(
@@ -600,6 +679,7 @@ class LocalOfflineDb {
     return LocalOfflineRecord.fromDbMap(rows.first);
   }
 
+  @override
   Future<void> updateStatus({
     required String id,
     required OfflineDownloadStatus status,
@@ -617,6 +697,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> deleteDownload(String id) async {
     final db = await _getDb();
     await db.delete(
@@ -690,6 +771,7 @@ class LocalOfflineDb {
     return raw == '1' || raw == 'true';
   }
 
+  @override
   Future<bool> isWatchHistoryPaused({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -697,6 +779,7 @@ class LocalOfflineDb {
     return _isWatchHistoryPausedExecutor(db, profileId);
   }
 
+  @override
   Future<void> setWatchHistoryPaused(
     bool paused, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -712,11 +795,13 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> clearAllWatchHistory({
     String profileId = ViewerProfile.defaultProfileId,
   }) =>
       clearAllWatchProgress(profileId: profileId);
 
+  @override
   Future<List<UserCollection>> listCollections({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -758,6 +843,7 @@ class LocalOfflineDb {
     }).toList(growable: false);
   }
 
+  @override
   Future<UserCollection> upsertCollection(
     UserCollection collection, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -792,6 +878,7 @@ class LocalOfflineDb {
     return collection;
   }
 
+  @override
   Future<void> deleteCollection(
     String id, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -821,6 +908,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> mergeProfileCollections(
     String profileId,
     List<UserCollection> remoteItems, {
@@ -974,6 +1062,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> upsertWatchProgress(
     ContinueWatchingItem item, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1018,6 +1107,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<List<ContinueWatchingItem>> listContinueWatching({
     int limit = 20,
     String profileId = ViewerProfile.defaultProfileId,
@@ -1033,6 +1123,7 @@ class LocalOfflineDb {
     return rows.map(_mapWatchProgressRow).toList(growable: false);
   }
 
+  @override
   Future<List<ContinueWatchingItem>> listWatchHistory({
     int limit = 60,
     String profileId = ViewerProfile.defaultProfileId,
@@ -1048,6 +1139,7 @@ class LocalOfflineDb {
     return rows.map(_mapWatchProgressRow).toList(growable: false);
   }
 
+  @override
   Future<ContinueWatchingItem?> getWatchProgressByEpisode(
     String episodeId, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1063,6 +1155,7 @@ class LocalOfflineDb {
     return _mapWatchProgressRow(rows.first);
   }
 
+  @override
   Future<ContinueWatchingItem?> getLatestWatchProgressByTitle(
     String titleSlug, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1079,6 +1172,7 @@ class LocalOfflineDb {
     return _mapWatchProgressRow(rows.first);
   }
 
+  @override
   Future<void> deleteWatchProgress(
     String episodeId, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1108,6 +1202,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> upsertWatchlist(
     TitleSummary title, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1141,6 +1236,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> removeWatchlist(
     String titleId, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1170,6 +1266,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<List<TimestampedWatchlistItem>> listWatchlistWithTimestamps({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -1200,6 +1297,7 @@ class LocalOfflineDb {
     return result;
   }
 
+  @override
   Future<List<TitleSummary>> listWatchlist({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -1207,6 +1305,7 @@ class LocalOfflineDb {
     return items.map((item) => item.title).toList(growable: false);
   }
 
+  @override
   Future<bool> isInWatchlist(
     String titleId, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1222,6 +1321,7 @@ class LocalOfflineDb {
     return rows.isNotEmpty;
   }
 
+  @override
   Future<void> addSearchQuery(
     String query, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1256,6 +1356,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<List<TimestampedSearchHistoryItem>> listSearchHistoryWithTimestamps({
     int limit = 12,
     String profileId = ViewerProfile.defaultProfileId,
@@ -1279,6 +1380,7 @@ class LocalOfflineDb {
     }).toList(growable: false);
   }
 
+  @override
   Future<List<String>> listSearchHistory({
     int limit = 12,
     String profileId = ViewerProfile.defaultProfileId,
@@ -1290,6 +1392,7 @@ class LocalOfflineDb {
     return items.map((item) => item.query).toList(growable: false);
   }
 
+  @override
   Future<void> deleteSearchQuery(
     String query, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1321,6 +1424,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> clearSearchHistory({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -1359,6 +1463,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> clearAllWatchProgress({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -1397,6 +1502,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<List<SyncTombstone>> listSyncTombstones() async {
     final db = await _getDb();
     final rows = await db.query(
@@ -1416,6 +1522,7 @@ class LocalOfflineDb {
     }).toList(growable: false);
   }
 
+  @override
   Future<List<ViewerProfile>> listViewerProfiles() async {
     final db = await _getDb();
     final rows = await db.query(
@@ -1442,6 +1549,7 @@ class LocalOfflineDb {
     return rows.map(ViewerProfile.fromDbMap).toList(growable: false);
   }
 
+  @override
   Future<void> clearUserSyncData() async {
     final db = await _getDb();
     await db.transaction((txn) async {
@@ -1466,6 +1574,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> replaceViewerProfiles(List<ViewerProfile> profiles) async {
     final db = await _getDb();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
@@ -1493,6 +1602,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> mergeViewerProfiles(
     List<ViewerProfile> remoteProfiles, {
     required DateTime syncStartedAt,
@@ -1613,6 +1723,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> replaceProfileContinueWatching(
     String profileId,
     List<ContinueWatchingItem> items,
@@ -1649,6 +1760,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> mergeProfileContinueWatching(
     String profileId,
     List<ContinueWatchingItem> remoteItems, {
@@ -1787,6 +1899,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> replaceProfileWatchlist(
     String profileId,
     List<TitleSummary> items,
@@ -1816,6 +1929,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> mergeProfileWatchlist(
     String profileId,
     List<TimestampedWatchlistItem> remoteItems, {
@@ -1958,6 +2072,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> replaceProfileSearchHistory(
     String profileId,
     List<String> queries,
@@ -1991,6 +2106,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> mergeProfileSearchHistory(
     String profileId,
     List<TimestampedSearchHistoryItem> remoteItems, {
@@ -2143,6 +2259,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> upsertViewerProfile(ViewerProfile profile) async {
     final db = await _getDb();
     await db.transaction((txn) async {
@@ -2160,6 +2277,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<void> deleteViewerProfile(String profileId) async {
     if (profileId == ViewerProfile.defaultProfileId) {
       throw StateError('Không thể xóa hồ sơ mặc định.');
@@ -2228,6 +2346,7 @@ class LocalOfflineDb {
     });
   }
 
+  @override
   Future<String?> getSetting(String key) async {
     final db = await _getDb();
     final rows = await db.query(
@@ -2241,6 +2360,7 @@ class LocalOfflineDb {
     return rows.first['value'] as String?;
   }
 
+  @override
   Future<void> setSetting(String key, String value) async {
     final db = await _getDb();
     await db.insert(
@@ -2268,10 +2388,457 @@ class LocalOfflineDb {
     );
   }
 
-  Future<void> close() async {
-    if (_database != null && _database!.isOpen) {
-      await _database!.close();
+  @override
+  Future<Map<String, dynamic>> exportBackupPayload() async {
+    final db = await _getDb();
+    final settingsRaw = await getSetting('app_settings_v1');
+    var settingsMap = <String, dynamic>{};
+    if (settingsRaw != null && settingsRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(settingsRaw);
+        if (decoded is Map<String, dynamic>) {
+          settingsMap = decoded;
+        } else if (decoded is Map) {
+          settingsMap = Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
     }
+
+    final watchlistRows = await db.query(
+      _watchlistTable,
+      orderBy: 'saved_at DESC',
+    );
+    final watchlist = <Map<String, dynamic>>[];
+    for (final row in watchlistRows) {
+      final rawJson = row['payload_json']?.toString();
+      if (rawJson == null || rawJson.isEmpty) continue;
+      try {
+        final decoded = jsonDecode(rawJson);
+        if (decoded is Map) {
+          final map = Map<String, dynamic>.from(decoded);
+          map['savedAt'] = row['saved_at']?.toString();
+          map['profileId'] =
+              row['profile_id']?.toString() ?? ViewerProfile.defaultProfileId;
+          watchlist.add(map);
+        }
+      } catch (_) {}
+    }
+
+    final collectionRows = await db.query(
+      _collectionsTable,
+      orderBy: 'updated_at DESC',
+    );
+    final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    final collections = <Map<String, dynamic>>[];
+    for (final row in collectionRows) {
+      final id = row['id']?.toString() ?? '';
+      if (id.isEmpty) continue;
+      List<String> slugs = const [];
+      final rawSlugs = row['title_slugs_json']?.toString();
+      if (rawSlugs != null && rawSlugs.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(rawSlugs);
+          if (decoded is List) {
+            slugs = decoded
+                .map((e) => e.toString().trim())
+                .where((e) => e.isNotEmpty)
+                .toList(growable: false);
+          }
+        } catch (_) {}
+      }
+      final created =
+          DateTime.tryParse(row['created_at']?.toString() ?? '')?.toUtc() ??
+              epochZero;
+      final updated =
+          DateTime.tryParse(row['updated_at']?.toString() ?? '')?.toUtc() ??
+              created;
+      final col = UserCollection(
+        id: id,
+        name: row['name']?.toString() ?? '',
+        titleSlugs: slugs,
+        createdAt: created,
+        updatedAt: updated,
+      );
+      collections.add(<String, dynamic>{
+        ...col.toJson(),
+        'profileId':
+            row['profile_id']?.toString() ?? ViewerProfile.defaultProfileId,
+      });
+    }
+
+    final historyRows = await db.query(
+      _watchProgressTable,
+      orderBy: 'updated_at DESC',
+    );
+    final watchHistory = historyRows.map((row) {
+      final item = _mapWatchProgressRow(row);
+      return <String, dynamic>{
+        ...item.toJson(),
+        'profileId':
+            row['profile_id']?.toString() ?? ViewerProfile.defaultProfileId,
+      };
+    }).toList(growable: false);
+
+    return <String, dynamic>{
+      'version': 1,
+      'exportedAt': DateTime.now().toUtc().toIso8601String(),
+      'settings': settingsMap,
+      'watchlist': watchlist,
+      'collections': collections,
+      'watchHistory': watchHistory,
+    };
+  }
+
+  @override
+  Future<int> importBackupPayload(Map<String, dynamic> payload) async {
+    final rawVersion = payload['version'];
+    final version = rawVersion is int
+        ? rawVersion
+        : (rawVersion is num && rawVersion == rawVersion.toInt()
+            ? rawVersion.toInt()
+            : null);
+    if (version != 1) {
+      throw const FormatException(
+        'Phiên bản bản sao lưu không hợp lệ hoặc không được hỗ trợ.',
+      );
+    }
+
+    final rawSettings = payload['settings'];
+    if (rawSettings != null && rawSettings is! Map) {
+      throw const FormatException(
+        'Dữ liệu cài đặt trong bản sao lưu không hợp lệ.',
+      );
+    }
+    final rawWatchlist = payload['watchlist'];
+    if (rawWatchlist != null && rawWatchlist is! List) {
+      throw const FormatException('Dữ liệu danh sách xem sau không hợp lệ.');
+    }
+    final rawCollections = payload['collections'];
+    if (rawCollections != null && rawCollections is! List) {
+      throw const FormatException('Dữ liệu bộ sưu tập không hợp lệ.');
+    }
+    final rawWatchHistory = payload['watchHistory'];
+    if (rawWatchHistory != null && rawWatchHistory is! List) {
+      throw const FormatException('Dữ liệu lịch sử xem không hợp lệ.');
+    }
+
+    final db = await _getDb();
+    var importedCount = 0;
+    final nowUtc = DateTime.now().toUtc();
+
+    await db.transaction((txn) async {
+      if (rawSettings is Map && rawSettings.isNotEmpty) {
+        final incomingSettings = Map<String, dynamic>.from(rawSettings);
+        final existingRows = await txn.query(
+          _settingsTable,
+          columns: ['value'],
+          where: 'key = ?',
+          whereArgs: const ['app_settings_v1'],
+          limit: 1,
+        );
+        final mergedSettings = <String, dynamic>{};
+        if (existingRows.isNotEmpty) {
+          final rawExisting = existingRows.first['value']?.toString();
+          if (rawExisting != null && rawExisting.isNotEmpty) {
+            try {
+              final decoded = jsonDecode(rawExisting);
+              if (decoded is Map) {
+                mergedSettings.addAll(Map<String, dynamic>.from(decoded));
+              }
+            } catch (_) {}
+          }
+        }
+        mergedSettings.addAll(incomingSettings);
+        await txn.insert(
+          _settingsTable,
+          {'key': 'app_settings_v1', 'value': jsonEncode(mergedSettings)},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        await txn.insert(
+          _settingsTable,
+          {
+            'key': 'settings_updated_at_v1',
+            'value': nowUtc.toIso8601String(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        importedCount += 1;
+      }
+
+      if (rawWatchlist is List) {
+        for (final entry in rawWatchlist) {
+          if (entry is! Map) continue;
+          final map = Map<String, dynamic>.from(entry);
+          final profileRaw =
+              (map['profileId'] ?? map['profile_id'])?.toString().trim();
+          final profileId = (profileRaw != null && profileRaw.isNotEmpty)
+              ? profileRaw
+              : ViewerProfile.defaultProfileId;
+          final rawTitle = map['title'] is Map
+              ? Map<String, dynamic>.from(map['title'] as Map)
+              : map;
+          TitleSummary title;
+          try {
+            title = TitleSummary.fromJson(rawTitle);
+          } catch (_) {
+            continue;
+          }
+          if (title.id.trim().isEmpty ||
+              title.slug.trim().isEmpty ||
+              title.title.trim().isEmpty) {
+            continue;
+          }
+          final savedAt = DateTime.tryParse(
+                (map['savedAt'] ?? map['saved_at'])?.toString() ?? '',
+              )?.toUtc() ??
+              nowUtc;
+          final existingRows = await txn.query(
+            _watchlistTable,
+            columns: ['saved_at'],
+            where: 'profile_id = ? AND title_id = ?',
+            whereArgs: [profileId, title.id],
+            limit: 1,
+          );
+          if (existingRows.isNotEmpty) {
+            final existingSaved = DateTime.tryParse(
+              existingRows.first['saved_at']?.toString() ?? '',
+            )?.toUtc();
+            if (existingSaved != null && existingSaved.isAfter(savedAt)) {
+              continue;
+            }
+          }
+          await txn.insert(
+            _watchlistTable,
+            {
+              'profile_id': profileId,
+              'title_id': title.id,
+              'slug': title.slug,
+              'payload_json': jsonEncode(title.toJson()),
+              'saved_at': savedAt.toIso8601String(),
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+          await _deleteTombstoneExecutor(
+            txn,
+            entityType: SyncTombstone.typeWatchlist,
+            profileId: profileId,
+            entityId: title.id,
+          );
+          await _markDirtyExecutor(
+            txn,
+            SyncTombstone.typeWatchlist,
+            profileId,
+            title.id,
+          );
+          importedCount += 1;
+        }
+      }
+
+      if (rawCollections is List) {
+        for (final entry in rawCollections) {
+          if (entry is! Map) continue;
+          final map = Map<String, dynamic>.from(entry);
+          final profileRaw =
+              (map['profileId'] ?? map['profile_id'])?.toString().trim();
+          final profileId = (profileRaw != null && profileRaw.isNotEmpty)
+              ? profileRaw
+              : ViewerProfile.defaultProfileId;
+          final incoming = UserCollection.fromJson(map);
+          if (incoming.id.trim().isEmpty || incoming.name.trim().isEmpty) {
+            continue;
+          }
+          var mergedCol = incoming;
+          final existingRows = await txn.query(
+            _collectionsTable,
+            where: 'profile_id = ? AND id = ?',
+            whereArgs: [profileId, incoming.id],
+            limit: 1,
+          );
+          if (existingRows.isNotEmpty) {
+            final row = existingRows.first;
+            final existingSlugs = <String>[];
+            final rawSlugs = row['title_slugs_json']?.toString();
+            if (rawSlugs != null && rawSlugs.isNotEmpty) {
+              try {
+                final decoded = jsonDecode(rawSlugs);
+                if (decoded is List) {
+                  for (final s in decoded) {
+                    final trimmed = s.toString().trim();
+                    if (trimmed.isNotEmpty && !existingSlugs.contains(trimmed)) {
+                      existingSlugs.add(trimmed);
+                    }
+                  }
+                }
+              } catch (_) {}
+            }
+            final existingUpdated = DateTime.tryParse(
+              row['updated_at']?.toString() ?? '',
+            )?.toUtc();
+            final unionSlugs = <String>[...existingSlugs];
+            for (final s in incoming.titleSlugs) {
+              if (!unionSlugs.contains(s)) {
+                unionSlugs.add(s);
+              }
+            }
+            if (existingUpdated != null &&
+                existingUpdated.isAfter(incoming.updatedAt.toUtc())) {
+              mergedCol = UserCollection(
+                id: incoming.id,
+                name: row['name']?.toString() ?? incoming.name,
+                titleSlugs: unionSlugs,
+                createdAt: DateTime.tryParse(
+                      row['created_at']?.toString() ?? '',
+                    )?.toUtc() ??
+                    incoming.createdAt,
+                updatedAt: existingUpdated,
+              );
+            } else {
+              mergedCol = incoming.copyWith(titleSlugs: unionSlugs);
+            }
+          }
+          await txn.insert(
+            _collectionsTable,
+            {
+              'profile_id': profileId,
+              'id': mergedCol.id,
+              'name': mergedCol.name,
+              'title_slugs_json': jsonEncode(mergedCol.titleSlugs),
+              'created_at': mergedCol.createdAt.toUtc().toIso8601String(),
+              'updated_at': mergedCol.updatedAt.toUtc().toIso8601String(),
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+          await _deleteTombstoneExecutor(
+            txn,
+            entityType: _collectionTombstoneType,
+            profileId: profileId,
+            entityId: mergedCol.id,
+          );
+          await _markDirtyExecutor(
+            txn,
+            _collectionTombstoneType,
+            profileId,
+            mergedCol.id,
+          );
+          importedCount += 1;
+        }
+      }
+
+      if (rawWatchHistory is List) {
+        for (final entry in rawWatchHistory) {
+          if (entry is! Map) continue;
+          final map = Map<String, dynamic>.from(entry);
+          if (map['completed'] is num) {
+            map['completed'] = (map['completed'] as num) != 0;
+          }
+          final profileRaw =
+              (map['profileId'] ?? map['profile_id'])?.toString().trim();
+          final profileId = (profileRaw != null && profileRaw.isNotEmpty)
+              ? profileRaw
+              : ViewerProfile.defaultProfileId;
+          ContinueWatchingItem incoming;
+          try {
+            incoming = ContinueWatchingItem.fromJson(map);
+          } catch (_) {
+            continue;
+          }
+          if (incoming.episodeId.trim().isEmpty ||
+              incoming.titleSlug.trim().isEmpty) {
+            continue;
+          }
+          var mergedItem = incoming;
+          final existingRows = await txn.query(
+            _watchProgressTable,
+            where: 'profile_id = ? AND episode_id = ?',
+            whereArgs: [profileId, incoming.episodeId],
+            limit: 1,
+          );
+          if (existingRows.isNotEmpty) {
+            final existing = _mapWatchProgressRow(existingRows.first);
+            final preferExisting = existing.updatedAt
+                    .toUtc()
+                    .isAfter(incoming.updatedAt.toUtc()) ||
+                (!incoming.updatedAt
+                        .toUtc()
+                        .isAfter(existing.updatedAt.toUtc()) &&
+                    existing.positionSeconds > incoming.positionSeconds);
+            final winner = preferExisting ? existing : incoming;
+            final other = preferExisting ? incoming : existing;
+            final bestDuration = winner.durationSeconds >= other.durationSeconds
+                ? winner.durationSeconds
+                : other.durationSeconds;
+            mergedItem = winner.copyWith(
+              title:
+                  winner.title.trim().isNotEmpty ? winner.title : other.title,
+              episodeTitle: winner.episodeTitle.trim().isNotEmpty
+                  ? winner.episodeTitle
+                  : other.episodeTitle,
+              posterUrl: winner.posterUrl ?? other.posterUrl,
+              backdropUrl: winner.backdropUrl ?? other.backdropUrl,
+              posterAspect: winner.posterAspect ?? other.posterAspect,
+              durationSeconds: bestDuration,
+            );
+          }
+          await txn.insert(
+            _watchProgressTable,
+            {
+              'profile_id': profileId,
+              'episode_id': mergedItem.episodeId,
+              'title_id': mergedItem.titleId,
+              'title_slug': mergedItem.titleSlug,
+              'episode_slug': mergedItem.episodeSlug,
+              'title_name': mergedItem.title,
+              'episode_title': mergedItem.episodeTitle,
+              'poster_url': mergedItem.posterUrl,
+              'backdrop_url': mergedItem.backdropUrl,
+              'poster_aspect': mergedItem.posterAspect,
+              'position_seconds': mergedItem.positionSeconds,
+              'duration_seconds': mergedItem.durationSeconds,
+              'completed': mergedItem.completed ? 1 : 0,
+              'updated_at': mergedItem.updatedAt.toUtc().toIso8601String(),
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+          await _deleteTombstoneExecutor(
+            txn,
+            entityType: SyncTombstone.typeWatchProgress,
+            profileId: profileId,
+            entityId: mergedItem.episodeId,
+          );
+          await _markDirtyExecutor(
+            txn,
+            SyncTombstone.typeWatchProgress,
+            profileId,
+            mergedItem.episodeId,
+          );
+          importedCount += 1;
+        }
+      }
+    });
+
+    return importedCount;
+  }
+
+  @override
+  Future<void> close() async {
+    _closed = true;
+    _openGeneration += 1;
+    final pending = _openFuture;
+    _openFuture = null;
+    if (!_isInMemory && pending != null) {
+      try {
+        await pending;
+      } catch (_) {}
+    }
+    final db = _database;
     _database = null;
+    if (db != null && db.isOpen) {
+      if (!_isInMemory) {
+        try {
+          await db.rawQuery('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch (_) {}
+      }
+      await db.close();
+    }
   }
 }

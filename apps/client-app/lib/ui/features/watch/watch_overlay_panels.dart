@@ -20,13 +20,14 @@ extension _WatchOverlayPanels on _WatchScreenState {
       _WatchOverlayPanel.none => const SizedBox.shrink(),
     };
 
+    final colors = AppThemeColors.of(context);
     return RepaintBoundary(
       key: ValueKey(panel),
       child: SizedBox(
         width: panelWidth,
         height: double.infinity,
         child: Material(
-          color: const Color(0xF50B0F17),
+          color: colors.surface.withValues(alpha: 0.96),
           child: DecoratedBox(
             decoration: const BoxDecoration(
               border: Border(left: BorderSide(color: Colors.white12)),
@@ -42,6 +43,7 @@ extension _WatchOverlayPanels on _WatchScreenState {
   }
 
   Widget _buildPanelHeader({required String title, String? badge}) {
+    final colors = AppThemeColors.of(context);
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
       child: Row(
@@ -69,15 +71,15 @@ extension _WatchOverlayPanels on _WatchScreenState {
                       vertical: 2,
                     ),
                     decoration: BoxDecoration(
-                      color: AppTheme.navIndicator,
+                      color: colors.primary.withValues(alpha: 0.18),
                       borderRadius: BorderRadius.circular(999),
                     ),
                     child: Text(
                       badge,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w700,
-                        color: AppTheme.primary,
+                        color: colors.primary,
                       ),
                     ),
                   ),
@@ -266,9 +268,21 @@ extension _WatchOverlayPanels on _WatchScreenState {
   }
 
   Widget _buildWatchPartyPanelContent() {
+    final colors = AppThemeColors.of(context);
     final room = _viewModel.watchPartyRoom;
     final participants = _viewModel.watchPartyParticipants;
     final messages = _viewModel.watchPartyMessages;
+    final connState = _viewModel.watchPartyConnectionState;
+    final needsReconnectBanner = room != null &&
+        (connState == WatchPartyConnectionState.reconnecting ||
+            connState == WatchPartyConnectionState.disconnected ||
+            !(widget.watchPartyRepository?.isConnected ?? true));
+    if (messages.length > _lastPartyMessageCount) {
+      _lastPartyMessageCount = messages.length;
+      _scrollPartyChatToBottom();
+    } else if (messages.length < _lastPartyMessageCount) {
+      _lastPartyMessageCount = messages.length;
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -340,6 +354,63 @@ extension _WatchOverlayPanels on _WatchScreenState {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (needsReconnectBanner) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0x2BF59E0B),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0x66F59E0B)),
+                    ),
+                    child: Row(
+                      children: [
+                        if (connState == WatchPartyConnectionState.reconnecting)
+                          const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.amberAccent,
+                            ),
+                          )
+                        else
+                          const Icon(
+                            Icons.wifi_off_rounded,
+                            size: 16,
+                            color: Colors.amberAccent,
+                          ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            connState == WatchPartyConnectionState.reconnecting
+                                ? 'Đang kết nối lại phòng xem chung...'
+                                : 'Mất kết nối phòng xem chung',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: AppTheme.textPrimary,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: _viewModel.isWatchPartyConnecting
+                              ? null
+                              : _viewModel.reconnectWatchParty,
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            foregroundColor: colors.primary,
+                          ),
+                          child: const Text('Kết nối lại'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 Container(
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
@@ -518,6 +589,7 @@ extension _WatchOverlayPanels on _WatchScreenState {
                     ),
                   )
                 : ListView.builder(
+                    controller: _partyChatScrollController,
                     padding: const EdgeInsets.all(14),
                     itemCount: messages.length,
                     itemBuilder: (context, index) {
@@ -1053,28 +1125,46 @@ extension _WatchOverlayPanels on _WatchScreenState {
                 ),
               ],
               RepaintBoundary(
-                child: ValueListenableBuilder<String?>(
-                  valueListenable: _viewModel.aiDubActiveCueNotifier,
-                  builder: (context, activeText, _) {
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([
+                    _viewModel.aiDubActiveCueNotifier,
+                    _viewModel.aiDubActiveSpeakerNotifier,
+                  ]),
+                  builder: (context, _) {
+                    final activeText = _viewModel.aiDubActiveCueNotifier.value;
                     if (activeText == null || activeText.isEmpty) {
                       return const SizedBox.shrink();
                     }
+                    final speaker =
+                        _viewModel.aiDubActiveSpeakerNotifier.value?.trim() ??
+                            '';
+                    final colors = AppThemeColors.of(context);
                     return Container(
                       margin: const EdgeInsets.only(top: 8),
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
-                        color: AppTheme.surfaceElevated,
+                        color: colors.surfaceElevated,
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(
-                          color: AppTheme.primary.withValues(alpha: 0.45),
+                          color: colors.primary.withValues(alpha: 0.45),
                         ),
                       ),
-                      child: Text(
-                        activeText,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          color: AppTheme.textPrimary,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (speaker.isNotEmpty) ...[
+                            _AiDubSpeakerBadge(label: speaker, compact: true),
+                            const SizedBox(height: 6),
+                          ],
+                          Text(
+                            activeText,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: AppTheme.textPrimary,
+                            ),
+                          ),
+                        ],
                       ),
                     );
                   },
@@ -1134,7 +1224,51 @@ extension _WatchOverlayPanels on _WatchScreenState {
                 ),
               ],
               const Divider(height: 28, color: Colors.white12),
-              const _PanelSectionLabel('Giọng đọc'),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text(
+                  'Tự động phân giọng nhân vật',
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                ),
+                subtitle: const Text(
+                  'Phân bổ giọng khác nhau theo từng nhân vật trong lời thoại',
+                  style: TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
+                ),
+                value: _viewModel.multiSpeakerDubbing,
+                onChanged: _viewModel.toggleMultiSpeakerDubbing,
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  const Expanded(child: _PanelSectionLabel('Giọng đọc')),
+                  OutlinedButton.icon(
+                    onPressed: _viewModel.isPreviewingAiDubVoice
+                        ? null
+                        : () => _viewModel.previewAiDubVoice(
+                              _viewModel.aiDubVoice,
+                            ),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                    ),
+                    icon: _viewModel.isPreviewingAiDubVoice
+                        ? const SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.volume_up_rounded, size: 15),
+                    label: const Text(
+                      'Nghe thử',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
               const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
@@ -1148,6 +1282,100 @@ extension _WatchOverlayPanels on _WatchScreenState {
                     ),
                 ],
               ),
+              if (_viewModel.multiSpeakerDubbing &&
+                  _viewModel.detectedDubSpeakers.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                const _PanelSectionLabel('Giọng theo nhân vật'),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final speaker in _viewModel.detectedDubSpeakers)
+                      () {
+                        final resolved = _viewModel
+                            .resolveEffectiveVoiceForCue(speaker.sampleCue);
+                        final hasOverride = _viewModel.speakerVoiceOverrides
+                            .containsKey(speaker.speakerId);
+                        final badgeColor = _speakerAccentColor(speaker.label);
+                        return PopupMenuButton<String>(
+                          tooltip: 'Đổi giọng cho ${speaker.label}',
+                          onSelected: (selectedId) {
+                            if (selectedId == '__auto__') {
+                              _viewModel.setSpeakerVoiceOverride(
+                                speaker.speakerId,
+                                null,
+                              );
+                            } else {
+                              final profile =
+                                  AiDubVoiceProfile.fromId(selectedId);
+                              if (profile != null) {
+                                _viewModel.setSpeakerVoiceOverride(
+                                  speaker.speakerId,
+                                  profile,
+                                );
+                              }
+                            }
+                          },
+                          itemBuilder: (_) => [
+                            const PopupMenuItem<String>(
+                              value: '__auto__',
+                              child: Text('Tự động'),
+                            ),
+                            for (final v in AiDubVoiceProfile.values)
+                              PopupMenuItem<String>(
+                                value: v.id,
+                                child: Text(v.label),
+                              ),
+                          ],
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppThemeColors.of(context).surfaceElevated,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: hasOverride
+                                    ? badgeColor.withValues(alpha: 0.75)
+                                    : AppTheme.borderSubtle,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 7,
+                                  height: 7,
+                                  decoration: BoxDecoration(
+                                    color: badgeColor,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  '${speaker.label}: ${resolved.label}',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppTheme.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                const Icon(
+                                  Icons.arrow_drop_down_rounded,
+                                  size: 16,
+                                  color: AppTheme.textSecondary,
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }(),
+                  ],
+                ),
+              ],
               const SizedBox(height: 16),
               const _PanelSectionLabel('Tốc độ đọc'),
               const SizedBox(height: 8),
@@ -1415,6 +1643,12 @@ extension _WatchOverlayPanels on _WatchScreenState {
                 ],
               ),
               const SizedBox(height: 14),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Tự động bỏ qua tóm tắt'),
+                value: _viewModel.autoSkipRecap,
+                onChanged: _viewModel.setAutoSkipRecap,
+              ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Tự động bỏ qua giới thiệu'),

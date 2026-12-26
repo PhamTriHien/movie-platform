@@ -16,6 +16,9 @@ const MAX_ROOM_CLIENTS = 50;
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const KICKED_CLOSE_CODE = 4003;
 const KICKED_REASON_MESSAGE = 'Chủ phòng đã mời bạn khỏi phòng xem chung.';
+const DEFAULT_MAX_UPGRADES_PER_MINUTE = 60;
+const DEFAULT_UPGRADE_WINDOW_MS = 60_000;
+const MAX_TRACKED_UPGRADE_IPS = 5000;
 
 function safeSend(ws, payload) {
   if (ws.readyState === 1) {
@@ -44,8 +47,55 @@ function isAllowedWsOrigin(rawOrigin) {
   return env.corsOrigins.some((origin) => origin.trim().replace(/\/+$/, '') === normalized);
 }
 
-export function attachWatchPartyWebSocketServer(httpServer) {
+function resolveUpgradeClientIp(request) {
+  if (env.trustProxy) {
+    const forwarded = request.headers?.['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.trim()) {
+      return forwarded.split(',')[0].trim();
+    }
+  }
+  return request.socket?.remoteAddress || 'unknown';
+}
+
+export function attachWatchPartyWebSocketServer(httpServer, options = {}) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const maxUpgradesPerMinute =
+    Number.isFinite(Number(options.maxUpgradesPerMinute)) && Number(options.maxUpgradesPerMinute) > 0
+      ? Math.floor(Number(options.maxUpgradesPerMinute))
+      : DEFAULT_MAX_UPGRADES_PER_MINUTE;
+  const upgradeWindowMs =
+    Number.isFinite(Number(options.upgradeWindowMs)) && Number(options.upgradeWindowMs) >= 1000
+      ? Math.floor(Number(options.upgradeWindowMs))
+      : DEFAULT_UPGRADE_WINDOW_MS;
+  const upgradeBuckets = new Map();
+
+  function consumeUpgradeQuota(clientIp) {
+    const nowMs = Date.now();
+    if (upgradeBuckets.size >= MAX_TRACKED_UPGRADE_IPS) {
+      for (const [ip, entry] of upgradeBuckets.entries()) {
+        if (entry.resetAtMs <= nowMs) {
+          upgradeBuckets.delete(ip);
+        }
+      }
+      while (upgradeBuckets.size >= MAX_TRACKED_UPGRADE_IPS) {
+        const oldestKey = upgradeBuckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        upgradeBuckets.delete(oldestKey);
+      }
+    }
+
+    let entry = upgradeBuckets.get(clientIp);
+    if (!entry || entry.resetAtMs <= nowMs) {
+      entry = { count: 0, resetAtMs: nowMs + upgradeWindowMs };
+      upgradeBuckets.set(clientIp, entry);
+    }
+    entry.count += 1;
+    const retryAfterSec = Math.max(1, Math.ceil((entry.resetAtMs - nowMs) / 1000));
+    return {
+      allowed: entry.count <= maxUpgradesPerMinute,
+      retryAfterSec,
+    };
+  }
 
   const upgradeHandler = (request, socket, head) => {
     let url;
@@ -62,6 +112,16 @@ export function attachWatchPartyWebSocketServer(httpServer) {
 
     if (!isAllowedWsOrigin(request.headers.origin)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const clientIp = resolveUpgradeClientIp(request);
+    const quota = consumeUpgradeQuota(clientIp);
+    if (!quota.allowed) {
+      socket.write(
+        `HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${quota.retryAfterSec}\r\nConnection: close\r\n\r\n`
+      );
       socket.destroy();
       return;
     }
@@ -110,6 +170,14 @@ export function attachWatchPartyWebSocketServer(httpServer) {
   }
 
   wss.on('connection', (ws, _request, room, url) => {
+    ws.on('error', () => {
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore termination failures on broken sockets
+      }
+    });
+
     if (room.clients.size >= MAX_ROOM_CLIENTS) {
       ws.close(1013, 'Room is full');
       return;
@@ -125,13 +193,13 @@ export function attachWatchPartyWebSocketServer(httpServer) {
       clientId = crypto.randomUUID().slice(0, 12);
     }
     const rawName = (url.searchParams.get('name') || '').trim();
-    const hasTokenParam = url.searchParams.has('hostToken');
+    const hasRoomHostToken = typeof room.hostToken === 'string' && room.hostToken.length > 0;
     const hasValidHostToken = verifyWatchPartyHostToken(room, url.searchParams.get('hostToken'));
     const requestedHost = url.searchParams.get('role') === 'host';
     const hasExistingHost = Array.from(room.clients.values()).some((c) => c.isHost);
-    const isHost = hasTokenParam
+    const isHost = hasRoomHostToken
       ? hasValidHostToken
-      : (!hasExistingHost && !room.hostClientClaimed && room.clients.size === 0 && requestedHost);
+      : !hasExistingHost && !room.hostClientClaimed && room.clients.size === 0 && requestedHost;
     if (isHost) {
       room.hostClientClaimed = true;
     }
@@ -153,6 +221,7 @@ export function attachWatchPartyWebSocketServer(httpServer) {
       lastChatAt: 0,
       lastReactionAt: 0,
       kicked: false,
+      evicted: false,
     };
     room.clients.set(clientId, clientRecord);
     room.updatedAtMs = Date.now();
@@ -160,15 +229,6 @@ export function attachWatchPartyWebSocketServer(httpServer) {
     const initialSnapshot = formatRoomSnapshot(room);
     safeSend(ws, {
       type: 'room_snapshot',
-      selfClientId: clientId,
-      selfIsHost: isHost,
-      serverTimeMs: initialSnapshot.serverTimeMs,
-      participants: initialSnapshot.participants,
-      state: initialSnapshot.state,
-      room: initialSnapshot,
-    });
-    safeSend(ws, {
-      type: 'room_state',
       selfClientId: clientId,
       selfIsHost: isHost,
       serverTimeMs: initialSnapshot.serverTimeMs,
@@ -196,6 +256,56 @@ export function attachWatchPartyWebSocketServer(httpServer) {
         return;
       }
       if (!msg || typeof msg !== 'object') return;
+
+      if (msg.type === 'auth') {
+        if (!verifyWatchPartyHostToken(room, msg.hostToken)) {
+          safeSend(ws, {
+            type: 'auth_error',
+            code: 'INVALID_HOST_TOKEN',
+            message: 'Mã xác thực chủ phòng không hợp lệ.',
+          });
+          return;
+        }
+        for (const other of room.clients.values()) {
+          if (other.clientId !== clientRecord.clientId && other.isHost) {
+            other.isHost = false;
+          }
+        }
+        clientRecord.isHost = true;
+        room.hostClientClaimed = true;
+        room.hostName = clientRecord.displayName;
+        room.updatedAtMs = Date.now();
+
+        safeSend(ws, {
+          type: 'auth_ok',
+          selfClientId: clientId,
+          selfIsHost: true,
+          isHost: true,
+          serverTimeMs: Date.now(),
+        });
+
+        broadcastRoom(room, {
+          type: 'participants_update',
+          participantCount: room.clients.size,
+          participants: formatRoomParticipants(room),
+        });
+        return;
+      }
+
+      if (msg.type === 'clock_ping') {
+        const clientSentAtMs =
+          msg.clientSentAtMs !== undefined &&
+          msg.clientSentAtMs !== null &&
+          Number.isFinite(Number(msg.clientSentAtMs))
+            ? Number(msg.clientSentAtMs)
+            : null;
+        safeSend(ws, {
+          type: 'clock_pong',
+          clientSentAtMs,
+          serverTimeMs: Date.now(),
+        });
+        return;
+      }
 
       if (msg.type === 'ping') {
         safeSend(ws, { type: 'pong', serverTimeMs: Date.now() });
@@ -419,7 +529,7 @@ export function attachWatchPartyWebSocketServer(httpServer) {
     });
 
     ws.on('close', () => {
-      if (clientRecord.kicked) {
+      if (clientRecord.kicked || clientRecord.evicted) {
         return;
       }
       const wasHost = clientRecord.isHost;
@@ -457,6 +567,7 @@ export function attachWatchPartyWebSocketServer(httpServer) {
   return {
     close() {
       clearInterval(heartbeatTimer);
+      upgradeBuckets.clear();
       httpServer.off('upgrade', upgradeHandler);
       wss.close();
     },

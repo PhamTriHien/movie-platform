@@ -305,5 +305,156 @@ void main() {
         await originServer.close(force: true);
       }
     });
+
+    test(
+      'caches mp4_vault.json inside VaultProxySession, uses O(1) range seeking, batches checkpoints, and handles client abort cleanly',
+      () async {
+        const chunkCount = 10;
+        final totalLen = DesktopOfflineVault.mp4ChunkSizeBytes * chunkCount + 1234;
+        final mp4Bytes = Uint8List.fromList(
+          List<int>.generate(totalLen, (i) => (i * 29 + 11) & 0xFF),
+        );
+
+        final originServer =
+            await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        originServer.listen((request) async {
+          if (request.uri.path == '/media/big.mp4') {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..contentLength = mp4Bytes.length
+              ..add(mp4Bytes);
+          } else {
+            request.response.statusCode = HttpStatus.notFound;
+          }
+          await request.response.close();
+        });
+
+        VaultProxySession? proxySession;
+        try {
+          final vaultManifestPath = await vault.downloadAndEncryptMp4(
+            episodeId: 'ep-mp4-big',
+            mediaUrl: 'http://127.0.0.1:${originServer.port}/media/big.mp4',
+          );
+          final episodeDir = File(vaultManifestPath).parent;
+          expect(
+            await File(p.join(episodeDir.path, 'mp4_checkpoint.json')).exists(),
+            isFalse,
+          );
+
+          proxySession = await vault.startProxy(
+            episodeId: 'ep-mp4-big',
+            licenseExpiresAt:
+                DateTime.now().toUtc().add(const Duration(hours: 2)),
+            manifestPathOverride: vaultManifestPath,
+          );
+
+          // Delete mp4_vault.json after proxy starts to verify Range requests use cached metadata.
+          await File(vaultManifestPath).delete();
+
+          final tailStart = DesktopOfflineVault.mp4ChunkSizeBytes * 9 + 500;
+          final tailEnd = totalLen - 1;
+          final tailResp = await http.get(
+            Uri.parse(proxySession.playlistUrl),
+            headers: {'Range': 'bytes=$tailStart-$tailEnd'},
+          );
+          expect(tailResp.statusCode, HttpStatus.partialContent);
+          expect(
+            tailResp.bodyBytes,
+            equals(mp4Bytes.sublist(tailStart, tailEnd + 1)),
+          );
+
+          // Simulate abrupt client socket close mid-stream and verify proxy keeps serving cleanly.
+          final uri = Uri.parse(proxySession.playlistUrl);
+          final rawSocket = await Socket.connect(uri.host, uri.port);
+          rawSocket.write(
+            'GET ${uri.path} HTTP/1.1\r\nHost: ${uri.host}:${uri.port}\r\n\r\n',
+          );
+          await rawSocket.flush();
+          await rawSocket.first;
+          rawSocket.destroy();
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+
+          final postAbortResp = await http.get(
+            uri,
+            headers: {'Range': 'bytes=0-1023'},
+          );
+          expect(postAbortResp.statusCode, HttpStatus.partialContent);
+          expect(postAbortResp.bodyBytes, equals(mp4Bytes.sublist(0, 1024)));
+        } finally {
+          await proxySession?.close();
+          await originServer.close(force: true);
+        }
+      },
+    );
+
+    test(
+      'downloads and deletes offline VTT subtitle alongside episode and closes httpClient on dispose',
+      () async {
+        const vttContent =
+            'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nXin chào ngoại tuyến\n';
+        final originServer =
+            await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        originServer.listen((request) async {
+          if (request.uri.path == '/subs/vi.vtt') {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.set(
+                HttpHeaders.contentTypeHeader,
+                'text/vtt; charset=utf-8',
+              )
+              ..write(vttContent);
+          } else {
+            request.response.statusCode = HttpStatus.notFound;
+          }
+          await request.response.close();
+        });
+
+        var clientClosed = false;
+        final trackingClient = _TrackingHttpClient(() => clientClosed = true);
+        final disposableVault = DesktopOfflineVault(
+          secureStorage: _MemorySecureStore(),
+          secretKey: testKey,
+          httpClient: trackingClient,
+          vaultRootProvider: () async => tempDir,
+        );
+
+        try {
+          final subPath = await disposableVault.downloadOfflineSubtitle(
+            episodeId: 'ep-sub-1',
+            subtitleUrl: 'http://127.0.0.1:${originServer.port}/subs/vi.vtt',
+            language: 'vi',
+          );
+          expect(subPath, isNotNull);
+          expect(
+            await File(subPath!).readAsString(),
+            contains('Xin chào ngoại tuyến'),
+          );
+
+          await disposableVault.deleteLocalFile(subPath);
+          expect(await File(subPath).exists(), isFalse);
+        } finally {
+          disposableVault.dispose();
+          await originServer.close(force: true);
+        }
+        expect(clientClosed, isTrue);
+      },
+    );
   });
+}
+
+class _TrackingHttpClient extends http.BaseClient {
+  _TrackingHttpClient(this._onClose);
+
+  final http.Client _inner = http.Client();
+  final void Function() _onClose;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      _inner.send(request);
+
+  @override
+  void close() {
+    _onClose();
+    _inner.close();
+  }
 }

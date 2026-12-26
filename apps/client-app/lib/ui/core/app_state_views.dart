@@ -24,11 +24,12 @@ class AppEmptyState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final primaryColor = Theme.of(context).colorScheme.primary;
     return _AppStatusView(
       icon: icon,
-      iconColor: AppTheme.primary,
-      badgeColor: AppTheme.navIndicator,
-      badgeBorderColor: AppTheme.primary.withValues(alpha: 0.28),
+      iconColor: primaryColor,
+      badgeColor: primaryColor.withValues(alpha: 0.16),
+      badgeBorderColor: primaryColor.withValues(alpha: 0.28),
       title: title,
       description: description,
       actionLabel: actionLabel,
@@ -61,11 +62,12 @@ class AppErrorState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final errorColor = Theme.of(context).colorScheme.error;
     return _AppStatusView(
       icon: icon,
-      iconColor: AppTheme.danger,
-      badgeColor: AppTheme.danger.withValues(alpha: 0.14),
-      badgeBorderColor: AppTheme.danger.withValues(alpha: 0.3),
+      iconColor: errorColor,
+      badgeColor: errorColor.withValues(alpha: 0.14),
+      badgeBorderColor: errorColor.withValues(alpha: 0.3),
       title: title,
       description: description,
       actionLabel: actionLabel,

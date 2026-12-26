@@ -173,6 +173,18 @@ class Media3DubAudioManager(
                     }
                 }
             }
+            "pause" -> {
+                mainHandler.post {
+                    exoPlayer?.pause()
+                    result.success(true)
+                }
+            }
+            "resume" -> {
+                mainHandler.post {
+                    exoPlayer?.play()
+                    result.success(true)
+                }
+            }
             "stop" -> {
                 mainHandler.post {
                     activeGeneration = 0L

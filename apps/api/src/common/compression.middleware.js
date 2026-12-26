@@ -206,21 +206,39 @@ export function jsonCompressionMiddleware(req, res, next) {
         return res;
       }
 
-      if (
-        !encoding ||
-        rawBuffer.length < MIN_COMPRESS_BYTES ||
-        getHeaderSafe(res, 'content-encoding') ||
-        hasNoTransformDirective(res)
-      ) {
-        return callOriginalJson(body);
+      const sendRawJson = () => {
+        if (!getHeaderSafe(res, 'content-type')) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        }
+        res.removeHeader?.('Content-Length');
+        res.setHeader('Content-Length', String(rawBuffer.length));
+        if (method === 'HEAD') {
+          res.end();
+          return res;
+        }
+        res.end(rawBuffer);
+        return res;
+      };
+
+      const isEligibleForCompression =
+        rawBuffer.length >= MIN_COMPRESS_BYTES &&
+        !getHeaderSafe(res, 'content-encoding') &&
+        !hasNoTransformDirective(res);
+
+      if (isEligibleForCompression) {
+        setVaryAcceptEncoding(res);
+      }
+
+      if (!isEligibleForCompression || !encoding) {
+        return sendRawJson();
       }
 
       compressBufferAsync(rawBuffer, encoding, (err, compressed) => {
-        if (res.headersSent) {
+        if (res.destroyed || res.writableEnded || res.headersSent) {
           return;
         }
         if (err) {
-          callOriginalJson(body);
+          sendRawJson();
           return;
         }
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -265,16 +283,19 @@ export function jsonCompressionMiddleware(req, res, next) {
         return res;
       }
 
-      if (
-        !encoding ||
-        rawBuffer.length < MIN_COMPRESS_BYTES ||
-        hasNoTransformDirective(res)
-      ) {
+      const isEligibleForCompression =
+        rawBuffer.length >= MIN_COMPRESS_BYTES && !hasNoTransformDirective(res);
+
+      if (isEligibleForCompression) {
+        setVaryAcceptEncoding(res);
+      }
+
+      if (!isEligibleForCompression || !encoding) {
         return originalSend(body);
       }
 
       compressBufferAsync(rawBuffer, encoding, (err, compressed) => {
-        if (res.headersSent) {
+        if (res.destroyed || res.writableEnded || res.headersSent) {
           return;
         }
         if (err) {

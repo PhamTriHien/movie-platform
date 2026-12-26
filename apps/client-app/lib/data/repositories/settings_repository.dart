@@ -81,6 +81,29 @@ class SettingsRepository extends ChangeNotifier {
     }
   }
 
+  Future<String> exportUserBackupJson() async {
+    final payload = await _localDb.exportBackupPayload();
+    return const JsonEncoder.withIndent('  ').convert(payload);
+  }
+
+  Future<int> importUserBackupJson(String rawJson) async {
+    final trimmed = rawJson.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('Dữ liệu sao lưu trống.');
+    }
+    final decoded = jsonDecode(trimmed);
+    if (decoded is! Map) {
+      throw const FormatException('Định dạng tệp sao lưu không hợp lệ.');
+    }
+    final payload = decoded is Map<String, dynamic>
+        ? decoded
+        : Map<String, dynamic>.from(decoded);
+    final importedCount = await _localDb.importBackupPayload(payload);
+    await load();
+    activityBus?.notifyAllSynced();
+    return importedCount;
+  }
+
   Future<void> _syncRemoteSettings(AppSettings next, String profileId) async {
     try {
       await _apiClient!.putJson(

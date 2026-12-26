@@ -5,11 +5,13 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { HttpError } from '../../common/errors.js';
-import { assertSafeExternalUrl } from '../../common/ssrf.js';
+import { fetchWithSafeRedirects, readBufferWithLimit } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
 import { createTtlCache } from '../../integrations/video-provider/provider-utils.js';
 import { startProgressiveTranslationJob } from './asr-subtitle.service.js';
 import { verifySubtitleProxyToken } from './playback-token.service.js';
+import { loadUserStoryBibleGlossary } from './story-bible-store.service.js';
+import { decodeSubtitleBuffer } from './subtitle-vtt.util.js';
 import {
   getCachedCustomVtt,
   parseWebVttCues,
@@ -33,10 +35,15 @@ const TTS_TIMEOUT_MS = 7000;
 const MAX_TTS_TEXT_LENGTH = 500;
 const MAX_TTS_INPUT_LENGTH = 1000;
 const MAX_DUB_CUES = 6000;
+const MAX_DUB_VTT_BYTES = 2 * 1024 * 1024;
 const TTS_CHUNK_MAX_CHARS = 180;
 const PROGRESSIVE_DUB_THRESHOLD = 80;
 const FOREIGN_SCRIPT_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
 const LATIN_OR_VI_RE = /[a-zA-Z\u00c0-\u024f\u1e00-\u1eff]/;
+const FEMALE_NOTE_RE =
+  /(?<![\p{L}\p{N}_])(?:female|woman|girl|mother|sister|queen|princess|wife|lady|nữ|cô\s+nương|công\s+chúa|tiểu\s+thư|phu\s+nhân|hoàng\s+hậu|mẫu\s+hậu|tỷ|muội|mẹ|chị|bà|vợ)(?![\p{L}\p{N}_])/iu;
+const MALE_NOTE_RE =
+  /(?<![\p{L}\p{N}_])(?:male|man|boy|father|brother|king|prince|emperor|general|master|husband|nam|công\s+tử|thiếu\s+gia|sư\s+phụ|tướng\s+quân|hoàng\s+đế|vương\s+gia|huynh|đệ|cha|bố|anh|ông|chồng)(?![\p{L}\p{N}_])/iu;
 
 const TTS_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -50,6 +57,7 @@ export const AI_DUB_VOICES = {
     noiseScale: 0.667,
     noiseW: 0.8,
     edgeVoice: 'vi-VN-HoaiMyNeural',
+    edgePitch: '+0Hz',
     speedBias: 1.0,
   },
   male: {
@@ -60,6 +68,7 @@ export const AI_DUB_VOICES = {
     noiseScale: 0.62,
     noiseW: 0.78,
     edgeVoice: 'vi-VN-NamMinhNeural',
+    edgePitch: '-6Hz',
     speedBias: 1.0,
   },
   female_gentle: {
@@ -70,6 +79,7 @@ export const AI_DUB_VOICES = {
     noiseScale: 0.58,
     noiseW: 0.75,
     edgeVoice: 'vi-VN-HoaiMyNeural',
+    edgePitch: '-3Hz',
     speedBias: 0.96,
   },
   male_narrator: {
@@ -80,6 +90,7 @@ export const AI_DUB_VOICES = {
     noiseScale: 0.64,
     noiseW: 0.8,
     edgeVoice: 'vi-VN-NamMinhNeural',
+    edgePitch: '-8Hz',
     speedBias: 1.04,
   },
   female_story: {
@@ -90,6 +101,7 @@ export const AI_DUB_VOICES = {
     noiseScale: 0.65,
     noiseW: 0.82,
     edgeVoice: 'vi-VN-HoaiMyNeural',
+    edgePitch: '+3Hz',
     speedBias: 0.97,
   },
   male_youth: {
@@ -100,6 +112,7 @@ export const AI_DUB_VOICES = {
     noiseScale: 0.68,
     noiseW: 0.82,
     edgeVoice: 'vi-VN-NamMinhNeural',
+    edgePitch: '+5Hz',
     speedBias: 1.04,
   },
   narrator: {
@@ -110,6 +123,7 @@ export const AI_DUB_VOICES = {
     noiseScale: 0.62,
     noiseW: 0.76,
     edgeVoice: 'vi-VN-HoaiMyNeural',
+    edgePitch: '+6Hz',
     speedBias: 1.12,
   },
   male_action: {
@@ -120,6 +134,7 @@ export const AI_DUB_VOICES = {
     noiseScale: 0.72,
     noiseW: 0.85,
     edgeVoice: 'vi-VN-NamMinhNeural',
+    edgePitch: '-2Hz',
     speedBias: 1.1,
   },
 };
@@ -502,6 +517,7 @@ function dispatchNeuralRequest(params, signal) {
             noiseScale: params.noiseScale,
             noiseW: params.noiseW,
             edgeVoice: params.edgeVoice,
+            edgePitch: params.edgePitch,
           })
         )
         .then(
@@ -566,6 +582,7 @@ function dispatchNeuralRequest(params, signal) {
           noiseScale: params.noiseScale,
           noiseW: params.noiseW,
           edgeVoice: params.edgeVoice,
+          edgePitch: params.edgePitch,
         })}\n`
       );
     } catch (err) {
@@ -615,6 +632,7 @@ async function synthesizeViaWorker({
   noiseScale,
   noiseW,
   edgeVoice,
+  edgePitch,
   priority = 'high',
   signal = null,
   flight = null,
@@ -631,6 +649,7 @@ async function synthesizeViaWorker({
     noiseScale,
     noiseW,
     edgeVoice,
+    edgePitch,
   };
   if (activeNeuralCount < MAX_NEURAL_IN_FLIGHT && neuralWaitQueue.length === 0) {
     activeNeuralCount += 1;
@@ -1005,6 +1024,7 @@ export async function synthesizeVietnameseSpeech(
           noiseScale: voiceProfile.noiseScale,
           noiseW: voiceProfile.noiseW,
           edgeVoice: voiceProfile.edgeVoice,
+          edgePitch: voiceProfile.edgePitch || '+0Hz',
           priority: normalizedPriority,
           signal: controller.signal,
           flight,
@@ -1086,15 +1106,190 @@ async function resolveCueSourceVtt({ vttUrl, vttText }) {
     return getCachedCustomVtt(cachedMatch[1]);
   }
 
-  const validated = await assertSafeExternalUrl(trimmedUrl);
-  const response = await fetch(validated.toString(), {
+  const { response } = await fetchWithSafeRedirects(trimmedUrl, {
     headers: { 'user-agent': TTS_USER_AGENT },
-    signal: AbortSignal.timeout(TTS_TIMEOUT_MS),
+    maxRedirects: 3,
+    timeoutMs: TTS_TIMEOUT_MS,
   });
   if (!response.ok) {
     throw new HttpError(502, `Subtitle upstream returned HTTP ${response.status}`, 'Bad Gateway');
   }
-  return srtToWebVtt(await response.text());
+  const rawBuf = await readBufferWithLimit(response, MAX_DUB_VTT_BYTES);
+  const decoded = decodeSubtitleBuffer(rawBuf, response.headers?.get?.('content-type') || '');
+  return srtToWebVtt(decoded);
+}
+
+function inferGenderFromStoryBible(speakerName, storyBibleEntries = []) {
+  const lowerSpk = String(speakerName || '').trim().toLowerCase();
+  if (!lowerSpk || !Array.isArray(storyBibleEntries) || storyBibleEntries.length === 0) {
+    return 'unknown';
+  }
+  for (const entry of storyBibleEntries) {
+    const src = String(entry?.source || '').trim().toLowerCase();
+    const tgt = String(entry?.target || '').trim().toLowerCase();
+    const note = String(entry?.note || '').trim();
+    if (!note) continue;
+    if (lowerSpk === src || lowerSpk === tgt || (tgt && lowerSpk.includes(tgt))) {
+      if (FEMALE_NOTE_RE.test(note)) return 'female';
+      if (MALE_NOTE_RE.test(note)) return 'male';
+    }
+  }
+  return 'unknown';
+}
+
+function formatSpeakerDisplayName(speakerId) {
+  const clean = String(speakerId || '').trim();
+  if (!clean) return '';
+  const numMatch = clean.match(/^spk_(\d+)$/i);
+  if (numMatch) {
+    return `Nhân vật ${numMatch[1]}`;
+  }
+  return clean;
+}
+
+function getVoicePoolForProfile(gender, pitchBand) {
+  if (gender === 'male') {
+    if (pitchBand === 'deep') {
+      return ['male', 'male_narrator', 'male_action', 'male_youth'];
+    }
+    if (pitchBand === 'high') {
+      return ['male_youth', 'male_action', 'male', 'male_narrator'];
+    }
+    return ['male_youth', 'male', 'male_narrator', 'male_action'];
+  }
+  if (gender === 'female') {
+    if (pitchBand === 'high') {
+      return ['female', 'narrator', 'female_story', 'female_gentle'];
+    }
+    if (pitchBand === 'deep') {
+      return ['female_gentle', 'female_story', 'female', 'narrator'];
+    }
+    return ['female', 'female_gentle', 'female_story', 'narrator'];
+  }
+  if (pitchBand === 'deep') {
+    return ['male', 'male_narrator', 'female_gentle', 'male_action', 'female', 'male_youth', 'female_story', 'narrator'];
+  }
+  if (pitchBand === 'high') {
+    return ['female', 'female_gentle', 'male_youth', 'narrator', 'female_story', 'male', 'male_action', 'male_narrator'];
+  }
+  return ['female', 'male', 'female_gentle', 'male_youth', 'female_story', 'male_narrator', 'narrator', 'male_action'];
+}
+
+export function assignMultiSpeakerVoices(cues, options = {}) {
+  if (!Array.isArray(cues) || cues.length === 0) {
+    return Array.isArray(cues) ? cues : [];
+  }
+  const hasAnySpeakerMeta = cues.some(
+    (cue) =>
+      (typeof cue?.speaker === 'string' && cue.speaker.trim()) ||
+      (typeof cue?.gender === 'string' && cue.gender.trim()) ||
+      (typeof cue?.pitchBand === 'string' && cue.pitchBand.trim())
+  );
+  if (!hasAnySpeakerMeta) {
+    return cues;
+  }
+
+  const storyBibleEntries = Array.isArray(options?.storyBibleEntries)
+    ? options.storyBibleEntries
+    : [];
+
+  const speakerStats = new Map();
+  let anonIdx = 0;
+
+  for (const cue of cues) {
+    const rawSpeaker = typeof cue?.speaker === 'string' ? cue.speaker.trim() : '';
+    const rawGender = typeof cue?.gender === 'string' ? cue.gender.trim().toLowerCase() : '';
+    const rawPitch = typeof cue?.pitchBand === 'string' ? cue.pitchBand.trim().toLowerCase() : '';
+    if (!rawSpeaker && !rawGender && !rawPitch) {
+      continue;
+    }
+    const key = rawSpeaker ? rawSpeaker.toLowerCase() : `__anon_${rawGender || 'u'}_${rawPitch || 'm'}`;
+    if (!speakerStats.has(key)) {
+      anonIdx += 1;
+      const canonicalSpeaker = rawSpeaker || `spk_${anonIdx}`;
+      speakerStats.set(key, {
+        speaker: canonicalSpeaker,
+        speakerName: formatSpeakerDisplayName(canonicalSpeaker),
+        genderCounts: { male: 0, female: 0, unknown: 0 },
+        pitchCounts: { deep: 0, mid: 0, high: 0 },
+      });
+    }
+    const rec = speakerStats.get(key);
+    if (rawGender === 'male' || rawGender === 'female') {
+      rec.genderCounts[rawGender] += 1;
+    } else {
+      rec.genderCounts.unknown += 1;
+    }
+    if (rawPitch === 'deep' || rawPitch === 'mid' || rawPitch === 'high') {
+      rec.pitchCounts[rawPitch] += 1;
+    }
+  }
+
+  const usedVoices = new Set();
+  const assignments = new Map();
+  let poolCursor = 0;
+
+  for (const [key, rec] of speakerStats.entries()) {
+    let resolvedGender = 'unknown';
+    if (rec.genderCounts.male > rec.genderCounts.female && rec.genderCounts.male > 0) {
+      resolvedGender = 'male';
+    } else if (rec.genderCounts.female > rec.genderCounts.male && rec.genderCounts.female > 0) {
+      resolvedGender = 'female';
+    } else {
+      resolvedGender = inferGenderFromStoryBible(rec.speaker, storyBibleEntries);
+    }
+
+    let dominantPitch = 'mid';
+    if (rec.pitchCounts.deep >= rec.pitchCounts.mid && rec.pitchCounts.deep > rec.pitchCounts.high && rec.pitchCounts.deep > 0) {
+      dominantPitch = 'deep';
+    } else if (rec.pitchCounts.high > rec.pitchCounts.mid && rec.pitchCounts.high >= rec.pitchCounts.deep && rec.pitchCounts.high > 0) {
+      dominantPitch = 'high';
+    }
+
+    if (resolvedGender === 'unknown') {
+      if (dominantPitch === 'deep' && rec.pitchCounts.deep > 0) {
+        resolvedGender = 'male';
+      } else if (dominantPitch === 'high' && rec.pitchCounts.high > 0) {
+        resolvedGender = 'female';
+      }
+    }
+
+    const pool = getVoicePoolForProfile(resolvedGender, dominantPitch);
+    let chosenVoice = pool.find((voiceId) => !usedVoices.has(voiceId));
+    if (!chosenVoice) {
+      chosenVoice = pool[poolCursor % pool.length];
+    }
+    usedVoices.add(chosenVoice);
+    poolCursor += 1;
+
+    assignments.set(key, {
+      speaker: rec.speaker,
+      speakerName: rec.speakerName,
+      gender: resolvedGender,
+      suggestedVoice: chosenVoice,
+    });
+  }
+
+  return cues.map((cue) => {
+    const rawSpeaker = typeof cue?.speaker === 'string' ? cue.speaker.trim() : '';
+    const rawGender = typeof cue?.gender === 'string' ? cue.gender.trim().toLowerCase() : '';
+    const rawPitch = typeof cue?.pitchBand === 'string' ? cue.pitchBand.trim().toLowerCase() : '';
+    if (!rawSpeaker && !rawGender && !rawPitch) {
+      return cue;
+    }
+    const key = rawSpeaker ? rawSpeaker.toLowerCase() : `__anon_${rawGender || 'u'}_${rawPitch || 'm'}`;
+    const assigned = assignments.get(key);
+    if (!assigned) {
+      return cue;
+    }
+    return {
+      ...cue,
+      speaker: assigned.speaker,
+      speakerName: assigned.speakerName,
+      gender: assigned.gender,
+      suggestedVoice: assigned.suggestedVoice,
+    };
+  });
 }
 
 export async function loadAiDubCues({
@@ -1128,8 +1323,15 @@ export async function loadAiDubCues({
     return { cues: [], totalCues: 0 };
   }
 
+  const titleSlug =
+    typeof context?.titleSlug === 'string' && context.titleSlug.trim() ? context.titleSlug.trim() : '';
+  const storyBibleEntries = titleSlug
+    ? (await loadUserStoryBibleGlossary(titleSlug).catch(() => null))?.entries || []
+    : [];
+
   if (!translateToVi || alreadyTranslated) {
-    return { cues, totalCues: cues.length };
+    const routed = assignMultiSpeakerVoices(cues, { storyBibleEntries });
+    return { cues: routed, totalCues: routed.length };
   }
 
   if (progressive && cues.length > PROGRESSIVE_DUB_THRESHOLD) {
@@ -1139,8 +1341,9 @@ export async function loadAiDubCues({
       apiPublicUrl,
       startSeconds,
     });
+    const routed = assignMultiSpeakerVoices(res.cues, { storyBibleEntries });
     return {
-      cues: res.cues,
+      cues: routed,
       totalCues: res.cueCount,
       track: res.track,
       progressiveJob: res.progressiveJob,
@@ -1156,7 +1359,8 @@ export async function loadAiDubCues({
     ...cue,
     text: translated[idx] || cue.text,
   }));
-  return { cues: out, totalCues: out.length };
+  const routed = assignMultiSpeakerVoices(out, { storyBibleEntries });
+  return { cues: routed, totalCues: routed.length };
 }
 
 export function clearAiDubCaches() {

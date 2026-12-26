@@ -478,3 +478,164 @@ test('createLivePlaybackSession populates skipMarkers from exact episode and ser
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test('skip-markers supports optional recap bounds, community median consensus, admin clear, and PG 9-col / 42703 fallback', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skip-markers-recap-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+
+  try {
+    // Rejects invalid recap bounds
+    await assert.rejects(
+      () =>
+        submitSkipMarkers({
+          user: { id: 'u1', role: 'viewer' },
+          titleSlug: 'recap-show',
+          episodeNumber: 2,
+          recapStartSeconds: 0,
+        }),
+      (err) => err?.statusCode === 400
+    );
+    await assert.rejects(
+      () =>
+        submitSkipMarkers({
+          user: { id: 'u1', role: 'viewer' },
+          titleSlug: 'recap-show',
+          episodeNumber: 2,
+          recapStartSeconds: 10,
+          recapEndSeconds: 15,
+        }),
+      (err) => err?.statusCode === 400
+    );
+    await assert.rejects(
+      () =>
+        submitSkipMarkers({
+          user: { id: 'u1', role: 'viewer' },
+          titleSlug: 'recap-show',
+          episodeNumber: 2,
+          recapStartSeconds: 0,
+          recapEndSeconds: 601,
+        }),
+      (err) => err?.statusCode === 400
+    );
+
+    // Recap-only submission + community median ignores outlier
+    await submitSkipMarkers({
+      user: { id: 'u1', role: 'viewer' },
+      titleSlug: 'recap-show',
+      episodeNumber: 2,
+      recapStartSeconds: 0,
+      recapEndSeconds: 45,
+    });
+    await submitSkipMarkers({
+      user: { id: 'u2', role: 'viewer' },
+      titleSlug: 'recap-show',
+      episodeNumber: 2,
+      recapStartSeconds: 2,
+      recapEndSeconds: 48,
+    });
+    const recapConsensus = await submitSkipMarkers({
+      user: { id: 'u3', role: 'viewer' },
+      titleSlug: 'recap-show',
+      episodeNumber: 2,
+      recapStartSeconds: 300,
+      recapEndSeconds: 500,
+    });
+    assert.deepEqual(recapConsensus.skipMarkers, {
+      introStartSeconds: null,
+      introEndSeconds: null,
+      outroStartSeconds: null,
+      recapStartSeconds: 2,
+      recapEndSeconds: 48,
+      source: 'community',
+    });
+
+    // Admin sets recap + intro, then clears recap cleanly
+    const adminRecap = await submitSkipMarkers({
+      user: { id: 'admin-1', role: 'admin' },
+      titleSlug: 'recap-show',
+      episodeNumber: 2,
+      introStartSeconds: 50,
+      introEndSeconds: 140,
+      recapStartSeconds: 0,
+      recapEndSeconds: 45,
+    });
+    assert.deepEqual(adminRecap.skipMarkers, {
+      introStartSeconds: 50,
+      introEndSeconds: 140,
+      outroStartSeconds: null,
+      recapStartSeconds: 0,
+      recapEndSeconds: 45,
+      source: 'admin',
+    });
+
+    const clearedRecap = await submitSkipMarkers({
+      user: { id: 'admin-1', role: 'admin' },
+      titleSlug: 'recap-show',
+      episodeNumber: 2,
+      introStartSeconds: 50,
+      introEndSeconds: 140,
+      recapStartSeconds: null,
+      recapEndSeconds: null,
+    });
+    assert.deepEqual(clearedRecap.skipMarkers, {
+      introStartSeconds: 50,
+      introEndSeconds: 140,
+      outroStartSeconds: null,
+      source: 'admin',
+    });
+
+    // Postgres 9-column insert/select stores recap_start_seconds & recap_end_seconds
+    env.hasDatabaseUrl = true;
+    const pgTable = new Map();
+    _setSkipMarkersDbQueryForTests(async (sql, params) => {
+      if (sql.includes('INSERT INTO movie.episode_skip_markers')) {
+        const [slug, epNum, iStart, iEnd, oStart, submissionsJson, isAdminOverride, rStart, rEnd] = params;
+        pgTable.set(`${slug}::${epNum}`, {
+          title_slug: slug,
+          episode_number: epNum,
+          intro_start_seconds: iStart,
+          intro_end_seconds: iEnd,
+          outro_start_seconds: oStart,
+          recap_start_seconds: rStart ?? null,
+          recap_end_seconds: rEnd ?? null,
+          submissions: JSON.parse(submissionsJson),
+          is_admin_override: isAdminOverride,
+          updated_at: new Date().toISOString(),
+        });
+        return { rows: [], rowCount: 1 };
+      }
+      const [slug, epNum] = params;
+      const row = pgTable.get(`${slug}::${epNum ?? 0}`);
+      return { rows: row ? [row] : [] };
+    });
+
+    await submitSkipMarkers({
+      user: { id: 'pg-admin', role: 'admin' },
+      titleSlug: 'pg-recap-show',
+      episodeNumber: 4,
+      introStartSeconds: 60,
+      introEndSeconds: 145,
+      recapStartSeconds: 0,
+      recapEndSeconds: 55,
+      outroStartSeconds: 1320,
+    });
+    const pgRecap = await getSkipMarkers({ titleSlug: 'pg-recap-show', episodeNumber: 4 });
+    assert.deepEqual(pgRecap, {
+      introStartSeconds: 60,
+      introEndSeconds: 145,
+      outroStartSeconds: 1320,
+      recapStartSeconds: 0,
+      recapEndSeconds: 55,
+      source: 'admin',
+    });
+  } finally {
+    _setSkipMarkersDbQueryForTests(null);
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});

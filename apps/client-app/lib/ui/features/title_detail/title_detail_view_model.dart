@@ -17,9 +17,9 @@ import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/api_error.dart';
 import '../../../domain/models/billing_models.dart';
 import '../../../domain/models/offline_models.dart';
+import '../../../domain/models/offline_vault_models.dart';
 import '../../../domain/models/review_models.dart';
 import '../../../domain/models/title_models.dart';
-import '../../../domain/models/offline_vault_models.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../core/user_error_formatter.dart';
@@ -77,6 +77,7 @@ class TitleDetailViewModel extends ChangeNotifier {
       load();
     }
   }
+
   int _lastSyncVersion = 0;
   int _lastProgressVersion = 0;
   int _lastWatchlistVersion = 0;
@@ -140,27 +141,31 @@ class TitleDetailViewModel extends ChangeNotifier {
   Future<void> _refreshSyncedTitleState() async {
     final epoch = ++_syncStateEpoch;
     final fetched = detail;
-    if (fetched != null) {
-      try {
-        final nextProgress =
-            await _catalogRepository.getLatestTitleProgress(slug);
-        if (_disposed || epoch != _syncStateEpoch) return;
-        latestProgress = nextProgress;
-      } catch (_) {}
-      try {
-        final localSaved =
-            await _catalogRepository.isTitleInLocalWatchlist(fetched.id);
-        if (_disposed || epoch != _syncStateEpoch) return;
-        isInWatchlist = localSaved;
-        if (_authSession.isSignedIn) {
-          final watchlist =
-              await _catalogRepository.fetchWatchlist(includeRemote: true);
-          if (_disposed || epoch != _syncStateEpoch) return;
-          isInWatchlist = watchlist.any((item) => item.id == fetched.id);
-        }
-      } catch (_) {}
-    }
     await Future.wait([
+      if (fetched != null)
+        () async {
+          try {
+            final nextProgress =
+                await _catalogRepository.getLatestTitleProgress(slug);
+            if (_disposed || epoch != _syncStateEpoch) return;
+            latestProgress = nextProgress;
+          } catch (_) {}
+        }(),
+      if (fetched != null)
+        () async {
+          try {
+            final localSaved =
+                await _catalogRepository.isTitleInLocalWatchlist(fetched.id);
+            if (_disposed || epoch != _syncStateEpoch) return;
+            isInWatchlist = localSaved;
+            if (_authSession.isSignedIn) {
+              final watchlist =
+                  await _catalogRepository.fetchWatchlist(includeRemote: true);
+              if (_disposed || epoch != _syncStateEpoch) return;
+              isInWatchlist = watchlist.any((item) => item.id == fetched.id);
+            }
+          } catch (_) {}
+        }(),
       refreshRentalStatus(notify: false),
       refreshUnlocksAndPlan(notify: false),
       refreshReminderStatus(notify: false),
@@ -207,6 +212,7 @@ class TitleDetailViewModel extends ChangeNotifier {
   bool hasPaidSubscription = false;
   bool hasReminder = false;
   bool isUpdatingReminder = false;
+  int _loadEpoch = 0;
   int _reviewsEpoch = 0;
   int _syncStateEpoch = 0;
 
@@ -244,6 +250,7 @@ class TitleDetailViewModel extends ChangeNotifier {
   bool _disposed = false;
 
   Future<void> load() async {
+    final epoch = ++_loadEpoch;
     isLoading = true;
     isBlockedByKidsMode = false;
     errorMessage = null;
@@ -255,13 +262,17 @@ class TitleDetailViewModel extends ChangeNotifier {
         slug,
         isKids: kids,
       );
-      if (_disposed) return;
+      if (_disposed || epoch != _loadEpoch) return;
       if (kids && !isKidsSafeTitle(fetched)) {
         detail = null;
         isBlockedByKidsMode = true;
+        isLoading = false;
+        notifyListeners();
         return;
       }
+
       detail = fetched;
+      isLoading = false;
       if (!fetched.isUpcoming) {
         final episodes = fetched.allEpisodes;
         if (episodes.isNotEmpty) {
@@ -270,39 +281,85 @@ class TitleDetailViewModel extends ChangeNotifier {
           );
         }
       }
+      notifyListeners();
 
-      final localDownloads = await _offlineRepository.syncAndListDownloads();
-      if (_disposed) return;
-      downloadedEpisodeIds
-        ..clear()
-        ..addAll(localDownloads.map((d) => d.episodeId));
-
-      latestProgress = await _catalogRepository.getLatestTitleProgress(slug);
-      if (_disposed) return;
-
-      final localSaved =
-          await _catalogRepository.isTitleInLocalWatchlist(fetched.id);
-      if (_disposed) return;
-      isInWatchlist = localSaved;
-      if (_authSession.isSignedIn) {
-        try {
-          final watchlist =
-              await _catalogRepository.fetchWatchlist(includeRemote: true);
-          if (_disposed) return;
-          isInWatchlist =
-              localSaved || watchlist.any((item) => item.id == fetched.id);
-        } catch (_) {}
+      void notifyIfCurrent() {
+        if (!_disposed && epoch == _loadEpoch) {
+          notifyListeners();
+        }
       }
 
       await Future.wait([
+        () async {
+          try {
+            final localDownloads =
+                await _offlineRepository.syncAndListDownloads();
+            if (_disposed || epoch != _loadEpoch) return;
+            downloadedEpisodeIds
+              ..clear()
+              ..addAll(localDownloads.map((d) => d.episodeId));
+            if (downloadedEpisodeIds.isNotEmpty) {
+              notifyIfCurrent();
+            }
+          } catch (_) {}
+        }(),
+        () async {
+          try {
+            final nextProgress =
+                await _catalogRepository.getLatestTitleProgress(slug);
+            if (_disposed || epoch != _loadEpoch) return;
+            if (latestProgress != nextProgress) {
+              latestProgress = nextProgress;
+              notifyIfCurrent();
+            }
+          } catch (_) {}
+        }(),
+        () async {
+          try {
+            final localSaved =
+                await _catalogRepository.isTitleInLocalWatchlist(fetched.id);
+            if (_disposed || epoch != _loadEpoch) return;
+            if (isInWatchlist != localSaved) {
+              isInWatchlist = localSaved;
+              notifyIfCurrent();
+            }
+            if (_authSession.isSignedIn) {
+              final watchlist =
+                  await _catalogRepository.fetchWatchlist(includeRemote: true);
+              if (_disposed || epoch != _loadEpoch) return;
+              final nextSaved =
+                  localSaved || watchlist.any((item) => item.id == fetched.id);
+              if (isInWatchlist != nextSaved) {
+                isInWatchlist = nextSaved;
+                notifyIfCurrent();
+              }
+            }
+          } catch (_) {}
+        }(),
         _loadReviewsInternal(notifyLoading: false),
-        _loadFallbackRecommendations(fetched),
-        refreshRentalStatus(notify: false),
-        refreshUnlocksAndPlan(notify: false),
-        refreshReminderStatus(notify: false),
+        () async {
+          await _loadFallbackRecommendations(fetched);
+          if (fallbackRelatedTitles.isNotEmpty) {
+            notifyIfCurrent();
+          }
+        }(),
+        () async {
+          await refreshRentalStatus(notify: false);
+          if (rentalStatus != null) {
+            notifyIfCurrent();
+          }
+        }(),
+        () async {
+          await refreshUnlocksAndPlan(notify: false);
+          notifyIfCurrent();
+        }(),
+        () async {
+          await refreshReminderStatus(notify: false);
+          notifyIfCurrent();
+        }(),
       ]);
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _loadEpoch) return;
       if (isKidsMode && e is DomainApiException && e.statusCode == 403) {
         detail = null;
         isBlockedByKidsMode = true;
@@ -310,7 +367,7 @@ class TitleDetailViewModel extends ChangeNotifier {
         errorMessage = formatUserError(e);
       }
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _loadEpoch) {
         isLoading = false;
         notifyListeners();
       }
@@ -460,11 +517,15 @@ class TitleDetailViewModel extends ChangeNotifier {
       ];
 
       final nextTotal = existingIndex >= 0
-          ? math.max(current?.total ?? updatedReviews.length, updatedReviews.length)
+          ? math.max(
+              current?.total ?? updatedReviews.length,
+              updatedReviews.length,
+            )
           : math.max((current?.total ?? 0) + 1, result.userSummary.totalReviews);
 
       reviewsResponse = TitleReviewsResponse(
-        titleSlug: current?.titleSlug.isNotEmpty == true ? current!.titleSlug : slug,
+        titleSlug:
+            current?.titleSlug.isNotEmpty == true ? current!.titleSlug : slug,
         userSummary: result.userSummary,
         myReview: result.review,
         externalRatings: current?.externalRatings ?? const [],

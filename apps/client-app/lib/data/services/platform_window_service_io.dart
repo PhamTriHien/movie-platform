@@ -108,14 +108,63 @@ class PlatformWindowService implements WindowControlPort {
     }
   }
 
+  Map<String, Object?> _buildOptionalPipArgs({
+    double? aspectWidth,
+    double? aspectHeight,
+    Rect? sourceRect,
+    String? title,
+    String? subtitle,
+  }) {
+    final args = <String, Object?>{};
+    if (aspectWidth != null && aspectWidth.isFinite && aspectWidth > 0) {
+      args['aspectWidth'] = aspectWidth;
+    }
+    if (aspectHeight != null && aspectHeight.isFinite && aspectHeight > 0) {
+      args['aspectHeight'] = aspectHeight;
+    }
+    if (sourceRect != null &&
+        !sourceRect.isEmpty &&
+        sourceRect.left.isFinite &&
+        sourceRect.top.isFinite &&
+        sourceRect.right.isFinite &&
+        sourceRect.bottom.isFinite) {
+      args['sourceRect'] = <String, int>{
+        'left': sourceRect.left.round(),
+        'top': sourceRect.top.round(),
+        'right': sourceRect.right.round(),
+        'bottom': sourceRect.bottom.round(),
+      };
+    }
+    if (title != null) {
+      args['title'] = title;
+    }
+    if (subtitle != null) {
+      args['subtitle'] = subtitle;
+    }
+    return args;
+  }
+
   @override
-  Future<bool> enterPictureInPicture() async {
+  Future<bool> enterPictureInPicture({
+    double? aspectWidth,
+    double? aspectHeight,
+    Rect? sourceRect,
+    String? title,
+    String? subtitle,
+  }) async {
     if (!Platform.isAndroid && !Platform.isWindows) return false;
     _ensureHandlerRegistered();
     try {
-      final entered = await _channel.invokeMethod<bool>(
-        'enterPictureInPicture',
+      final args = _buildOptionalPipArgs(
+        aspectWidth: aspectWidth,
+        aspectHeight: aspectHeight,
+        sourceRect: sourceRect,
+        title: title,
+        subtitle: subtitle,
       );
+      final entered = args.isEmpty
+          ? await _channel.invokeMethod<bool>('enterPictureInPicture')
+          : await _channel.invokeMethod<bool>('enterPictureInPicture', args);
       return entered ?? false;
     } on MissingPluginException {
       return false;
@@ -160,16 +209,29 @@ class PlatformWindowService implements WindowControlPort {
   Future<bool> setPipPlaybackState({
     required bool isPlaying,
     bool autoEnterEnabled = false,
+    double? aspectWidth,
+    double? aspectHeight,
+    Rect? sourceRect,
+    String? title,
+    String? subtitle,
   }) async {
     if (!Platform.isAndroid && !Platform.isWindows) return false;
     _ensureHandlerRegistered();
     try {
+      final args = <String, Object?>{
+        'isPlaying': isPlaying,
+        'autoEnterEnabled': autoEnterEnabled,
+        ..._buildOptionalPipArgs(
+          aspectWidth: aspectWidth,
+          aspectHeight: aspectHeight,
+          sourceRect: sourceRect,
+          title: title,
+          subtitle: subtitle,
+        ),
+      };
       final updated = await _channel.invokeMethod<bool>(
         'setPipPlaybackState',
-        {
-          'isPlaying': isPlaying,
-          'autoEnterEnabled': autoEnterEnabled,
-        },
+        args,
       );
       return updated ?? false;
     } on MissingPluginException {
@@ -183,6 +245,8 @@ class PlatformWindowService implements WindowControlPort {
   Future<bool> updateMediaMetadata({
     required String title,
     String? subtitle,
+    String? artist,
+    String? album,
     String? artworkUrl,
     required bool isPlaying,
     bool canGoNext = false,
@@ -201,6 +265,8 @@ class PlatformWindowService implements WindowControlPort {
         {
           'title': title,
           'subtitle': subtitle,
+          'artist': artist,
+          'album': album,
           'artworkUrl': artworkUrl,
           'isPlaying': isPlaying,
           'canGoNext': canGoNext,
@@ -214,6 +280,16 @@ class PlatformWindowService implements WindowControlPort {
       return false;
     }
   }
+
+  @override
+  Future<void> updateMediaPositionState({
+    required double durationSeconds,
+    required double positionSeconds,
+    double playbackRate = 1.0,
+  }) async {}
+
+  @override
+  Future<void> syncThemeColor(String hex) async {}
 
   @override
   Future<void> setScreenBrightness(double brightness) async {

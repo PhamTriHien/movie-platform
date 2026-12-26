@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
 import WebSocket from 'ws';
+import { HttpError } from '../../common/errors.js';
 import {
   ALLOWED_WATCH_PARTY_REACTIONS,
+  IDLE_ROOM_EVICTION_MS,
+  MAX_WATCH_PARTY_ROOMS,
+  ROOM_EVICTED_CLOSE_CODE,
   clearWatchPartyRoomsForTests,
   createWatchPartyRoom,
   getInternalWatchPartyRoom,
@@ -59,7 +63,7 @@ function connectClient(url) {
   return { ws, messages, nextMessage, closePromise };
 }
 
-test('Watch Party 2.0 assigns 12-char clientId roster, stamps serverTimeMs, and projects live clock-drift playhead', async () => {
+test('Watch Party 2.0 emits single authoritative room_snapshot on connect, assigns 12-char clientId roster, projects live playhead, and handles clock_ping/clock_pong', async () => {
   clearWatchPartyRoomsForTests();
   const created = createWatchPartyRoom({
     titleSlug: 'attack-on-titan',
@@ -82,14 +86,33 @@ test('Watch Party 2.0 assigns 12-char clientId roster, stamps serverTimeMs, and 
   );
 
   try {
-    const hostState = await host.nextMessage((m) => m.type === 'room_state');
-    const guestState = await guest.nextMessage((m) => m.type === 'room_state');
+    const hostSnap = await host.nextMessage((m) => m.type === 'room_snapshot');
+    const guestSnap = await guest.nextMessage((m) => m.type === 'room_snapshot');
 
-    assert.equal(hostState.selfClientId.length, 12);
-    assert.equal(guestState.selfClientId.length, 12);
-    assert.notEqual(hostState.selfClientId, guestState.selfClientId);
-    assert.equal(typeof hostState.serverTimeMs, 'number');
-    assert.equal(typeof guestState.state.serverTimeMs, 'number');
+    await waitMs(40);
+    // Single authoritative room_snapshot on connect (no duplicate room_state emitted immediately)
+    assert.equal(host.messages.some((m) => m.type === 'room_state'), false);
+    assert.equal(guest.messages.some((m) => m.type === 'room_state'), false);
+
+    assert.equal(hostSnap.selfClientId.length, 12);
+    assert.equal(guestSnap.selfClientId.length, 12);
+    assert.notEqual(hostSnap.selfClientId, guestSnap.selfClientId);
+    assert.equal(typeof hostSnap.serverTimeMs, 'number');
+    assert.equal(typeof guestSnap.state.serverTimeMs, 'number');
+    assert.equal(hostSnap.participantCount, 1);
+
+    // Explicit request_sync still returns room_state on demand
+    guest.ws.send(JSON.stringify({ type: 'request_sync' }));
+    const explicitState = await guest.nextMessage((m) => m.type === 'room_state');
+    assert.equal(explicitState.selfClientId, guestSnap.selfClientId);
+
+    // Lightweight clock calibration via clock_ping -> clock_pong
+    const clientSentAtMs = Date.now() - 1234;
+    guest.ws.send(JSON.stringify({ type: 'clock_ping', clientSentAtMs }));
+    const clockPong = await guest.nextMessage((m) => m.type === 'clock_pong');
+    assert.equal(clockPong.clientSentAtMs, clientSentAtMs);
+    assert.equal(typeof clockPong.serverTimeMs, 'number');
+    assert.ok(clockPong.serverTimeMs > 0);
 
     const rosterUpdate = await host.nextMessage(
       (m) => m.type === 'participants_update' && m.participants.length === 2
@@ -123,25 +146,85 @@ test('Watch Party 2.0 assigns 12-char clientId roster, stamps serverTimeMs, and 
     assert.ok(syncMsg.serverTimeMs >= beforeSyncMs);
     assert.equal(syncMsg.serverTimeMs, syncMsg.state.serverTimeMs);
 
-    // Wait 250ms then connect a late joiner -> room_state projects live playhead forward
     await waitMs(250);
     const lateGuest = connectClient(
       `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${created.code}&name=Hoa`
     );
     try {
-      const lateState = await lateGuest.nextMessage((m) => m.type === 'room_state');
-      assert.equal(lateState.state.isPlaying, true);
+      const lateSnap = await lateGuest.nextMessage((m) => m.type === 'room_snapshot');
+      assert.equal(lateSnap.state.isPlaying, true);
       assert.ok(
-        lateState.state.positionSeconds >= 120.65,
-        `Expected projected position >= 120.65, got ${lateState.state.positionSeconds}`
+        lateSnap.state.positionSeconds >= 120.65,
+        `Expected projected position >= 120.65, got ${lateSnap.state.positionSeconds}`
       );
-      assert.ok(lateState.serverTimeMs >= syncMsg.serverTimeMs + 200);
+      assert.ok(lateSnap.serverTimeMs >= syncMsg.serverTimeMs + 200);
     } finally {
       lateGuest.ws.close();
     }
   } finally {
     host.ws.close();
     guest.ws.close();
+    wsBridge.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Watch Party 2.0 blocks unauthenticated ?role=host first-join hijack and supports WS auth frame with hostToken', async () => {
+  clearWatchPartyRoomsForTests();
+  const created = createWatchPartyRoom({
+    titleSlug: 'one-piece',
+    titleName: 'One Piece',
+    episodeId: 'ep-1000',
+    hostName: 'RealHost',
+  });
+
+  const server = http.createServer();
+  const wsBridge = attachWatchPartyWebSocketServer(server);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  // Attacker connects FIRST with ?role=host and no hostToken -> MUST NOT gain host
+  const attacker = connectClient(
+    `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${created.code}&name=Attacker&role=host`
+  );
+  // Real host connects without token in URL, then authenticates via initial { type: 'auth', hostToken } frame
+  const realHost = connectClient(
+    `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${created.code}&name=RealHost`
+  );
+
+  try {
+    const attackerSnap = await attacker.nextMessage((m) => m.type === 'room_snapshot');
+    assert.equal(attackerSnap.selfIsHost, false);
+
+    const realHostSnap = await realHost.nextMessage((m) => m.type === 'room_snapshot');
+    assert.equal(realHostSnap.selfIsHost, false);
+
+    // Invalid auth frame rejected
+    attacker.ws.send(JSON.stringify({ type: 'auth', hostToken: 'wrong-token' }));
+    const authErr = await attacker.nextMessage((m) => m.type === 'auth_error');
+    assert.equal(authErr.code, 'INVALID_HOST_TOKEN');
+
+    // Attacker state_sync is ignored
+    attacker.ws.send(JSON.stringify({ type: 'state_sync', isPlaying: true, positionSeconds: 999 }));
+
+    // Real host authenticates via WS frame
+    realHost.ws.send(JSON.stringify({ type: 'auth', hostToken: created.hostToken }));
+    const authOk = await realHost.nextMessage((m) => m.type === 'auth_ok');
+    assert.equal(authOk.selfIsHost, true);
+    assert.equal(authOk.isHost, true);
+
+    realHost.ws.send(JSON.stringify({ type: 'state_sync', isPlaying: true, positionSeconds: 33.5 }));
+    const synced = await attacker.nextMessage(
+      (m) => m.type === 'state_sync' && m.state.positionSeconds === 33.5
+    );
+    assert.equal(synced.state.updatedBy, 'RealHost');
+    assert.equal(
+      realHost.messages.some((m) => m.type === 'state_sync' && m.state.positionSeconds === 999),
+      false
+    );
+  } finally {
+    attacker.ws.close();
+    realHost.ws.close();
     wsBridge.close();
     await new Promise((resolve) => server.close(resolve));
   }
@@ -169,27 +252,24 @@ test('Watch Party 2.0 enforces reaction emoji allowlist and 400ms per-socket rat
   );
 
   try {
-    await host.nextMessage((m) => m.type === 'room_state');
-    const guestState = await guest.nextMessage((m) => m.type === 'room_state');
+    await host.nextMessage((m) => m.type === 'room_snapshot');
+    const guestSnap = await guest.nextMessage((m) => m.type === 'room_snapshot');
     assert.deepEqual(ALLOWED_WATCH_PARTY_REACTIONS, ['🔥', '😂', '😮', '❤️', '👏', '😢', '🍿', '⚡']);
 
-    // Disallowed emoji rejected and never broadcast
     guest.ws.send(JSON.stringify({ type: 'reaction', emoji: '💩' }));
     const invalidErr = await guest.nextMessage(
       (m) => m.type === 'error' && m.code === 'INVALID_REACTION'
     );
     assert.ok(invalidErr.message);
 
-    // Valid allowlisted emoji broadcasts to entire room (both guest & host)
     guest.ws.send(JSON.stringify({ type: 'reaction', emoji: '🔥' }));
     const hostReaction = await host.nextMessage((m) => m.type === 'reaction' && m.emoji === '🔥');
     const guestReaction = await guest.nextMessage((m) => m.type === 'reaction' && m.emoji === '🔥');
-    assert.equal(hostReaction.clientId, guestState.selfClientId);
+    assert.equal(hostReaction.clientId, guestSnap.selfClientId);
     assert.equal(hostReaction.displayName, 'GuestB');
     assert.equal(typeof hostReaction.serverTimeMs, 'number');
     assert.equal(guestReaction.emoji, '🔥');
 
-    // Immediate second reaction within 400ms is rate-limited
     guest.ws.send(JSON.stringify({ type: 'reaction', emoji: '😂' }));
     const rateErr = await guest.nextMessage(
       (m) => m.type === 'error' && m.code === 'REACTION_RATE_LIMITED'
@@ -200,11 +280,10 @@ test('Watch Party 2.0 enforces reaction emoji allowlist and 400ms per-socket rat
       false
     );
 
-    // After 430ms cooldown, next reaction succeeds
     await waitMs(430);
     guest.ws.send(JSON.stringify({ type: 'reaction', emoji: '⚡' }));
     const secondReaction = await host.nextMessage((m) => m.type === 'reaction' && m.emoji === '⚡');
-    assert.equal(secondReaction.clientId, guestState.selfClientId);
+    assert.equal(secondReaction.clientId, guestSnap.selfClientId);
   } finally {
     host.ws.close();
     guest.ws.close();
@@ -238,31 +317,28 @@ test('Watch Party 2.0 supports host-only kick_participant (code 4003) and transf
   );
 
   try {
-    const hostState = await host.nextMessage((m) => m.type === 'room_state');
-    const guest1State = await guest1.nextMessage((m) => m.type === 'room_state');
-    const guest2State = await guest2.nextMessage((m) => m.type === 'room_state');
+    const hostSnap = await host.nextMessage((m) => m.type === 'room_snapshot');
+    const guest1Snap = await guest1.nextMessage((m) => m.type === 'room_snapshot');
+    const guest2Snap = await guest2.nextMessage((m) => m.type === 'room_snapshot');
 
-    // Non-host cannot kick or transfer host
     guest1.ws.send(
-      JSON.stringify({ type: 'kick_participant', targetClientId: guest2State.selfClientId })
+      JSON.stringify({ type: 'kick_participant', targetClientId: guest2Snap.selfClientId })
     );
     const kickDenied = await guest1.nextMessage(
       (m) => m.type === 'error' && m.code === 'HOST_ONLY'
     );
     assert.ok(kickDenied.message);
 
-    // Host cannot kick themselves
     host.ws.send(
-      JSON.stringify({ type: 'kick_participant', targetClientId: hostState.selfClientId })
+      JSON.stringify({ type: 'kick_participant', targetClientId: hostSnap.selfClientId })
     );
     const selfKickErr = await host.nextMessage(
       (m) => m.type === 'error' && m.code === 'CANNOT_KICK_HOST'
     );
     assert.ok(selfKickErr.message);
 
-    // Host kicks guest1 -> receives kicked event + close code 4003, room gets participants_update
     host.ws.send(
-      JSON.stringify({ type: 'kick_participant', targetClientId: guest1State.selfClientId })
+      JSON.stringify({ type: 'kick_participant', targetClientId: guest1Snap.selfClientId })
     );
     const kickedMsg = await guest1.nextMessage((m) => m.type === 'kicked');
     assert.equal(kickedMsg.reason, 'Chủ phòng đã mời bạn khỏi phòng xem chung.');
@@ -273,14 +349,13 @@ test('Watch Party 2.0 supports host-only kick_participant (code 4003) and transf
       (m) =>
         m.type === 'participants_update' &&
         m.participantCount === 2 &&
-        !m.participants.some((p) => p.clientId === guest1State.selfClientId)
+        !m.participants.some((p) => p.clientId === guest1Snap.selfClientId)
     );
     assert.equal(afterKickUpdate.participants.length, 2);
 
-    // Host transfers host role to guest2 -> fresh hostToken issued, old hostToken invalidated
     const oldToken = created.hostToken;
     host.ws.send(
-      JSON.stringify({ type: 'transfer_host', targetClientId: guest2State.selfClientId })
+      JSON.stringify({ type: 'transfer_host', targetClientId: guest2Snap.selfClientId })
     );
 
     const promoted = await guest2.nextMessage((m) => m.type === 'host_promoted');
@@ -293,18 +368,17 @@ test('Watch Party 2.0 supports host-only kick_participant (code 4003) and transf
     assert.equal(verifyWatchPartyHostToken(roomObj, promoted.hostToken), true);
 
     const hostChanged = await host.nextMessage((m) => m.type === 'host_changed');
-    assert.equal(hostChanged.newHostClientId, guest2State.selfClientId);
+    assert.equal(hostChanged.newHostClientId, guest2Snap.selfClientId);
     assert.equal(hostChanged.newHostName, 'Chi');
 
     const afterTransferRoster = await host.nextMessage(
       (m) =>
         m.type === 'participants_update' &&
-        m.participants.some((p) => p.clientId === guest2State.selfClientId && p.isHost) &&
-        m.participants.some((p) => p.clientId === hostState.selfClientId && !p.isHost)
+        m.participants.some((p) => p.clientId === guest2Snap.selfClientId && p.isHost) &&
+        m.participants.some((p) => p.clientId === hostSnap.selfClientId && !p.isHost)
     );
     assert.equal(afterTransferRoster.participants.length, 2);
 
-    // Demoted old host can no longer sync playback; promoted new host can
     host.ws.send(JSON.stringify({ type: 'state_sync', isPlaying: true, positionSeconds: 777 }));
     guest2.ws.send(JSON.stringify({ type: 'state_sync', isPlaying: true, positionSeconds: 55.5 }));
 
@@ -320,6 +394,152 @@ test('Watch Party 2.0 supports host-only kick_participant (code 4003) and transf
     host.ws.close();
     guest1.ws.close();
     guest2.ws.close();
+    wsBridge.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Watch Party 2.0 MAX_ROOMS evicts empty rooms first, closes evicted idle room sockets with code 4004, and throws 503 when all rooms are actively occupied', async () => {
+  clearWatchPartyRoomsForTests();
+
+  const server = http.createServer();
+  const wsBridge = attachWatchPartyWebSocketServer(server);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const liveSocketRoom = createWatchPartyRoom({
+    titleSlug: 'idle-room-movie',
+    episodeId: 'ep-1',
+    hostName: 'IdleHost',
+  });
+  const liveClient = connectClient(
+    `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${liveSocketRoom.code}&name=IdleHost&hostToken=${encodeURIComponent(liveSocketRoom.hostToken)}`
+  );
+
+  try {
+    await liveClient.nextMessage((m) => m.type === 'room_snapshot');
+
+    const emptyRoom = createWatchPartyRoom({
+      titleSlug: 'empty-room-movie',
+      episodeId: 'ep-1',
+      hostName: 'EmptyHost',
+    });
+    const emptyInternal = getInternalWatchPartyRoom(emptyRoom.code);
+    emptyInternal.updatedAtMs = Date.now() - 10_000;
+
+    // Fill remaining 498 slots with actively occupied rooms
+    const occupiedCodes = [];
+    for (let i = 0; i < MAX_WATCH_PARTY_ROOMS - 2; i += 1) {
+      const r = createWatchPartyRoom({
+        titleSlug: `movie-${i}`,
+        episodeId: 'ep-1',
+      });
+      const internal = getInternalWatchPartyRoom(r.code);
+      internal.clients.set(`stub-${i}`, {
+        clientId: `stub-${i}`,
+        displayName: 'Viewer',
+        isHost: true,
+        joinedAt: new Date().toISOString(),
+        ws: { readyState: 1, send() {}, close() {} },
+        kicked: false,
+        evicted: false,
+      });
+      occupiedCodes.push(r.code);
+    }
+
+    // 1. At capacity with 1 empty room -> evicts the empty room, leaving occupied live room untouched
+    const replacement = createWatchPartyRoom({
+      titleSlug: 'new-room-1',
+      episodeId: 'ep-1',
+    });
+    assert.equal(getInternalWatchPartyRoom(emptyRoom.code), null);
+    assert.ok(getInternalWatchPartyRoom(liveSocketRoom.code));
+
+    // Occupy replacement room too so ALL 500 rooms now have active clients
+    const repInternal = getInternalWatchPartyRoom(replacement.code);
+    repInternal.clients.set('stub-rep', {
+      clientId: 'stub-rep',
+      displayName: 'Viewer',
+      isHost: true,
+      joinedAt: new Date().toISOString(),
+      ws: { readyState: 1, send() {}, close() {} },
+      kicked: false,
+      evicted: false,
+    });
+
+    // 2. All 500 rooms are actively occupied (none idle) -> throws 503 cleanly
+    assert.throws(
+      () => createWatchPartyRoom({ titleSlug: 'overflow', episodeId: 'ep-1' }),
+      (err) => err instanceof HttpError && err.statusCode === 503
+    );
+
+    // 3. Age liveSocketRoom past IDLE_ROOM_EVICTION_MS -> evicted cleanly with WS close code 4004
+    const liveInternal = getInternalWatchPartyRoom(liveSocketRoom.code);
+    liveInternal.updatedAtMs = Date.now() - IDLE_ROOM_EVICTION_MS - 5_000;
+
+    const afterIdleEvict = createWatchPartyRoom({
+      titleSlug: 'new-room-2',
+      episodeId: 'ep-1',
+    });
+    assert.ok(afterIdleEvict.code);
+    assert.equal(getInternalWatchPartyRoom(liveSocketRoom.code), null);
+
+    const evictedClose = await liveClient.closePromise;
+    assert.equal(evictedClose.code, ROOM_EVICTED_CLOSE_CODE);
+    assert.equal(evictedClose.reason, 'room_evicted');
+  } finally {
+    liveClient.ws.close();
+    clearWatchPartyRoomsForTests();
+    wsBridge.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Watch Party 2.0 enforces per-IP WebSocket upgrade rate limiter with HTTP 429', async () => {
+  clearWatchPartyRoomsForTests();
+  const created = createWatchPartyRoom({
+    titleSlug: 'rate-limit-movie',
+    episodeId: 'ep-1',
+  });
+
+  const server = http.createServer();
+  const wsBridge = attachWatchPartyWebSocketServer(server, {
+    maxUpgradesPerMinute: 3,
+    upgradeWindowMs: 60_000,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const sockets = [];
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${created.code}&name=Peer${i}`
+      );
+      await new Promise((resolve, reject) => {
+        ws.on('open', resolve);
+        ws.on('error', reject);
+      });
+      sockets.push(ws);
+    }
+
+    const rejected = await new Promise((resolve) => {
+      const overflow = new WebSocket(
+        `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${created.code}&name=PeerBlocked`
+      );
+      overflow.on('unexpected-response', (_req, res) => {
+        resolve({ statusCode: res.statusCode, retryAfter: res.headers['retry-after'] });
+      });
+      overflow.on('error', () => {});
+    });
+
+    assert.equal(rejected.statusCode, 429);
+    assert.ok(Number(rejected.retryAfter) >= 1);
+  } finally {
+    for (const ws of sockets) {
+      ws.close();
+    }
+    clearWatchPartyRoomsForTests();
     wsBridge.close();
     await new Promise((resolve) => server.close(resolve));
   }

@@ -77,6 +77,10 @@ class _ShortsScreenState extends State<ShortsScreen>
 
   final ValueNotifier<List<_HeartBurst>> _heartsNotifier =
       ValueNotifier<List<_HeartBurst>>(const []);
+  final ValueNotifier<int?> _seekFeedbackDeltaNotifier =
+      ValueNotifier<int?>(null);
+  Timer? _seekFeedbackTimer;
+  late final Listenable _subtitleDisplayListenable;
   final math.Random _heartRandom = math.Random();
   int _nextHeartId = 0;
   bool _synopsisExpanded = false;
@@ -84,7 +88,7 @@ class _ShortsScreenState extends State<ShortsScreen>
   double _wheelDeltaAccum = 0.0;
   DateTime? _lastWheelEventAt;
   DateTime? _lastWheelPageChangeAt;
-  bool _isLifecycleActive = true;
+  AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
   bool _sheetOpen = false;
   bool _isCleanMode = false;
 
@@ -111,6 +115,10 @@ class _ShortsScreenState extends State<ShortsScreen>
       _ownsViewModel = true;
     }
     _viewModel.onAutoAdvanceToNextShort ??= _handleAutoAdvanceToNextShort;
+    _subtitleDisplayListenable = Listenable.merge([
+      _viewModel.activeSubtitleNotifier,
+      _viewModel.activeSpeakerLabelNotifier,
+    ]);
     widget.isTabActiveListenable?.addListener(_syncActivation);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -129,29 +137,56 @@ class _ShortsScreenState extends State<ShortsScreen>
     }
   }
 
+  void _requestStageFocusPostFrame() {
+    if (_sheetOpen) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _sheetOpen) return;
+      final primary = FocusManager.instance.primaryFocus;
+      if (primary == null ||
+          primary == FocusManager.instance.rootScope ||
+          (!_stageFocusNode.hasFocus && !_railScopeNode.hasFocus)) {
+        _stageFocusNode.requestFocus();
+      }
+    });
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final active = state == AppLifecycleState.resumed;
-    if (_isLifecycleActive != active) {
-      _isLifecycleActive = active;
-      _syncActivation();
+    if (_lifecycleState == state) return;
+    _lifecycleState = state;
+    final tabActive = widget.isTabActiveListenable?.value ?? true;
+    if (!tabActive) return;
+
+    switch (state) {
+      case AppLifecycleState.inactive:
+        unawaited(_viewModel.pauseForInactiveLifecycle());
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        unawaited(_viewModel.handleAppBackgrounded());
+      case AppLifecycleState.resumed:
+        unawaited(_viewModel.handleAppResumed());
+        _requestStageFocusPostFrame();
     }
   }
 
   void _syncActivation() {
     final tabActive = widget.isTabActiveListenable?.value ?? true;
-    final effectiveActive = tabActive && _isLifecycleActive;
-    unawaited(_viewModel.setTabActive(effectiveActive));
-    if (effectiveActive && !_sheetOpen) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || _sheetOpen) return;
-        final primary = FocusManager.instance.primaryFocus;
-        if (primary == null ||
-            primary == FocusManager.instance.rootScope ||
-            (!_stageFocusNode.hasFocus && !_railScopeNode.hasFocus)) {
-          _stageFocusNode.requestFocus();
-        }
-      });
+    if (!tabActive) {
+      unawaited(_viewModel.setTabActive(false));
+      return;
+    }
+
+    switch (_lifecycleState) {
+      case AppLifecycleState.resumed:
+        unawaited(_viewModel.setTabActive(true));
+        _requestStageFocusPostFrame();
+      case AppLifecycleState.inactive:
+        unawaited(_viewModel.pauseForInactiveLifecycle());
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        unawaited(_viewModel.handleAppBackgrounded());
     }
   }
 
@@ -162,6 +197,8 @@ class _ShortsScreenState extends State<ShortsScreen>
     if (_viewModel.onAutoAdvanceToNextShort == _handleAutoAdvanceToNextShort) {
       _viewModel.onAutoAdvanceToNextShort = null;
     }
+    _seekFeedbackTimer?.cancel();
+    _seekFeedbackDeltaNotifier.dispose();
     _pageController.dispose();
     _stageFocusNode.dispose();
     _railFirstFocusNode.dispose();
@@ -275,12 +312,57 @@ class _ShortsScreenState extends State<ShortsScreen>
     _goToPage(_viewModel.currentIndex + direction);
   }
 
+  void _handleSeekRelative(int deltaSeconds) {
+    if (_viewModel.currentItem == null) return;
+    unawaited(_viewModel.seekRelative(Duration(seconds: deltaSeconds)));
+    final previous = _seekFeedbackDeltaNotifier.value;
+    final accumulated = (previous != null &&
+            ((previous > 0 && deltaSeconds > 0) ||
+                (previous < 0 && deltaSeconds < 0)))
+        ? previous + deltaSeconds
+        : deltaSeconds;
+    _seekFeedbackDeltaNotifier.value = accumulated;
+    _seekFeedbackTimer?.cancel();
+    _seekFeedbackTimer = Timer(const Duration(milliseconds: 700), () {
+      if (!mounted) return;
+      _seekFeedbackDeltaNotifier.value = null;
+    });
+  }
+
   KeyEventResult _handleStageKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent || _sheetOpen || _isTypingInTextInput()) {
+    if (_sheetOpen || _isTypingInTextInput()) {
+      return KeyEventResult.ignored;
+    }
+    final isDown = event is KeyDownEvent;
+    final isRepeat = event is KeyRepeatEvent;
+    if (!isDown && !isRepeat) {
       return KeyEventResult.ignored;
     }
     final key = event.logicalKey;
 
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      if (_viewModel.currentItem != null) {
+        _handleSeekRelative(-5);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.arrowRight) {
+      if (_viewModel.currentItem != null) {
+        _handleSeekRelative(5);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (!isDown) {
+      return KeyEventResult.ignored;
+    }
+
+    if ((key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack) &&
+        _isCleanMode) {
+      _toggleCleanMode();
+      return KeyEventResult.handled;
+    }
     if (key == LogicalKeyboardKey.arrowDown ||
         key == LogicalKeyboardKey.channelDown ||
         key == LogicalKeyboardKey.pageDown) {
@@ -305,18 +387,18 @@ class _ShortsScreenState extends State<ShortsScreen>
       _viewModel.togglePlayPause();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.arrowRight) {
-      if (_viewModel.currentItem != null) {
-        _railFirstFocusNode.requestFocus();
-        return KeyEventResult.handled;
-      }
-    }
     return _handleCommonShortcutKey(key);
   }
 
   KeyEventResult _handleRailKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent || _sheetOpen || _isTypingInTextInput()) {
       return KeyEventResult.ignored;
+    }
+    if ((event.logicalKey == LogicalKeyboardKey.escape ||
+            event.logicalKey == LogicalKeyboardKey.goBack) &&
+        _isCleanMode) {
+      _toggleCleanMode();
+      return KeyEventResult.handled;
     }
     if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
       _stageFocusNode.requestFocus();
@@ -542,98 +624,123 @@ class _ShortsScreenState extends State<ShortsScreen>
 
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
-      color: AppTheme.background,
-      child: ListenableBuilder(
-        listenable: _viewModel,
-        builder: (context, _) {
-          final vm = _viewModel;
-          if (_lastExpandedItemIndex != vm.currentIndex) {
-            _lastExpandedItemIndex = vm.currentIndex;
-            _synopsisExpanded = false;
+    final colors = AppThemeColors.of(context);
+    return PopScope(
+      canPop: !_isCleanMode,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _isCleanMode) {
+          _toggleCleanMode();
+        }
+      },
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: (_, event) {
+          if (event is KeyDownEvent &&
+              _isCleanMode &&
+              !_sheetOpen &&
+              !_isTypingInTextInput() &&
+              (event.logicalKey == LogicalKeyboardKey.escape ||
+                  event.logicalKey == LogicalKeyboardKey.goBack)) {
+            _toggleCleanMode();
+            return KeyEventResult.handled;
           }
-          _scheduleNeighborPosterPrecache(vm);
+          return KeyEventResult.ignored;
+        },
+        child: ColoredBox(
+          color: colors.background,
+        child: ListenableBuilder(
+          listenable: _viewModel,
+          builder: (context, _) {
+            final vm = _viewModel;
+            if (_lastExpandedItemIndex != vm.currentIndex) {
+              _lastExpandedItemIndex = vm.currentIndex;
+              _synopsisExpanded = false;
+            }
+            _scheduleNeighborPosterPrecache(vm);
 
-          return LayoutBuilder(
-            builder: (context, constraints) {
-              final isWide = constraints.maxWidth >= 720;
-              return Listener(
-                onPointerSignal: _handlePointerSignal,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    if (isWide && (vm.currentItem?.displayPosterUrl.isNotEmpty ?? false))
-                      Positioned.fill(
-                        child: RepaintBoundary(
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              AnimatedSwitcher(
-                                duration: AppMotion.duration(
-                                  context,
-                                  const Duration(milliseconds: 280),
-                                ),
-                                switchInCurve: AppMotion.easeOut,
-                                switchOutCurve: Curves.easeOut,
-                                layoutBuilder:
-                                    (currentChild, previousChildren) => Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    ...previousChildren,
-                                    ?currentChild,
-                                  ],
-                                ),
-                                child: FadeInNetworkImage(
-                                  key: ValueKey(
-                                    vm.currentItem!.displayPosterUrl,
+            return LayoutBuilder(
+              builder: (context, constraints) {
+                final isWide = constraints.maxWidth >= 720;
+                return Listener(
+                  onPointerSignal: _handlePointerSignal,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (isWide && (vm.currentItem?.displayPosterUrl.isNotEmpty ?? false))
+                        Positioned.fill(
+                          child: RepaintBoundary(
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                AnimatedSwitcher(
+                                  duration: AppMotion.duration(
+                                    context,
+                                    const Duration(milliseconds: 280),
                                   ),
-                                  url: _resolvePosterUrl(
-                                    vm.currentItem!.displayPosterUrl,
-                                    maxWidth: 480,
+                                  switchInCurve: AppMotion.easeOut,
+                                  switchOutCurve: Curves.easeOut,
+                                  layoutBuilder:
+                                      (currentChild, previousChildren) => Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      ...previousChildren,
+                                      ?currentChild,
+                                    ],
                                   ),
-                                  fit: BoxFit.cover,
-                                  cacheWidth: kIsWeb ? null : 480,
-                                  errorBuilder: (_, _, _) => const ColoredBox(
-                                    color: AppTheme.background,
+                                  child: FadeInNetworkImage(
+                                    key: ValueKey(
+                                      vm.currentItem!.displayPosterUrl,
+                                    ),
+                                    url: _resolvePosterUrl(
+                                      vm.currentItem!.displayPosterUrl,
+                                      maxWidth: 480,
+                                    ),
+                                    fit: BoxFit.cover,
+                                    cacheWidth: kIsWeb ? null : 480,
+                                    errorBuilder: (_, _, _) => ColoredBox(
+                                      color: colors.background,
+                                    ),
                                   ),
                                 ),
-                              ),
-                              ColoredBox(
-                                color:
-                                    AppTheme.background.withValues(alpha: 0.84),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    AppStateSwitcher(
-                      slideOffsetY: 0.0,
-                      child: _buildMainBody(vm, constraints, isWide),
-                    ),
-                    if (!_isCleanMode)
-                      Positioned(
-                        top: 0,
-                        left: 0,
-                        right: 0,
-                        child: SafeArea(
-                          bottom: false,
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                            child: _TopShortsBar(
-                              activeTab: vm.activeTab,
-                              isLoading: vm.isLoading,
-                              onSelectTab: _handleSwitchTab,
-                              onRefresh: () => unawaited(vm.refreshFeed()),
+                                ColoredBox(
+                                  color:
+                                      colors.background.withValues(alpha: 0.84),
+                                ),
+                              ],
                             ),
                           ),
                         ),
+                      AppStateSwitcher(
+                        slideOffsetY: 0.0,
+                        child: _buildMainBody(vm, constraints, isWide),
                       ),
-                  ],
-                ),
-              );
-            },
-          );
-        },
+                      if (!_isCleanMode)
+                        Positioned(
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          child: SafeArea(
+                            bottom: false,
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                              child: _TopShortsBar(
+                                activeTab: vm.activeTab,
+                                isLoading: vm.isLoading,
+                                onSelectTab: _handleSwitchTab,
+                                onRefresh: () => unawaited(vm.refreshFeed()),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                );
+              },
+            );
+          },
+        ),
+        ),
       ),
     );
   }
@@ -932,6 +1039,8 @@ class _ShortsScreenState extends State<ShortsScreen>
     required AppPlayerEngine? pageEngine,
     required int? pageSlotId,
   }) {
+    final colors = AppThemeColors.of(context);
+    final primary = Theme.of(context).colorScheme.primary;
     final posterUrl = _resolvePosterUrl(item.displayPosterUrl, maxWidth: 720);
     return Focus(
       focusNode: isActivePage ? _stageFocusNode : null,
@@ -959,7 +1068,7 @@ class _ShortsScreenState extends State<ShortsScreen>
                 fit: mediaFit,
                 cacheWidth: kIsWeb ? null : 720,
                 errorBuilder: (_, _, _) =>
-                    const ColoredBox(color: AppTheme.surfaceElevated),
+                    ColoredBox(color: colors.surfaceElevated),
               ),
             if (pageEngine != null && pageSlotId != null)
               IgnorePointer(
@@ -1001,13 +1110,13 @@ class _ShortsScreenState extends State<ShortsScreen>
                     );
                   }
                   if (snapshot.isBuffering && !vm.isUserPaused) {
-                    return const Center(
+                    return Center(
                       child: SizedBox(
                         width: 34,
                         height: 34,
                         child: CircularProgressIndicator(
                           strokeWidth: 2.8,
-                          color: AppTheme.primary,
+                          color: primary,
                         ),
                       ),
                     );
@@ -1062,6 +1171,64 @@ class _ShortsScreenState extends State<ShortsScreen>
                   );
                 },
               ),
+            if (isActivePage)
+              ValueListenableBuilder<int?>(
+                valueListenable: _seekFeedbackDeltaNotifier,
+                builder: (context, deltaSeconds, _) {
+                  return AnimatedSwitcher(
+                    duration: AppMotion.duration(
+                      context,
+                      const Duration(milliseconds: 160),
+                    ),
+                    switchInCurve: AppMotion.easeOut,
+                    switchOutCurve: Curves.easeOut,
+                    child: deltaSeconds != null
+                        ? IgnorePointer(
+                            key: ValueKey('seek-$deltaSeconds'),
+                            child: Center(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 10,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.72),
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: primary.withValues(alpha: 0.78),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      deltaSeconds < 0
+                                          ? Icons.replay_5_rounded
+                                          : Icons.forward_5_rounded,
+                                      size: 20,
+                                      color: primary,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      '${deltaSeconds > 0 ? '+' : ''}${deltaSeconds}s',
+                                      style: const TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w800,
+                                        color: Colors.white,
+                                        fontFeatures: [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          )
+                        : const SizedBox.shrink(key: ValueKey('seek-off')),
+                  );
+                },
+              ),
             if (isActivePage &&
                 (vm.isAutoplayMutedFallback || (vm.isMuted && vm.aiAutoplayBlocked)))
               Positioned(
@@ -1081,19 +1248,19 @@ class _ShortsScreenState extends State<ShortsScreen>
                         color: Colors.black.withValues(alpha: 0.72),
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
-                          color: AppTheme.primary.withValues(alpha: 0.75),
+                          color: primary.withValues(alpha: 0.75),
                         ),
                       ),
-                      child: const Row(
+                      child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
                             Icons.volume_up_rounded,
                             size: 16,
-                            color: AppTheme.primary,
+                            color: primary,
                           ),
-                          SizedBox(width: 6),
-                          Text(
+                          const SizedBox(width: 6),
+                          const Text(
                             'Chạm để bật tiếng',
                             style: TextStyle(
                               fontSize: 12,
@@ -1127,19 +1294,19 @@ class _ShortsScreenState extends State<ShortsScreen>
                             color: Colors.black.withValues(alpha: 0.72),
                             borderRadius: BorderRadius.circular(999),
                             border: Border.all(
-                              color: AppTheme.primary.withValues(alpha: 0.8),
+                              color: primary.withValues(alpha: 0.8),
                             ),
                           ),
-                          child: const Row(
+                          child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(
                                 Icons.fast_forward_rounded,
                                 size: 15,
-                                color: AppTheme.primary,
+                                color: primary,
                               ),
-                              SizedBox(width: 4),
-                              Text(
+                              const SizedBox(width: 4),
+                              const Text(
                                 '2x',
                                 style: TextStyle(
                                   fontSize: 12,
@@ -1257,23 +1424,39 @@ class _ShortsScreenState extends State<ShortsScreen>
     );
   }
 
+  String _formatEpisodeBadgeLabel(ShortVideoItem item) {
+    final label = item.episodeLabel.trim();
+    if (label.isEmpty) {
+      return item.episodeTotal > 1
+          ? 'Tập ${item.episodeNumber}/${item.episodeTotal}'
+          : 'Tập ${item.episodeNumber}';
+    }
+    if (item.episodeTotal > 1 && !label.contains('/')) {
+      return '$label/${item.episodeTotal}';
+    }
+    return label;
+  }
+
   Widget _buildMetadataColumn(
     ShortsViewModel vm,
     ShortVideoItem item,
     bool isActivePage,
   ) {
+    final primary = Theme.of(context).colorScheme.primary;
     final synopsis = item.synopsis?.trim() ?? '';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
         if (isActivePage)
-          ValueListenableBuilder<String?>(
-            valueListenable: vm.activeSubtitleNotifier,
-            builder: (context, subtitle, _) {
+          ListenableBuilder(
+            listenable: _subtitleDisplayListenable,
+            builder: (context, _) {
+              final subtitle = vm.activeSubtitleNotifier.value;
               if (subtitle == null || subtitle.isEmpty) {
                 return const SizedBox.shrink();
               }
+              final speakerLabel = vm.activeSpeakerLabelNotifier.value;
               return Container(
                 margin: const EdgeInsets.only(bottom: 10),
                 padding: const EdgeInsets.symmetric(
@@ -1284,14 +1467,34 @@ class _ShortsScreenState extends State<ShortsScreen>
                   color: Colors.black.withValues(alpha: 0.72),
                   borderRadius: BorderRadius.circular(10),
                 ),
-                child: Text(
-                  subtitle,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    height: 1.35,
-                    color: Colors.white,
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (speakerLabel != null && speakerLabel.isNotEmpty) ...[
+                      Text(
+                        speakerLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          height: 1.2,
+                          color: primary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                    ],
+                    Text(
+                      subtitle,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        height: 1.35,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ],
                 ),
               );
             },
@@ -1381,20 +1584,18 @@ class _ShortsScreenState extends State<ShortsScreen>
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
               decoration: BoxDecoration(
-                color: AppTheme.navIndicator,
+                color: primary.withValues(alpha: 0.18),
                 borderRadius: BorderRadius.circular(999),
                 border: Border.all(
-                  color: AppTheme.primary.withValues(alpha: 0.65),
+                  color: primary.withValues(alpha: 0.65),
                 ),
               ),
               child: Text(
-                item.episodeTotal > 1
-                    ? '${item.episodeLabel}/${item.episodeTotal}'
-                    : item.episodeLabel,
-                style: const TextStyle(
+                _formatEpisodeBadgeLabel(item),
+                style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
-                  color: AppTheme.primary,
+                  color: primary,
                 ),
               ),
             ),
@@ -1437,16 +1638,16 @@ class _ShortsScreenState extends State<ShortsScreen>
                   color: Colors.white.withValues(alpha: 0.25),
                 ),
               ),
-              child: const Row(
+              child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
                     Icons.play_circle_outline_rounded,
                     size: 15,
-                    color: AppTheme.primary,
+                    color: primary,
                   ),
-                  SizedBox(width: 5),
-                  Text(
+                  const SizedBox(width: 5),
+                  const Text(
                     'Xem bản đầy đủ',
                     style: TextStyle(
                       fontSize: 12,
@@ -1454,8 +1655,8 @@ class _ShortsScreenState extends State<ShortsScreen>
                       color: Colors.white,
                     ),
                   ),
-                  SizedBox(width: 4),
-                  Icon(
+                  const SizedBox(width: 4),
+                  const Icon(
                     Icons.chevron_right_rounded,
                     size: 16,
                     color: Colors.white,
@@ -1485,6 +1686,7 @@ class _TopShortsBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
@@ -1511,7 +1713,7 @@ class _TopShortsBar extends StatelessWidget {
                     heightFactor: 1.0,
                     child: DecoratedBox(
                       decoration: BoxDecoration(
-                        color: AppTheme.primary,
+                        color: primary,
                         borderRadius: BorderRadius.circular(999),
                       ),
                     ),
@@ -1577,6 +1779,7 @@ class _TabPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final onPrimary = Theme.of(context).colorScheme.onPrimary;
     return TvFocusable(
       borderRadius: BorderRadius.circular(999),
       ensureVisible: false,
@@ -1591,7 +1794,7 @@ class _TabPill extends StatelessWidget {
           style: TextStyle(
             fontSize: 13,
             fontWeight: FontWeight.w700,
-            color: selected ? AppTheme.onPrimary : Colors.white,
+            color: selected ? onPrimary : Colors.white,
           ),
           child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
         ),
@@ -1863,8 +2066,36 @@ class _ShortsProgressBar extends StatefulWidget {
 }
 
 class _ShortsProgressBarState extends State<_ShortsProgressBar> {
-  bool _isScrubbing = false;
-  double? _dragFraction;
+  final ValueNotifier<double?> _dragFractionNotifier =
+      ValueNotifier<double?>(null);
+  late Listenable _repaintListenable;
+
+  @override
+  void initState() {
+    super.initState();
+    _repaintListenable = Listenable.merge([
+      widget.viewModel.playbackSnapshotNotifier,
+      _dragFractionNotifier,
+    ]);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ShortsProgressBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.viewModel.playbackSnapshotNotifier !=
+        widget.viewModel.playbackSnapshotNotifier) {
+      _repaintListenable = Listenable.merge([
+        widget.viewModel.playbackSnapshotNotifier,
+        _dragFractionNotifier,
+      ]);
+    }
+  }
+
+  @override
+  void dispose() {
+    _dragFractionNotifier.dispose();
+    super.dispose();
+  }
 
   double _fractionForDx(double dx, double width) {
     if (width <= 0) return 0.0;
@@ -1883,176 +2114,190 @@ class _ShortsProgressBarState extends State<_ShortsProgressBar> {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<PlayerSnapshot>(
-      valueListenable: widget.viewModel.playbackSnapshotNotifier,
-      builder: (context, snapshot, _) {
-        final totalMs = snapshot.duration.inMilliseconds;
-        final posMs = snapshot.position.inMilliseconds;
-        final currentRatio = totalMs > 0 ? (posMs / totalMs).clamp(0.0, 1.0) : 0.0;
-        final ratio =
-            _isScrubbing ? (_dragFraction ?? currentRatio) : currentRatio;
-        final bufferedRatio = totalMs > 0
-            ? (snapshot.bufferedPosition.inMilliseconds / totalMs)
-                .clamp(0.0, 1.0)
-            : 0.0;
-        final previewSeconds =
-            totalMs > 0 ? ((totalMs * ratio) / 1000).round() : 0;
+    final colors = AppThemeColors.of(context);
+    final primary = Theme.of(context).colorScheme.primary;
+    final snapshotListenable = widget.viewModel.playbackSnapshotNotifier;
 
-        return LayoutBuilder(
-          builder: (context, constraints) {
-            final width = constraints.maxWidth;
-            final thumbX = (ratio * width).clamp(0.0, width);
-            final labelCenterX =
-                thumbX.clamp(44.0, math.max(44.0, width - 44.0));
-
-            return GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapDown: totalMs > 0
-                  ? (details) {
-                      unawaited(
-                        widget.viewModel.seekToFraction(
-                          _fractionForDx(details.localPosition.dx, width),
-                        ),
-                      );
-                    }
-                  : null,
-              onHorizontalDragStart: totalMs > 0
-                  ? (details) {
-                      setState(() {
-                        _isScrubbing = true;
-                        _dragFraction = _fractionForDx(
-                          details.localPosition.dx,
-                          width,
-                        );
-                      });
-                    }
-                  : null,
-              onHorizontalDragUpdate: totalMs > 0
-                  ? (details) {
-                      setState(() {
-                        _dragFraction = _fractionForDx(
-                          details.localPosition.dx,
-                          width,
-                        );
-                      });
-                    }
-                  : null,
-              onHorizontalDragEnd: totalMs > 0
-                  ? (_) {
-                      final target = _dragFraction;
-                      setState(() {
-                        _isScrubbing = false;
-                        _dragFraction = null;
-                      });
-                      if (target != null) {
-                        unawaited(widget.viewModel.seekToFraction(target));
-                      }
-                    }
-                  : null,
-              onHorizontalDragCancel: () {
-                setState(() {
-                  _isScrubbing = false;
-                  _dragFraction = null;
-                });
-              },
-              child: SizedBox(
-                height: 22,
-                child: Stack(
-                  clipBehavior: Clip.none,
-                  alignment: Alignment.bottomCenter,
-                  children: [
-                    if (_isScrubbing && totalMs > 0)
-                      Positioned(
-                        left: labelCenterX - 44,
-                        bottom: 22,
-                        width: 88,
-                        child: Center(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xE60B0D14),
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(color: Colors.white24),
-                            ),
-                            child: Text(
-                              '${_formatDuration(previewSeconds)} / ${_formatDuration(snapshot.duration.inSeconds)}',
-                              style: const TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                color: Colors.white,
-                                fontFeatures: [FontFeature.tabularFigures()],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    AnimatedContainer(
-                      duration: AppMotion.duration(
-                        context,
-                        const Duration(milliseconds: 120),
-                      ),
-                      height: _isScrubbing ? 6.0 : 3.0,
-                      width: width,
-                      color: Colors.white.withValues(alpha: 0.2),
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          FractionallySizedBox(
-                            alignment: Alignment.centerLeft,
-                            widthFactor: bufferedRatio,
-                            child: ColoredBox(
-                              color: Colors.white.withValues(alpha: 0.35),
-                            ),
-                          ),
-                          FractionallySizedBox(
-                            alignment: Alignment.centerLeft,
-                            widthFactor: ratio,
-                            child: const ColoredBox(color: AppTheme.primary),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (totalMs > 0)
-                      Positioned(
-                        left: (thumbX - 6).clamp(
-                          0.0,
-                          math.max(0.0, width - 12.0),
-                        ),
-                        bottom: _isScrubbing ? -3.0 : -4.5,
-                        child: IgnorePointer(
-                          child: AnimatedScale(
-                            scale: _isScrubbing ? 1.0 : 0.0,
-                            duration: AppMotion.duration(
-                              context,
-                              const Duration(milliseconds: 120),
-                            ),
-                            child: Container(
-                              width: 12,
-                              height: 12,
-                              decoration: const BoxDecoration(
-                                color: AppTheme.primary,
-                                shape: BoxShape.circle,
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black54,
-                                    blurRadius: 4,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (details) {
+            if (snapshotListenable.value.duration <= Duration.zero) return;
+            unawaited(
+              widget.viewModel.seekToFraction(
+                _fractionForDx(details.localPosition.dx, width),
               ),
             );
           },
+          onHorizontalDragStart: (details) {
+            if (snapshotListenable.value.duration <= Duration.zero) return;
+            _dragFractionNotifier.value = _fractionForDx(
+              details.localPosition.dx,
+              width,
+            );
+          },
+          onHorizontalDragUpdate: (details) {
+            if (_dragFractionNotifier.value == null) return;
+            _dragFractionNotifier.value = _fractionForDx(
+              details.localPosition.dx,
+              width,
+            );
+          },
+          onHorizontalDragEnd: (_) {
+            final target = _dragFractionNotifier.value;
+            _dragFractionNotifier.value = null;
+            if (target != null) {
+              unawaited(widget.viewModel.seekToFraction(target));
+            }
+          },
+          onHorizontalDragCancel: () {
+            _dragFractionNotifier.value = null;
+          },
+          child: SizedBox(
+            height: 22,
+            width: width,
+            child: Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.bottomCenter,
+              children: [
+                ValueListenableBuilder<double?>(
+                  valueListenable: _dragFractionNotifier,
+                  builder: (context, dragFraction, _) {
+                    final duration = snapshotListenable.value.duration;
+                    final totalMs = duration.inMilliseconds;
+                    if (dragFraction == null || totalMs <= 0) {
+                      return const SizedBox.shrink();
+                    }
+                    final thumbX = (dragFraction * width).clamp(0.0, width);
+                    final labelCenterX =
+                        thumbX.clamp(44.0, math.max(44.0, width - 44.0));
+                    final previewSeconds =
+                        ((totalMs * dragFraction) / 1000).round();
+                    return Positioned(
+                      left: labelCenterX - 44,
+                      bottom: 22,
+                      width: 88,
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colors.background.withValues(alpha: 0.9),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: Colors.white24),
+                          ),
+                          child: Text(
+                            '${_formatDuration(previewSeconds)} / ${_formatDuration(duration.inSeconds)}',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                Positioned.fill(
+                  child: CustomPaint(
+                    painter: _ShortsProgressPainter(
+                      snapshotListenable: snapshotListenable,
+                      dragFractionListenable: _dragFractionNotifier,
+                      primaryColor: primary,
+                      repaint: _repaintListenable,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         );
       },
     );
+  }
+}
+
+class _ShortsProgressPainter extends CustomPainter {
+  _ShortsProgressPainter({
+    required this.snapshotListenable,
+    required this.dragFractionListenable,
+    required this.primaryColor,
+    required Listenable repaint,
+  }) : super(repaint: repaint);
+
+  final ValueListenable<PlayerSnapshot> snapshotListenable;
+  final ValueListenable<double?> dragFractionListenable;
+  final Color primaryColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+    final snapshot = snapshotListenable.value;
+    final dragFraction = dragFractionListenable.value;
+    final isScrubbing = dragFraction != null;
+    final totalMs = snapshot.duration.inMilliseconds;
+    final posMs = snapshot.position.inMilliseconds;
+    final currentRatio =
+        totalMs > 0 ? (posMs / totalMs).clamp(0.0, 1.0) : 0.0;
+    final ratio = isScrubbing ? dragFraction.clamp(0.0, 1.0) : currentRatio;
+    final bufferedRatio = totalMs > 0
+        ? (snapshot.bufferedPosition.inMilliseconds / totalMs).clamp(0.0, 1.0)
+        : 0.0;
+
+    final barHeight = isScrubbing ? 6.0 : 3.0;
+    final top = size.height - barHeight;
+
+    final trackPaint = Paint()..color = Colors.white.withValues(alpha: 0.2);
+    canvas.drawRect(
+      Rect.fromLTWH(0, top, size.width, barHeight),
+      trackPaint,
+    );
+
+    if (bufferedRatio > 0) {
+      final bufferedPaint = Paint()
+        ..color = Colors.white.withValues(alpha: 0.35);
+      canvas.drawRect(
+        Rect.fromLTWH(0, top, size.width * bufferedRatio, barHeight),
+        bufferedPaint,
+      );
+    }
+
+    if (ratio > 0) {
+      final activePaint = Paint()..color = primaryColor;
+      canvas.drawRect(
+        Rect.fromLTWH(0, top, size.width * ratio, barHeight),
+        activePaint,
+      );
+    }
+
+    if (isScrubbing && totalMs > 0) {
+      const thumbRadius = 6.0;
+      final thumbCx = (ratio * size.width)
+          .clamp(
+            thumbRadius,
+            math.max(thumbRadius, size.width - thumbRadius),
+          )
+          .toDouble();
+      final thumbCy = math.min(top + barHeight / 2, size.height - thumbRadius);
+      final shadowPaint = Paint()
+        ..color = Colors.black54
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3.0);
+      canvas.drawCircle(Offset(thumbCx, thumbCy), thumbRadius, shadowPaint);
+      final thumbPaint = Paint()..color = primaryColor;
+      canvas.drawCircle(Offset(thumbCx, thumbCy), thumbRadius, thumbPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ShortsProgressPainter oldDelegate) {
+    return oldDelegate.snapshotListenable != snapshotListenable ||
+        oldDelegate.dragFractionListenable != dragFractionListenable ||
+        oldDelegate.primaryColor != primaryColor;
   }
 }

@@ -51,6 +51,8 @@ function getPool() {
       max: 10,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000,
+      statement_timeout: 15_000,
+      query_timeout: 15_000,
     });
 
     pool.on('connect', (client) => {

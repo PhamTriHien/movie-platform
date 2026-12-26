@@ -105,12 +105,16 @@ class _SkeletonShimmerPainter extends CustomPainter {
   _SkeletonShimmerPainter({
     required this.radius,
     required this.pulse,
+    required this.baseColor,
+    required this.highlightColor,
+    required this.borderColor,
   }) : super(repaint: pulse);
-
-  static const Color _shimmerHighlight = Color(0xFF28314A);
 
   final double radius;
   final Animation<double>? pulse;
+  final Color baseColor;
+  final Color highlightColor;
+  final Color borderColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -121,17 +125,17 @@ class _SkeletonShimmerPainter extends CustomPainter {
     final activePulse = pulse;
     final fillPaint = Paint();
     if (activePulse == null) {
-      fillPaint.color = AppTheme.surfaceElevated;
+      fillPaint.color = baseColor;
     } else {
       final slide = -1.5 + 3.0 * activePulse.value;
       fillPaint.shader = LinearGradient(
         begin: Alignment.centerLeft,
         end: Alignment.centerRight,
         stops: const [0.15, 0.5, 0.85],
-        colors: const [
-          AppTheme.surfaceElevated,
-          _shimmerHighlight,
-          AppTheme.surfaceElevated,
+        colors: [
+          baseColor,
+          highlightColor,
+          baseColor,
         ],
         transform: _ShimmerSlideTransform(slide),
       ).createShader(rect);
@@ -146,13 +150,17 @@ class _SkeletonShimmerPainter extends CustomPainter {
     final borderPaint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.0
-      ..color = AppTheme.borderSubtle;
+      ..color = borderColor;
     canvas.drawRRect(borderRRect, borderPaint);
   }
 
   @override
   bool shouldRepaint(covariant _SkeletonShimmerPainter oldDelegate) =>
-      oldDelegate.radius != radius || oldDelegate.pulse != pulse;
+      oldDelegate.radius != radius ||
+      oldDelegate.pulse != pulse ||
+      oldDelegate.baseColor != baseColor ||
+      oldDelegate.highlightColor != highlightColor ||
+      oldDelegate.borderColor != borderColor;
 }
 
 class _SkeletonBoxState extends State<SkeletonBox>
@@ -197,6 +205,11 @@ class _SkeletonBoxState extends State<SkeletonBox>
   Widget build(BuildContext context) {
     final disableAnimations = MediaQuery.disableAnimationsOf(context);
     final pulse = disableAnimations ? null : (_sharedPulse ?? _ownController);
+    final colors = AppThemeColors.of(context);
+    final baseColor = colors.surfaceElevated;
+    final highlightColor =
+        Color.lerp(baseColor, Colors.white, 0.08) ?? baseColor;
+    final borderColor = Theme.of(context).colorScheme.outline;
     return SizedBox(
       width: widget.width,
       height: widget.height,
@@ -204,6 +217,9 @@ class _SkeletonBoxState extends State<SkeletonBox>
         painter: _SkeletonShimmerPainter(
           radius: widget.borderRadius,
           pulse: pulse,
+          baseColor: baseColor,
+          highlightColor: highlightColor,
+          borderColor: borderColor,
         ),
       ),
     );

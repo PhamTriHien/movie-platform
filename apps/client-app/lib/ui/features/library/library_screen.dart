@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
@@ -21,6 +23,13 @@ import '../../core/skeleton_box.dart';
 import '../../core/title_card.dart';
 import '../../core/tv_focus_utils.dart';
 import 'library_view_model.dart';
+
+part 'library_collections_tab.dart';
+part 'library_continue_tab.dart';
+part 'library_downloads_tab.dart';
+part 'library_history_tab.dart';
+part 'library_insights_card.dart';
+part 'library_watchlist_tab.dart';
 
 class LibraryScreen extends StatefulWidget {
   const LibraryScreen({
@@ -54,6 +63,7 @@ class _LibraryScreenState extends State<LibraryScreen>
       TextEditingController();
   String? _selectedCollectionId;
   int _lastActiveCount = 0;
+  bool _insightsExpanded = false;
 
   bool get _showDownloadsTab => !PlatformInfo.isWeb;
 
@@ -104,6 +114,11 @@ class _LibraryScreenState extends State<LibraryScreen>
     super.dispose();
   }
 
+  void _updateState(VoidCallback fn) {
+    if (!mounted) return;
+    setState(fn);
+  }
+
   void _showMessage(String message) {
     if (!mounted || message.isEmpty) return;
     ScaffoldMessenger.of(context)
@@ -112,7 +127,7 @@ class _LibraryScreenState extends State<LibraryScreen>
   }
 
   Future<void> _confirmClearAllWatchHistory() async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Xóa toàn bộ lịch sử xem?'),
@@ -166,19 +181,33 @@ class _LibraryScreenState extends State<LibraryScreen>
     _showMessage('Đã xóa hàng đợi tải chưa hoàn tất.');
   }
 
+  Future<void> _handleRetryFailedDownload(LocalOfflineRecord record) async {
+    final error = await _viewModel.retryFailedDownload(record);
+    if (!mounted) return;
+    if (error != null) {
+      _showMessage(error);
+    } else {
+      _showMessage('Đã bắt đầu tải lại "${record.titleName}".');
+    }
+  }
+
   Future<void> _showCreateCollectionDialog() async {
     final nameController = TextEditingController();
-    final createdName = await showDialog<String>(
+    final createdName = await showAppDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Tạo bộ sưu tập mới'),
-        content: TextField(
+        content: TvTextFieldEscape(
           controller: nameController,
-          autofocus: true,
-          decoration: const InputDecoration(
-            hintText: 'Ví dụ: Phim cuối tuần, Yêu thích...',
+          builder: (context, focusNode) => TextField(
+            focusNode: focusNode,
+            controller: nameController,
+            autofocus: true,
+            decoration: const InputDecoration(
+              hintText: 'Ví dụ: Phim cuối tuần, Yêu thích...',
+            ),
+            onSubmitted: (val) => Navigator.of(dialogContext).pop(val.trim()),
           ),
-          onSubmitted: (val) => Navigator.of(dialogContext).pop(val.trim()),
         ),
         actions: [
           TextButton(
@@ -203,17 +232,21 @@ class _LibraryScreenState extends State<LibraryScreen>
 
   Future<void> _showRenameCollectionDialog(UserCollection collection) async {
     final nameController = TextEditingController(text: collection.name);
-    final nextName = await showDialog<String>(
+    final nextName = await showAppDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Đổi tên bộ sưu tập'),
-        content: TextField(
+        content: TvTextFieldEscape(
           controller: nameController,
-          autofocus: true,
-          decoration: const InputDecoration(
-            hintText: 'Nhập tên bộ sưu tập...',
+          builder: (context, focusNode) => TextField(
+            focusNode: focusNode,
+            controller: nameController,
+            autofocus: true,
+            decoration: const InputDecoration(
+              hintText: 'Nhập tên bộ sưu tập...',
+            ),
+            onSubmitted: (val) => Navigator.of(dialogContext).pop(val.trim()),
           ),
-          onSubmitted: (val) => Navigator.of(dialogContext).pop(val.trim()),
         ),
         actions: [
           TextButton(
@@ -235,7 +268,7 @@ class _LibraryScreenState extends State<LibraryScreen>
   }
 
   Future<void> _confirmDeleteCollection(UserCollection collection) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Xóa bộ sưu tập?'),
@@ -261,7 +294,7 @@ class _LibraryScreenState extends State<LibraryScreen>
   }
 
   Future<void> _showAssignTitleToCollectionDialog(TitleSummary title) async {
-    await showDialog<void>(
+    await showAppDialog<void>(
       context: context,
       builder: (dialogContext) => ListenableBuilder(
         listenable: _viewModel,
@@ -323,7 +356,7 @@ class _LibraryScreenState extends State<LibraryScreen>
   }
 
   Future<void> _showPickWatchlistTitlesDialog(UserCollection collection) async {
-    await showDialog<void>(
+    await showAppDialog<void>(
       context: context,
       builder: (dialogContext) => ListenableBuilder(
         listenable: _viewModel,
@@ -382,41 +415,81 @@ class _LibraryScreenState extends State<LibraryScreen>
     );
   }
 
-  String _formatStorageBytes(int bytes) {
-    if (bytes <= 0) return '0 MB';
-    const kb = 1024;
-    const mb = kb * 1024;
-    const gb = mb * 1024;
-    if (bytes >= gb) {
-      return '${(bytes / gb).toStringAsFixed(2)} GB';
-    }
-    if (bytes >= mb) {
-      return '${(bytes / mb).toStringAsFixed(1)} MB';
-    }
-    if (bytes >= kb) {
-      return '${(bytes / kb).toStringAsFixed(0)} KB';
-    }
-    return '$bytes B';
+  Widget _buildProgressThumbnail(ContinueWatchingItem item) {
+    final colors = AppThemeColors.of(context);
+    final rawBackdrop = item.backdropUrl?.trim();
+    final hasBackdrop = rawBackdrop != null && rawBackdrop.isNotEmpty;
+    final useCoverFit = hasBackdrop || item.posterAspect == 'landscape';
+    final rawArtwork = hasBackdrop ? rawBackdrop : item.posterUrl;
+    final imageUrl = resolveDisplayImageUrl(
+      rawArtwork,
+      apiBaseUrl: widget.authSession.apiBaseUrl,
+      maxWidth: kIsWeb ? 240 : null,
+      maxHeight: kIsWeb ? 140 : null,
+      fit: kIsWeb ? (useCoverFit ? 'cover' : 'inside') : null,
+    );
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: SizedBox(
+        width: 96,
+        height: 54,
+        child: imageUrl == null
+            ? ColoredBox(
+                color: colors.surfaceElevated,
+                child: const Icon(
+                  Icons.movie_outlined,
+                  color: AppTheme.textSecondary,
+                ),
+              )
+            : useCoverFit
+                ? FadeInNetworkImage(
+                    url: imageUrl,
+                    fit: BoxFit.cover,
+                    cacheWidth: kIsWeb ? null : 240,
+                    filterQuality: FilterQuality.low,
+                    errorBuilder: (_, _, _) => ColoredBox(
+                      color: colors.surfaceElevated,
+                    ),
+                  )
+                : FramedBackdropImage(
+                    url: imageUrl,
+                    cacheWidth: kIsWeb ? null : 240,
+                    filterQuality: FilterQuality.low,
+                    errorBuilder: (_, _, _) => ColoredBox(
+                      color: colors.surfaceElevated,
+                    ),
+                  ),
+      ),
+    );
   }
 
-  String _statusLabel(LocalOfflineRecord record) {
-    if (record.status == OfflineDownloadStatus.revoked) return 'Đã thu hồi';
-    if (record.status == OfflineDownloadStatus.expired || !record.isPlayable) {
-      return 'Hết hạn giấy phép';
+  String _formatContinueSubtitle(ContinueWatchingItem item) {
+    final parts = <String>[item.displayEpisodeTitle];
+    if (item.positionSeconds > 0 && item.durationSeconds > 0) {
+      parts.add(
+        '${formatDurationShort(item.positionSeconds)} / ${formatDurationShort(item.durationSeconds)}',
+      );
+    } else if (item.positionSeconds > 0) {
+      parts.add(formatDurationShort(item.positionSeconds));
+    } else if (item.durationSeconds > 0) {
+      parts.add(formatDurationShort(item.durationSeconds));
     }
-    final remaining =
-        record.licenseExpiresAt.toUtc().difference(DateTime.now().toUtc());
-    if (remaining.inDays > 0) {
-      return 'Còn ${remaining.inDays} ngày';
+    return parts.join(' · ');
+  }
+
+  String _formatHistorySubtitle(ContinueWatchingItem item) {
+    if (item.completed) {
+      return item.durationSeconds > 0
+          ? '${item.displayEpisodeTitle} · ${formatDurationShort(item.durationSeconds)}'
+          : item.displayEpisodeTitle;
     }
-    if (remaining.inHours > 0) {
-      return 'Còn ${remaining.inHours} giờ';
-    }
-    return 'Sắp hết hạn';
+    return _formatContinueSubtitle(item);
   }
 
   @override
   Widget build(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
     return Scaffold(
       appBar: AppBar(
         title: const Text('Thư viện'),
@@ -431,8 +504,8 @@ class _LibraryScreenState extends State<LibraryScreen>
           controller: _tabController,
           isScrollable: true,
           tabAlignment: TabAlignment.start,
-          indicatorColor: AppTheme.primary,
-          labelColor: AppTheme.primary,
+          indicatorColor: primary,
+          labelColor: primary,
           unselectedLabelColor: AppTheme.textSecondary,
           tabs: [
             const Tab(text: 'Tiếp tục xem'),
@@ -472,1284 +545,44 @@ class _LibraryScreenState extends State<LibraryScreen>
               ),
             );
           } else {
-            body = TabBarView(
+            final hasAnyData = _viewModel.watchHistory.isNotEmpty ||
+                _viewModel.continueWatching.isNotEmpty ||
+                _viewModel.watchlist.isNotEmpty ||
+                _viewModel.collections.isNotEmpty;
+            body = Column(
               key: const ValueKey('library-tabs'),
-              controller: _tabController,
               children: [
-                _buildContinueWatchingTab(),
-                _buildWatchHistoryTab(),
-                _buildWatchlistTab(),
-                if (_showDownloadsTab) _buildDownloadsTab(),
-                _buildCollectionsTab(),
+                if (hasAnyData)
+                  _LibraryInsightsCard(
+                    insights: LibraryWatchInsights.compute(
+                      watchHistory: _viewModel.watchHistory,
+                      continueWatching: _viewModel.continueWatching,
+                      watchlist: _viewModel.watchlist,
+                      collections: _viewModel.collections,
+                    ),
+                    expanded: _insightsExpanded,
+                    onToggleExpanded: () => setState(
+                      () => _insightsExpanded = !_insightsExpanded,
+                    ),
+                  ),
+                Expanded(
+                  child: TabBarView(
+                    controller: _tabController,
+                    children: [
+                      _buildContinueWatchingTab(),
+                      _buildWatchHistoryTab(),
+                      _buildWatchlistTab(),
+                      if (_showDownloadsTab) _buildDownloadsTab(),
+                      _buildCollectionsTab(),
+                    ],
+                  ),
+                ),
               ],
             );
           }
 
           return AppStateSwitcher(child: body);
         },
-      ),
-    );
-  }
-
-  Widget _buildProgressThumbnail(ContinueWatchingItem item) {
-    final rawBackdrop = item.backdropUrl?.trim();
-    final hasBackdrop = rawBackdrop != null && rawBackdrop.isNotEmpty;
-    final useCoverFit = hasBackdrop || item.posterAspect == 'landscape';
-    final rawArtwork = hasBackdrop ? rawBackdrop : item.posterUrl;
-    final imageUrl = resolveDisplayImageUrl(
-      rawArtwork,
-      apiBaseUrl: widget.authSession.apiBaseUrl,
-      maxWidth: kIsWeb ? 240 : null,
-      maxHeight: kIsWeb ? 140 : null,
-      fit: kIsWeb ? (useCoverFit ? 'cover' : 'inside') : null,
-    );
-
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
-      child: SizedBox(
-        width: 96,
-        height: 54,
-        child: imageUrl == null
-            ? const ColoredBox(
-                color: AppTheme.surfaceElevated,
-                child: Icon(
-                  Icons.movie_outlined,
-                  color: AppTheme.textSecondary,
-                ),
-              )
-            : useCoverFit
-                ? FadeInNetworkImage(
-                    url: imageUrl,
-                    fit: BoxFit.cover,
-                    cacheWidth: kIsWeb ? null : 240,
-                    filterQuality: FilterQuality.low,
-                    errorBuilder: (_, _, _) => const ColoredBox(
-                      color: AppTheme.surfaceElevated,
-                    ),
-                  )
-                : FramedBackdropImage(
-                    url: imageUrl,
-                    cacheWidth: kIsWeb ? null : 240,
-                    filterQuality: FilterQuality.low,
-                    errorBuilder: (_, _, _) => const ColoredBox(
-                      color: AppTheme.surfaceElevated,
-                    ),
-                  ),
-      ),
-    );
-  }
-
-  String _formatContinueSubtitle(ContinueWatchingItem item) {
-    final parts = <String>[item.displayEpisodeTitle];
-    if (item.positionSeconds > 0 && item.durationSeconds > 0) {
-      parts.add(
-        '${formatDurationShort(item.positionSeconds)} / ${formatDurationShort(item.durationSeconds)}',
-      );
-    } else if (item.positionSeconds > 0) {
-      parts.add(formatDurationShort(item.positionSeconds));
-    } else if (item.durationSeconds > 0) {
-      parts.add(formatDurationShort(item.durationSeconds));
-    }
-    return parts.join(' · ');
-  }
-
-  String _formatHistorySubtitle(ContinueWatchingItem item) {
-    if (item.completed) {
-      return item.durationSeconds > 0
-          ? '${item.displayEpisodeTitle} · ${formatDurationShort(item.durationSeconds)}'
-          : item.displayEpisodeTitle;
-    }
-    return _formatContinueSubtitle(item);
-  }
-
-  Widget _buildContinueWatchingTab() {
-    final items = _viewModel.continueWatching;
-    if (items.isEmpty) {
-      return _LibraryEmptyState(
-        icon: Icons.play_circle_outline,
-        message: 'Bạn chưa xem dở bộ phim nào.',
-        actionLabel: 'Khám phá ngay',
-        onAction: () => context.go('/'),
-      );
-    }
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 960),
-        child: RefreshIndicator(
-          onRefresh: () => _viewModel.load(force: true),
-          child: ListView.separated(
-            padding: const EdgeInsets.all(16),
-            itemCount: items.length,
-            separatorBuilder: (_, _) => const SizedBox(height: 12),
-            itemBuilder: (context, index) {
-              final item = items[index];
-              return Card(
-                clipBehavior: Clip.antiAlias,
-                child: TvFocusable(
-                  borderRadius: BorderRadius.circular(12),
-                  ensureVisibleAlignment: 0.35,
-                  semanticLabel: item.displayTitle,
-                  onTap: () async {
-                    await context.push(
-                      buildWatchRoute(
-                        item.titleSlug,
-                        episodeId: item.episodeId,
-                      ),
-                    );
-                    if (mounted) _viewModel.load();
-                  },
-                  builder: (_, _, _) => Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Row(
-                          children: [
-                            _buildProgressThumbnail(item),
-                            const SizedBox(width: 14),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    item.displayTitle,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w700,
-                                      fontSize: 15,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    _formatContinueSubtitle(item),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: AppTheme.textSecondary,
-                                      fontSize: 13,
-                                      fontFeatures: [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            IconButton(
-                              tooltip: 'Xóa khỏi tiếp tục xem',
-                              onPressed: () => _viewModel
-                                  .dismissContinueWatching(item.episodeId),
-                              icon: const Icon(Icons.close),
-                            ),
-                          ],
-                        ),
-                      ),
-                      LinearProgressIndicator(
-                        value: item.progressRatio,
-                        minHeight: 3,
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildWatchHistoryTab() {
-    final allItems = _viewModel.watchHistory;
-    final items = _viewModel.filteredWatchHistory;
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 960),
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (allItems.isNotEmpty) ...[
-                    ValueListenableBuilder<TextEditingValue>(
-                      valueListenable: _historySearchController,
-                      builder: (context, value, _) => TextField(
-                        controller: _historySearchController,
-                        onChanged: _viewModel.setHistorySearchQuery,
-                        decoration: InputDecoration(
-                          isDense: true,
-                          hintText: 'Lọc lịch sử theo tên phim...',
-                          prefixIcon: const Icon(Icons.search, size: 18),
-                          suffixIcon: value.text.isNotEmpty
-                              ? IconButton(
-                                  tooltip: 'Xóa từ khóa',
-                                  onPressed: () {
-                                    _historySearchController.clear();
-                                    _viewModel.setHistorySearchQuery('');
-                                  },
-                                  icon: const Icon(Icons.clear, size: 18),
-                                )
-                              : null,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                  Wrap(
-                    spacing: 12,
-                    runSpacing: 8,
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Switch.adaptive(
-                            value: _viewModel.isWatchHistoryPaused,
-                            onChanged: _viewModel.setWatchHistoryPaused,
-                          ),
-                          const SizedBox(width: 6),
-                          const Text(
-                            'Tạm dừng lưu lịch sử',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (allItems.isNotEmpty)
-                        TextButton.icon(
-                          onPressed: _confirmClearAllWatchHistory,
-                          icon: const Icon(
-                            Icons.delete_sweep_outlined,
-                            size: 18,
-                            color: AppTheme.danger,
-                          ),
-                          label: const Text(
-                            'Xóa tất cả',
-                            style: TextStyle(color: AppTheme.danger),
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: allItems.isEmpty
-                  ? _LibraryEmptyState(
-                      icon: Icons.history,
-                      message: 'Chưa có lịch sử xem phim.',
-                      actionLabel: 'Khám phá ngay',
-                      onAction: () => context.go('/'),
-                    )
-                  : items.isEmpty
-                      ? const _LibraryEmptyState(
-                          icon: Icons.search_off,
-                          message: 'Không tìm thấy phim phù hợp trong lịch sử.',
-                        )
-                      : RefreshIndicator(
-                          onRefresh: () => _viewModel.load(force: true),
-                          child: ListView.separated(
-                            padding: const EdgeInsets.all(16),
-                            itemCount: items.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(height: 12),
-                            itemBuilder: (context, index) {
-                              final item = items[index];
-                              return Card(
-                                clipBehavior: Clip.antiAlias,
-                                child: TvFocusable(
-                                  borderRadius: BorderRadius.circular(12),
-                                  ensureVisibleAlignment: 0.35,
-                                  semanticLabel: item.displayTitle,
-                                  onTap: () async {
-                                    await context.push(
-                                      buildWatchRoute(
-                                        item.titleSlug,
-                                        episodeId: item.episodeId,
-                                      ),
-                                    );
-                                    if (mounted) _viewModel.load();
-                                  },
-                                  builder: (_, _, _) => Column(
-                                    children: [
-                                      Padding(
-                                        padding: const EdgeInsets.all(12),
-                                        child: Row(
-                                          children: [
-                                            _buildProgressThumbnail(item),
-                                            const SizedBox(width: 14),
-                                            Expanded(
-                                              child: Column(
-                                                crossAxisAlignment:
-                                                    CrossAxisAlignment.start,
-                                                children: [
-                                                  Row(
-                                                    children: [
-                                                      Expanded(
-                                                        child: Text(
-                                                          item.displayTitle,
-                                                          maxLines: 1,
-                                                          overflow: TextOverflow
-                                                              .ellipsis,
-                                                          style:
-                                                              const TextStyle(
-                                                            fontWeight:
-                                                                FontWeight.w700,
-                                                            fontSize: 15,
-                                                          ),
-                                                        ),
-                                                      ),
-                                                      if (item.completed) ...[
-                                                        const SizedBox(
-                                                          width: 8,
-                                                        ),
-                                                        Container(
-                                                          padding:
-                                                              const EdgeInsets
-                                                                  .symmetric(
-                                                            horizontal: 8,
-                                                            vertical: 3,
-                                                          ),
-                                                          decoration:
-                                                              BoxDecoration(
-                                                            color: Colors.green
-                                                                .withValues(
-                                                              alpha: 0.18,
-                                                            ),
-                                                            borderRadius:
-                                                                BorderRadius
-                                                                    .circular(
-                                                              999,
-                                                            ),
-                                                          ),
-                                                          child: const Text(
-                                                            'Đã xem xong',
-                                                            style: TextStyle(
-                                                              color: Colors
-                                                                  .greenAccent,
-                                                              fontSize: 11,
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .w700,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    ],
-                                                  ),
-                                                  const SizedBox(height: 4),
-                                                  Text(
-                                                    _formatHistorySubtitle(
-                                                      item,
-                                                    ),
-                                                    maxLines: 1,
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
-                                                    style: const TextStyle(
-                                                      color: AppTheme
-                                                          .textSecondary,
-                                                      fontSize: 13,
-                                                      fontFeatures: [
-                                                        FontFeature
-                                                            .tabularFigures(),
-                                                      ],
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                            const SizedBox(width: 8),
-                                            FilledButton.tonal(
-                                              onPressed: () async {
-                                                await context.push(
-                                                  buildWatchRoute(
-                                                    item.titleSlug,
-                                                    episodeId: item.episodeId,
-                                                  ),
-                                                );
-                                                if (mounted) _viewModel.load();
-                                              },
-                                              child: Text(
-                                                item.completed
-                                                    ? 'Xem lại'
-                                                    : 'Tiếp tục',
-                                              ),
-                                            ),
-                                            IconButton(
-                                              tooltip: 'Xóa khỏi lịch sử',
-                                              onPressed: () => _viewModel
-                                                  .removeFromWatchHistory(
-                                                item.episodeId,
-                                              ),
-                                              icon: const Icon(
-                                                Icons.delete_outline,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      if (!item.completed)
-                                        LinearProgressIndicator(
-                                          value: item.progressRatio,
-                                          minHeight: 3,
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildWatchlistTab() {
-    final items = _viewModel.watchlist;
-    if (items.isEmpty) {
-      return _LibraryEmptyState(
-        icon: Icons.bookmark_border,
-        message: 'Chưa có phim nào được lưu trong danh sách của bạn.',
-        actionLabel: 'Tìm phim ngay',
-        onAction: () => context.go('/search'),
-      );
-    }
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1100),
-        child: RefreshIndicator(
-          onRefresh: () => _viewModel.load(force: true),
-          child: GridView.builder(
-            padding: const EdgeInsets.all(16),
-            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 180,
-              mainAxisSpacing: 16,
-              crossAxisSpacing: 16,
-              childAspectRatio: 0.54,
-            ),
-            itemCount: items.length,
-            itemBuilder: (context, index) {
-              final title = items[index];
-              final update = _viewModel.updatesBySlug[title.slug];
-              final hasNew = update?.hasNewEpisode ?? false;
-
-              return FocusTraversalGroup(
-                child: Stack(
-                  children: [
-                    TitleCard(
-                      title: title,
-                      width: double.infinity,
-                      onTap: () async {
-                        await context.push(buildTitleRoute(title.slug));
-                        if (mounted) _viewModel.load();
-                      },
-                    ),
-                    if (hasNew)
-                      Positioned(
-                        top: 38,
-                        left: 8,
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: AppTheme.primary,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: const Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            child: Text(
-                              'Tập mới',
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w800,
-                                color: AppTheme.onPrimary,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    Positioned(
-                      bottom: 42,
-                      right: 4,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Material(
-                            color: Colors.black.withValues(alpha: 0.72),
-                            shape: const CircleBorder(),
-                            child: IconButton(
-                              tooltip: 'Thêm vào bộ sưu tập',
-                              visualDensity: VisualDensity.compact,
-                              iconSize: 16,
-                              onPressed: () =>
-                                  _showAssignTitleToCollectionDialog(title),
-                              icon: const Icon(
-                                Icons.playlist_add,
-                                color: AppTheme.textPrimary,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          Material(
-                            color: Colors.black.withValues(alpha: 0.72),
-                            shape: const CircleBorder(),
-                            child: IconButton(
-                              tooltip: 'Bỏ lưu',
-                              visualDensity: VisualDensity.compact,
-                              iconSize: 16,
-                              onPressed: () =>
-                                  _viewModel.removeFromWatchlist(title.id),
-                              icon: const Icon(
-                                Icons.bookmark_remove_outlined,
-                                color: AppTheme.textPrimary,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            },
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDownloadsSummaryCard(int completedCount) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(
-          horizontal: 14,
-          vertical: 12,
-        ),
-        child: Wrap(
-          spacing: 12,
-          runSpacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          alignment: WrapAlignment.spaceBetween,
-          children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(
-                  Icons.folder_outlined,
-                  color: AppTheme.primary,
-                  size: 20,
-                ),
-                const SizedBox(width: 10),
-                Text(
-                  '$completedCount tập đã tải · ${_formatStorageBytes(_viewModel.totalStorageBytes)}',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w600,
-                    fontFeatures: [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ),
-            OutlinedButton.icon(
-              onPressed: _viewModel.isPurgingExpired
-                  ? null
-                  : _handlePurgeExpiredDownloads,
-              icon: _viewModel.isPurgingExpired
-                  ? const SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.cleaning_services_outlined, size: 16),
-              label: const Text('Dọn bản hết hạn'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  List<Widget> _buildActiveDownloadsSection(
-    BuildContext context,
-    List<ActiveDownloadTask> activeTasks,
-  ) {
-    return [
-      Text(
-        'Đang tải xuống (${activeTasks.length})',
-        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w700,
-              color: AppTheme.primary,
-            ),
-      ),
-      const SizedBox(height: 10),
-      for (final task in activeTasks)
-        Card(
-          margin: const EdgeInsets.only(bottom: 10),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            task.titleName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            task.isCancelling
-                                ? '${task.episodeTitle} · Đang hủy...'
-                                : task.isPaused
-                                    ? '${task.episodeTitle} · Đã tạm dừng (${(task.progress * 100).round()}%)'
-                                    : '${task.episodeTitle} · ${(task.progress * 100).round()}%',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: AppTheme.textSecondary,
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: task.isPaused ? 'Tiếp tục' : 'Tạm dừng',
-                      onPressed: task.isCancelling
-                          ? null
-                          : () {
-                              if (task.isPaused) {
-                                _viewModel.resumeDownload(task.episodeId);
-                              } else {
-                                _viewModel.pauseDownload(task.episodeId);
-                              }
-                            },
-                      icon: Icon(
-                        task.isPaused
-                            ? Icons.play_arrow_rounded
-                            : Icons.pause_rounded,
-                      ),
-                    ),
-                    TextButton.icon(
-                      onPressed: task.isCancelling
-                          ? null
-                          : () => _viewModel.cancelDownload(task.episodeId),
-                      icon: const Icon(Icons.close, size: 16),
-                      label: const Text('Hủy'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                LinearProgressIndicator(
-                  value: task.progress > 0 ? task.progress : null,
-                ),
-              ],
-            ),
-          ),
-        ),
-    ];
-  }
-
-  Widget _buildCompletedDownloadCard(LocalOfflineRecord record) {
-    final posterUrl = resolveDisplayImageUrl(
-      record.posterUrl,
-      apiBaseUrl: widget.authSession.apiBaseUrl,
-      maxWidth: kIsWeb ? 160 : null,
-      maxHeight: kIsWeb ? 240 : null,
-      fit: kIsWeb ? 'cover' : null,
-    );
-
-    return Card(
-      margin: const EdgeInsets.only(bottom: 12),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Row(
-          children: [
-            Container(
-              width: 56,
-              height: 80,
-              decoration: BoxDecoration(
-                color: AppTheme.surfaceElevated,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: AppTheme.borderSubtle),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: posterUrl == null
-                  ? const Icon(
-                      Icons.movie_outlined,
-                      color: AppTheme.textSecondary,
-                    )
-                  : FadeInNetworkImage(
-                      url: posterUrl,
-                      fit: BoxFit.cover,
-                      cacheWidth: kIsWeb ? null : 160,
-                      filterQuality: FilterQuality.low,
-                      gaplessPlayback: true,
-                      errorBuilder: (_, _, _) => const Icon(
-                        Icons.movie_outlined,
-                        color: AppTheme.textSecondary,
-                      ),
-                    ),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    record.titleName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 15,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    record.episodeTitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: AppTheme.textSecondary,
-                      fontSize: 13,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    _statusLabel(record),
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: record.isPlayable
-                          ? AppTheme.primary
-                          : Colors.redAccent,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            FilledButton.tonalIcon(
-              onPressed: record.isPlayable
-                  ? () => context.push(
-                        buildWatchRoute(
-                          record.titleSlug,
-                          offlineId: record.id,
-                        ),
-                      )
-                  : null,
-              icon: const Icon(Icons.play_arrow_rounded),
-              label: const Text('Phát'),
-            ),
-            const SizedBox(width: 4),
-            IconButton(
-              tooltip: 'Xóa bản tải',
-              onPressed: () => _viewModel.removeDownload(record),
-              icon: const Icon(Icons.delete_outline),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPendingQueueBanner() {
-    final pending = _viewModel.pendingDownloadQueue;
-    if (pending.isEmpty) return const SizedBox.shrink();
-    final first = pending.first;
-    final detailLabel = pending.length == 1
-        ? '${first.titleName} · ${first.episodeTitle}'
-        : '${first.titleName} · ${first.episodeTitle} và ${pending.length - 1} tập khác';
-
-    return Card(
-      margin: const EdgeInsets.only(bottom: 14),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: AppTheme.primary.withValues(alpha: 0.45)),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const Icon(
-                  Icons.download_for_offline_rounded,
-                  color: AppTheme.primary,
-                  size: 22,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Còn ${pending.length} tập chưa hoàn tất tải xuống',
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 14,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        detailLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          color: AppTheme.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              children: [
-                FilledButton.tonalIcon(
-                  onPressed: _viewModel.isResumingPendingQueue
-                      ? null
-                      : _handleResumePendingQueue,
-                  icon: _viewModel.isResumingPendingQueue
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.play_arrow_rounded, size: 18),
-                  label: Text(
-                    _viewModel.isResumingPendingQueue
-                        ? 'Đang tiếp tục...'
-                        : 'Tiếp tục tải',
-                  ),
-                ),
-                TextButton.icon(
-                  onPressed: _viewModel.isResumingPendingQueue
-                      ? null
-                      : _handleClearPendingQueue,
-                  icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-                  label: const Text('Xóa hàng đợi'),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDownloadsTab() {
-    final items = _viewModel.downloads;
-    final hasPendingQueue = _viewModel.pendingDownloadQueue.isNotEmpty;
-    if (items.isEmpty) {
-      return ValueListenableBuilder<Map<String, ActiveDownloadTask>>(
-        valueListenable: _viewModel.activeDownloads,
-        builder: (context, activeMap, _) {
-          final activeTasks = activeMap.values.toList(growable: false);
-          if (activeTasks.isEmpty && !hasPendingQueue) {
-            return const _LibraryEmptyState(
-              icon: Icons.download_for_offline_outlined,
-              message: 'Chưa có phim nào được tải xuống trên thiết bị này.',
-            );
-          }
-
-          return Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 960),
-              child: RefreshIndicator(
-                onRefresh: () => _viewModel.load(force: true),
-                child: ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: [
-                    _buildDownloadsSummaryCard(items.length),
-                    if (hasPendingQueue) ...[
-                      const SizedBox(height: 14),
-                      _buildPendingQueueBanner(),
-                    ],
-                    if (activeTasks.isNotEmpty) ...[
-                      const SizedBox(height: 18),
-                      ..._buildActiveDownloadsSection(context, activeTasks),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          );
-        },
-      );
-    }
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 960),
-        child: RefreshIndicator(
-          onRefresh: () => _viewModel.load(force: true),
-          child: ListView(
-            padding: const EdgeInsets.all(16),
-            children: [
-              _buildDownloadsSummaryCard(items.length),
-              if (hasPendingQueue) ...[
-                const SizedBox(height: 14),
-                _buildPendingQueueBanner(),
-              ],
-              ValueListenableBuilder<Map<String, ActiveDownloadTask>>(
-                valueListenable: _viewModel.activeDownloads,
-                builder: (context, activeMap, _) {
-                  final activeTasks = activeMap.values.toList(growable: false);
-                  if (activeTasks.isEmpty) {
-                    return const SizedBox.shrink();
-                  }
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      const SizedBox(height: 18),
-                      ..._buildActiveDownloadsSection(context, activeTasks),
-                    ],
-                  );
-                },
-              ),
-              const SizedBox(height: 16),
-              for (final record in items) _buildCompletedDownloadCard(record),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildCollectionsTab() {
-    final collections = _viewModel.collections;
-    final selectedCollection = _selectedCollectionId == null
-        ? null
-        : collections.where((c) => c.id == _selectedCollectionId).firstOrNull;
-
-    if (selectedCollection != null) {
-      return _buildCollectionDetailView(selectedCollection);
-    }
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 960),
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Bộ sưu tập (${collections.length})',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                  ),
-                  FilledButton.icon(
-                    onPressed: _showCreateCollectionDialog,
-                    icon: const Icon(Icons.add, size: 18),
-                    label: const Text('Tạo bộ sưu tập'),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: collections.isEmpty
-                  ? _LibraryEmptyState(
-                      icon: Icons.collections_bookmark_outlined,
-                      message:
-                          'Chưa có bộ sưu tập nào. Hãy tạo danh sách để phân loại phim yêu thích.',
-                      actionLabel: 'Tạo bộ sưu tập',
-                      onAction: _showCreateCollectionDialog,
-                    )
-                  : RefreshIndicator(
-                      onRefresh: () => _viewModel.load(force: true),
-                      child: ListView.separated(
-                        padding: const EdgeInsets.all(16),
-                        itemCount: collections.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 12),
-                        itemBuilder: (context, index) {
-                          final col = collections[index];
-                          return Card(
-                            clipBehavior: Clip.antiAlias,
-                            child: TvFocusable(
-                              borderRadius: BorderRadius.circular(12),
-                              ensureVisibleAlignment: 0.35,
-                              semanticLabel: col.name,
-                              onTap: () => setState(
-                                () => _selectedCollectionId = col.id,
-                              ),
-                              builder: (_, _, _) => Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 12,
-                                ),
-                                child: Row(
-                                  children: [
-                                    Container(
-                                      width: 44,
-                                      height: 44,
-                                      decoration: BoxDecoration(
-                                        color: AppTheme.navIndicator,
-                                        borderRadius: BorderRadius.circular(10),
-                                      ),
-                                      alignment: Alignment.center,
-                                      child: const Icon(
-                                        Icons.collections_bookmark_rounded,
-                                        color: AppTheme.primary,
-                                        size: 22,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 14),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            col.name,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                              fontWeight: FontWeight.w700,
-                                              fontSize: 15,
-                                            ),
-                                          ),
-                                          const SizedBox(height: 2),
-                                          Text(
-                                            '${col.titleSlugs.length} phim',
-                                            style: const TextStyle(
-                                              fontSize: 13,
-                                              color: AppTheme.textSecondary,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    PopupMenuButton<String>(
-                                      tooltip: 'Tùy chọn',
-                                      onSelected: (action) {
-                                        if (action == 'rename') {
-                                          _showRenameCollectionDialog(col);
-                                        } else if (action == 'delete') {
-                                          _confirmDeleteCollection(col);
-                                        }
-                                      },
-                                      itemBuilder: (_) => const [
-                                        PopupMenuItem(
-                                          value: 'rename',
-                                          child: Text('Đổi tên'),
-                                        ),
-                                        PopupMenuItem(
-                                          value: 'delete',
-                                          child: Text('Xóa'),
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildCollectionDetailView(UserCollection collection) {
-    final watchlistBySlug = {
-      for (final title in _viewModel.watchlist) title.slug: title,
-    };
-    final slugs = _viewModel.isKidsMode
-        ? collection.titleSlugs
-            .where(watchlistBySlug.containsKey)
-            .toList(growable: false)
-        : collection.titleSlugs;
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1100),
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 10, 16, 6),
-              child: Row(
-                children: [
-                  IconButton(
-                    tooltip: 'Quay lại',
-                    onPressed: () =>
-                        setState(() => _selectedCollectionId = null),
-                    icon: const Icon(Icons.arrow_back),
-                  ),
-                  const SizedBox(width: 4),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          collection.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        Text(
-                          '${slugs.length} phim',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: AppTheme.textSecondary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () => _showPickWatchlistTitlesDialog(collection),
-                    icon: const Icon(Icons.add, size: 18),
-                    label: const Text('Thêm phim'),
-                  ),
-                  PopupMenuButton<String>(
-                    tooltip: 'Tùy chọn',
-                    onSelected: (action) {
-                      if (action == 'rename') {
-                        _showRenameCollectionDialog(collection);
-                      } else if (action == 'delete') {
-                        _confirmDeleteCollection(collection);
-                      }
-                    },
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(value: 'rename', child: Text('Đổi tên')),
-                      PopupMenuItem(value: 'delete', child: Text('Xóa')),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: slugs.isEmpty
-                  ? _LibraryEmptyState(
-                      icon: Icons.movie_filter_outlined,
-                      message: 'Chưa có phim nào trong bộ sưu tập này.',
-                      actionLabel: 'Thêm phim đã lưu',
-                      onAction: () =>
-                          _showPickWatchlistTitlesDialog(collection),
-                    )
-                  : GridView.builder(
-                      padding: const EdgeInsets.all(16),
-                      gridDelegate:
-                          const SliverGridDelegateWithMaxCrossAxisExtent(
-                        maxCrossAxisExtent: 180,
-                        mainAxisSpacing: 16,
-                        crossAxisSpacing: 16,
-                        childAspectRatio: 0.54,
-                      ),
-                      itemCount: slugs.length,
-                      itemBuilder: (context, index) {
-                        final slug = slugs[index];
-                        final matched = watchlistBySlug[slug];
-                        if (matched != null) {
-                          return Stack(
-                            children: [
-                              TitleCard(
-                                title: matched,
-                                width: double.infinity,
-                                onTap: () async {
-                                  await context.push(buildTitleRoute(slug));
-                                  if (mounted) _viewModel.load();
-                                },
-                              ),
-                              Positioned(
-                                bottom: 42,
-                                right: 4,
-                                child: Material(
-                                  color: Colors.black.withValues(alpha: 0.72),
-                                  shape: const CircleBorder(),
-                                  child: IconButton(
-                                    tooltip: 'Gỡ khỏi bộ sưu tập',
-                                    visualDensity: VisualDensity.compact,
-                                    iconSize: 16,
-                                    onPressed: () =>
-                                        _viewModel.removeTitleFromCollection(
-                                      collection.id,
-                                      slug,
-                                    ),
-                                    icon: const Icon(
-                                      Icons.close,
-                                      color: AppTheme.textPrimary,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          );
-                        }
-                        return Card(
-                          clipBehavior: Clip.antiAlias,
-                          child: InkWell(
-                            onTap: () => context.push(buildTitleRoute(slug)),
-                            child: Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  const Icon(
-                                    Icons.movie_outlined,
-                                    size: 36,
-                                    color: AppTheme.textSecondary,
-                                  ),
-                                  const SizedBox(height: 10),
-                                  Text(
-                                    slug,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 8),
-                                  TextButton(
-                                    onPressed: () =>
-                                        _viewModel.removeTitleFromCollection(
-                                      collection.id,
-                                      slug,
-                                    ),
-                                    child: const Text('Gỡ'),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-            ),
-          ],
-        ),
       ),
     );
   }

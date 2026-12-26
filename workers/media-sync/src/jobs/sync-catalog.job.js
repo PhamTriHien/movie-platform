@@ -3,6 +3,14 @@ import { config } from '../config.js';
 import { query, withTransaction } from '../db.js';
 import { createMediaSourceRegistry } from '../providers/media-source-registry.js';
 
+const MEILISEARCH_INDEX_SETTINGS = {
+  searchableAttributes: ['title', 'originalTitle', 'synopsis'],
+  filterableAttributes: ['type', 'genreSlugs', 'releaseYear', 'countryCode', 'status', 'externalSource'],
+  sortableAttributes: ['releaseYear', 'rating'],
+};
+
+let appliedMeilisearchSettingsKey = '';
+
 async function upsertGenres(client, titleId, genres) {
   if (!Array.isArray(genres) || genres.length === 0) {
     return;
@@ -306,6 +314,7 @@ export async function runSyncCatalogJob() {
        t.backdrop_url,
        t.seo_meta,
        t.status,
+       t.external_source,
        EXISTS (
          SELECT 1
          FROM movie.episodes e
@@ -363,6 +372,7 @@ export async function runSyncCatalogJob() {
       rating,
       drmProtected: Boolean(row.drm_protected),
       status: row.status,
+      externalSource: row.external_source ?? null,
       genres,
       genreSlugs: genres.map((g) => g.slug),
     };
@@ -375,11 +385,11 @@ export async function runSyncCatalogJob() {
       apiKey: config.meilisearchApiKey || undefined,
     });
     const index = client.index('titles');
-    await index.updateSettings({
-      searchableAttributes: ['title', 'originalTitle', 'synopsis'],
-      filterableAttributes: ['type', 'genreSlugs', 'releaseYear', 'countryCode', 'status'],
-      sortableAttributes: ['releaseYear', 'rating'],
-    });
+    const settingsKey = `${config.meilisearchHost}::${JSON.stringify(MEILISEARCH_INDEX_SETTINGS)}`;
+    if (appliedMeilisearchSettingsKey !== settingsKey) {
+      await index.updateSettings(MEILISEARCH_INDEX_SETTINGS);
+      appliedMeilisearchSettingsKey = settingsKey;
+    }
     await index.addDocuments(documents, { primaryKey: 'id' });
     meilisearchIndexed = documents.length;
   }

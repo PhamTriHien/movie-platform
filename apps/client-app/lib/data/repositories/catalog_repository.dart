@@ -704,8 +704,12 @@ class CatalogRepository {
   }
 
   Future<void> clearAllWatchHistory() async {
-    await _localDb?.clearAllWatchHistory(profileId: _activeProfileId);
+    final profileId = _activeProfileId;
+    await _localDb?.clearAllWatchHistory(profileId: profileId);
     activityBus?.notifyWatchProgressChanged();
+    if (_isSignedIn) {
+      await _clearRemoteWatchHistory(profileId);
+    }
   }
 
   Future<List<UserCollection>> listCollections() async {
@@ -964,6 +968,15 @@ class CatalogRepository {
     try {
       await _apiClient.deleteJson(
         '/v1/activity/progress/${Uri.encodeComponent(episodeId)}',
+        queryParameters: {'profileId': profileId},
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _clearRemoteWatchHistory(String profileId) async {
+    try {
+      await _apiClient.deleteJson(
+        '/v1/activity/progress',
         queryParameters: {'profileId': profileId},
       );
     } catch (_) {}

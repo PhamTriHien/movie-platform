@@ -28,7 +28,6 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.session.MediaSession
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -48,6 +47,9 @@ class Media3PlayerPlatformView(
     private val context: Context,
     private val offlineManager: Media3OfflineManager,
     private val eventSinkProvider: () -> EventChannel.EventSink?,
+    initialBufferProfile: String = BUFFER_PROFILE_DEFAULT,
+    initialPrimary: Boolean = true,
+    private val onDisposeCallback: ((Media3PlayerPlatformView) -> Unit)? = null,
 ) : PlatformView {
 
     private val rootContainer: FrameLayout = FrameLayout(context).apply {
@@ -153,9 +155,20 @@ class Media3PlayerPlatformView(
     }
 
     companion object {
+        const val BUFFER_PROFILE_DEFAULT = "default"
+        const val BUFFER_PROFILE_SHORTS = "shorts"
+
         private var activeInstance: Media3PlayerPlatformView? = null
         private var pendingAudioEnhancement: Pair<String, Int>? = null
         private var pendingAspectRatioPreset: String? = null
+
+        fun normalizeBufferProfile(raw: String?): String {
+            return if (raw?.trim().equals(BUFFER_PROFILE_SHORTS, ignoreCase = true)) {
+                BUFFER_PROFILE_SHORTS
+            } else {
+                BUFFER_PROFILE_DEFAULT
+            }
+        }
 
         fun applyOrQueueAudioEnhancement(mode: String, boostPercent: Int) {
             val instance = activeInstance
@@ -204,7 +217,10 @@ class Media3PlayerPlatformView(
     }
 
     private var exoPlayer: ExoPlayer? = null
-    private var mediaSession: MediaSession? = null
+    private var activeBufferProfile: String = normalizeBufferProfile(initialBufferProfile)
+    private var isPrimaryInstance: Boolean = initialPrimary
+    private var currentVolume: Float = 1.0f
+    private var currentSpeed: Float = 1.0f
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var loudnessEnhancerSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var audioEnhancementMode: String = "normal"
@@ -212,6 +228,9 @@ class Media3PlayerPlatformView(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val subtitleExecutor: ExecutorService = Executors.newCachedThreadPool()
     private var isDisposed = false
+
+    internal val disposed: Boolean
+        get() = isDisposed
     private var selectedQualityId: String = "auto"
     private var availableQualities: List<Map<String, Any?>> = listOf(
         mapOf("id" to "auto", "label" to "Tự động"),
@@ -283,36 +302,93 @@ class Media3PlayerPlatformView(
         rootContainer.addView(playerView, fillParams)
         applySubtitleViewStyle(customSubtitleView, 22f, Color.WHITE, 0.65f)
         rootContainer.addView(customSubtitleView, fillParams)
-        createPlayer()
-        activeInstance = this
-        val pendingEnhancement = pendingAudioEnhancement
-        if (pendingEnhancement != null) {
-            pendingAudioEnhancement = null
-            setAudioEnhancement(pendingEnhancement.first, pendingEnhancement.second)
-        }
-        val pendingPreset = pendingAspectRatioPreset
-        if (pendingPreset != null) {
-            pendingAspectRatioPreset = null
-            setAspectRatioPreset(pendingPreset)
+        createPlayer(activeBufferProfile)
+        if (isPrimaryInstance) {
+            activeInstance = this
+            val pendingEnhancement = pendingAudioEnhancement
+            if (pendingEnhancement != null) {
+                pendingAudioEnhancement = null
+                setAudioEnhancement(pendingEnhancement.first, pendingEnhancement.second)
+            }
+            val pendingPreset = pendingAspectRatioPreset
+            if (pendingPreset != null) {
+                pendingAspectRatioPreset = null
+                setAspectRatioPreset(pendingPreset)
+            }
         }
     }
 
-    private fun createPlayer() {
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 30_000, 1_500, 3_000)
-            .setBackBuffer(10_000, false)
-            .setTargetBufferBytes(24 * 1024 * 1024)
+    private fun movieAudioAttributes(): AudioAttributes =
+        AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
+
+    private fun buildLoadControl(bufferProfile: String): DefaultLoadControl {
+        return if (bufferProfile == BUFFER_PROFILE_SHORTS) {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(3_000, 8_000, 500, 1_000)
+                .setBackBuffer(2_000, false)
+                .setTargetBufferBytes(6 * 1024 * 1024)
+                .build()
+        } else {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15_000, 30_000, 1_500, 3_000)
+                .setBackBuffer(10_000, false)
+                .setTargetBufferBytes(24 * 1024 * 1024)
+                .build()
+        }
+    }
+
+    fun setPrimary(primary: Boolean) {
+        if (isDisposed) return
+        if (isPrimaryInstance == primary) {
+            if (primary) {
+                activeInstance = this
+                exoPlayer?.let { Media3PlaybackService.attachPlayer(context, it) }
+            }
+            return
+        }
+        isPrimaryInstance = primary
+        val player = exoPlayer
+        if (primary) {
+            activeInstance = this
+            if (player != null) {
+                player.setAudioAttributes(movieAudioAttributes(), true)
+                Media3PlaybackService.attachPlayer(context, player)
+            }
+        } else {
+            if (activeInstance === this) {
+                activeInstance = null
+            }
+            if (player != null) {
+                player.setAudioAttributes(movieAudioAttributes(), false)
+                Media3PlaybackService.detachPlayer(player)
+            }
+        }
+    }
+
+    private fun createPlayer(bufferProfile: String) {
+        val normalizedProfile = normalizeBufferProfile(bufferProfile)
+        val previousPlayer = exoPlayer
+        if (previousPlayer != null) {
+            Media3PlaybackService.detachPlayer(previousPlayer)
+            releaseLoudnessEnhancer()
+            playerView.player = null
+            previousPlayer.release()
+            exoPlayer = null
+        }
+
+        val loadControl = buildLoadControl(normalizedProfile)
         val player = ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
-            .build().apply {
-            val attrs = AudioAttributes.Builder()
-                .setUsage(C.USAGE_MEDIA)
-                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                .build()
-            setAudioAttributes(attrs, true)
-            setHandleAudioBecomingNoisy(true)
-        }
+            .build()
+            .apply {
+                setAudioAttributes(movieAudioAttributes(), isPrimaryInstance)
+                setHandleAudioBecomingNoisy(true)
+                volume = currentVolume
+                setPlaybackSpeed(currentSpeed)
+            }
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 updateOverlaySubtitleCues()
@@ -359,12 +435,13 @@ class Media3PlayerPlatformView(
                 )
             }
         })
+        activeBufferProfile = normalizedProfile
         exoPlayer = player
         playerView.player = player
-        mediaSession?.release()
-        mediaSession = MediaSession.Builder(context, player)
-            .setId("movie_player_${System.identityHashCode(this)}")
-            .build()
+        applyAudioEnhancementToSession(player.audioSessionId)
+        if (isPrimaryInstance) {
+            Media3PlaybackService.attachPlayer(context, player)
+        }
     }
 
     fun load(args: Map<String, Any?>) {
@@ -380,6 +457,8 @@ class Media3PlayerPlatformView(
         val title = (args["title"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
         val subtitle = (args["subtitle"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
         val artworkUrl = (args["artworkUrl"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val autoPlay = (args["autoPlay"] as? Boolean) ?: true
+        val requestedProfile = normalizeBufferProfile(args["bufferProfile"] as? String)
 
         val headers = mutableMapOf<String, String>()
         rawHeaders?.forEach { (k, v) ->
@@ -476,6 +555,9 @@ class Media3PlayerPlatformView(
         cachedSubtitleRawText = null
         subtitleDelayMs = 0L
 
+        if (exoPlayer == null || requestedProfile != activeBufferProfile) {
+            createPlayer(requestedProfile)
+        }
         val player = exoPlayer ?: return
         selectedAudioTrackId = null
         availableAudioTracks = emptyList()
@@ -491,17 +573,31 @@ class Media3PlayerPlatformView(
             player.seekTo(initialPositionMs)
         }
         player.prepare()
-        player.playWhenReady = true
+        player.playWhenReady = autoPlay
+
+        if (isPrimaryInstance) {
+            Media3PlaybackService.onPrimaryMediaLoaded(
+                context = context,
+                player = player,
+                title = title,
+                subtitle = subtitle,
+                artworkUrl = artworkUrl,
+            )
+        }
 
         if (defaultSubtitle != null && defaultSubtitle.url.isNotEmpty()) {
             activateOverlaySubtitle(defaultSubtitle)
         } else {
-            clearOverlaySubtitles()
+            clearOverlaySubtitles(resetDelay = true)
         }
     }
 
     fun play() {
-        exoPlayer?.play()
+        val player = exoPlayer ?: return
+        if (isPrimaryInstance) {
+            player.setAudioAttributes(movieAudioAttributes(), true)
+        }
+        player.play()
     }
 
     fun pause() {
@@ -515,12 +611,14 @@ class Media3PlayerPlatformView(
     }
 
     fun setSpeed(speed: Float) {
+        currentSpeed = speed
         exoPlayer?.setPlaybackSpeed(speed)
         emitCurrentState()
     }
 
     fun setVolume(volume: Float) {
-        exoPlayer?.volume = volume.coerceIn(0f, 1f)
+        currentVolume = volume.coerceIn(0f, 1f)
+        exoPlayer?.volume = currentVolume
         emitCurrentState()
     }
 
@@ -530,9 +628,14 @@ class Media3PlayerPlatformView(
         val languageCode = (args["languageCode"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
         val label = (args["label"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
         val rawFormat = (args["format"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val resetDelay = args["resetDelay"] == true
+
+        if (resetDelay) {
+            subtitleDelayMs = 0L
+        }
 
         if (id == null && url == null && languageCode == null && label == null) {
-            clearOverlaySubtitles()
+            clearOverlaySubtitles(resetDelay = resetDelay)
             disableInternalTextTrack()
             return
         }
@@ -546,7 +649,6 @@ class Media3PlayerPlatformView(
                 format = inferSubtitleFormat(rawFormat, url),
             )
             loadedSubtitleTracks = upsertSubtitleRecord(loadedSubtitleTracks, record)
-            subtitleDelayMs = 0L
             activateOverlaySubtitle(record)
             return
         }
@@ -556,12 +658,11 @@ class Media3PlayerPlatformView(
             ?: loadedSubtitleTracks.firstOrNull { label != null && it.label == label }
 
         if (matched != null && matched.url.isNotEmpty()) {
-            subtitleDelayMs = 0L
             activateOverlaySubtitle(matched)
             return
         }
 
-        clearOverlaySubtitles()
+        clearOverlaySubtitles(resetDelay = resetDelay)
         if (languageCode != null) {
             enableInternalTextTrack(languageCode)
         } else {
@@ -577,6 +678,7 @@ class Media3PlayerPlatformView(
         val lang = (args["languageCode"] as? String)?.trim().takeUnless { it.isNullOrEmpty() } ?: "ext"
         val label = (args["label"] as? String)?.trim().takeUnless { it.isNullOrEmpty() } ?: "Phụ đề ngoài"
         val format = inferSubtitleFormat(args["format"] as? String, rawUrl)
+        val resetDelay = args["resetDelay"] == true
 
         val extRecord = SubtitleTrackRecord(
             id = id,
@@ -591,7 +693,9 @@ class Media3PlayerPlatformView(
             cachedSubtitleUrl = null
             cachedSubtitleRawText = null
         }
-        subtitleDelayMs = 0L
+        if (resetDelay) {
+            subtitleDelayMs = 0L
+        }
         activateOverlaySubtitle(extRecord)
     }
 
@@ -652,7 +756,7 @@ class Media3PlayerPlatformView(
         player.trackSelectionParameters = builder.build()
     }
 
-    private fun clearOverlaySubtitles() {
+    private fun clearOverlaySubtitles(resetDelay: Boolean = false) {
         subtitleLoadGeneration.incrementAndGet()
         mainHandler.removeCallbacks(subtitleTickerRunnable)
         activeSubtitleUrl = null
@@ -662,7 +766,9 @@ class Media3PlayerPlatformView(
         activeOverlayCues = emptyList()
         maxOverlayCueDurationMs = 0L
         lastRenderedCueKey = null
-        subtitleDelayMs = 0L
+        if (resetDelay) {
+            subtitleDelayMs = 0L
+        }
         customSubtitleView.setCues(emptyList())
     }
 
@@ -1294,6 +1400,7 @@ class Media3PlayerPlatformView(
     override fun dispose() {
         if (isDisposed) return
         isDisposed = true
+        isPrimaryInstance = false
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -1303,9 +1410,11 @@ class Media3PlayerPlatformView(
         releaseLoudnessEnhancer()
         customSubtitleView.setCues(emptyList())
         playerView.player = null
-        mediaSession?.release()
-        mediaSession = null
-        exoPlayer?.release()
+        exoPlayer?.let { player ->
+            Media3PlaybackService.detachPlayer(player)
+            player.release()
+        }
         exoPlayer = null
+        onDisposeCallback?.invoke(this)
     }
 }

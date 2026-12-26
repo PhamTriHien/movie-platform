@@ -15,22 +15,35 @@ class WatchPartyRepository {
   final StreamController<WatchPartyReaction> _reactionController =
       StreamController<WatchPartyReaction>.broadcast();
   Timer? _reconnectTimer;
+  Timer? _clockPingTimer;
   bool _manuallyDisconnected = false;
   bool _kickedFromRoom = false;
+  bool _disposed = false;
   int _reconnectAttempts = 0;
+  int _connectionEpoch = 0;
+  double? _smoothedClockOffsetMs;
   String? _activeCode;
   String? _activeName;
   bool _activeIsHost = false;
   String? _activeHostToken;
 
+  static const int maxReconnectAttempts = 6;
+  static const Duration clockPingInterval = Duration(seconds: 30);
   static const List<Duration> _reconnectDelays = [
     Duration(seconds: 2),
     Duration(seconds: 4),
-    Duration(seconds: 6),
+    Duration(seconds: 8),
+    Duration(seconds: 15),
+    Duration(seconds: 30),
   ];
 
   bool get isConnected => _socket?.isOpen ?? false;
   Stream<WatchPartyReaction> get reactions => _reactionController.stream;
+  int get serverClockOffsetMs => _smoothedClockOffsetMs?.round() ?? 0;
+  DateTime get calibratedServerNow => DateTime.fromMillisecondsSinceEpoch(
+        DateTime.now().millisecondsSinceEpoch + serverClockOffsetMs,
+        isUtc: true,
+      );
 
   Uri buildWebSocketUri({
     required String code,
@@ -92,10 +105,14 @@ class WatchPartyRepository {
     required bool isHost,
     String? hostToken,
   }) async {
+    if (_disposed) {
+      throw StateError('WatchPartyRepository has been disposed');
+    }
     await disconnect();
     _manuallyDisconnected = false;
     _kickedFromRoom = false;
     _reconnectAttempts = 0;
+    _smoothedClockOffsetMs = null;
     _activeCode = code;
     _activeName = name;
     _activeIsHost = isHost;
@@ -103,6 +120,7 @@ class WatchPartyRepository {
 
     final controller = StreamController<WatchPartyWsEvent>.broadcast();
     _eventController = controller;
+    final epoch = ++_connectionEpoch;
 
     final uri = buildWebSocketUri(
       code: code,
@@ -111,9 +129,103 @@ class WatchPartyRepository {
       hostToken: hostToken,
     );
     final ws = await WatchPartySocketConnection.connect(uri);
+    if (_disposed || epoch != _connectionEpoch || controller.isClosed) {
+      await ws.close();
+      return controller.stream;
+    }
     _socket = ws;
-    _attachSocket(ws, controller);
+    _attachSocket(ws, controller, epoch);
     return controller.stream;
+  }
+
+  Future<void> reconnectNow() async {
+    if (_disposed) return;
+    final controller = _eventController;
+    final uri = _currentReconnectUri();
+    if (controller == null || controller.isClosed || uri == null) {
+      return;
+    }
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _stopClockSync();
+    _manuallyDisconnected = false;
+    _kickedFromRoom = false;
+    _reconnectAttempts = 0;
+    final epoch = ++_connectionEpoch;
+
+    await _socketSub?.cancel();
+    _socketSub = null;
+    final oldSocket = _socket;
+    _socket = null;
+    if (oldSocket != null) {
+      await oldSocket.close();
+    }
+
+    try {
+      final nextWs = await WatchPartySocketConnection.connect(uri);
+      if (_disposed ||
+          _manuallyDisconnected ||
+          _kickedFromRoom ||
+          controller.isClosed ||
+          _eventController != controller ||
+          epoch != _connectionEpoch) {
+        await nextWs.close();
+        return;
+      }
+      _socket = nextWs;
+      _reconnectAttempts = 0;
+      _attachSocket(nextWs, controller, epoch);
+    } catch (err) {
+      if (_disposed ||
+          _manuallyDisconnected ||
+          _kickedFromRoom ||
+          controller.isClosed ||
+          _eventController != controller ||
+          epoch != _connectionEpoch) {
+        return;
+      }
+      controller.add(
+        WatchPartyWsEvent(type: 'error', errorMessage: err.toString()),
+      );
+      _scheduleReconnect(controller, epoch);
+    }
+  }
+
+  void sendClockPing() {
+    final ws = _socket;
+    if (ws == null || !ws.isOpen) return;
+    ws.send(
+      jsonEncode({
+        'type': 'clock_ping',
+        'clientSentAtMs': DateTime.now().millisecondsSinceEpoch,
+      }),
+    );
+  }
+
+  void _startClockSync() {
+    _clockPingTimer?.cancel();
+    sendClockPing();
+    _clockPingTimer = Timer.periodic(clockPingInterval, (_) {
+      sendClockPing();
+    });
+  }
+
+  void _stopClockSync() {
+    _clockPingTimer?.cancel();
+    _clockPingTimer = null;
+  }
+
+  void _handleClockPong(Map<String, dynamic> decoded) {
+    final clientSentAtMs = (decoded['clientSentAtMs'] as num?)?.toInt();
+    final serverTimeMs = (decoded['serverTimeMs'] as num?)?.toInt();
+    if (clientSentAtMs == null || serverTimeMs == null || serverTimeMs <= 0) {
+      return;
+    }
+    final receivedAtMs = DateTime.now().millisecondsSinceEpoch;
+    final offsetMs = serverTimeMs - ((clientSentAtMs + receivedAtMs) ~/ 2);
+    final prev = _smoothedClockOffsetMs;
+    _smoothedClockOffsetMs =
+        prev == null ? offsetMs.toDouble() : (prev * 0.7) + (offsetMs * 0.3);
   }
 
   Uri? _currentReconnectUri() {
@@ -131,14 +243,22 @@ class WatchPartyRepository {
   void _attachSocket(
     WatchPartySocketConnection ws,
     StreamController<WatchPartyWsEvent> controller,
+    int epoch,
   ) {
     _socketSub?.cancel();
+    _startClockSync();
     _socketSub = ws.listen(
       (raw) {
-        if (controller.isClosed) return;
+        if (_disposed || controller.isClosed || epoch != _connectionEpoch) {
+          return;
+        }
         try {
           final decoded = jsonDecode(raw);
           if (decoded is Map<String, dynamic>) {
+            if (decoded['type'] == 'clock_pong') {
+              _handleClockPong(decoded);
+              return;
+            }
             final event = WatchPartyWsEvent.fromJson(decoded);
             if (event.type == 'room_snapshot' || event.type == 'room_state') {
               _reconnectAttempts = 0;
@@ -163,14 +283,17 @@ class WatchPartyRepository {
         } catch (_) {}
       },
       onError: (Object err) {
-        if (!controller.isClosed) {
+        if (!controller.isClosed && epoch == _connectionEpoch) {
           controller.add(
             WatchPartyWsEvent(type: 'error', errorMessage: err.toString()),
           );
         }
       },
       onDone: () {
-        if (_manuallyDisconnected ||
+        if (epoch != _connectionEpoch) return;
+        _stopClockSync();
+        if (_disposed ||
+            _manuallyDisconnected ||
             _kickedFromRoom ||
             controller.isClosed ||
             _eventController != controller) {
@@ -179,33 +302,41 @@ class WatchPartyRepository {
           }
           return;
         }
-        _scheduleReconnect(controller);
+        _scheduleReconnect(controller, epoch);
       },
     );
   }
 
   void _scheduleReconnect(
     StreamController<WatchPartyWsEvent> controller,
+    int epoch,
   ) {
-    if (_manuallyDisconnected ||
+    if (_disposed ||
+        _manuallyDisconnected ||
         _kickedFromRoom ||
         controller.isClosed ||
-        _eventController != controller) {
+        _eventController != controller ||
+        epoch != _connectionEpoch) {
       return;
     }
-    if (_reconnectAttempts >= _reconnectDelays.length) {
+    if (_reconnectAttempts >= maxReconnectAttempts) {
       controller.add(const WatchPartyWsEvent(type: 'disconnected'));
       return;
     }
 
-    final delay = _reconnectDelays[_reconnectAttempts];
+    final delayIndex = _reconnectAttempts < _reconnectDelays.length
+        ? _reconnectAttempts
+        : _reconnectDelays.length - 1;
+    final delay = _reconnectDelays[delayIndex];
     _reconnectAttempts += 1;
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(delay, () async {
-      if (_manuallyDisconnected ||
+      if (_disposed ||
+          _manuallyDisconnected ||
           _kickedFromRoom ||
           controller.isClosed ||
-          _eventController != controller) {
+          _eventController != controller ||
+          epoch != _connectionEpoch) {
         return;
       }
       final uri = _currentReconnectUri();
@@ -215,30 +346,34 @@ class WatchPartyRepository {
       }
       try {
         final nextWs = await WatchPartySocketConnection.connect(uri);
-        if (_manuallyDisconnected ||
+        if (_disposed ||
+            _manuallyDisconnected ||
             _kickedFromRoom ||
             controller.isClosed ||
-            _eventController != controller) {
+            _eventController != controller ||
+            epoch != _connectionEpoch) {
           await nextWs.close();
           return;
         }
         _socket = nextWs;
         _reconnectAttempts = 0;
-        _attachSocket(nextWs, controller);
+        _attachSocket(nextWs, controller, epoch);
       } catch (err) {
-        if (_manuallyDisconnected ||
+        if (_disposed ||
+            _manuallyDisconnected ||
             _kickedFromRoom ||
             controller.isClosed ||
-            _eventController != controller) {
+            _eventController != controller ||
+            epoch != _connectionEpoch) {
           return;
         }
-        if (_reconnectAttempts >= _reconnectDelays.length) {
+        if (_reconnectAttempts >= maxReconnectAttempts) {
           controller.add(
             WatchPartyWsEvent(type: 'error', errorMessage: err.toString()),
           );
           controller.add(const WatchPartyWsEvent(type: 'disconnected'));
         } else {
-          _scheduleReconnect(controller);
+          _scheduleReconnect(controller, epoch);
         }
       }
     });
@@ -318,11 +453,14 @@ class WatchPartyRepository {
   }
 
   Future<void> disconnect() async {
+    _connectionEpoch += 1;
     _manuallyDisconnected = true;
     _kickedFromRoom = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _stopClockSync();
     _reconnectAttempts = 0;
+    _smoothedClockOffsetMs = null;
     _activeCode = null;
     _activeName = null;
     _activeIsHost = false;
@@ -338,6 +476,15 @@ class WatchPartyRepository {
     _eventController = null;
     if (ctrl != null && !ctrl.isClosed) {
       await ctrl.close();
+    }
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    await disconnect();
+    if (!_reactionController.isClosed) {
+      await _reactionController.close();
     }
   }
 }

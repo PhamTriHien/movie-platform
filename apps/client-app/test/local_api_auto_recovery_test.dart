@@ -160,4 +160,82 @@ void main() {
       expect(resolved, apiDir.path);
     });
   });
+
+  group('resolveNodeBinary', () {
+    Directory createTempDir() {
+      final dir = Directory.systemTemp.createTempSync('movie_node_bin_test_');
+      addTearDown(() {
+        if (dir.existsSync()) {
+          dir.deleteSync(recursive: true);
+        }
+      });
+      return dir;
+    }
+
+    test('honors MOVIE_PLATFORM_NODE_BIN override', () {
+      expect(
+        resolveNodeBinary(
+          environment: const {'MOVIE_PLATFORM_NODE_BIN': r'D:\custom\node.exe'},
+          isWindowsOverride: true,
+        ),
+        r'D:\custom\node.exe',
+      );
+    });
+
+    test('probes NVM_SYMLINK, Volta, fnm_multishells, and Scoop on Windows',
+        () {
+      final sep = Platform.pathSeparator;
+
+      final nvmDir = createTempDir();
+      final nvmNode = File('${nvmDir.path}${sep}node.exe')
+        ..writeAsStringSync('');
+      expect(
+        resolveNodeBinary(
+          environment: {'NVM_SYMLINK': nvmDir.path},
+          isWindowsOverride: true,
+        ),
+        nvmNode.path,
+      );
+
+      final voltaHome = createTempDir();
+      final voltaBin = Directory('${voltaHome.path}$sep.volta${sep}bin')
+        ..createSync(recursive: true);
+      final voltaNode = File('${voltaBin.path}${sep}node.exe')
+        ..writeAsStringSync('');
+      expect(
+        resolveNodeBinary(
+          environment: {'USERPROFILE': voltaHome.path},
+          isWindowsOverride: true,
+        ),
+        voltaNode.path,
+      );
+
+      final localApp = createTempDir();
+      final fnmShell = Directory(
+        '${localApp.path}${sep}fnm_multishells${sep}12345_shell',
+      )..createSync(recursive: true);
+      final fnmNode = File('${fnmShell.path}${sep}node.exe')
+        ..writeAsStringSync('');
+      expect(
+        resolveNodeBinary(
+          environment: {'LOCALAPPDATA': localApp.path},
+          isWindowsOverride: true,
+        ),
+        fnmNode.path,
+      );
+
+      final scoopHome = createTempDir();
+      final scoopShims = Directory('${scoopHome.path}${sep}scoop${sep}shims')
+        ..createSync(recursive: true);
+      final scoopNode = File('${scoopShims.path}${sep}node.exe')
+        ..writeAsStringSync('');
+      expect(
+        resolveNodeBinary(
+          environment: {'USERPROFILE': scoopHome.path},
+          isWindowsOverride: true,
+        ),
+        scoopNode.path,
+      );
+    });
+  });
 }

@@ -17,6 +17,83 @@ const VALID_CATEGORIES = new Set([
 ]);
 const VALID_REMINDER_TYPES = new Set(['upcoming_premiere', 'new_episode']);
 const MAX_REMINDER_CATALOG_LOOKUPS = 10;
+const REMINDER_LOOKUP_CONCURRENCY = 4;
+const REMINDER_TITLE_CACHE_TTL_MS = 30_000;
+const REMINDER_TITLE_CACHE_MAX_ENTRIES = 200;
+
+const reminderTitleCache = new Map();
+const inFlightReminderTitleLookups = new Map();
+
+export function clearReminderTitleCacheForTests() {
+  reminderTitleCache.clear();
+  inFlightReminderTitleLookups.clear();
+}
+
+function getCachedReminderTitle(slug) {
+  const entry = reminderTitleCache.get(slug);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    reminderTitleCache.delete(slug);
+    return undefined;
+  }
+  reminderTitleCache.delete(slug);
+  reminderTitleCache.set(slug, entry);
+  return entry.value;
+}
+
+function setCachedReminderTitle(slug, value) {
+  if (reminderTitleCache.has(slug)) {
+    reminderTitleCache.delete(slug);
+  } else if (reminderTitleCache.size >= REMINDER_TITLE_CACHE_MAX_ENTRIES) {
+    const oldestKey = reminderTitleCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      reminderTitleCache.delete(oldestKey);
+    }
+  }
+  reminderTitleCache.set(slug, {
+    value,
+    expiresAt: Date.now() + REMINDER_TITLE_CACHE_TTL_MS,
+  });
+}
+
+async function fetchTitleDetailForReminder(titleSlug) {
+  const cached = getCachedReminderTitle(titleSlug);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const existingInFlight = inFlightReminderTitleLookups.get(titleSlug);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+  const lookupPromise = (async () => {
+    try {
+      const detail = await getTitleBySlug(titleSlug);
+      if (detail) {
+        setCachedReminderTitle(titleSlug, detail);
+      }
+      return detail || null;
+    } catch {
+      return null;
+    } finally {
+      inFlightReminderTitleLookups.delete(titleSlug);
+    }
+  })();
+  inFlightReminderTitleLookups.set(titleSlug, lookupPromise);
+  return lookupPromise;
+}
+
+async function runWithConcurrency(items, concurrency, worker) {
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  const runners = Array.from({ length: limit }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+}
 
 const notificationsStore = createJsonStore(
   () => path.join(env.dataDir, 'notifications.json'),
@@ -981,19 +1058,27 @@ export async function syncTitleReminderAlerts({
   const todayYmd = new Date().toISOString().slice(0, 10);
   const nowIso = new Date().toISOString();
   const notifications = [];
-  let catalogLookups = 0;
+
+  const slugsToLookup = [];
+  const seenSlugs = new Set();
+  for (const reminder of activeReminders) {
+    if (seenSlugs.has(reminder.titleSlug)) continue;
+    if (slugsToLookup.length >= MAX_REMINDER_CATALOG_LOOKUPS) break;
+    seenSlugs.add(reminder.titleSlug);
+    slugsToLookup.push(reminder.titleSlug);
+  }
+
+  const detailBySlug = new Map();
+  if (slugsToLookup.length > 0) {
+    await runWithConcurrency(slugsToLookup, REMINDER_LOOKUP_CONCURRENCY, async (slug) => {
+      const detail = await fetchTitleDetailForReminder(slug);
+      detailBySlug.set(slug, detail);
+    });
+  }
 
   for (const reminder of activeReminders) {
     const dateDue = isReminderReleaseDue(reminder.releaseDate, todayYmd);
-    let detail = null;
-    if (catalogLookups < MAX_REMINDER_CATALOG_LOOKUPS) {
-      catalogLookups += 1;
-      try {
-        detail = await getTitleBySlug(reminder.titleSlug);
-      } catch {
-        detail = null;
-      }
-    }
+    const detail = detailBySlug.get(reminder.titleSlug) ?? null;
 
     if (detail) {
       const isSeries = isDetailSeries(detail);

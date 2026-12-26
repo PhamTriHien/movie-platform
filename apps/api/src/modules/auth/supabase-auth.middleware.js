@@ -187,6 +187,9 @@ export async function requireAuth(req, _res, next) {
   if (!token) {
     return next(new HttpError(401, 'Authentication required', 'Unauthorized'));
   }
+  if (req.user && req.accessToken === token) {
+    return next();
+  }
   req.user = await verifyAndLoadUser(token);
   req.accessToken = token;
   return next();
@@ -197,6 +200,9 @@ export async function optionalAuth(req, _res, next) {
   if (!token) {
     req.user = null;
     req.accessToken = null;
+    return next();
+  }
+  if (req.user && req.accessToken === token) {
     return next();
   }
   try {

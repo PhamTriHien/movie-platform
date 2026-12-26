@@ -80,12 +80,6 @@ export function defaultKeyGenerator(req) {
   if (req.user?.id) {
     return `u:${req.user.id}`;
   }
-  if (Boolean(req.app?.get?.('trust proxy'))) {
-    const forwarded = req.get?.('x-forwarded-for');
-    if (typeof forwarded === 'string' && forwarded.trim()) {
-      return `ip:${forwarded.split(',')[0].trim()}`;
-    }
-  }
   return `ip:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
 }
 
@@ -111,28 +105,48 @@ function applyRateLimitOutcome(res, next, { count, ttlMs, max }) {
   return next();
 }
 
+const DEFAULT_MAX_LOCAL_ENTRIES = 10_000;
+
 export function createRateLimiter({
   windowMs = 60_000,
   max = 60,
   keyPrefix = 'global',
   keyGenerator = defaultKeyGenerator,
   skip = null,
+  maxEntries = DEFAULT_MAX_LOCAL_ENTRIES,
 } = {}) {
   const store = new Map();
+  const cap =
+    Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_MAX_LOCAL_ENTRIES;
   bucketsByLimiter.set(keyPrefix, store);
 
   function applyLocalLimit(rawKey, res, next) {
     const now = Date.now();
-    if (store.size > 5000) {
-      for (const [k, entry] of store.entries()) {
-        if (entry.resetAt <= now) {
-          store.delete(k);
+    let entry = store.get(rawKey);
+    if (entry) {
+      store.delete(rawKey);
+      if (entry.resetAt <= now) {
+        entry = { count: 0, resetAt: now + windowMs };
+      }
+      store.set(rawKey, entry);
+    } else {
+      let pruned = 0;
+      while (store.size >= cap && pruned < 32) {
+        const oldestKey = store.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestEntry = store.get(oldestKey);
+        store.delete(oldestKey);
+        pruned += 1;
+        if (!oldestEntry || oldestEntry.resetAt > now) {
+          break;
         }
       }
-    }
-
-    let entry = store.get(rawKey);
-    if (!entry || entry.resetAt <= now) {
+      if (store.size >= cap) {
+        const oldestKey = store.keys().next().value;
+        if (oldestKey !== undefined) {
+          store.delete(oldestKey);
+        }
+      }
       entry = { count: 0, resetAt: now + windowMs };
       store.set(rawKey, entry);
     }

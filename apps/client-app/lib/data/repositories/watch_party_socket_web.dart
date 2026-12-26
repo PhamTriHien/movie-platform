@@ -13,13 +13,39 @@ class WatchPartySocketConnection {
     final ws = web.WebSocket(uri.toString());
     final completer = Completer<WatchPartySocketConnection>();
 
+    void cleanupHandlers() {
+      ws.onopen = null;
+      ws.onerror = null;
+      ws.onclose = null;
+    }
+
+    void closeLeakedSocket() {
+      cleanupHandlers();
+      try {
+        ws.close();
+      } catch (_) {}
+    }
+
     void handleOpen(web.Event _) {
+      cleanupHandlers();
       if (!completer.isCompleted) {
         completer.complete(WatchPartySocketConnection._(ws));
+      } else {
+        closeLeakedSocket();
       }
     }
 
     void handleError(web.Event _) {
+      closeLeakedSocket();
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError('Không thể kết nối phòng xem chung.'),
+        );
+      }
+    }
+
+    void handleClose(web.CloseEvent _) {
+      closeLeakedSocket();
       if (!completer.isCompleted) {
         completer.completeError(
           StateError('Không thể kết nối phòng xem chung.'),
@@ -29,7 +55,25 @@ class WatchPartySocketConnection {
 
     ws.onopen = handleOpen.toJS;
     ws.onerror = handleError.toJS;
-    return completer.future.timeout(const Duration(seconds: 12));
+    ws.onclose = handleClose.toJS;
+
+    try {
+      return await completer.future.timeout(
+        const Duration(seconds: 12),
+        onTimeout: () {
+          closeLeakedSocket();
+          throw TimeoutException(
+            'Hết thời gian kết nối phòng xem chung.',
+            const Duration(seconds: 12),
+          );
+        },
+      );
+    } catch (_) {
+      if (!completer.isCompleted) {
+        closeLeakedSocket();
+      }
+      rethrow;
+    }
   }
 
   bool get isOpen => _ws.readyState == web.WebSocket.OPEN;

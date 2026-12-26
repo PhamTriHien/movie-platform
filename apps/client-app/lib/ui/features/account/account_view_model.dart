@@ -85,6 +85,8 @@ class AccountViewModel extends ChangeNotifier {
 
   bool isLoading = false;
   bool isOAuthPending = false;
+  bool isExportingBackup = false;
+  bool isImportingBackup = false;
   Uri? pendingOAuthUri;
   String? pendingOAuthProvider;
   int _oauthAttemptId = 0;
@@ -213,30 +215,70 @@ class AccountViewModel extends ChangeNotifier {
     if (!preserveError) {
       errorMessage = null;
     }
-    _wasSignedIn = _authSession.isSignedIn;
+    final isSignedInNow = _authSession.isSignedIn;
+    _wasSignedIn = isSignedInNow;
     notifyListeners();
 
     try {
-      if (appVersion == null && _loadAppVersion != null) {
-        try {
-          appVersion = await _loadAppVersion();
-        } catch (_) {}
-      }
-      await _profileRepository?.load();
-      currentFingerprint = await _authSession.getOrCreateDeviceFingerprint();
-      enabledOAuthProviders =
-          await _authSession.fetchEnabledOAuthProviders();
-      await refreshCoinBalance(notify: false);
-      if (_authSession.isSignedIn) {
-        profile = await _billingRepository.fetchProfile();
-        await _billingRepository.registerCurrentDevice();
-        devices = await _billingRepository.listDevices();
-      } else {
+      if (!isSignedInNow) {
         profile = null;
         devices = const [];
       }
+
+      Future<void> loadVersionTask() async {
+        if (appVersion == null && _loadAppVersion != null) {
+          try {
+            final version = await _loadAppVersion();
+            if (!_disposed) appVersion = version;
+          } catch (_) {}
+        }
+      }
+
+      Future<void> loadProfilesTask() async {
+        await _profileRepository?.load();
+      }
+
+      Future<void> loadFingerprintTask() async {
+        final fp = await _authSession.getOrCreateDeviceFingerprint();
+        if (!_disposed) currentFingerprint = fp;
+      }
+
+      Future<void> loadOAuthTask() async {
+        final providers = await _authSession.fetchEnabledOAuthProviders();
+        if (!_disposed) enabledOAuthProviders = providers;
+      }
+
+      Future<void> loadCoinTask() async {
+        await refreshCoinBalance(notify: false);
+      }
+
+      Future<void> loadProfileTask() async {
+        final fetched = await _billingRepository.fetchProfile();
+        if (!_disposed) profile = fetched;
+      }
+
+      Future<void> loadDevicesChainTask() async {
+        await _billingRepository.registerCurrentDevice();
+        if (_disposed) return;
+        final listed = await _billingRepository.listDevices();
+        if (!_disposed) devices = listed;
+      }
+
+      await Future.wait<void>([
+        loadVersionTask(),
+        loadProfilesTask(),
+        loadFingerprintTask(),
+        loadOAuthTask(),
+        loadCoinTask(),
+        if (isSignedInNow) ...[
+          loadProfileTask(),
+          loadDevicesChainTask(),
+        ],
+      ]);
     } catch (e) {
-      errorMessage = _formatError(e);
+      if (!_disposed) {
+        errorMessage = _formatError(e);
+      }
     } finally {
       if (!_disposed) {
         isLoading = false;
@@ -268,6 +310,36 @@ class AccountViewModel extends ChangeNotifier {
 
   Future<void> clearSearchHistory() async {
     await _settingsRepository.clearSearchHistory();
+  }
+
+  Future<String> exportUserBackupJson() async {
+    isExportingBackup = true;
+    notifyListeners();
+    try {
+      return await _settingsRepository.exportUserBackupJson();
+    } finally {
+      if (!_disposed) {
+        isExportingBackup = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<int> importUserBackupJson(String rawJson) async {
+    isImportingBackup = true;
+    notifyListeners();
+    try {
+      final count = await _settingsRepository.importUserBackupJson(rawJson);
+      if (!_disposed) {
+        await _profileRepository?.load();
+      }
+      return count;
+    } finally {
+      if (!_disposed) {
+        isImportingBackup = false;
+        notifyListeners();
+      }
+    }
   }
 
   Future<void> signIn({

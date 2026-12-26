@@ -121,6 +121,9 @@ class AppDependencies {
       activityBus: activityBus,
       onSyncInvalidated: () => userSyncRepository.syncNow(forceResync: true),
       enableRealtimeEvents: enableRealtimeEvents,
+      deviceIdProvider: authRepository.getOrCreateDeviceFingerprint,
+      deviceNameProvider: authRepository.getDeviceName,
+      platformProvider: authRepository.getPlatformName,
     );
     RealtimeEventsService.registerGlobal(realtimeEventsService);
 
@@ -329,7 +332,8 @@ class AppDependencies {
     ProfileRepository.clearGlobal(profileRepository);
     await realtimeEventsService.dispose();
     pwaInstallService.dispose();
-    await watchPartyRepository.disconnect();
+    await watchPartyRepository.dispose();
+    playbackRepository.dispose();
     await billingRepository.dispose();
     await deepLinkService.dispose();
     offlineRepository.dispose();

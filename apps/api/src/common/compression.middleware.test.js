@@ -197,6 +197,86 @@ test('jsonCompressionMiddleware handles ETag/304, Brotli preference, gzip fallba
     assert.equal(binRes.status, 200);
     assert.equal(binRes.headers['content-encoding'], undefined);
     assert.equal(binRes.body.length, binaryPayload.length);
+
+    const uncompressedLargeJson = await rawRequest(port, '/large-json');
+    assert.equal(uncompressedLargeJson.status, 200);
+    assert.equal(uncompressedLargeJson.headers['content-encoding'], undefined);
+    assert.match(uncompressedLargeJson.headers.vary || '', /Accept-Encoding/i);
+    assert.deepEqual(JSON.parse(uncompressedLargeJson.body.toString('utf8')), largeJson);
+
+    const uncompressedLargeVtt = await rawRequest(port, '/subtitle.vtt');
+    assert.equal(uncompressedLargeVtt.status, 200);
+    assert.equal(uncompressedLargeVtt.headers['content-encoding'], undefined);
+    assert.match(uncompressedLargeVtt.headers.vary || '', /Accept-Encoding/i);
+    assert.equal(uncompressedLargeVtt.body.toString('utf8'), largeVtt);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('jsonCompressionMiddleware serializes JSON only once for uncompressed responses and guards destroyed async responses', async () => {
+  const app = express();
+  app.use(jsonCompressionMiddleware);
+
+  let smallSerializeCount = 0;
+  let largeSerializeCount = 0;
+
+  app.get('/once-small', (_req, res) => {
+    res.json({
+      toJSON() {
+        smallSerializeCount += 1;
+        return { ok: true };
+      },
+    });
+  });
+
+  app.get('/once-large', (_req, res) => {
+    res.json({
+      toJSON() {
+        largeSerializeCount += 1;
+        return { pad: 'x'.repeat(3000) };
+      },
+    });
+  });
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const smallRes = await rawRequest(port, '/once-small', {
+      headers: { 'Accept-Encoding': 'br, gzip' },
+    });
+    assert.equal(smallRes.status, 200);
+    assert.equal(smallSerializeCount, 1);
+
+    const largeRes = await rawRequest(port, '/once-large');
+    assert.equal(largeRes.status, 200);
+    assert.match(largeRes.headers.vary || '', /Accept-Encoding/i);
+    assert.equal(largeSerializeCount, 1);
+
+    let endCalls = 0;
+    const fakeReq = { method: 'GET', headers: { 'accept-encoding': 'gzip' }, app: { get: () => undefined } };
+    const fakeHeaders = new Map();
+    const fakeRes = {
+      statusCode: 200,
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      getHeader: (k) => fakeHeaders.get(k.toLowerCase()),
+      setHeader: (k, v) => fakeHeaders.set(k.toLowerCase(), v),
+      removeHeader: (k) => fakeHeaders.delete(k.toLowerCase()),
+      json: () => fakeRes,
+      send: () => fakeRes,
+      end: () => {
+        endCalls += 1;
+      },
+    };
+    jsonCompressionMiddleware(fakeReq, fakeRes, () => {});
+    fakeRes.json({ blob: 'a'.repeat(4000) });
+    fakeRes.destroyed = true;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(endCalls, 0);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

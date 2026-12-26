@@ -147,6 +147,21 @@ describe('serve-flutter-web', () => {
     assert.equal(vendorRes.headers['x-frame-options'], 'SAMEORIGIN');
   });
 
+  it('allows same-origin microphone in Permissions-Policy while blocking camera and geolocation', async () => {
+    const policy = SECURITY_HEADERS['Permissions-Policy'];
+    assert.equal(policy, 'camera=(), microphone=(self), geolocation=()');
+
+    const htmlRes = await rawRequest(port, '/');
+    assert.equal(htmlRes.status, 200);
+    assert.equal(
+      htmlRes.headers['permissions-policy'],
+      'camera=(), microphone=(self), geolocation=()'
+    );
+    assert.match(htmlRes.headers['permissions-policy'], /\bmicrophone=\(self\)/);
+    assert.match(htmlRes.headers['permissions-policy'], /\bcamera=\(\)/);
+    assert.match(htmlRes.headers['permissions-policy'], /\bgeolocation=\(\)/);
+  });
+
   it('serves service worker, bootstrap, and index with no-store and immutable for vendor/canvaskit', async () => {
     const swRes = await rawRequest(port, '/flutter_service_worker.js');
     assert.equal(swRes.status, 200);

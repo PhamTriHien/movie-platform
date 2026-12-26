@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'app_motion.dart';
-import 'app_theme.dart';
 
 typedef TvFocusableBuilder = Widget Function(
   BuildContext context,
@@ -19,7 +18,7 @@ class TvFocusable extends StatefulWidget {
     this.autofocus = false,
     this.borderRadius,
     this.focusBorderWidth = 2.5,
-    this.focusBorderColor = AppTheme.primary,
+    this.focusBorderColor,
     this.scaleOnFocus = 1.0,
     this.scaleOnHover = 1.0,
     this.scaleOnPress = 0.97,
@@ -37,7 +36,7 @@ class TvFocusable extends StatefulWidget {
   final bool autofocus;
   final BorderRadius? borderRadius;
   final double focusBorderWidth;
-  final Color focusBorderColor;
+  final Color? focusBorderColor;
   final double scaleOnFocus;
   final double scaleOnHover;
   final double scaleOnPress;
@@ -160,6 +159,8 @@ class _TvFocusableState extends State<TvFocusable> {
 
     if (widget.showFocusRing) {
       final showRing = _isFocused && enabled;
+      final effectiveFocusColor =
+          widget.focusBorderColor ?? Theme.of(context).colorScheme.primary;
       content = AnimatedContainer(
         duration: AppMotion.duration(context, AppMotion.fast),
         curve: AppMotion.easeOut,
@@ -167,12 +168,12 @@ class _TvFocusableState extends State<TvFocusable> {
             ? BoxDecoration(
                 borderRadius: radius,
                 border: Border.all(
-                  color: widget.focusBorderColor,
+                  color: effectiveFocusColor,
                   width: widget.focusBorderWidth,
                 ),
                 boxShadow: [
                   BoxShadow(
-                    color: widget.focusBorderColor.withValues(alpha: 0.28),
+                    color: effectiveFocusColor.withValues(alpha: 0.28),
                     blurRadius: 10,
                     spreadRadius: 0.5,
                   ),
@@ -345,13 +346,14 @@ class _TvFriendlySliderState extends State<TvFriendlySlider> {
   @override
   Widget build(BuildContext context) {
     final radius = widget.borderRadius ?? BorderRadius.circular(8);
+    final primaryColor = Theme.of(context).colorScheme.primary;
     return DecoratedBox(
       position: DecorationPosition.foreground,
       decoration: _hasFocus
           ? BoxDecoration(
               borderRadius: radius,
               border: Border.all(
-                color: AppTheme.primary,
+                color: primaryColor,
                 width: 2,
               ),
             )
@@ -368,11 +370,17 @@ class TvTextFieldEscape extends StatefulWidget {
     required this.builder,
     this.focusNode,
     this.multiline = false,
+    this.onEscape,
+    this.onArrowUp,
+    this.onArrowDown,
   });
 
   final TextEditingController controller;
   final FocusNode? focusNode;
   final bool multiline;
+  final VoidCallback? onEscape;
+  final VoidCallback? onArrowUp;
+  final VoidCallback? onArrowDown;
   final Widget Function(BuildContext context, FocusNode focusNode) builder;
 
   @override
@@ -431,17 +439,29 @@ class _TvTextFieldEscapeState extends State<TvTextFieldEscape> {
       if (key == LogicalKeyboardKey.escape ||
           key == LogicalKeyboardKey.goBack ||
           key == LogicalKeyboardKey.browserBack) {
-        node.unfocus();
+        if (widget.onEscape != null) {
+          widget.onEscape!();
+        } else {
+          node.unfocus();
+        }
         return KeyEventResult.handled;
       }
 
-      if (!widget.multiline &&
-          (key == LogicalKeyboardKey.arrowUp ||
-              key == LogicalKeyboardKey.arrowDown)) {
-        final dir = key == LogicalKeyboardKey.arrowUp
-            ? TraversalDirection.up
-            : TraversalDirection.down;
-        _moveFocusInDirection(context, dir);
+      if (!widget.multiline && key == LogicalKeyboardKey.arrowUp) {
+        if (widget.onArrowUp != null) {
+          widget.onArrowUp!();
+        } else {
+          _moveFocusInDirection(context, TraversalDirection.up);
+        }
+        return KeyEventResult.handled;
+      }
+
+      if (!widget.multiline && key == LogicalKeyboardKey.arrowDown) {
+        if (widget.onArrowDown != null) {
+          widget.onArrowDown!();
+        } else {
+          _moveFocusInDirection(context, TraversalDirection.down);
+        }
         return KeyEventResult.handled;
       }
 

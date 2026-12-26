@@ -8,18 +8,46 @@ import '../domain/models/title_models.dart';
 import 'app_player_engine.dart';
 
 class AndroidMedia3PlayerEngine implements AppPlayerEngine {
-  static const MethodChannel _methodChannel = MethodChannel(
-    'com.movieplatform/media3_player',
-  );
-  static const EventChannel _eventChannel = EventChannel(
-    'com.movieplatform/media3_player_events',
-  );
+  AndroidMedia3PlayerEngine({
+    String bufferProfile = 'default',
+    this._isPrimary = true,
+  }) : _bufferProfile =
+            PlayerBufferProfile.fromWireValue(bufferProfile).wireValue;
+
   static const String _viewType = 'com.movieplatform/media3_player_view';
+  static const String _methodChannelPrefix = 'com.movieplatform/media3_player_';
+  static const String _eventChannelPrefix =
+      'com.movieplatform/media3_player_events_';
 
   final _snapshotController = StreamController<PlayerSnapshot>.broadcast();
+  int? _viewId;
+  MethodChannel? _methodChannel;
+  EventChannel? _eventChannel;
   StreamSubscription<dynamic>? _eventSubscription;
+  Future<void>? _pendingFlush;
   PlayerSnapshot _snapshot = const PlayerSnapshot();
+  String _bufferProfile;
+  bool _isPrimary;
   bool _disposed = false;
+
+  PlayerMediaSource? _pendingLoad;
+  bool? _pendingPlayAfterLoad;
+  Duration? _pendingSeekAfterLoad;
+  double? _pendingVolume;
+  double? _pendingSpeed;
+  String? _pendingAudioEnhancementMode;
+  bool _hasPendingSelectSubtitle = false;
+  SubtitleTrack? _pendingSelectSubtitle;
+  bool _pendingSelectSubtitleResetDelay = false;
+  SubtitleTrack? _pendingExternalSubtitle;
+  bool _pendingExternalSubtitleResetDelay = false;
+  SubtitleStyleConfig? _pendingSubtitleStyle;
+  double? _pendingSubtitleDelaySeconds;
+  String? _pendingVideoQualityId;
+  String? _pendingAudioTrackId;
+  VideoFitMode? _pendingFitMode;
+  String? _pendingAspectRatioPreset;
+  bool? _pendingSetPrimary;
 
   @override
   PlayerSnapshot get currentSnapshot => _snapshot;
@@ -27,34 +55,215 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   @override
   Stream<PlayerSnapshot> get snapshotStream => _snapshotController.stream;
 
+  int? get boundViewId => _viewId;
+
+  @visibleForTesting
+  Future<void> flushForTesting() => _pendingFlush ?? Future<void>.value();
+
   @override
   Future<void> initialize() async {
-    _eventSubscription ??= _eventChannel.receiveBroadcastStream().listen(
+    final eventChannel = _eventChannel;
+    final viewId = _viewId;
+    if (eventChannel != null && viewId != null && _eventSubscription == null) {
+      await _bindEventStream(eventChannel, viewId);
+    }
+  }
+
+  @visibleForTesting
+  void onPlatformViewCreated(int viewId) {
+    if (_disposed) return;
+    if (_viewId == viewId && _methodChannel != null) return;
+
+    _viewId = viewId;
+    final methodChannel = MethodChannel('$_methodChannelPrefix$viewId');
+    final eventChannel = EventChannel('$_eventChannelPrefix$viewId');
+    _methodChannel = methodChannel;
+    _eventChannel = eventChannel;
+
+    unawaited(_bindEventStream(eventChannel, viewId));
+    final flushFuture = _flushPendingCommands(methodChannel, viewId);
+    _pendingFlush = flushFuture;
+    unawaited(
+      flushFuture.whenComplete(() {
+        if (identical(_pendingFlush, flushFuture)) {
+          _pendingFlush = null;
+        }
+      }),
+    );
+  }
+
+  Future<void> _bindEventStream(
+    EventChannel eventChannel,
+    int expectedViewId,
+  ) async {
+    final prevSub = _eventSubscription;
+    _eventSubscription = null;
+    if (prevSub != null) {
+      await prevSub.cancel();
+    }
+    if (_disposed || _viewId != expectedViewId) return;
+    _eventSubscription = eventChannel.receiveBroadcastStream().listen(
       _onNativeEvent,
       onError: (Object error) {
-        _emit(_snapshot.copyWith(
-          status: PlayerStatus.error,
-          errorMessage: error.toString(),
-        ));
+        _emit(
+          _snapshot.copyWith(
+            status: PlayerStatus.error,
+            errorMessage: error.toString(),
+          ),
+        );
       },
     );
   }
 
-  @override
-  Future<void> load(PlayerMediaSource source) async {
-    await initialize();
-    _emit(_snapshot.copyWith(
-      status: PlayerStatus.loading,
-      position: Duration.zero,
-      duration: Duration.zero,
-      videoQualities: const [],
-      selectedQualityId: 'auto',
-      audioTracks: const [],
-      clearAudioTrack: true,
-      clearError: true,
-    ));
+  Future<MethodChannel?> _readyChannel() async {
+    final pendingFlush = _pendingFlush;
+    if (pendingFlush != null) {
+      await pendingFlush;
+    }
+    if (_disposed) return null;
+    return _methodChannel;
+  }
 
-    await _methodChannel.invokeMethod<void>('load', {
+  Future<void> _flushPendingCommands(
+    MethodChannel channel,
+    int expectedViewId,
+  ) async {
+    final pendingSetPrimary = _pendingSetPrimary;
+    final pendingSubtitleStyle = _pendingSubtitleStyle;
+    final pendingAudioEnhancementMode = _pendingAudioEnhancementMode;
+    final pendingAspectRatioPreset = _pendingAspectRatioPreset;
+    final pendingFitMode = _pendingFitMode;
+    final pendingVolume = _pendingVolume;
+    final pendingSpeed = _pendingSpeed;
+    final pendingLoad = _pendingLoad;
+    final pendingPlayAfterLoad = _pendingPlayAfterLoad;
+    final pendingSeekAfterLoad = _pendingSeekAfterLoad;
+    final pendingExternalSubtitle = _pendingExternalSubtitle;
+    final pendingExternalSubtitleResetDelay =
+        _pendingExternalSubtitleResetDelay;
+    final hasPendingSelectSubtitle = _hasPendingSelectSubtitle;
+    final pendingSelectSubtitle = _pendingSelectSubtitle;
+    final pendingSelectSubtitleResetDelay = _pendingSelectSubtitleResetDelay;
+    final pendingSubtitleDelaySeconds = _pendingSubtitleDelaySeconds;
+    final pendingVideoQualityId = _pendingVideoQualityId;
+    final pendingAudioTrackId = _pendingAudioTrackId;
+
+    _clearPendingQueue();
+
+    bool stale() => _disposed || _viewId != expectedViewId;
+
+    if (pendingSetPrimary != null) {
+      if (stale()) return;
+      await channel.invokeMethod<void>('setPrimary', {
+        'isPrimary': pendingSetPrimary,
+      });
+    }
+    if (pendingSubtitleStyle != null) {
+      if (stale()) return;
+      await _invokeSubtitleStyle(channel, pendingSubtitleStyle);
+    }
+    if (pendingAudioEnhancementMode != null) {
+      if (stale()) return;
+      await _invokeAudioEnhancement(channel, pendingAudioEnhancementMode);
+    }
+    if (pendingAspectRatioPreset != null) {
+      if (stale()) return;
+      await _invokeAspectRatioPreset(channel, pendingAspectRatioPreset);
+    }
+    if (pendingFitMode != null) {
+      if (stale()) return;
+      await channel.invokeMethod<void>('setResizeMode', {
+        'mode': pendingFitMode.name,
+      });
+    }
+    if (pendingVolume != null) {
+      if (stale()) return;
+      await channel.invokeMethod<void>('setVolume', {
+        'volume': pendingVolume,
+      });
+    }
+    if (pendingSpeed != null) {
+      if (stale()) return;
+      await channel.invokeMethod<void>('setSpeed', {
+        'speed': pendingSpeed,
+      });
+    }
+    if (pendingLoad != null) {
+      if (stale()) return;
+      await _invokeLoad(
+        channel,
+        pendingLoad,
+        autoPlayOverride: pendingPlayAfterLoad,
+      );
+    } else if (pendingPlayAfterLoad != null) {
+      if (stale()) return;
+      await channel.invokeMethod<void>(pendingPlayAfterLoad ? 'play' : 'pause');
+    }
+    if (pendingSeekAfterLoad != null) {
+      if (stale()) return;
+      await channel.invokeMethod<void>('seekTo', {
+        'positionMs': pendingSeekAfterLoad.inMilliseconds,
+      });
+    }
+    if (pendingExternalSubtitle != null) {
+      if (stale()) return;
+      await _invokeAddExternalSubtitle(
+        channel,
+        pendingExternalSubtitle,
+        resetDelay: pendingExternalSubtitleResetDelay,
+      );
+    }
+    if (hasPendingSelectSubtitle) {
+      if (stale()) return;
+      await _invokeSelectSubtitle(
+        channel,
+        pendingSelectSubtitle,
+        resetDelay: pendingSelectSubtitleResetDelay,
+      );
+    }
+    if (pendingSubtitleDelaySeconds != null) {
+      if (stale()) return;
+      await _invokeSubtitleDelay(channel, pendingSubtitleDelaySeconds);
+    }
+    if (pendingVideoQualityId != null) {
+      if (stale()) return;
+      await _invokeSelectVideoQuality(channel, pendingVideoQualityId);
+    }
+    if (pendingAudioTrackId != null) {
+      if (stale()) return;
+      await channel.invokeMethod<void>('selectAudioTrack', {
+        'trackId': pendingAudioTrackId,
+      });
+    }
+  }
+
+  void _clearPendingQueue() {
+    _pendingLoad = null;
+    _pendingPlayAfterLoad = null;
+    _pendingSeekAfterLoad = null;
+    _pendingVolume = null;
+    _pendingSpeed = null;
+    _pendingAudioEnhancementMode = null;
+    _hasPendingSelectSubtitle = false;
+    _pendingSelectSubtitle = null;
+    _pendingSelectSubtitleResetDelay = false;
+    _pendingExternalSubtitle = null;
+    _pendingExternalSubtitleResetDelay = false;
+    _pendingSubtitleStyle = null;
+    _pendingSubtitleDelaySeconds = null;
+    _pendingVideoQualityId = null;
+    _pendingAudioTrackId = null;
+    _pendingFitMode = null;
+    _pendingAspectRatioPreset = null;
+    _pendingSetPrimary = null;
+  }
+
+  Future<void> _invokeLoad(
+    MethodChannel channel,
+    PlayerMediaSource source, {
+    bool? autoPlayOverride,
+  }) async {
+    await channel.invokeMethod<void>('load', {
       'uri': source.uri,
       'streamType': source.streamType,
       'headers': source.headers,
@@ -63,45 +272,205 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       'isOffline': source.isOffline,
       'offlineKeySetId': source.offlineKeySetId,
       'initialPositionMs': source.initialPosition.inMilliseconds,
-      'subtitles': source.subtitles.map((s) => s.toJson()).toList(growable: false),
+      'subtitles':
+          source.subtitles.map((s) => s.toJson()).toList(growable: false),
       'title': source.title,
       'subtitle': source.subtitle,
       'artworkUrl': source.artworkUrl,
+      'autoPlay': autoPlayOverride ?? source.autoPlay,
+      'bufferProfile': source.bufferProfile.wireValue,
+    });
+  }
+
+  Future<void> _invokeAudioEnhancement(
+    MethodChannel channel,
+    String safeMode,
+  ) async {
+    await channel.invokeMethod<void>('setAudioEnhancement', {
+      'mode': safeMode,
+      'boostPercent': safeMode == 'boost' ? 150 : 100,
+    });
+  }
+
+  Future<void> _invokeSelectSubtitle(
+    MethodChannel channel,
+    SubtitleTrack? track, {
+    bool resetDelay = false,
+  }) async {
+    await channel.invokeMethod<void>('selectSubtitle', {
+      'id': track?.id,
+      'url': track?.url,
+      'languageCode': track?.languageCode,
+      'label': track?.label,
+      'format': track?.format,
+      'resetDelay': resetDelay,
+    });
+  }
+
+  Future<void> _invokeAddExternalSubtitle(
+    MethodChannel channel,
+    SubtitleTrack track, {
+    bool resetDelay = false,
+  }) async {
+    await channel.invokeMethod<void>('addExternalSubtitle', {
+      'id': track.id,
+      'languageCode': track.languageCode,
+      'label': track.label,
+      'format': track.format,
+      'url': track.url,
+      'resetDelay': resetDelay,
+    });
+  }
+
+  Future<void> _invokeSubtitleStyle(
+    MethodChannel channel,
+    SubtitleStyleConfig style,
+  ) async {
+    await channel.invokeMethod<void>('setSubtitleStyle', {
+      'fontSize': style.fontSize,
+      'colorHex': style.colorHex,
+      'backgroundOpacity': style.backgroundOpacity,
+      'outlineEnabled': style.outlineEnabled,
+      'bottomOffset': style.bottomOffset,
+    });
+  }
+
+  Future<void> _invokeSubtitleDelay(
+    MethodChannel channel,
+    double delaySeconds,
+  ) async {
+    final delayMs = (delaySeconds.clamp(-10.0, 10.0) * 1000).round();
+    await channel.invokeMethod<void>('setSubtitleDelay', {
+      'delayMs': delayMs,
+    });
+  }
+
+  Future<void> _invokeSelectVideoQuality(
+    MethodChannel channel,
+    String qualityId,
+  ) async {
+    final maxHeight = qualityId == 'auto' ? null : int.tryParse(qualityId);
+    await channel.invokeMethod<void>('selectVideoQuality', {
+      'maxHeight': maxHeight,
+    });
+  }
+
+  Future<void> _invokeAspectRatioPreset(
+    MethodChannel channel,
+    String safePreset,
+  ) async {
+    await channel.invokeMethod<void>('setAspectRatioPreset', {
+      'preset': safePreset,
     });
   }
 
   @override
+  Future<void> load(PlayerMediaSource source) async {
+    if (_disposed) return;
+    await initialize();
+    _bufferProfile = source.bufferProfile.wireValue;
+    _emit(
+      _snapshot.copyWith(
+        status: PlayerStatus.loading,
+        position: Duration.zero,
+        duration: Duration.zero,
+        videoQualities: const [],
+        selectedQualityId: 'auto',
+        audioTracks: const [],
+        clearAudioTrack: true,
+        clearError: true,
+      ),
+    );
+
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (_disposed) return;
+      _pendingLoad = source;
+      _pendingPlayAfterLoad = null;
+      _pendingSeekAfterLoad = null;
+      _hasPendingSelectSubtitle = false;
+      _pendingSelectSubtitle = null;
+      _pendingSelectSubtitleResetDelay = false;
+      _pendingExternalSubtitle = null;
+      _pendingExternalSubtitleResetDelay = false;
+      _pendingSubtitleDelaySeconds = null;
+      _pendingVideoQualityId = null;
+      _pendingAudioTrackId = null;
+      return;
+    }
+    await _invokeLoad(channel, source);
+  }
+
+  @override
   Future<void> play() async {
-    await _methodChannel.invokeMethod<void>('play');
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingPlayAfterLoad = true;
+      return;
+    }
+    await channel.invokeMethod<void>('play');
   }
 
   @override
   Future<void> pause() async {
-    await _methodChannel.invokeMethod<void>('pause');
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingPlayAfterLoad = false;
+      return;
+    }
+    await channel.invokeMethod<void>('pause');
   }
 
   @override
   Future<void> seekTo(Duration position) async {
-    await _methodChannel.invokeMethod<void>('seekTo', {
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingSeekAfterLoad = position;
+      return;
+    }
+    await channel.invokeMethod<void>('seekTo', {
       'positionMs': position.inMilliseconds,
     });
   }
 
   @override
   Future<void> setPlaybackSpeed(double speed) async {
-    await _methodChannel.invokeMethod<void>('setSpeed', {
+    _emit(_snapshot.copyWith(playbackSpeed: speed));
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingSpeed = speed;
+      return;
+    }
+    await channel.invokeMethod<void>('setSpeed', {
       'speed': speed,
     });
-    _emit(_snapshot.copyWith(playbackSpeed: speed));
   }
 
   @override
   Future<void> setVolume(double volume) async {
     final normalized = volume.clamp(0.0, 1.0);
-    await _methodChannel.invokeMethod<void>('setVolume', {
+    _emit(_snapshot.copyWith(volume: normalized));
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingVolume = normalized;
+      return;
+    }
+    await channel.invokeMethod<void>('setVolume', {
       'volume': normalized,
     });
-    _emit(_snapshot.copyWith(volume: normalized));
+  }
+
+  @override
+  Future<void> setPrimary(bool isPrimary) async {
+    _isPrimary = isPrimary;
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingSetPrimary = isPrimary;
+      return;
+    }
+    await channel.invokeMethod<void>('setPrimary', {
+      'isPrimary': isPrimary,
+    });
   }
 
   @override
@@ -111,77 +480,101 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       'loudness' || 'night' || 'boost' => normalized,
       _ => 'normal',
     };
-    await _methodChannel.invokeMethod<void>('setAudioEnhancement', {
-      'mode': safeMode,
-      'boostPercent': safeMode == 'boost' ? 150 : 100,
-    });
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingAudioEnhancementMode = safeMode;
+      return;
+    }
+    await _invokeAudioEnhancement(channel, safeMode);
   }
 
   @override
-  Future<void> selectSubtitle(SubtitleTrack? track) async {
-    await _methodChannel.invokeMethod<void>('selectSubtitle', {
-      'id': track?.id,
-      'url': track?.url,
-      'languageCode': track?.languageCode,
-      'label': track?.label,
-      'format': track?.format,
-    });
+  Future<void> selectSubtitle(
+    SubtitleTrack? track, {
+    bool resetDelay = false,
+  }) async {
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) {
+        _hasPendingSelectSubtitle = true;
+        _pendingSelectSubtitle = track;
+        _pendingSelectSubtitleResetDelay = resetDelay;
+      }
+      return;
+    }
+    await _invokeSelectSubtitle(channel, track, resetDelay: resetDelay);
   }
 
   @override
-  Future<void> addExternalSubtitle(SubtitleTrack track) async {
-    await _methodChannel.invokeMethod<void>('addExternalSubtitle', {
-      'id': track.id,
-      'languageCode': track.languageCode,
-      'label': track.label,
-      'format': track.format,
-      'url': track.url,
-    });
+  Future<void> addExternalSubtitle(
+    SubtitleTrack track, {
+    bool resetDelay = false,
+  }) async {
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) {
+        _pendingExternalSubtitle = track;
+        _pendingExternalSubtitleResetDelay = resetDelay;
+      }
+      return;
+    }
+    await _invokeAddExternalSubtitle(channel, track, resetDelay: resetDelay);
   }
 
   @override
   Future<void> setSubtitleStyle(SubtitleStyleConfig style) async {
-    await _methodChannel.invokeMethod<void>('setSubtitleStyle', {
-      'fontSize': style.fontSize,
-      'colorHex': style.colorHex,
-      'backgroundOpacity': style.backgroundOpacity,
-      'outlineEnabled': style.outlineEnabled,
-      'bottomOffset': style.bottomOffset,
-    });
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingSubtitleStyle = style;
+      return;
+    }
+    await _invokeSubtitleStyle(channel, style);
   }
 
   @override
   Future<void> setSubtitleDelay(double delaySeconds) async {
-    final delayMs = (delaySeconds.clamp(-10.0, 10.0) * 1000).round();
-    await _methodChannel.invokeMethod<void>('setSubtitleDelay', {
-      'delayMs': delayMs,
-    });
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingSubtitleDelaySeconds = delaySeconds;
+      return;
+    }
+    await _invokeSubtitleDelay(channel, delaySeconds);
   }
 
   @override
   Future<void> selectVideoQuality(String qualityId) async {
     final maxHeight = qualityId == 'auto' ? null : int.tryParse(qualityId);
-    await _methodChannel.invokeMethod<void>('selectVideoQuality', {
-      'maxHeight': maxHeight,
-    });
-    _emit(
-      _snapshot.copyWith(
-        selectedQualityId: maxHeight == null ? 'auto' : '$maxHeight',
-      ),
-    );
+    final resolvedId = maxHeight == null ? 'auto' : '$maxHeight';
+    _emit(_snapshot.copyWith(selectedQualityId: resolvedId));
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingVideoQualityId = resolvedId;
+      return;
+    }
+    await _invokeSelectVideoQuality(channel, resolvedId);
   }
 
   @override
   Future<void> selectAudioTrack(String trackId) async {
-    await _methodChannel.invokeMethod<void>('selectAudioTrack', {
+    _emit(_snapshot.copyWith(selectedAudioTrackId: trackId));
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingAudioTrackId = trackId;
+      return;
+    }
+    await channel.invokeMethod<void>('selectAudioTrack', {
       'trackId': trackId,
     });
-    _emit(_snapshot.copyWith(selectedAudioTrackId: trackId));
   }
 
   @override
   Future<void> setFitMode(VideoFitMode mode) async {
-    await _methodChannel.invokeMethod<void>('setResizeMode', {
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingFitMode = mode;
+      return;
+    }
+    await channel.invokeMethod<void>('setResizeMode', {
       'mode': mode.name,
     });
   }
@@ -193,17 +586,22 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       '16:9' || '4:3' || '21:9' || 'zoom' => normalized,
       _ => 'default',
     };
-    await _methodChannel.invokeMethod<void>('setAspectRatioPreset', {
-      'preset': safePreset,
-    });
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingAspectRatioPreset = safePreset;
+      return;
+    }
+    await _invokeAspectRatioPreset(channel, safePreset);
   }
 
   @override
   Future<PlaybackStats?> getPlaybackStats() async {
     if (_disposed) return null;
+    final channel = await _readyChannel();
+    if (channel == null) return null;
     try {
-      final raw = await _methodChannel
-          .invokeMethod<Map<Object?, Object?>>('getPlaybackStats');
+      final raw =
+          await channel.invokeMethod<Map<Object?, Object?>>('getPlaybackStats');
       if (raw == null) return null;
       return PlaybackStats.fromJson(Map<String, dynamic>.from(raw));
     } catch (_) {
@@ -238,7 +636,12 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       child: AndroidView(
         key: key,
         viewType: _viewType,
+        creationParams: <String, Object>{
+          'bufferProfile': _bufferProfile,
+          'isPrimary': _isPrimary,
+        },
         creationParamsCodec: const StandardMessageCodec(),
+        onPlatformViewCreated: onPlatformViewCreated,
       ),
     );
   }
@@ -247,12 +650,17 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _clearPendingQueue();
     await _eventSubscription?.cancel();
     _eventSubscription = null;
-    try {
-      await _methodChannel.invokeMethod<void>('dispose');
-    } catch (_) {
-      // Ignore if native view already detached.
+    final channel = _methodChannel;
+    _methodChannel = null;
+    _eventChannel = null;
+    _viewId = null;
+    if (channel != null) {
+      try {
+        await channel.invokeMethod<void>('dispose');
+      } catch (_) {}
     }
     await _snapshotController.close();
   }
@@ -316,27 +724,29 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       _ => _snapshot.status,
     };
 
-    _emit(_snapshot.copyWith(
-      status: mappedStatus,
-      position: positionMs != null
-          ? Duration(milliseconds: positionMs)
-          : _snapshot.position,
-      duration: durationMs != null
-          ? Duration(milliseconds: durationMs)
-          : _snapshot.duration,
-      bufferedPosition: bufferedMs != null
-          ? Duration(milliseconds: bufferedMs)
-          : _snapshot.bufferedPosition,
-      playbackSpeed: speed ?? _snapshot.playbackSpeed,
-      volume: volume ?? _snapshot.volume,
-      videoQualities: parsedQualities ?? _snapshot.videoQualities,
-      selectedQualityId: selectedQualityId ?? _snapshot.selectedQualityId,
-      audioTracks: parsedAudioTracks ?? _snapshot.audioTracks,
-      selectedAudioTrackId:
-          selectedAudioTrackId ?? _snapshot.selectedAudioTrackId,
-      errorMessage: errorMessage,
-      clearError: mappedStatus != PlayerStatus.error,
-    ));
+    _emit(
+      _snapshot.copyWith(
+        status: mappedStatus,
+        position: positionMs != null
+            ? Duration(milliseconds: positionMs)
+            : _snapshot.position,
+        duration: durationMs != null
+            ? Duration(milliseconds: durationMs)
+            : _snapshot.duration,
+        bufferedPosition: bufferedMs != null
+            ? Duration(milliseconds: bufferedMs)
+            : _snapshot.bufferedPosition,
+        playbackSpeed: speed ?? _snapshot.playbackSpeed,
+        volume: volume ?? _snapshot.volume,
+        videoQualities: parsedQualities ?? _snapshot.videoQualities,
+        selectedQualityId: selectedQualityId ?? _snapshot.selectedQualityId,
+        audioTracks: parsedAudioTracks ?? _snapshot.audioTracks,
+        selectedAudioTrackId:
+            selectedAudioTrackId ?? _snapshot.selectedAudioTrackId,
+        errorMessage: errorMessage,
+        clearError: mappedStatus != PlayerStatus.error,
+      ),
+    );
   }
 
   void _emit(PlayerSnapshot next) {

@@ -76,20 +76,37 @@ class SkipMarkers {
   const SkipMarkers({
     this.introStartSeconds,
     this.introEndSeconds,
+    this.recapStartSeconds,
+    this.recapEndSeconds,
     this.outroStartSeconds,
     this.source,
   });
 
   final int? introStartSeconds;
   final int? introEndSeconds;
+  final int? recapStartSeconds;
+  final int? recapEndSeconds;
   final int? outroStartSeconds;
   final String? source;
+
+  bool get hasRecap =>
+      recapStartSeconds != null &&
+      recapEndSeconds != null &&
+      recapStartSeconds! >= 0 &&
+      recapEndSeconds! > recapStartSeconds!;
+
+  bool isInRecap(int positionSeconds) =>
+      hasRecap &&
+      positionSeconds >= recapStartSeconds! &&
+      positionSeconds < recapEndSeconds!;
 
   factory SkipMarkers.fromJson(Map<String, dynamic> json) {
     final rawSource = json['source']?.toString().trim();
     return SkipMarkers(
       introStartSeconds: (json['introStartSeconds'] as num?)?.toInt(),
       introEndSeconds: (json['introEndSeconds'] as num?)?.toInt(),
+      recapStartSeconds: (json['recapStartSeconds'] as num?)?.toInt(),
+      recapEndSeconds: (json['recapEndSeconds'] as num?)?.toInt(),
       outroStartSeconds: (json['outroStartSeconds'] as num?)?.toInt(),
       source: (rawSource != null && rawSource.isNotEmpty) ? rawSource : null,
     );
@@ -98,6 +115,8 @@ class SkipMarkers {
   Map<String, dynamic> toJson() => {
         if (introStartSeconds != null) 'introStartSeconds': introStartSeconds,
         if (introEndSeconds != null) 'introEndSeconds': introEndSeconds,
+        if (recapStartSeconds != null) 'recapStartSeconds': recapStartSeconds,
+        if (recapEndSeconds != null) 'recapEndSeconds': recapEndSeconds,
         if (outroStartSeconds != null) 'outroStartSeconds': outroStartSeconds,
         if (source != null && source!.isNotEmpty) 'source': source,
       };
@@ -443,6 +462,151 @@ String? findActiveSubtitleCueText(
   return matched.join('\n');
 }
 
+class TrickplayCue {
+  const TrickplayCue({
+    required this.startSeconds,
+    required this.endSeconds,
+    required this.sheetUrl,
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+  });
+
+  final double startSeconds;
+  final double endSeconds;
+  final String sheetUrl;
+  final int x;
+  final int y;
+  final int width;
+  final int height;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is TrickplayCue &&
+        other.startSeconds == startSeconds &&
+        other.endSeconds == endSeconds &&
+        other.sheetUrl == sheetUrl &&
+        other.x == x &&
+        other.y == y &&
+        other.width == width &&
+        other.height == height;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(startSeconds, endSeconds, sheetUrl, x, y, width, height);
+}
+
+final RegExp _trickplayXywhRegex = RegExp(
+  r'^([^#]+?)#xywh=\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$',
+  caseSensitive: false,
+);
+
+List<TrickplayCue> parseTrickplayVtt(String vttContent, String vttUrl) {
+  if (vttContent.trim().isEmpty) return const <TrickplayCue>[];
+  final normalized = vttContent
+      .replaceFirst('\uFEFF', '')
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n');
+  final baseUri = Uri.tryParse(vttUrl.trim());
+  final cues = <TrickplayCue>[];
+
+  for (final block in normalized.split(_cueBlockSplitRegex)) {
+    final lines = block
+        .split('\n')
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .toList(growable: false);
+    if (lines.isEmpty) continue;
+    final head = lines.first.toUpperCase();
+    if (head.startsWith('WEBVTT') ||
+        head.startsWith('NOTE') ||
+        head.startsWith('STYLE') ||
+        head.startsWith('REGION')) {
+      continue;
+    }
+    var timeLineIdx = -1;
+    final limit = lines.length < 3 ? lines.length : 3;
+    for (var i = 0; i < limit; i += 1) {
+      if (_cueTimeRangeRegex.hasMatch(lines[i])) {
+        timeLineIdx = i;
+        break;
+      }
+    }
+    if (timeLineIdx < 0 || timeLineIdx + 1 >= lines.length) continue;
+    final timeMatch = _cueTimeRangeRegex.firstMatch(lines[timeLineIdx]);
+    if (timeMatch == null) continue;
+    final startSec = _parseSubtitleTimestampSeconds(timeMatch.group(1)!);
+    final endSec = _parseSubtitleTimestampSeconds(timeMatch.group(2)!);
+    if (startSec == null || endSec == null || endSec < startSec) continue;
+
+    final payloadLine = lines[timeLineIdx + 1];
+    final xywhMatch = _trickplayXywhRegex.firstMatch(payloadLine);
+    if (xywhMatch == null) continue;
+    final rawSheetPath = xywhMatch.group(1)!.trim();
+    final x = int.tryParse(xywhMatch.group(2)!);
+    final y = int.tryParse(xywhMatch.group(3)!);
+    final width = int.tryParse(xywhMatch.group(4)!);
+    final height = int.tryParse(xywhMatch.group(5)!);
+    if (rawSheetPath.isEmpty ||
+        x == null ||
+        y == null ||
+        width == null ||
+        height == null ||
+        width <= 0 ||
+        height <= 0) {
+      continue;
+    }
+
+    var resolvedSheetUrl = rawSheetPath;
+    if (baseUri != null) {
+      try {
+        resolvedSheetUrl = baseUri.resolve(rawSheetPath).toString();
+      } catch (_) {
+        resolvedSheetUrl = rawSheetPath;
+      }
+    }
+    cues.add(
+      TrickplayCue(
+        startSeconds: startSec,
+        endSeconds: endSec,
+        sheetUrl: resolvedSheetUrl,
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+      ),
+    );
+  }
+
+  cues.sort((a, b) => a.startSeconds.compareTo(b.startSeconds));
+  return List<TrickplayCue>.unmodifiable(cues);
+}
+
+TrickplayCue? findTrickplayCueAt(
+  List<TrickplayCue> cues,
+  double positionSeconds,
+) {
+  if (cues.isEmpty || !positionSeconds.isFinite) return null;
+  var low = 0;
+  var high = cues.length - 1;
+  var best = -1;
+  while (low <= high) {
+    final mid = (low + high) >> 1;
+    if (cues[mid].startSeconds <= positionSeconds) {
+      best = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (best < 0) return null;
+  final candidate = cues[best];
+  return positionSeconds <= candidate.endSeconds ? candidate : null;
+}
+
 class PlaybackEntitlement {
   const PlaybackEntitlement({
     this.planCode = 'free',
@@ -590,6 +754,7 @@ class PlaybackSession {
     this.activeSourceId,
     this.sources = const [],
     this.skipMarkers,
+    this.trickplayUrl,
     this.entitlement = const PlaybackEntitlement(),
     PlaybackCapabilities? capabilities,
   }) : capabilities = capabilities ??
@@ -616,6 +781,7 @@ class PlaybackSession {
   final String? activeSourceId;
   final List<PlaybackSource> sources;
   final SkipMarkers? skipMarkers;
+  final String? trickplayUrl;
   final PlaybackEntitlement entitlement;
   final PlaybackCapabilities capabilities;
 
@@ -648,6 +814,11 @@ class PlaybackSession {
     final rawSubtitles = (json['subtitles'] as List<dynamic>?) ?? const [];
     final rawSources = (json['sources'] as List<dynamic>?) ?? const [];
     final rawSkipMarkers = json['skipMarkers'] as Map<String, dynamic>?;
+    final rawTrickplayUrl = json['trickplayUrl']?.toString().trim();
+    final trickplayUrl =
+        (rawTrickplayUrl != null && rawTrickplayUrl.isNotEmpty)
+            ? rawTrickplayUrl
+            : null;
     final resolvedMaxResolution = json['maxResolution']?.toString() ?? '720p';
     final rawEntitlement = json['entitlement'];
     final parsedEntitlement = rawEntitlement is Map<String, dynamic>
@@ -711,6 +882,7 @@ class PlaybackSession {
       sources: parsedSources,
       skipMarkers:
           rawSkipMarkers != null ? SkipMarkers.fromJson(rawSkipMarkers) : null,
+      trickplayUrl: trickplayUrl,
       entitlement: parsedEntitlement,
       capabilities: parsedCapabilities,
     );
@@ -725,6 +897,8 @@ class PlaybackSession {
     List<PlaybackSource>? sources,
     SkipMarkers? skipMarkers,
     bool clearSkipMarkers = false,
+    String? trickplayUrl,
+    bool clearTrickplayUrl = false,
   }) {
     return PlaybackSession(
       sessionId: sessionId,
@@ -740,6 +914,8 @@ class PlaybackSession {
       activeSourceId: activeSourceId,
       sources: sources ?? this.sources,
       skipMarkers: clearSkipMarkers ? null : (skipMarkers ?? this.skipMarkers),
+      trickplayUrl:
+          clearTrickplayUrl ? null : (trickplayUrl ?? this.trickplayUrl),
       entitlement: entitlement,
       capabilities: capabilities,
     );
@@ -760,6 +936,8 @@ class PlaybackSession {
         if (sources.isNotEmpty)
           'sources': sources.map((s) => s.toJson()).toList(growable: false),
         if (skipMarkers != null) 'skipMarkers': skipMarkers!.toJson(),
+        if (trickplayUrl != null && trickplayUrl!.isNotEmpty)
+          'trickplayUrl': trickplayUrl,
         'entitlement': entitlement.toJson(),
         'capabilities': capabilities.toJson(),
       };
@@ -908,4 +1086,173 @@ class PlaybackHeartbeatResponse {
       refreshedTokens: (tokens != null && !tokens.isEmpty) ? tokens : null,
     );
   }
+}
+
+class OnlineDevice {
+  const OnlineDevice({
+    required this.deviceId,
+    required this.deviceName,
+    required this.platform,
+    required this.isOnline,
+    this.connectedAt,
+    this.lastSeenAt,
+  });
+
+  final String deviceId;
+  final String deviceName;
+  final String platform;
+  final bool isOnline;
+  final DateTime? connectedAt;
+  final DateTime? lastSeenAt;
+
+  factory OnlineDevice.fromJson(Map<String, dynamic> json) {
+    DateTime? parseDate(Object? raw) {
+      final text = raw?.toString().trim();
+      if (text == null || text.isEmpty) return null;
+      return DateTime.tryParse(text);
+    }
+
+    final deviceId = json['deviceId']?.toString().trim() ?? '';
+    final rawName = json['deviceName']?.toString().trim() ?? '';
+    return OnlineDevice(
+      deviceId: deviceId,
+      deviceName: rawName.isNotEmpty ? rawName : deviceId,
+      platform: json['platform']?.toString().trim() ?? 'web',
+      isOnline: (json['isOnline'] as bool?) ?? false,
+      connectedAt: parseDate(json['connectedAt']),
+      lastSeenAt: parseDate(json['lastSeenAt']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'deviceId': deviceId,
+        'deviceName': deviceName,
+        'platform': platform,
+        'isOnline': isOnline,
+        if (connectedAt != null) 'connectedAt': connectedAt!.toIso8601String(),
+        if (lastSeenAt != null) 'lastSeenAt': lastSeenAt!.toIso8601String(),
+      };
+}
+
+class PlaybackHandoffEvent {
+  const PlaybackHandoffEvent({
+    required this.handoffId,
+    required this.titleSlug,
+    this.titleName,
+    this.episodeId,
+    this.episodeLabel,
+    this.sourceId,
+    this.positionSeconds = 0.0,
+    this.durationSeconds,
+    this.isPlaying = true,
+    this.playbackSpeed = 1.0,
+    this.subtitleLanguage,
+    this.aiDubVoice,
+    this.senderDeviceId,
+    this.senderDeviceName,
+  });
+
+  final String handoffId;
+  final String titleSlug;
+  final String? titleName;
+  final String? episodeId;
+  final String? episodeLabel;
+  final String? sourceId;
+  final double positionSeconds;
+  final double? durationSeconds;
+  final bool isPlaying;
+  final double playbackSpeed;
+  final String? subtitleLanguage;
+  final String? aiDubVoice;
+  final String? senderDeviceId;
+  final String? senderDeviceName;
+
+  static String? _cleanOpt(Object? raw) {
+    final text = raw?.toString().trim();
+    return (text != null && text.isNotEmpty) ? text : null;
+  }
+
+  factory PlaybackHandoffEvent.fromJson(Map<String, dynamic> json) {
+    final rawPosition = (json['positionSeconds'] as num?)?.toDouble() ?? 0.0;
+    final rawDuration = (json['durationSeconds'] as num?)?.toDouble();
+    final rawSpeed = (json['playbackSpeed'] as num?)?.toDouble() ?? 1.0;
+    return PlaybackHandoffEvent(
+      handoffId: json['handoffId']?.toString().trim() ?? '',
+      titleSlug: json['titleSlug']?.toString().trim() ?? '',
+      titleName: _cleanOpt(json['titleName']),
+      episodeId: _cleanOpt(json['episodeId']),
+      episodeLabel: _cleanOpt(json['episodeLabel']),
+      sourceId: _cleanOpt(json['sourceId']),
+      positionSeconds:
+          rawPosition.isFinite && rawPosition >= 0 ? rawPosition : 0.0,
+      durationSeconds: rawDuration != null &&
+              rawDuration.isFinite &&
+              rawDuration >= 0
+          ? rawDuration
+          : null,
+      isPlaying: (json['isPlaying'] as bool?) ?? true,
+      playbackSpeed:
+          rawSpeed.isFinite ? rawSpeed.clamp(0.25, 4.0).toDouble() : 1.0,
+      subtitleLanguage: _cleanOpt(json['subtitleLanguage']),
+      aiDubVoice: _cleanOpt(json['aiDubVoice']),
+      senderDeviceId: _cleanOpt(json['senderDeviceId']),
+      senderDeviceName: _cleanOpt(json['senderDeviceName']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'handoffId': handoffId,
+        'titleSlug': titleSlug,
+        if (titleName != null) 'titleName': titleName,
+        if (episodeId != null) 'episodeId': episodeId,
+        if (episodeLabel != null) 'episodeLabel': episodeLabel,
+        if (sourceId != null) 'sourceId': sourceId,
+        'positionSeconds': positionSeconds,
+        if (durationSeconds != null) 'durationSeconds': durationSeconds,
+        'isPlaying': isPlaying,
+        'playbackSpeed': playbackSpeed,
+        if (subtitleLanguage != null) 'subtitleLanguage': subtitleLanguage,
+        if (aiDubVoice != null) 'aiDubVoice': aiDubVoice,
+        if (senderDeviceId != null) 'senderDeviceId': senderDeviceId,
+        if (senderDeviceName != null) 'senderDeviceName': senderDeviceName,
+      };
+}
+
+class RemoteControlCommand {
+  const RemoteControlCommand({
+    required this.command,
+    this.value,
+    this.senderDeviceId,
+    this.senderDeviceName,
+  });
+
+  final String command;
+  final num? value;
+  final String? senderDeviceId;
+  final String? senderDeviceName;
+
+  static String? _cleanOpt(Object? raw) {
+    final text = raw?.toString().trim();
+    return (text != null && text.isNotEmpty) ? text : null;
+  }
+
+  factory RemoteControlCommand.fromJson(Map<String, dynamic> json) {
+    final rawValue = json['value'];
+    final num? parsedValue = rawValue is num
+        ? rawValue
+        : (rawValue != null ? num.tryParse(rawValue.toString().trim()) : null);
+    return RemoteControlCommand(
+      command: json['command']?.toString().trim().toLowerCase() ?? '',
+      value: parsedValue,
+      senderDeviceId: _cleanOpt(json['senderDeviceId']),
+      senderDeviceName: _cleanOpt(json['senderDeviceName']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'command': command,
+        if (value != null) 'value': value,
+        if (senderDeviceId != null) 'senderDeviceId': senderDeviceId,
+        if (senderDeviceName != null) 'senderDeviceName': senderDeviceName,
+      };
 }

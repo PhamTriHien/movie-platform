@@ -22,6 +22,7 @@ import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/review_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/watch_party_repository.dart';
+import '../../../data/services/realtime_events_service.dart';
 import '../../../domain/models/coin_models.dart';
 import '../../../domain/models/commercial_models.dart';
 import '../../../domain/models/playback_models.dart';
@@ -40,7 +41,10 @@ import '../../core/skeleton_box.dart';
 import '../../core/tv_focus_utils.dart';
 import '../../core/user_error_formatter.dart';
 import '../../core/vi_text_matcher.dart';
+import 'cinema_scrubber_painter.dart';
+import 'trickplay_preview_card.dart';
 import 'watch_community_section.dart';
+import 'watch_handoff_sheet.dart';
 import 'watch_view_model.dart';
 
 part 'watch_overlay_panels.dart';
@@ -108,6 +112,7 @@ class WatchScreen extends StatefulWidget {
     this.watchPartyRepository,
     this.coinRepository,
     this.activityBus,
+    this.realtimeEventsService,
   });
 
   final String slug;
@@ -127,6 +132,7 @@ class WatchScreen extends StatefulWidget {
   final WatchPartyRepository? watchPartyRepository;
   final CoinRepository? coinRepository;
   final UserActivityBus? activityBus;
+  final RealtimeEventsService? realtimeEventsService;
 
   @override
   State<WatchScreen> createState() => _WatchScreenState();
@@ -155,8 +161,13 @@ class _WatchScreenState extends State<WatchScreen> {
   StreamSubscription<String>? _mediaCommandSub;
   final ValueNotifier<bool> _longPressSpeedActiveNotifier =
       ValueNotifier<bool>(false);
-  final ValueNotifier<String?> _horizontalSeekPreviewNotifier =
-      ValueNotifier<String?>(null);
+  final ValueNotifier<({Duration target, int deltaSeconds})?>
+      _horizontalSeekPreviewNotifier =
+      ValueNotifier<({Duration target, int deltaSeconds})?>(null);
+  final ValueNotifier<Duration?> _tvScrubTargetNotifier =
+      ValueNotifier<Duration?>(null);
+  Timer? _tvScrubCommitTimer;
+  Duration _tvScrubOriginPosition = Duration.zero;
   _CanvasDragMode _canvasDragMode = _CanvasDragMode.none;
   Offset _scaleStartFocalPoint = Offset.zero;
   double _dragStartOriginX = 0.0;
@@ -170,6 +181,8 @@ class _WatchScreenState extends State<WatchScreen> {
   bool _episodesFilterExpanded = false;
   bool _synopsisExpanded = false;
   final ScrollController _hubScrollController = ScrollController();
+  final ScrollController _partyChatScrollController = ScrollController();
+  int _lastPartyMessageCount = 0;
   final TextEditingController _partyCodeController = TextEditingController();
   final TextEditingController _partyChatController = TextEditingController();
 
@@ -179,7 +192,14 @@ class _WatchScreenState extends State<WatchScreen> {
   void initState() {
     super.initState();
     _viewModel = _createViewModel()..initialize();
+    _viewModel.remoteStopRequestedNotifier.addListener(_onRemoteStopRequested);
     _attachWindowControlListeners(widget.windowControl);
+  }
+
+  void _onRemoteStopRequested() {
+    if (!mounted || !_viewModel.remoteStopRequestedNotifier.value) return;
+    _viewModel.remoteStopRequestedNotifier.value = false;
+    unawaited(_handleBack());
   }
 
   void _attachWindowControlListeners(WindowControlPort control) {
@@ -203,6 +223,7 @@ class _WatchScreenState extends State<WatchScreen> {
       if (next) {
         _activePanel = _WatchOverlayPanel.none;
         _pipHovering = false;
+        _viewModel.setWatchPartyPanelOpen(false);
       }
     });
   }
@@ -263,6 +284,7 @@ class _WatchScreenState extends State<WatchScreen> {
       watchPartyRepository: widget.watchPartyRepository,
       coinRepository: widget.coinRepository,
       activityBus: widget.activityBus,
+      realtimeEventsService: widget.realtimeEventsService,
     );
   }
 
@@ -277,6 +299,8 @@ class _WatchScreenState extends State<WatchScreen> {
         widget.episodeId != oldWidget.episodeId ||
         widget.offlineId != oldWidget.offlineId) {
       final outgoing = _viewModel;
+      outgoing.remoteStopRequestedNotifier
+          .removeListener(_onRemoteStopRequested);
       outgoing.prepareForSwitchOut();
       unawaited(
         outgoing.flushProgressBeforeExit().whenComplete(outgoing.dispose),
@@ -292,11 +316,15 @@ class _WatchScreenState extends State<WatchScreen> {
       _didFlushOnExit = false;
       _isFlushingOnExit = false;
       _openModalDialogCount = 0;
+      _lastPartyMessageCount = 0;
       _longPressSpeedActiveNotifier.value = false;
       _horizontalSeekPreviewNotifier.value = null;
+      _cancelTvScrub();
       _canvasDragMode = _CanvasDragMode.none;
       _horizontalSeekTarget = null;
       _viewModel = _createViewModel()..initialize();
+      _viewModel.remoteStopRequestedNotifier
+          .addListener(_onRemoteStopRequested);
     } else if (widget.initialPartyCode != oldWidget.initialPartyCode) {
       final code = widget.initialPartyCode?.trim().toUpperCase();
       if (code != null &&
@@ -315,14 +343,19 @@ class _WatchScreenState extends State<WatchScreen> {
         widget.windowControl.exitPictureInPicture().catchError((_) => false),
       );
     }
+    _viewModel.remoteStopRequestedNotifier
+        .removeListener(_onRemoteStopRequested);
     _centerFlashTimer?.cancel();
+    _tvScrubCommitTimer?.cancel();
     _centerFlashIconNotifier.dispose();
     _longPressSpeedActiveNotifier.dispose();
     _horizontalSeekPreviewNotifier.dispose();
+    _tvScrubTargetNotifier.dispose();
     _playerFocusNode.dispose();
     _panelFocusScopeNode.dispose();
     _scrubberFocusNode.dispose();
     _hubScrollController.dispose();
+    _partyChatScrollController.dispose();
     _partyCodeController.dispose();
     _partyChatController.dispose();
     _viewModel.dispose();
@@ -472,13 +505,37 @@ class _WatchScreenState extends State<WatchScreen> {
     };
   }
 
+  void _scrollPartyChatToBottom({bool animate = true}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_partyChatScrollController.hasClients) return;
+      final maxExtent = _partyChatScrollController.position.maxScrollExtent;
+      if (!animate || AppMotion.isReduced(context)) {
+        _partyChatScrollController.jumpTo(maxExtent);
+      } else {
+        _partyChatScrollController.animateTo(
+          maxExtent,
+          duration: AppMotion.fast,
+          curve: AppMotion.easeOut,
+        );
+      }
+    });
+  }
+
   void _togglePanel(_WatchOverlayPanel panel) {
     if (!_isPanelAllowed(panel, _viewModel.capabilities)) return;
     _viewModel.onUserInteraction();
     final opening = _activePanel != panel;
+    final nextPanel = opening ? panel : _WatchOverlayPanel.none;
     setState(() {
-      _activePanel = opening ? panel : _WatchOverlayPanel.none;
+      _activePanel = nextPanel;
     });
+    _viewModel.setWatchPartyPanelOpen(
+      nextPanel == _WatchOverlayPanel.watchParty,
+    );
+    if (nextPanel == _WatchOverlayPanel.watchParty) {
+      _lastPartyMessageCount = _viewModel.watchPartyMessages.length;
+      _scrollPartyChatToBottom(animate: false);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (opening && _activePanel != _WatchOverlayPanel.none) {
@@ -493,9 +550,17 @@ class _WatchScreenState extends State<WatchScreen> {
     if (_activePanel == _WatchOverlayPanel.none) return;
     _viewModel.onUserInteraction();
     setState(() => _activePanel = _WatchOverlayPanel.none);
+    _viewModel.setWatchPartyPanelOpen(false);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _playerFocusNode.requestFocus();
+    });
+  }
+
+  Future<void> _openHandoffSheet() async {
+    _viewModel.onUserInteraction();
+    await _runWithModalGuard(() async {
+      await showWatchHandoffSheet(context, viewModel: _viewModel);
     });
   }
 
@@ -738,6 +803,7 @@ class _WatchScreenState extends State<WatchScreen> {
                 : const Duration(milliseconds: 200),
             child: (_viewModel.isLoading || showBuffering) &&
                     _viewModel.errorMessage == null &&
+                    _viewModel.activeAdSlot == null &&
                     !showNativeError
                 ? _buildCinemaLoadingOverlay(context)
                 : const SizedBox.shrink(
@@ -948,6 +1014,7 @@ class _WatchScreenState extends State<WatchScreen> {
                   0,
                   slot.skipAfterSeconds - _viewModel.adElapsedSeconds,
                 ),
+                onVisible: _viewModel.startPreRollAdCountdown,
                 onSkip: _viewModel.skipAd,
                 onTapAd: () async {
                   final url = _viewModel.recordAdClick();
@@ -1054,12 +1121,46 @@ class _WatchScreenState extends State<WatchScreen> {
     );
   }
 
-  String _formatHorizontalSeekPreview(int deltaSeconds, int targetSeconds) {
+  String _formatSignedDeltaSeconds(int deltaSeconds) {
     final sign = deltaSeconds >= 0 ? '+' : '-';
     final absDelta = deltaSeconds.abs();
     final deltaMins = (absDelta ~/ 60).toString().padLeft(2, '0');
     final deltaSecs = (absDelta % 60).toString().padLeft(2, '0');
-    return '$sign$deltaMins:$deltaSecs · ${formatDurationShort(targetSeconds)}';
+    return '$sign$deltaMins:$deltaSecs';
+  }
+
+  void _stepTvScrub(int deltaSeconds) {
+    final total = _viewModel.playerSnapshot.duration;
+    if (total <= Duration.zero) return;
+    if (_tvScrubTargetNotifier.value == null) {
+      _tvScrubOriginPosition = _viewModel.playerSnapshot.position;
+    }
+    final base = _tvScrubTargetNotifier.value ?? _tvScrubOriginPosition;
+    final rawMs = base.inMilliseconds + deltaSeconds * 1000;
+    final clampedMs = rawMs.clamp(0, total.inMilliseconds);
+    _tvScrubTargetNotifier.value = Duration(milliseconds: clampedMs);
+    _tvScrubCommitTimer?.cancel();
+    _tvScrubCommitTimer = Timer(
+      const Duration(milliseconds: 350),
+      _commitTvScrub,
+    );
+  }
+
+  void _commitTvScrub() {
+    _tvScrubCommitTimer?.cancel();
+    _tvScrubCommitTimer = null;
+    final target = _tvScrubTargetNotifier.value;
+    if (target == null) return;
+    _tvScrubTargetNotifier.value = null;
+    unawaited(_viewModel.seekTo(target));
+  }
+
+  void _cancelTvScrub() {
+    _tvScrubCommitTimer?.cancel();
+    _tvScrubCommitTimer = null;
+    if (_tvScrubTargetNotifier.value != null) {
+      _tvScrubTargetNotifier.value = null;
+    }
   }
 
   void _startLongPressSpeed() {
@@ -1188,6 +1289,7 @@ class _WatchScreenState extends State<WatchScreen> {
       return _buildEmbedPlayerCanvas(context, screenSize, capabilities);
     }
 
+    final colors = AppThemeColors.of(context);
     final snapshot = _viewModel.playerSnapshot;
     final isFullscreen = _viewModel.isFullscreen;
     final isTouch = _isTouchPlatform;
@@ -1195,18 +1297,13 @@ class _WatchScreenState extends State<WatchScreen> {
         ? _activePanel
         : _WatchOverlayPanel.none;
     final hasPanelOpen = effectivePanel != _WatchOverlayPanel.none;
-    final showHud = _viewModel.areControlsVisible || hasPanelOpen;
-    final showUnlock = _viewModel.isUnlockChipVisible;
     final episodeCount = _viewModel.detail?.allEpisodes.length ?? 0;
     final hasMultipleEpisodes = episodeCount > 1;
-    final shouldHideCursor =
-        !isTouch && !showHud && !hasPanelOpen && snapshot.isPlaying;
 
     return Listener(
       onPointerSignal: _handleCanvasPointerSignal,
-      child: MouseRegion(
-        cursor: shouldHideCursor ? SystemMouseCursors.none : MouseCursor.defer,
-        onHover: isTouch ? null : (_) => _viewModel.onUserInteraction(),
+      child: ValueListenableBuilder<bool>(
+        valueListenable: _viewModel.showControlsNotifier,
         child: LayoutBuilder(
           builder: (context, constraints) {
             return Container(
@@ -1232,7 +1329,29 @@ class _WatchScreenState extends State<WatchScreen> {
                                 child: _DualSubtitleOverlay(
                                   secondaryTextListenable:
                                       _viewModel.secondarySubtitleTextNotifier,
+                                  primaryTextListenable:
+                                      _viewModel.primarySubtitleTextNotifier,
+                                  showControlsListenable:
+                                      _viewModel.showControlsNotifier,
+                                  isHudPinned: _viewModel.isHudPinned,
+                                  isTouchLocked: _viewModel.isTouchLocked,
+                                  hasPrimaryTrack:
+                                      _viewModel.selectedSubtitle != null &&
+                                          _viewModel.subtitlesEnabled,
                                   style: _viewModel.subtitleStyle,
+                                ),
+                              ),
+                            ),
+                          if (capabilities.supportsAiDubbing &&
+                              _viewModel.isAiDubbingEnabled &&
+                              _viewModel.multiSpeakerDubbing)
+                            Positioned(
+                              top: 64,
+                              right: 16,
+                              child: IgnorePointer(
+                                child: _AiDubLiveSpeakerOverlay(
+                                  speakerListenable:
+                                      _viewModel.aiDubActiveSpeakerNotifier,
                                 ),
                               ),
                             ),
@@ -1384,14 +1503,14 @@ class _WatchScreenState extends State<WatchScreen> {
                                 final targetSec =
                                     (startSec + rawDelta).clamp(0, totalSec);
                                 final clampedDelta = targetSec - startSec;
-                                _horizontalSeekTarget = Duration(
+                                final targetDuration = Duration(
                                   seconds: targetSec,
                                 );
-                                _horizontalSeekPreviewNotifier.value =
-                                    _formatHorizontalSeekPreview(
-                                      clampedDelta,
-                                      targetSec,
-                                    );
+                                _horizontalSeekTarget = targetDuration;
+                                _horizontalSeekPreviewNotifier.value = (
+                                  target: targetDuration,
+                                  deltaSeconds: clampedDelta,
+                                );
                               }
                             },
                       onScaleEnd: _viewModel.isTouchLocked
@@ -1413,65 +1532,76 @@ class _WatchScreenState extends State<WatchScreen> {
                     ),
                   ),
                 Center(
-                  child: AnimatedSwitcher(
-                    duration: AppMotion.duration(context, AppMotion.fast),
-                    switchInCurve: AppMotion.easeOut,
-                    switchOutCurve: Curves.easeOut,
-                    transitionBuilder: (child, animation) {
-                      if (AppMotion.isReduced(context)) return child;
-                      return FadeTransition(
-                        opacity: animation,
-                        child: ScaleTransition(
-                          scale: Tween<double>(begin: 0.9, end: 1.0)
-                              .animate(animation),
-                          child: child,
-                        ),
+                  child: ValueListenableBuilder<bool>(
+                    valueListenable: _viewModel.showControlsNotifier,
+                    builder: (context, _, _) {
+                      final showHud =
+                          _viewModel.areControlsVisible || hasPanelOpen;
+                      return AnimatedSwitcher(
+                        duration: AppMotion.duration(context, AppMotion.fast),
+                        switchInCurve: AppMotion.easeOut,
+                        switchOutCurve: Curves.easeOut,
+                        transitionBuilder: (child, animation) {
+                          if (AppMotion.isReduced(context)) return child;
+                          return FadeTransition(
+                            opacity: animation,
+                            child: ScaleTransition(
+                              scale: Tween<double>(begin: 0.9, end: 1.0)
+                                  .animate(animation),
+                              child: child,
+                            ),
+                          );
+                        },
+                        child: (isTouch &&
+                                showHud &&
+                                capabilities.supportsNativeControls &&
+                                !_viewModel.isLoading &&
+                                !snapshot.isBuffering &&
+                                _viewModel.errorMessage == null &&
+                                _viewModel.lockedEpisodeDetails == null &&
+                                snapshot.status != PlayerStatus.error &&
+                                !_viewModel.isAutoNextCountdownActive)
+                            ? Row(
+                                key: const ValueKey('touch-center-controls'),
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  _GlassCircleButton(
+                                    tooltip: 'Tua lại 10 giây',
+                                    icon: Icons.replay_10,
+                                    size: 26,
+                                    padding: 12,
+                                    onPressed: () =>
+                                        _viewModel.seekBySeconds(-10),
+                                  ),
+                                  const SizedBox(width: 24),
+                                  _GlassCircleButton(
+                                    tooltip: snapshot.isPlaying
+                                        ? 'Tạm dừng'
+                                        : 'Phát',
+                                    icon: snapshot.isPlaying
+                                        ? Icons.pause_rounded
+                                        : Icons.play_arrow_rounded,
+                                    iconColor: colors.primary,
+                                    size: 34,
+                                    padding: 14,
+                                    onPressed: _viewModel.togglePlayPause,
+                                  ),
+                                  const SizedBox(width: 24),
+                                  _GlassCircleButton(
+                                    tooltip: 'Tua tới 10 giây',
+                                    icon: Icons.forward_10,
+                                    size: 26,
+                                    padding: 12,
+                                    onPressed: () =>
+                                        _viewModel.seekBySeconds(10),
+                                  ),
+                                ],
+                              )
+                            : const SizedBox.shrink(
+                                key: ValueKey('touch-center-hidden'),
+                              ),
                       );
                     },
-                    child: (isTouch &&
-                            showHud &&
-                            capabilities.supportsNativeControls &&
-                            !_viewModel.isLoading &&
-                            !snapshot.isBuffering &&
-                            _viewModel.errorMessage == null &&
-                            _viewModel.lockedEpisodeDetails == null &&
-                            snapshot.status != PlayerStatus.error &&
-                            !_viewModel.isAutoNextCountdownActive)
-                        ? Row(
-                            key: const ValueKey('touch-center-controls'),
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              _GlassCircleButton(
-                                tooltip: 'Tua lại 10 giây',
-                                icon: Icons.replay_10,
-                                size: 26,
-                                padding: 12,
-                                onPressed: () => _viewModel.seekBySeconds(-10),
-                              ),
-                              const SizedBox(width: 24),
-                              _GlassCircleButton(
-                                tooltip: snapshot.isPlaying ? 'Tạm dừng' : 'Phát',
-                                icon: snapshot.isPlaying
-                                    ? Icons.pause_rounded
-                                    : Icons.play_arrow_rounded,
-                                iconColor: AppTheme.primary,
-                                size: 34,
-                                padding: 14,
-                                onPressed: _viewModel.togglePlayPause,
-                              ),
-                              const SizedBox(width: 24),
-                              _GlassCircleButton(
-                                tooltip: 'Tua tới 10 giây',
-                                icon: Icons.forward_10,
-                                size: 26,
-                                padding: 12,
-                                onPressed: () => _viewModel.seekBySeconds(10),
-                              ),
-                            ],
-                          )
-                        : const SizedBox.shrink(
-                            key: ValueKey('touch-center-hidden'),
-                          ),
                   ),
                 ),
                 Center(
@@ -1525,63 +1655,77 @@ class _WatchScreenState extends State<WatchScreen> {
                     ),
                   ),
                 ),
-                Align(
-                  alignment: _viewModel.seekFeedbackIsForward
-                      ? const Alignment(0.55, 0)
-                      : const Alignment(-0.55, 0),
-                  child: IgnorePointer(
-                    child: AnimatedSwitcher(
-                      duration: AppMotion.duration(context, AppMotion.fast),
-                      switchInCurve: AppMotion.easeOut,
-                      switchOutCurve: Curves.easeOut,
-                      transitionBuilder: (child, animation) {
-                        if (AppMotion.isReduced(context)) return child;
-                        return FadeTransition(
-                          opacity: animation,
-                          child: ScaleTransition(
-                            scale: Tween<double>(begin: 0.88, end: 1.0)
-                                .animate(animation),
-                            child: child,
-                          ),
-                        );
-                      },
-                      child: _viewModel.seekFeedbackLabel != null
-                          ? DecoratedBox(
-                              key: ValueKey(_viewModel.seekFeedbackLabel),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.72),
-                                borderRadius: BorderRadius.circular(999),
-                                border: Border.all(color: AppTheme.borderSubtle),
-                              ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 8,
+                RepaintBoundary(
+                  child: ValueListenableBuilder<({String label, bool isForward})?>(
+                    valueListenable: _viewModel.seekFeedbackNotifier,
+                    builder: (context, feedback, _) {
+                      final isForward = feedback?.isForward ?? true;
+                      return Align(
+                        alignment: isForward
+                            ? const Alignment(0.55, 0)
+                            : const Alignment(-0.55, 0),
+                        child: IgnorePointer(
+                          child: AnimatedSwitcher(
+                            duration:
+                                AppMotion.duration(context, AppMotion.fast),
+                            switchInCurve: AppMotion.easeOut,
+                            switchOutCurve: Curves.easeOut,
+                            transitionBuilder: (child, animation) {
+                              if (AppMotion.isReduced(context)) return child;
+                              return FadeTransition(
+                                opacity: animation,
+                                child: ScaleTransition(
+                                  scale: Tween<double>(begin: 0.88, end: 1.0)
+                                      .animate(animation),
+                                  child: child,
                                 ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      _viewModel.seekFeedbackIsForward
-                                          ? Icons.forward_10
-                                          : Icons.replay_10,
-                                      color: AppTheme.primary,
-                                      size: 20,
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      _viewModel.seekFeedbackLabel!,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w700,
-                                        color: AppTheme.textPrimary,
+                              );
+                            },
+                            child: feedback != null
+                                ? DecoratedBox(
+                                    key: ValueKey(feedback.label),
+                                    decoration: BoxDecoration(
+                                      color:
+                                          Colors.black.withValues(alpha: 0.72),
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color: AppTheme.borderSubtle,
                                       ),
                                     ),
-                                  ],
-                                ),
-                              ),
-                            )
-                          : const SizedBox.shrink(key: ValueKey('seek-off')),
-                    ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 8,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            feedback.isForward
+                                                ? Icons.forward_10
+                                                : Icons.replay_10,
+                                            color: colors.primary,
+                                            size: 20,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            feedback.label,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w700,
+                                              color: AppTheme.textPrimary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  )
+                                : const SizedBox.shrink(
+                                    key: ValueKey('seek-off'),
+                                  ),
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ),
                 Center(
@@ -1755,48 +1899,31 @@ class _WatchScreenState extends State<WatchScreen> {
                 Center(
                   child: IgnorePointer(
                     child: RepaintBoundary(
-                      child: ValueListenableBuilder<String?>(
-                        valueListenable: _horizontalSeekPreviewNotifier,
-                        builder: (context, preview, _) {
-                          if (preview == null) return const SizedBox.shrink();
-                          return DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.8),
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(
-                                color: AppTheme.primary.withValues(alpha: 0.65),
-                              ),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: 9,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    preview.startsWith('-')
-                                        ? Icons.fast_rewind_rounded
-                                        : Icons.fast_forward_rounded,
-                                    size: 18,
-                                    color: AppTheme.primary,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    preview,
-                                    style: const TextStyle(
-                                      fontSize: 13.5,
-                                      fontWeight: FontWeight.w700,
-                                      color: AppTheme.textPrimary,
-                                      fontFeatures: [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
+                      child: ListenableBuilder(
+                        listenable: Listenable.merge([
+                          _horizontalSeekPreviewNotifier,
+                          _tvScrubTargetNotifier,
+                          _viewModel.trickplayCuesNotifier,
+                        ]),
+                        builder: (context, _) {
+                          final swipe = _horizontalSeekPreviewNotifier.value;
+                          final tvTarget = _tvScrubTargetNotifier.value;
+                          if (swipe == null && tvTarget == null) {
+                            return const SizedBox.shrink();
+                          }
+                          final targetPos = swipe?.target ?? tvTarget!;
+                          final deltaSec = swipe != null
+                              ? swipe.deltaSeconds
+                              : (targetPos.inSeconds -
+                                  _tvScrubOriginPosition.inSeconds);
+                          return TrickplayPreviewCard(
+                            position: targetPos,
+                            duration: _viewModel.playerSnapshot.duration,
+                            cues: _viewModel.trickplayCues,
+                            deltaLabel: _formatSignedDeltaSeconds(deltaSec),
+                            imageHeaders: _viewModel.trickplayImageHeaders,
+                            previewWidth: 196,
+                            highlighted: tvTarget != null,
                           );
                         },
                       ),
@@ -1813,13 +1940,20 @@ class _WatchScreenState extends State<WatchScreen> {
                     ),
                   ),
                 if (_viewModel.watchPartyRoom != null &&
-                    showHud &&
                     !_viewModel.isTouchLocked)
                   Positioned(
                     left: 16,
                     bottom: 96,
-                    child: _WatchPartyQuickReactionBar(
-                      onSendReaction: _viewModel.sendWatchPartyReaction,
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: _viewModel.showControlsNotifier,
+                      builder: (context, _, _) {
+                        final showHud =
+                            _viewModel.areControlsVisible || hasPanelOpen;
+                        if (!showHud) return const SizedBox.shrink();
+                        return _WatchPartyQuickReactionBar(
+                          onSendReaction: _viewModel.sendWatchPartyReaction,
+                        );
+                      },
                     ),
                   ),
                 Positioned(
@@ -1893,17 +2027,28 @@ class _WatchScreenState extends State<WatchScreen> {
                               ),
                             ),
                           )
-                        : (_viewModel.shouldShowSkipIntro &&
+                        : (_viewModel.shouldShowSkipRecap &&
                                 !_viewModel.isAutoNextCountdownActive)
                             ? FilledButton.tonalIcon(
-                                key: const ValueKey('skip-intro-btn'),
-                                onPressed: _viewModel.skipIntro,
+                                key: const ValueKey('skip-recap-btn'),
+                                onPressed: _viewModel.skipRecap,
                                 icon: const Icon(
                                   Icons.fast_forward_rounded,
                                   size: 18,
                                 ),
-                                label: const Text('Bỏ qua giới thiệu'),
+                                label: const Text('Bỏ qua tóm tắt'),
                               )
+                            : (_viewModel.shouldShowSkipIntro &&
+                                    !_viewModel.isAutoNextCountdownActive)
+                                ? FilledButton.tonalIcon(
+                                    key: const ValueKey('skip-intro-btn'),
+                                    onPressed: _viewModel.skipIntro,
+                                    icon: const Icon(
+                                      Icons.fast_forward_rounded,
+                                      size: 18,
+                                    ),
+                                    label: const Text('Bỏ qua giới thiệu'),
+                                  )
                             : _viewModel.isInOutroWindow
                                 ? FilledButton.tonalIcon(
                                     key: const ValueKey('skip-outro-btn'),
@@ -1925,34 +2070,45 @@ class _WatchScreenState extends State<WatchScreen> {
                   top: 0,
                   left: 0,
                   right: 0,
-                  child: IgnorePointer(
-                    ignoring: !showHud,
-                    child: ExcludeFocus(
-                      excluding: !showHud,
-                      child: AnimatedOpacity(
-                        opacity: showHud ? 1.0 : 0.0,
-                        duration: AppMotion.duration(
-                          context,
-                          const Duration(milliseconds: 200),
+                  child: ValueListenableBuilder<bool>(
+                    valueListenable: _viewModel.showControlsNotifier,
+                    builder: (context, _, child) {
+                      final showHud =
+                          _viewModel.areControlsVisible || hasPanelOpen;
+                      return IgnorePointer(
+                        ignoring: !showHud,
+                        child: ExcludeFocus(
+                          excluding: !showHud,
+                          child: AnimatedOpacity(
+                            opacity: showHud ? 1.0 : 0.0,
+                            duration: AppMotion.duration(
+                              context,
+                              const Duration(milliseconds: 200),
+                            ),
+                            curve: AppMotion.easeOut,
+                            child: child,
+                          ),
                         ),
-                        curve: AppMotion.easeOut,
-                        child: _TopCinemaBar(
-                          title: _primaryTitle(),
-                          subtitle: _secondarySubtitle(),
-                          sleepTimerRemainingListenable:
-                              _viewModel.sleepTimerRemainingNotifier,
-                          isDesktop: !isTouch && !PlatformInfo.isWeb,
-                          isWeb: PlatformInfo.isWeb,
-                          isTouch: isTouch,
-                          showPip: capabilities.supportsNativeControls &&
-                              !PlatformInfo.isAndroidTv,
-                          isAlwaysOnTop: _viewModel.isAlwaysOnTop,
-                          onBack: _handleBack,
-                          onToggleAlwaysOnTop: _viewModel.toggleAlwaysOnTop,
-                          onEnterPip: _viewModel.togglePictureInPicture,
-                          onLockTouch: () => _viewModel.setTouchLocked(true),
-                        ),
-                      ),
+                      );
+                    },
+                    child: _TopCinemaBar(
+                      title: _primaryTitle(),
+                      subtitle: _secondarySubtitle(),
+                      sleepTimerRemainingListenable:
+                          _viewModel.sleepTimerRemainingNotifier,
+                      isDesktop: !isTouch && !PlatformInfo.isWeb,
+                      isWeb: PlatformInfo.isWeb,
+                      isTouch: isTouch,
+                      showHandoff: _viewModel.isSignedIn &&
+                          _viewModel.offlineRecord == null,
+                      showPip: capabilities.supportsNativeControls &&
+                          !PlatformInfo.isAndroidTv,
+                      isAlwaysOnTop: _viewModel.isAlwaysOnTop,
+                      onBack: _handleBack,
+                      onOpenHandoff: _openHandoffSheet,
+                      onToggleAlwaysOnTop: _viewModel.toggleAlwaysOnTop,
+                      onEnterPip: _viewModel.togglePictureInPicture,
+                      onLockTouch: () => _viewModel.setTouchLocked(true),
                     ),
                   ),
                 ),
@@ -1960,82 +2116,96 @@ class _WatchScreenState extends State<WatchScreen> {
                   bottom: 0,
                   left: 0,
                   right: 0,
-                  child: IgnorePointer(
-                    ignoring: !showHud,
-                    child: ExcludeFocus(
-                      excluding: !showHud,
-                      child: AnimatedOpacity(
-                        opacity: showHud ? 1.0 : 0.0,
-                        duration: AppMotion.duration(
-                          context,
-                          const Duration(milliseconds: 200),
+                  child: ValueListenableBuilder<bool>(
+                    valueListenable: _viewModel.showControlsNotifier,
+                    builder: (context, _, child) {
+                      final showHud =
+                          _viewModel.areControlsVisible || hasPanelOpen;
+                      return IgnorePointer(
+                        ignoring: !showHud,
+                        child: ExcludeFocus(
+                          excluding: !showHud,
+                          child: AnimatedOpacity(
+                            opacity: showHud ? 1.0 : 0.0,
+                            duration: AppMotion.duration(
+                              context,
+                              const Duration(milliseconds: 200),
+                            ),
+                            curve: AppMotion.easeOut,
+                            child: child,
+                          ),
                         ),
-                        curve: AppMotion.easeOut,
-                        child: _BottomCinemaBar(
-                          snapshot: snapshot,
-                          playbackSnapshotListenable:
-                              _viewModel.playbackSnapshotNotifier,
-                          scrubberFocusNode: _scrubberFocusNode,
-                          sources: _viewModel.availableSources,
-                          selectedSourceId: _viewModel.selectedSourceId,
-                          hasEpisodes: hasMultipleEpisodes,
-                          currentEpisodeNumber:
-                              _viewModel.currentEpisode?.episodeNumber,
-                          totalEpisodes: episodeCount,
-                          isEpisodesOpen:
-                              effectivePanel == _WatchOverlayPanel.episodes,
-                          hasCommunity: _viewModel.offlineRecord == null,
-                          isCommunityOpen:
-                              effectivePanel == _WatchOverlayPanel.community,
-                          communityCount:
-                              _viewModel.episodeCommentsResponse?.total ?? 0,
-                          hasWatchParty: _viewModel.offlineRecord == null &&
-                              widget.watchPartyRepository != null &&
-                              capabilities.supportsWatchParty,
-                          isWatchPartyOpen:
-                              effectivePanel == _WatchOverlayPanel.watchParty,
-                          watchPartyCount:
-                              _viewModel.watchPartyParticipants.length,
-                          hasSubtitles: capabilities.supportsSubtitles,
-                          isSubtitlesOpen:
-                              effectivePanel == _WatchOverlayPanel.subtitles,
-                          isSubtitleActive: _viewModel.selectedSubtitle != null,
-                          hasAiDub: capabilities.supportsAiDubbing,
-                          isAiDubOpen:
-                              effectivePanel == _WatchOverlayPanel.aiDub,
-                          isAiDubActive: _viewModel.isAiDubbingEnabled,
-                          isAiDubError: _viewModel.aiDubState == AiDubState.error,
-                          isSettingsOpen:
-                              effectivePanel == _WatchOverlayPanel.settings,
-                          isMuted: _viewModel.isMuted,
-                          volume: _viewModel.volume,
-                          isFullscreen: isFullscreen,
-                          hasNextEpisode: _viewModel.hasNextEpisode,
-                          isDesktop: !isTouch,
-                          onTogglePlayPause: _viewModel.togglePlayPause,
-                          onSeek: _viewModel.seekTo,
-                          onSeekBackward: () => _viewModel.seekBySeconds(-10),
-                          onSeekForward: () => _viewModel.seekBySeconds(10),
-                          onToggleMute: _viewModel.toggleMute,
-                          onVolumeChanged: _viewModel.setVolume,
-                          onSourceChanged: _viewModel.switchServer,
-                          onToggleEpisodes: () =>
-                              _togglePanel(_WatchOverlayPanel.episodes),
-                          onToggleCommunity: () =>
-                              _togglePanel(_WatchOverlayPanel.community),
-                          onToggleWatchParty: () =>
-                              _togglePanel(_WatchOverlayPanel.watchParty),
-                          onToggleSubtitles: () =>
-                              _togglePanel(_WatchOverlayPanel.subtitles),
-                          onToggleAiDub: () =>
-                              _togglePanel(_WatchOverlayPanel.aiDub),
-                          onToggleSettings: () =>
-                              _togglePanel(_WatchOverlayPanel.settings),
-                          onToggleFullscreen: _viewModel.toggleFullscreen,
-                          onNextEpisode: _viewModel.playNextEpisode,
-                          onInteract: _viewModel.onUserInteraction,
-                        ),
-                      ),
+                      );
+                    },
+                    child: _BottomCinemaBar(
+                      snapshot: snapshot,
+                      playbackSnapshotListenable:
+                          _viewModel.playbackSnapshotNotifier,
+                      scrubberFocusNode: _scrubberFocusNode,
+                      skipMarkers: _viewModel.activeSession?.skipMarkers,
+                      abLoopStart: _viewModel.abLoopStart,
+                      abLoopEnd: _viewModel.abLoopEnd,
+                      trickplayCuesListenable: _viewModel.trickplayCuesNotifier,
+                      trickplayImageHeaders: _viewModel.trickplayImageHeaders,
+                      sources: _viewModel.availableSources,
+                      selectedSourceId: _viewModel.selectedSourceId,
+                      hasEpisodes: hasMultipleEpisodes,
+                      currentEpisodeNumber:
+                          _viewModel.currentEpisode?.episodeNumber,
+                      totalEpisodes: episodeCount,
+                      isEpisodesOpen:
+                          effectivePanel == _WatchOverlayPanel.episodes,
+                      hasCommunity: _viewModel.offlineRecord == null,
+                      isCommunityOpen:
+                          effectivePanel == _WatchOverlayPanel.community,
+                      communityCount:
+                          _viewModel.episodeCommentsResponse?.total ?? 0,
+                      hasWatchParty: _viewModel.offlineRecord == null &&
+                          widget.watchPartyRepository != null &&
+                          capabilities.supportsWatchParty,
+                      isWatchPartyOpen:
+                          effectivePanel == _WatchOverlayPanel.watchParty,
+                      watchPartyCount:
+                          _viewModel.watchPartyParticipants.length,
+                      watchPartyUnreadCountListenable:
+                          _viewModel.watchPartyUnreadCountNotifier,
+                      hasSubtitles: capabilities.supportsSubtitles,
+                      isSubtitlesOpen:
+                          effectivePanel == _WatchOverlayPanel.subtitles,
+                      isSubtitleActive: _viewModel.selectedSubtitle != null,
+                      hasAiDub: capabilities.supportsAiDubbing,
+                      isAiDubOpen: effectivePanel == _WatchOverlayPanel.aiDub,
+                      isAiDubActive: _viewModel.isAiDubbingEnabled,
+                      isAiDubError: _viewModel.aiDubState == AiDubState.error,
+                      isSettingsOpen:
+                          effectivePanel == _WatchOverlayPanel.settings,
+                      isMuted: _viewModel.isMuted,
+                      volume: _viewModel.volume,
+                      isFullscreen: isFullscreen,
+                      hasNextEpisode: _viewModel.hasNextEpisode,
+                      isDesktop: !isTouch,
+                      onTogglePlayPause: _viewModel.togglePlayPause,
+                      onSeek: _viewModel.seekTo,
+                      onSeekBackward: () => _viewModel.seekBySeconds(-10),
+                      onSeekForward: () => _viewModel.seekBySeconds(10),
+                      onToggleMute: _viewModel.toggleMute,
+                      onVolumeChanged: _viewModel.setVolume,
+                      onSourceChanged: _viewModel.switchServer,
+                      onToggleEpisodes: () =>
+                          _togglePanel(_WatchOverlayPanel.episodes),
+                      onToggleCommunity: () =>
+                          _togglePanel(_WatchOverlayPanel.community),
+                      onToggleWatchParty: () =>
+                          _togglePanel(_WatchOverlayPanel.watchParty),
+                      onToggleSubtitles: () =>
+                          _togglePanel(_WatchOverlayPanel.subtitles),
+                      onToggleAiDub: () =>
+                          _togglePanel(_WatchOverlayPanel.aiDub),
+                      onToggleSettings: () =>
+                          _togglePanel(_WatchOverlayPanel.settings),
+                      onToggleFullscreen: _viewModel.toggleFullscreen,
+                      onNextEpisode: _viewModel.playNextEpisode,
+                      onInteract: _viewModel.onUserInteraction,
                     ),
                   ),
                 ),
@@ -2054,32 +2224,38 @@ class _WatchScreenState extends State<WatchScreen> {
                     left: 0,
                     right: 0,
                     child: Center(
-                      child: IgnorePointer(
-                        ignoring: !showUnlock,
-                        child: ExcludeFocus(
-                          excluding: !showUnlock || hasPanelOpen,
-                          child: AnimatedOpacity(
-                            opacity: showUnlock ? 1.0 : 0.0,
-                            duration: AppMotion.duration(
-                              context,
-                              const Duration(milliseconds: 200),
-                            ),
-                            curve: AppMotion.easeOut,
-                            child: ActionChip(
-                              avatar: const Icon(
-                                Icons.lock_open,
-                                size: 18,
-                                color: AppTheme.primary,
+                      child: ValueListenableBuilder<bool>(
+                        valueListenable: _viewModel.showControlsNotifier,
+                        builder: (context, _, child) {
+                          final showUnlock = _viewModel.isUnlockChipVisible;
+                          return IgnorePointer(
+                            ignoring: !showUnlock,
+                            child: ExcludeFocus(
+                              excluding: !showUnlock || hasPanelOpen,
+                              child: AnimatedOpacity(
+                                opacity: showUnlock ? 1.0 : 0.0,
+                                duration: AppMotion.duration(
+                                  context,
+                                  const Duration(milliseconds: 200),
+                                ),
+                                curve: AppMotion.easeOut,
+                                child: child,
                               ),
-                              label: const Text('Mở khóa cảm ứng'),
-                              backgroundColor:
-                                  Colors.black.withValues(alpha: 0.78),
-                              side: BorderSide(
-                                color: AppTheme.primary.withValues(alpha: 0.6),
-                              ),
-                              onPressed: () => _viewModel.setTouchLocked(false),
                             ),
+                          );
+                        },
+                        child: ActionChip(
+                          avatar: Icon(
+                            Icons.lock_open,
+                            size: 18,
+                            color: colors.primary,
                           ),
+                          label: const Text('Mở khóa cảm ứng'),
+                          backgroundColor: Colors.black.withValues(alpha: 0.78),
+                          side: BorderSide(
+                            color: colors.primary.withValues(alpha: 0.6),
+                          ),
+                          onPressed: () => _viewModel.setTouchLocked(false),
                         ),
                       ),
                     ),
@@ -2088,7 +2264,19 @@ class _WatchScreenState extends State<WatchScreen> {
             ),
           );
         },
-      ),
+        ),
+        builder: (context, _, stageChild) {
+          final showHud = _viewModel.areControlsVisible || hasPanelOpen;
+          final shouldHideCursor =
+              !isTouch && !showHud && !hasPanelOpen && snapshot.isPlaying;
+          return MouseRegion(
+            cursor: shouldHideCursor
+                ? SystemMouseCursors.none
+                : MouseCursor.defer,
+            onHover: isTouch ? null : (_) => _viewModel.onUserInteraction(),
+            child: stageChild,
+          );
+        },
       ),
     );
   }
@@ -2098,6 +2286,18 @@ class _WatchScreenState extends State<WatchScreen> {
     if (focusContext == null) return false;
     if (focusContext.widget is EditableText) return true;
     return focusContext.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  bool get _isInteractiveMenuOrSliderFocused {
+    if (mounted && ModalRoute.of(context)?.isCurrent != true) return true;
+    final focusContext = FocusManager.instance.primaryFocus?.context;
+    if (focusContext == null) return false;
+    final widget = focusContext.widget;
+    if (widget is EditableText || widget is Slider) return true;
+    return focusContext.findAncestorWidgetOfExactType<EditableText>() != null ||
+        focusContext.findAncestorWidgetOfExactType<Slider>() != null ||
+        focusContext.findAncestorWidgetOfExactType<PopupMenuItem<dynamic>>() !=
+            null;
   }
 
   KeyEventResult _handleWatchKeyEvent(FocusNode node, KeyEvent event) {
@@ -2128,11 +2328,16 @@ class _WatchScreenState extends State<WatchScreen> {
         _viewModel.setTouchLocked(false);
         return KeyEventResult.handled;
       }
+      if (_tvScrubTargetNotifier.value != null) {
+        _cancelTvScrub();
+        return KeyEventResult.handled;
+      }
       if (_activePanel != _WatchOverlayPanel.none) {
         _closePanel();
         return KeyEventResult.handled;
       }
       if (_viewModel.isFullscreen &&
+          _viewModel.capabilities.supportsNativeControls &&
           _viewModel.showControls &&
           !_viewModel.isHudPinned) {
         _viewModel.hideControls();
@@ -2211,18 +2416,59 @@ class _WatchScreenState extends State<WatchScreen> {
         _isModalDialogOpen;
 
     if (canControlPlayback &&
+        !PlatformInfo.isAndroidTv &&
+        _activePanel == _WatchOverlayPanel.none &&
+        !_isModalDialogOpen &&
+        !_isInteractiveMenuOrSliderFocused) {
+      if (key == LogicalKeyboardKey.arrowUp) {
+        unawaited(_viewModel.adjustVolumeByDelta(0.05));
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowDown) {
+        unawaited(_viewModel.adjustVolumeByDelta(-0.05));
+        return KeyEventResult.handled;
+      }
+    }
+
+    if (_tvScrubTargetNotifier.value != null && canControlPlayback) {
+      if ((key == LogicalKeyboardKey.select ||
+              key == LogicalKeyboardKey.enter ||
+              key == LogicalKeyboardKey.numpadEnter) &&
+          !isRepeat) {
+        _commitTvScrub();
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowLeft) {
+        _stepTvScrub(-10);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowRight) {
+        _stepTvScrub(10);
+        return KeyEventResult.handled;
+      }
+    }
+
+    if (canControlPlayback &&
         isRepeat &&
         _isScrubbingViaArrows &&
         _activePanel == _WatchOverlayPanel.none &&
         !_isModalDialogOpen) {
       if (key == LogicalKeyboardKey.arrowLeft) {
-        unawaited(_viewModel.seekBySeconds(-10));
-        _showCenterFlash(Icons.replay_10);
+        if (PlatformInfo.isAndroidTv) {
+          _stepTvScrub(-10);
+        } else {
+          unawaited(_viewModel.seekBySeconds(-10));
+          _showCenterFlash(Icons.replay_10);
+        }
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.arrowRight) {
-        unawaited(_viewModel.seekBySeconds(10));
-        _showCenterFlash(Icons.forward_10);
+        if (PlatformInfo.isAndroidTv) {
+          _stepTvScrub(10);
+        } else {
+          unawaited(_viewModel.seekBySeconds(10));
+          _showCenterFlash(Icons.forward_10);
+        }
         return KeyEventResult.handled;
       }
     }
@@ -2243,14 +2489,22 @@ class _WatchScreenState extends State<WatchScreen> {
       }
       if (key == LogicalKeyboardKey.arrowLeft) {
         _isScrubbingViaArrows = true;
-        unawaited(_viewModel.seekBySeconds(-10));
-        _showCenterFlash(Icons.replay_10);
+        if (PlatformInfo.isAndroidTv) {
+          _stepTvScrub(-10);
+        } else {
+          unawaited(_viewModel.seekBySeconds(-10));
+          _showCenterFlash(Icons.replay_10);
+        }
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.arrowRight) {
         _isScrubbingViaArrows = true;
-        unawaited(_viewModel.seekBySeconds(10));
-        _showCenterFlash(Icons.forward_10);
+        if (PlatformInfo.isAndroidTv) {
+          _stepTvScrub(10);
+        } else {
+          unawaited(_viewModel.seekBySeconds(10));
+          _showCenterFlash(Icons.forward_10);
+        }
         return KeyEventResult.handled;
       }
       if ((key == LogicalKeyboardKey.arrowUp ||
@@ -2611,8 +2865,9 @@ class _WatchScreenState extends State<WatchScreen> {
                     body: _buildPictureInPictureView(context),
                   )
                 : Scaffold(
-              backgroundColor:
-                  isFullscreen || isOffline ? Colors.black : AppTheme.background,
+              backgroundColor: isFullscreen || isOffline
+                  ? Colors.black
+                  : AppThemeColors.of(context).background,
               body: Stack(
                 fit: StackFit.expand,
                 children: [

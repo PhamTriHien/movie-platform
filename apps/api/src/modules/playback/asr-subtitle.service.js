@@ -198,13 +198,29 @@ function needsVietnameseTranslation(text) {
   return FOREIGN_SCRIPT_RE.test(clean) && !VI_DIACRITIC_RE.test(clean);
 }
 
+function copyOptionalSpeakerMeta(target, source) {
+  if (typeof source?.speaker === 'string' && source.speaker.trim()) {
+    target.speaker = source.speaker.trim();
+  }
+  if (typeof source?.gender === 'string' && source.gender.trim()) {
+    target.gender = source.gender.trim();
+  }
+  if (typeof source?.pitchBand === 'string' && source.pitchBand.trim()) {
+    target.pitchBand = source.pitchBand.trim();
+  }
+  return target;
+}
+
 function stripInternalCueFields(cues) {
-  return cues.map(({ index, startSeconds, endSeconds, text }) => ({
-    index,
-    startSeconds,
-    endSeconds,
-    text,
-  }));
+  return cues.map((cue) => {
+    const clean = {
+      index: cue.index,
+      startSeconds: cue.startSeconds,
+      endSeconds: cue.endSeconds,
+      text: cue.text,
+    };
+    return copyOptionalSpeakerMeta(clean, cue);
+  });
 }
 
 function collectPendingCueIndices(cues, limit = MAX_PENDING_RETRY_PER_BATCH) {
@@ -283,12 +299,17 @@ function collectPersistableCues(cues) {
     if (!text) {
       continue;
     }
-    valid.push({
-      index: valid.length,
-      startSeconds: Number(cue.startSeconds || 0),
-      endSeconds: Number(cue.endSeconds || 0),
-      text,
-    });
+    valid.push(
+      copyOptionalSpeakerMeta(
+        {
+          index: valid.length,
+          startSeconds: Number(cue.startSeconds || 0),
+          endSeconds: Number(cue.endSeconds || 0),
+          text,
+        },
+        cue
+      )
+    );
   }
   return valid;
 }
@@ -807,6 +828,7 @@ function mergeSortedCues(existingCues, incomingCues) {
       prev.startSeconds = cueStart;
       prev.endSeconds = cueEnd;
       prev.text = cleanText;
+      copyOptionalSpeakerMeta(prev, cue);
       delete prev.pendingTranslation;
       continue;
     }
@@ -823,6 +845,9 @@ function mergeSortedCues(existingCues, incomingCues) {
       } else {
         prev.endSeconds = Math.max(prev.endSeconds, cueEnd);
       }
+      if (!prev.speaker && cue.speaker) {
+        copyOptionalSpeakerMeta(prev, cue);
+      }
       if (prev.pendingTranslation && cue.pendingTranslation) {
         prev.pendingTranslation = true;
       } else {
@@ -830,12 +855,15 @@ function mergeSortedCues(existingCues, incomingCues) {
       }
       continue;
     }
-    const nextCue = {
-      index: deduped.length,
-      startSeconds: cueStart,
-      endSeconds: cueEnd,
-      text: cleanText,
-    };
+    const nextCue = copyOptionalSpeakerMeta(
+      {
+        index: deduped.length,
+        startSeconds: cueStart,
+        endSeconds: cueEnd,
+        text: cleanText,
+      },
+      cue
+    );
     if (cue.pendingTranslation) {
       nextCue.pendingTranslation = true;
     }
@@ -992,11 +1020,25 @@ async function handleJobWorkerEvent(job, event, workerSeq) {
         job.stage = 'translating';
         const pendingTexts = pendingIndices.map((idx) => job.cues[idx].text);
         const combinedInputs = [...pendingTexts, ...rawTexts];
+        const combinedSpeakers = [
+          ...pendingIndices.map((idx) =>
+            job.cues[idx]?.speaker || job.cues[idx]?.gender
+              ? { speaker: job.cues[idx].speaker, gender: job.cues[idx].gender }
+              : null
+          ),
+          ...rawSegs.map((seg) =>
+            seg?.speaker || seg?.gender
+              ? { speaker: seg.speaker, gender: seg.gender }
+              : null
+          ),
+        ];
+        const hasSpeakerHints = combinedSpeakers.some(Boolean);
         const translationContext = {
           ...(job.filmContext || {}),
           sourceLanguage: job.language,
           previousLines: job.previousTranslatedLines || [],
           storyBible: job.storyBible,
+          ...(hasSpeakerHints ? { speakers: combinedSpeakers } : {}),
         };
         const translatedResult = await translateWithRetry(combinedInputs, translationContext);
         translationSucceeded = translatedResult.succeeded;
@@ -1010,20 +1052,26 @@ async function handleJobWorkerEvent(job, event, workerSeq) {
           const resolved = String(translatedResult.texts[pos] || '').trim();
           const stillNeeds = needsVietnameseTranslation(resolved || existingCue.text);
           if (resolved && resolved !== existingCue.text && !stillNeeds) {
-            nextCues[cueIdx] = {
-              index: existingCue.index,
-              startSeconds: existingCue.startSeconds,
-              endSeconds: existingCue.endSeconds,
-              text: resolved,
-            };
+            nextCues[cueIdx] = copyOptionalSpeakerMeta(
+              {
+                index: existingCue.index,
+                startSeconds: existingCue.startSeconds,
+                endSeconds: existingCue.endSeconds,
+                text: resolved,
+              },
+              existingCue
+            );
             pendingUpdated = true;
           } else if (translationSucceeded && !stillNeeds) {
-            nextCues[cueIdx] = {
-              index: existingCue.index,
-              startSeconds: existingCue.startSeconds,
-              endSeconds: existingCue.endSeconds,
-              text: existingCue.text,
-            };
+            nextCues[cueIdx] = copyOptionalSpeakerMeta(
+              {
+                index: existingCue.index,
+                startSeconds: existingCue.startSeconds,
+                endSeconds: existingCue.endSeconds,
+                text: existingCue.text,
+              },
+              existingCue
+            );
           }
         }
 
@@ -1041,11 +1089,14 @@ async function handleJobWorkerEvent(job, event, workerSeq) {
           const pendingTranslation =
             job.language !== 'vi' &&
             (!translationSucceeded || needsVietnameseTranslation(resolvedText));
-          const cue = {
-            startSeconds: Number(seg.start),
-            endSeconds: Number(seg.end),
-            text: resolvedText,
-          };
+          const cue = copyOptionalSpeakerMeta(
+            {
+              startSeconds: Number(seg.start),
+              endSeconds: Number(seg.end),
+              text: resolvedText,
+            },
+            seg
+          );
           if (pendingTranslation) {
             cue.pendingTranslation = true;
           }
@@ -1110,20 +1161,26 @@ async function handleJobWorkerEvent(job, event, workerSeq) {
             const resolved = String(chunkResult.texts[pos] || '').trim();
             const stillNeeds = needsVietnameseTranslation(resolved || existingCue.text);
             if (resolved && resolved !== existingCue.text && !stillNeeds) {
-              nextCues[cueIdx] = {
-                index: existingCue.index,
-                startSeconds: existingCue.startSeconds,
-                endSeconds: existingCue.endSeconds,
-                text: resolved,
-              };
+              nextCues[cueIdx] = copyOptionalSpeakerMeta(
+                {
+                  index: existingCue.index,
+                  startSeconds: existingCue.startSeconds,
+                  endSeconds: existingCue.endSeconds,
+                  text: resolved,
+                },
+                existingCue
+              );
               flushedAny = true;
             } else if (chunkResult.succeeded && !stillNeeds) {
-              nextCues[cueIdx] = {
-                index: existingCue.index,
-                startSeconds: existingCue.startSeconds,
-                endSeconds: existingCue.endSeconds,
-                text: existingCue.text,
-              };
+              nextCues[cueIdx] = copyOptionalSpeakerMeta(
+                {
+                  index: existingCue.index,
+                  startSeconds: existingCue.startSeconds,
+                  endSeconds: existingCue.endSeconds,
+                  text: existingCue.text,
+                },
+                existingCue
+              );
             }
           }
           if (!chunkResult.succeeded) {
@@ -1513,12 +1570,17 @@ export async function startAutoSubtitleJob({
     evictOldestJobsIfNeeded();
     const jobId = crypto.randomUUID();
     const cacheId = crypto.randomUUID();
-    const hydratedCues = diskHit.cues.map((cue, idx) => ({
-      index: idx,
-      startSeconds: Number(cue.startSeconds || 0),
-      endSeconds: Number(cue.endSeconds || 0),
-      text: String(cue.text || ''),
-    }));
+    const hydratedCues = diskHit.cues.map((cue, idx) =>
+      copyOptionalSpeakerMeta(
+        {
+          index: idx,
+          startSeconds: Number(cue.startSeconds || 0),
+          endSeconds: Number(cue.endSeconds || 0),
+          text: String(cue.text || ''),
+        },
+        cue
+      )
+    );
     storeCustomVtt(cacheId, serializeWebVttCues(hydratedCues));
     const hydratedStoryBible = createEpisodeStoryBible();
     if (diskHit.glossary && typeof diskHit.glossary === 'object') {
@@ -1762,18 +1824,28 @@ export async function startProgressiveTranslationJob({
     }
   }
 
-  const headCues = cues.slice(0, MAX_TRANSLATE_CUES).map((cue, idx) => ({
-    index: idx,
-    startSeconds: Number(cue.startSeconds || 0),
-    endSeconds: Number(cue.endSeconds || 0),
-    text: String(cue.text || ''),
-  }));
-  const tailCues = cues.slice(MAX_TRANSLATE_CUES).map((cue, idx) => ({
-    index: headCues.length + idx,
-    startSeconds: Number(cue.startSeconds || 0),
-    endSeconds: Number(cue.endSeconds || 0),
-    text: String(cue.text || ''),
-  }));
+  const headCues = cues.slice(0, MAX_TRANSLATE_CUES).map((cue, idx) =>
+    copyOptionalSpeakerMeta(
+      {
+        index: idx,
+        startSeconds: Number(cue.startSeconds || 0),
+        endSeconds: Number(cue.endSeconds || 0),
+        text: String(cue.text || ''),
+      },
+      cue
+    )
+  );
+  const tailCues = cues.slice(MAX_TRANSLATE_CUES).map((cue, idx) =>
+    copyOptionalSpeakerMeta(
+      {
+        index: headCues.length + idx,
+        startSeconds: Number(cue.startSeconds || 0),
+        endSeconds: Number(cue.endSeconds || 0),
+        text: String(cue.text || ''),
+      },
+      cue
+    )
+  );
 
   const windows = buildProgressiveWindowOrder(headCues, startSeconds, PROGRESSIVE_CHUNK_SIZE);
   const priorityIndices = windows[0] || [];

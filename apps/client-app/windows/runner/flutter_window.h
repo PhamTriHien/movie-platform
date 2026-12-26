@@ -20,11 +20,14 @@ class FlutterWindow : public Win32Window {
 
  protected:
   bool OnCreate() override;
+  void OnClose() override;
   void OnDestroy() override;
   LRESULT MessageHandler(HWND window, UINT const message, WPARAM const wparam,
                          LPARAM const lparam) noexcept override;
 
  private:
+  struct SmtcState;
+
   void SetAlwaysOnTop(bool enabled);
   void SetFullscreen(bool enabled);
   void SetKeepScreenOn(bool enabled);
@@ -33,6 +36,10 @@ class FlutterWindow : public Win32Window {
   void StartWindowDrag();
   void EmitPictureInPictureChanged(bool in_pip);
   void EmitMediaCommand(const char* command);
+  bool InitializeSmtc();
+  void ShutdownSmtc();
+  bool UpdateSmtcMetadata(const flutter::EncodableValue* arguments);
+  void UpdateSmtcPlaybackState(bool is_playing);
   void RestoreWindowState();
   void SaveWindowState();
 
@@ -42,11 +49,13 @@ class FlutterWindow : public Win32Window {
       window_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       deep_link_channel_;
+  std::unique_ptr<SmtcState> smtc_;
   std::string initial_deep_link_;
   bool is_fullscreen_ = false;
   bool is_pip_ = false;
   bool pending_maximize_ = false;
   bool saved_pip_topmost_ = false;
+  bool window_state_saved_ = false;
   WINDOWPLACEMENT saved_placement_{sizeof(WINDOWPLACEMENT)};
   LONG saved_style_ = 0;
   WINDOWPLACEMENT saved_pip_placement_{sizeof(WINDOWPLACEMENT)};

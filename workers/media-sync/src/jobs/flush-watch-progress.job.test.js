@@ -40,16 +40,21 @@ test('parsePendingProgressField handles 3-part keys, legacy 2-part keys, item.pr
   );
 });
 
-test('runFlushWatchProgressJob writes to movie.live_watch_progress and preserves concurrently updated Redis entries via Lua conditional HDEL', async () => {
+test('runFlushWatchProgressJob batches UNNEST upserts, skips malformed entries, and preserves concurrently updated Redis entries via Lua conditional HDEL', async () => {
   assert.match(CONDITIONAL_HDEL_LUA, /redis\.call\('HGET', hkey, field\)/);
   assert.match(CONDITIONAL_HDEL_LUA, /if current == expected then/);
   assert.match(CONDITIONAL_HDEL_LUA, /redis\.call\('HDEL', hkey, field\)/);
 
+  const user1 = '11111111-1111-4111-8111-111111111111';
+  const user2 = '22222222-2222-4222-8222-222222222222';
   const hashStore = new Map();
-  const fieldUnchanged = 'user-1:kids:ep-1';
-  const fieldRaced = 'user-2:ep-2';
+  const fieldUnchanged = `${user1}:kids:ep-1`;
+  const fieldRaced = `${user2}:ep-2`;
+  const fieldMalformed = 'bad:entry';
+  const fieldBadUuid = 'not-a-uuid:ep-3';
+
   const payloadUnchanged = JSON.stringify({
-    userId: 'user-1',
+    userId: user1,
     episodeId: 'ep-1',
     titleId: 'title-1',
     titleSlug: 'movie-one',
@@ -60,16 +65,16 @@ test('runFlushWatchProgressJob writes to movie.live_watch_progress and preserves
     updatedAt: '2026-12-25T10:00:00.000Z',
   });
   const payloadRacedOld = JSON.stringify({
-    userId: 'user-2',
+    userId: user2,
     episodeId: 'ep-2',
     titleId: 'title-2',
     titleSlug: 'movie-two',
     positionSeconds: 120,
     durationSeconds: 1000,
-    updatedAt: '2026-12-25T10:00:00.000Z',
+    updatedAt: 'not-a-valid-date',
   });
   const payloadRacedNewer = JSON.stringify({
-    userId: 'user-2',
+    userId: user2,
     episodeId: 'ep-2',
     titleId: 'title-2',
     titleSlug: 'movie-two',
@@ -80,9 +85,12 @@ test('runFlushWatchProgressJob writes to movie.live_watch_progress and preserves
 
   hashStore.set(fieldUnchanged, payloadUnchanged);
   hashStore.set(fieldRaced, payloadRacedOld);
+  hashStore.set(fieldMalformed, '{broken-json');
+  hashStore.set(fieldBadUuid, JSON.stringify({ userId: 'not-a-uuid', episodeId: 'ep-3', titleId: 't3' }));
 
   const executedQueries = [];
   const evalCalls = [];
+  let quitCalled = false;
 
   const fakeRedis = {
     async hgetall(key) {
@@ -105,17 +113,19 @@ test('runFlushWatchProgressJob writes to movie.live_watch_progress and preserves
       }
       return deleted;
     },
+    async quit() {
+      quitCalled = true;
+    },
   };
 
   const fakeWithTransaction = async (fn) => {
     const client = {
       async query(sql, params) {
         executedQueries.push({ sql, params });
-        // Simulate a concurrent heartbeat updating fieldRaced before transaction commits
-        if (params[0] === 'user-2') {
+        if (Array.isArray(params[0]) && params[0].includes(user2)) {
           hashStore.set(fieldRaced, payloadRacedNewer);
         }
-        return { rowCount: 1, rows: [] };
+        return { rowCount: Array.isArray(params[0]) ? params[0].length : 1, rows: [] };
       },
     };
     return fn(client);
@@ -127,21 +137,24 @@ test('runFlushWatchProgressJob writes to movie.live_watch_progress and preserves
     configOverride: { databaseUrl: 'postgres://localhost/test', redisUrl: 'redis://localhost' },
   });
 
-  assert.deepEqual(result, { flushed: 2, deleted: 1 });
-  assert.equal(executedQueries.length, 2);
+  assert.equal(quitCalled, false);
+  assert.deepEqual(result, { flushed: 4, deleted: 3 });
+  assert.equal(executedQueries.length, 1);
 
-  for (const q of executedQueries) {
-    assert.match(q.sql, /INSERT INTO movie\.live_watch_progress/i);
-    assert.match(q.sql, /ON CONFLICT \(user_id, profile_id, episode_id\)/i);
-    assert.match(q.sql, /WHERE movie\.live_watch_progress\.updated_at <= EXCLUDED\.updated_at/i);
-  }
+  const batchQuery = executedQueries[0];
+  assert.match(batchQuery.sql, /INSERT INTO movie\.live_watch_progress/i);
+  assert.match(batchQuery.sql, /FROM UNNEST\(/i);
+  assert.match(batchQuery.sql, /ON CONFLICT \(user_id, profile_id, episode_id\)/i);
+  assert.match(batchQuery.sql, /WHERE movie\.live_watch_progress\.updated_at <= EXCLUDED\.updated_at/i);
 
-  assert.equal(executedQueries[0].params[1], 'kids');
-  assert.equal(executedQueries[0].params[11], true);
-  assert.equal(executedQueries[1].params[1], 'default');
-  assert.equal(executedQueries[1].params[11], false);
+  assert.deepEqual(batchQuery.params[0], [user1, user2]);
+  assert.deepEqual(batchQuery.params[1], ['kids', 'default']);
+  assert.deepEqual(batchQuery.params[11], [true, false]);
+  assert.deepEqual(batchQuery.params[12], ['2026-12-25T10:00:00.000Z', null]);
 
   assert.equal(hashStore.has(fieldUnchanged), false);
+  assert.equal(hashStore.has(fieldMalformed), false);
+  assert.equal(hashStore.has(fieldBadUuid), false);
   assert.equal(hashStore.get(fieldRaced), payloadRacedNewer);
   assert.equal(evalCalls.length, 1);
 });

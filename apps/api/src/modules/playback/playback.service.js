@@ -27,14 +27,9 @@ import {
   normalizeDrmMediaAsset,
 } from '../../integrations/video-provider/drm-media.provider.js';
 import {
-  DISGUISED_TS_MAX_PREFIX_BYTES,
   buildProxiedHlsUrl,
-  fetchWithSafeRedirects,
-  findDisguisedMpegTsOffset,
-  hasDisguisedImageMagic,
   normalizeExternalHlsAsset,
   parseResolutionHeight,
-  rewriteHlsManifest,
   sanitizeUpstreamHeaders,
 } from '../../integrations/video-provider/external-hls.provider.js';
 import {
@@ -50,16 +45,10 @@ import {
   resolveTrailerEmbedUrl,
 } from '../catalog/trailer-embed.service.js';
 import {
-  MAX_SINGLE_SEGMENT_BYTES,
-  getCachedPlaylist,
-  getCachedSegment,
-  getOrFetchPlaylist,
   prewarmHlsStream,
   prewarmMp4Stream,
-  setCachedPlaylist,
-  setCachedSegment,
-  waitForInFlightSegment,
 } from './hls-prewarm.cache.js';
+import { proxyHlsRequest } from './hls-proxy.service.js';
 import {
   getDrmTokenTtlSeconds,
   getEmbedFrameTokenTtlSeconds,
@@ -69,10 +58,12 @@ import {
   signHlsProxyToken,
   verifyDrmToken,
   verifyEmbedFrameToken,
-  verifyHlsProxyToken,
 } from './playback-token.service.js';
 import { getSkipMarkers } from './skip-markers.service.js';
 import { resolveSubtitlesForEpisode } from './subtitle.service.js';
+import { getCachedTrickplayUrl } from './trickplay.service.js';
+
+export { proxyHlsRequest };
 
 export function buildPlaybackCapabilities({
   activeStreamType = 'hls',
@@ -101,16 +92,8 @@ const MAX_LIVE_LEASES = 2000;
 const SUBTITLE_STARTUP_WAIT_MS = 250;
 const PREWARM_COOLDOWN_MS = 15_000;
 const MAX_PREWARM_COOLDOWN_ENTRIES = 500;
-const STREAM_STALL_TIMEOUT_MS = 25_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_PLATFORMS = new Set(['android', 'windows', 'macos', 'linux', 'web']);
-const BINARY_DISGUISED_MIME_TYPES = new Set([
-  '',
-  'application/octet-stream',
-  'binary/octet-stream',
-  'application/binary',
-  'unknown/unknown',
-]);
 const prewarmCooldownByEpisode = new Map();
 const RESOLUTION_ORDER = {
   '480p': 1,
@@ -188,6 +171,13 @@ function formatActiveSession(record) {
         : typeof record.startedAtMs === 'number'
           ? new Date(record.startedAtMs).toISOString()
           : null;
+  const positionSeconds = Number.isFinite(Number(record.positionSeconds))
+    ? Math.max(0, Math.round(Number(record.positionSeconds)))
+    : 0;
+  const durationSeconds = Number.isFinite(Number(record.durationSeconds))
+    ? Math.max(0, Math.round(Number(record.durationSeconds)))
+    : 0;
+  const isPlaying = typeof record.isPlaying === 'boolean' ? record.isPlaying : true;
   return {
     sessionId: record.sessionId,
     deviceId: record.deviceId ?? record.deviceFingerprint ?? null,
@@ -197,6 +187,9 @@ function formatActiveSession(record) {
     titleSlug: record.titleSlug || '',
     title: record.title || '',
     episodeTitle: record.episodeTitle || '',
+    positionSeconds,
+    durationSeconds,
+    isPlaying,
     startedAt,
     expiresAt,
   };
@@ -298,14 +291,6 @@ function assertLeaseOwnership(ownerUserId, user) {
   if (ownerUserId !== user.id) {
     throw new HttpError(403, 'You do not own this playback session', 'Forbidden');
   }
-}
-
-function sanitizeRangeHeader(rawRange) {
-  if (typeof rawRange !== 'string') {
-    return null;
-  }
-  const trimmed = rawRange.trim();
-  return /^bytes=(?:\d+-\d*|-\d+)$/i.test(trimmed) ? trimmed : null;
 }
 
 async function resolveUserEntitlement(userId) {
@@ -433,7 +418,9 @@ async function acquirePlaybackLease({
     title,
     episodeTitle,
     posterUrl,
+    positionSeconds: 0,
     durationSeconds,
+    isPlaying: true,
     startedAt,
     startedAtMs,
     expiresAt,
@@ -464,7 +451,9 @@ async function acquirePlaybackLease({
           title,
           episodeTitle,
           posterUrl,
+          positionSeconds: 0,
           durationSeconds,
+          isPlaying: true,
           startedAt,
           expiresAt,
           tokenMeta,
@@ -1004,7 +993,9 @@ async function createLivePlaybackSession({
     title: resolvedEpisode.titleName || titleMeta?.title || '',
     episodeTitle: resolvedEpisode.episodeTitle || '',
     posterUrl: resolvedEpisode.posterUrl || titleMeta?.posterUrl || null,
+    positionSeconds: 0,
     durationSeconds: resolvedEpisode.durationSeconds || 0,
+    isPlaying: true,
     accessToken,
     startedAt,
     startedAtMs,
@@ -1139,8 +1130,19 @@ async function createLivePlaybackSession({
     resumePositionSeconds =
       !completed && pos >= 5 && (dur <= 0 || pos < dur * WATCH_COMPLETION_RATIO) ? pos : 0;
   }
+  leaseRecord.positionSeconds = resumePositionSeconds;
 
   const isEmbedSession = activeSource.streamType === 'embed';
+  const trickplaySourceUrl = !isEmbedSession
+    ? matchedRawSource?.manifestUrl || activeSource.directManifestUrl || null
+    : null;
+  const trickplayUrl = trickplaySourceUrl
+    ? getCachedTrickplayUrl({
+        episodeId,
+        streamUrl: trickplaySourceUrl,
+        apiPublicUrl: resolvedApiPublicUrl,
+      })
+    : null;
   const skipMarkersPromise = effectiveSlug
     ? getSkipMarkers({ titleSlug: effectiveSlug, episodeNumber: epNum }).catch(() => null)
     : Promise.resolve(null);
@@ -1160,7 +1162,6 @@ async function createLivePlaybackSession({
           subtitlePromise,
           new Promise((resolve) => {
             subTimer = setTimeout(() => resolve([]), SUBTITLE_STARTUP_WAIT_MS);
-            subTimer.unref?.();
           }),
         ]).finally(() => {
           if (subTimer) {
@@ -1189,6 +1190,7 @@ async function createLivePlaybackSession({
     drm: null,
     subtitles,
     skipMarkers,
+    trickplayUrl,
     expiresAt,
     entitlement: {
       planCode,
@@ -1495,7 +1497,6 @@ export async function createPlaybackSession({
       }).catch(() => []),
       new Promise((resolve) => {
         subTimer = setTimeout(() => resolve([]), SUBTITLE_STARTUP_WAIT_MS);
-        subTimer.unref?.();
       }),
     ]).finally(() => {
       if (subTimer) {
@@ -1582,6 +1583,14 @@ export async function createPlaybackSession({
         }).catch(() => null)
       : null);
 
+  const trickplayUrl = !isDash && normalizedAsset?.manifestUrl
+    ? getCachedTrickplayUrl({
+        episodeId,
+        streamUrl: normalizedAsset.manifestUrl,
+        apiPublicUrl: resolvedApiPublicUrl,
+      })
+    : null;
+
   return {
     sessionId,
     episodeId,
@@ -1601,6 +1610,7 @@ export async function createPlaybackSession({
     drm,
     subtitles,
     skipMarkers,
+    trickplayUrl,
     expiresAt,
     entitlement: {
       planCode: entitlement.planCode,
@@ -1619,6 +1629,7 @@ export async function renewPlaybackSession({
   sessionId,
   positionSeconds,
   durationSeconds,
+  isPlaying,
   accessToken = null,
   apiPublicUrl = env.apiPublicUrl,
 }) {
@@ -1630,6 +1641,7 @@ export async function renewPlaybackSession({
     positionSeconds !== undefined
       ? Math.max(0, Number.parseInt(String(positionSeconds), 10) || 0)
       : undefined;
+  const resolvedIsPlaying = typeof isPlaying === 'boolean' ? isPlaying : undefined;
 
   if (!env.hasDatabaseUrl) {
     pruneExpiredLiveLeases();
@@ -1642,6 +1654,18 @@ export async function renewPlaybackSession({
     const expiresAt = new Date(expiresAtMs).toISOString();
     existing.expiresAtMs = expiresAtMs;
     existing.expiresAt = expiresAt;
+    if (resolvedPositionSeconds !== undefined) {
+      existing.positionSeconds = resolvedPositionSeconds;
+    }
+    if (durationSeconds !== undefined) {
+      const parsedDur = Math.max(0, Number.parseInt(String(durationSeconds), 10) || 0);
+      if (parsedDur > 0) {
+        existing.durationSeconds = parsedDur;
+      }
+    }
+    if (resolvedIsPlaying !== undefined) {
+      existing.isPlaying = resolvedIsPlaying;
+    }
 
     if (existing.userId && resolvedPositionSeconds !== undefined) {
       const dur = Math.max(
@@ -1708,6 +1732,21 @@ export async function renewPlaybackSession({
         ...cachedSession,
         tokenMeta: cachedSession.tokenMeta || leaseMeta?.tokenMeta || null,
       };
+      if (resolvedPositionSeconds !== undefined) {
+        leaseMeta.positionSeconds = resolvedPositionSeconds;
+      }
+      if (durationSeconds !== undefined) {
+        const parsedDur = Math.max(0, Number.parseInt(String(durationSeconds), 10) || 0);
+        if (parsedDur > 0) {
+          leaseMeta.durationSeconds = parsedDur;
+        }
+      }
+      if (resolvedIsPlaying !== undefined) {
+        leaseMeta.isPlaying = resolvedIsPlaying;
+      }
+      leaseMeta.expiresAt = expiresAt;
+      leaseMeta.expiresAtMs = Date.parse(expiresAt);
+      storeBoundedLeaseMap(dbLeaseMetadata, sessionId, leaseMeta);
 
       const renewed = await redis.renewLease({
         userId: cachedSession.userId,
@@ -1724,6 +1763,7 @@ export async function renewPlaybackSession({
           0,
           Number.parseInt(String(durationSeconds ?? leaseMeta?.durationSeconds ?? 0), 10) || 0
         );
+        const completedNow = dur > 0 && resolvedPositionSeconds >= Math.round(dur * WATCH_COMPLETION_RATIO);
         const profileId = leaseMeta?.profileId || 'default';
         await redis.hsetJson(
           'watch_progress:pending',
@@ -1740,6 +1780,7 @@ export async function renewPlaybackSession({
             posterUrl: leaseMeta?.posterUrl ?? null,
             positionSeconds: resolvedPositionSeconds,
             durationSeconds: dur,
+            completed: completedNow,
             updatedAt: new Date().toISOString(),
           }
         );
@@ -1774,6 +1815,18 @@ export async function renewPlaybackSession({
     if (leaseMeta) {
       leaseMeta.expiresAtMs = Date.parse(expiresAt);
       leaseMeta.expiresAt = expiresAt;
+      if (resolvedPositionSeconds !== undefined) {
+        leaseMeta.positionSeconds = resolvedPositionSeconds;
+      }
+      if (durationSeconds !== undefined) {
+        const parsedDur = Math.max(0, Number.parseInt(String(durationSeconds), 10) || 0);
+        if (parsedDur > 0) {
+          leaseMeta.durationSeconds = parsedDur;
+        }
+      }
+      if (resolvedIsPlaying !== undefined) {
+        leaseMeta.isPlaying = resolvedIsPlaying;
+      }
     }
   }
 
@@ -1784,45 +1837,47 @@ export async function renewPlaybackSession({
     );
     const completed = dur > 0 && resolvedPositionSeconds >= Math.round(dur * WATCH_COMPLETION_RATIO);
 
-    if (!resolvedTitleId || !leaseMeta?.titleSlug) {
-      const epRes = await query(
-        `SELECT e.title_id, e.slug AS episode_slug, e.title AS episode_title,
-                t.slug AS title_slug, t.title AS title_name, t.poster_url
-         FROM movie.episodes e
-         JOIN movie.titles t ON t.id = e.title_id
-         WHERE e.id = $1`,
-        [resolvedEpisodeId]
-      );
-      const row = epRes.rows[0];
-      if (row) {
-        resolvedTitleId = resolvedTitleId || row.title_id;
-        leaseMeta = {
-          ...(leaseMeta || {}),
-          titleSlug: leaseMeta?.titleSlug || row.title_slug || '',
-          episodeSlug: leaseMeta?.episodeSlug || row.episode_slug || '',
-          title: leaseMeta?.title || row.title_name || '',
-          episodeTitle: leaseMeta?.episodeTitle || row.episode_title || '',
-          posterUrl: leaseMeta?.posterUrl ?? row.poster_url ?? null,
-        };
+    if (!handledByRedis || completed) {
+      if (!resolvedTitleId || !leaseMeta?.titleSlug) {
+        const epRes = await query(
+          `SELECT e.title_id, e.slug AS episode_slug, e.title AS episode_title,
+                  t.slug AS title_slug, t.title AS title_name, t.poster_url
+           FROM movie.episodes e
+           JOIN movie.titles t ON t.id = e.title_id
+           WHERE e.id = $1`,
+          [resolvedEpisodeId]
+        );
+        const row = epRes.rows[0];
+        if (row) {
+          resolvedTitleId = resolvedTitleId || row.title_id;
+          leaseMeta = {
+            ...(leaseMeta || {}),
+            titleSlug: leaseMeta?.titleSlug || row.title_slug || '',
+            episodeSlug: leaseMeta?.episodeSlug || row.episode_slug || '',
+            title: leaseMeta?.title || row.title_name || '',
+            episodeTitle: leaseMeta?.episodeTitle || row.episode_title || '',
+            posterUrl: leaseMeta?.posterUrl ?? row.poster_url ?? null,
+          };
+        }
       }
-    }
 
-    if (resolvedTitleId || leaseMeta?.titleSlug) {
-      await upsertWatchProgress({
-        userId: resolvedUserId,
-        profileId: leaseMeta?.profileId || 'default',
-        episodeId: resolvedEpisodeId,
-        titleId: resolvedTitleId || null,
-        titleSlug: leaseMeta?.titleSlug || '',
-        episodeSlug: leaseMeta?.episodeSlug || '',
-        title: leaseMeta?.title || '',
-        episodeTitle: leaseMeta?.episodeTitle || '',
-        posterUrl: leaseMeta?.posterUrl ?? null,
-        positionSeconds: resolvedPositionSeconds,
-        durationSeconds: dur,
-        completed,
-        accessToken,
-      });
+      if (resolvedTitleId || leaseMeta?.titleSlug) {
+        await upsertWatchProgress({
+          userId: resolvedUserId,
+          profileId: leaseMeta?.profileId || 'default',
+          episodeId: resolvedEpisodeId,
+          titleId: resolvedTitleId || null,
+          titleSlug: leaseMeta?.titleSlug || '',
+          episodeSlug: leaseMeta?.episodeSlug || '',
+          title: leaseMeta?.title || '',
+          episodeTitle: leaseMeta?.episodeTitle || '',
+          posterUrl: leaseMeta?.posterUrl ?? null,
+          positionSeconds: resolvedPositionSeconds,
+          durationSeconds: dur,
+          completed,
+          accessToken,
+        });
+      }
     }
   }
 
@@ -1864,7 +1919,20 @@ export async function listActivePlaybackSessions({ user } = {}) {
   if (redis.isConfigured()) {
     try {
       const rawSessions = await redis.listActiveLeases(user.id);
-      return rawSessions.map(formatActiveSession).filter(Boolean);
+      return rawSessions
+        .map((session) => {
+          const cachedMeta = dbLeaseMetadata.get(session?.sessionId);
+          return formatActiveSession({
+            ...session,
+            positionSeconds: cachedMeta?.positionSeconds ?? session?.positionSeconds ?? 0,
+            durationSeconds: cachedMeta?.durationSeconds ?? session?.durationSeconds ?? 0,
+            isPlaying:
+              typeof cachedMeta?.isPlaying === 'boolean'
+                ? cachedMeta.isPlaying
+                : session?.isPlaying,
+          });
+        })
+        .filter(Boolean);
     } catch {
       // Fallback to Postgres active leases
     }
@@ -1903,6 +1971,9 @@ export async function listActivePlaybackSessions({ user } = {}) {
         titleSlug: row.title_slug || cachedMeta?.titleSlug || '',
         title: row.title_name || cachedMeta?.title || '',
         episodeTitle: row.episode_title || cachedMeta?.episodeTitle || '',
+        positionSeconds: cachedMeta?.positionSeconds ?? 0,
+        durationSeconds: cachedMeta?.durationSeconds ?? 0,
+        isPlaying: typeof cachedMeta?.isPlaying === 'boolean' ? cachedMeta.isPlaying : true,
         startedAt: cachedMeta?.startedAt || row.updated_at,
         expiresAt: row.expires_at,
       });
@@ -1960,619 +2031,6 @@ export async function releasePlaybackSession({ user, sessionId }) {
 
   await query(`DELETE FROM movie.playback_leases WHERE session_id = $1`, [sessionId]);
   return { released: true };
-}
-
-const PLAYLIST_SNIFF_MAX_BYTES = 524288;
-const SHORT_PLAYLIST_CACHE_CONTROL = 'private, max-age=30';
-const SHORT_SEGMENT_CACHE_CONTROL = 'private, max-age=60';
-
-function readChunkWithStallTimeout(reader, stallTimeoutMs, signal) {
-  if (signal?.aborted) {
-    return Promise.reject(new HttpError(504, 'Upstream media stream aborted', 'Gateway Timeout'));
-  }
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    };
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reader.cancel().catch(() => {});
-      reject(new HttpError(504, 'Upstream media stream aborted', 'Gateway Timeout'));
-    };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reader.cancel().catch(() => {});
-      reject(new HttpError(504, 'Upstream media stream stalled', 'Gateway Timeout'));
-    }, stallTimeoutMs);
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    reader.read().then(
-      (result) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(result);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
-      }
-    );
-  });
-}
-
-function createStallGuardedReaderStream(
-  reader,
-  { stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, signal = null, initialChunks = [] } = {}
-) {
-  const pending = initialChunks.filter((chunk) => chunk && chunk.byteLength > 0);
-  return new ReadableStream({
-    async pull(controller) {
-      if (pending.length > 0) {
-        controller.enqueue(pending.shift());
-        return;
-      }
-      try {
-        const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal);
-        if (done) {
-          controller.close();
-          return;
-        }
-        if (value && value.byteLength > 0) {
-          controller.enqueue(value);
-        }
-      } catch (err) {
-        controller.error(err);
-      }
-    },
-    cancel(reason) {
-      return reader.cancel(reason).catch(() => {});
-    },
-  });
-}
-
-function createStallGuardedWebStream(
-  webStream,
-  { stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, signal = null, initialChunks = [] } = {}
-) {
-  const reader = webStream.getReader();
-  return createStallGuardedReaderStream(reader, { stallTimeoutMs, signal, initialChunks });
-}
-
-async function peekAndStripDisguisedTsStream(webStream, { stallTimeoutMs, signal }) {
-  const reader = webStream.getReader();
-  const chunks = [];
-  let totalBytes = 0;
-  let eof = false;
-
-  try {
-    while (totalBytes < 6) {
-      const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal);
-      if (done) {
-        eof = true;
-        break;
-      }
-      if (value && value.byteLength > 0) {
-        const buf = Buffer.from(value);
-        chunks.push(buf);
-        totalBytes += buf.byteLength;
-      }
-    }
-
-    if (totalBytes === 0) {
-      return { stripped: false, bufferedBody: Buffer.alloc(0) };
-    }
-
-    let combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
-    if (!hasDisguisedImageMagic(combined)) {
-      if (eof) {
-        return { stripped: false, bufferedBody: combined };
-      }
-      return {
-        stripped: false,
-        stream: createStallGuardedReaderStream(reader, {
-          stallTimeoutMs,
-          signal,
-          initialChunks: [combined],
-        }),
-      };
-    }
-
-    let tsOffset = findDisguisedMpegTsOffset(combined);
-    while (tsOffset === -1 && !eof && totalBytes < DISGUISED_TS_MAX_PREFIX_BYTES) {
-      const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal);
-      if (done) {
-        eof = true;
-        break;
-      }
-      if (value && value.byteLength > 0) {
-        const buf = Buffer.from(value);
-        chunks.push(buf);
-        totalBytes += buf.byteLength;
-        combined = Buffer.concat(chunks, totalBytes);
-        tsOffset = findDisguisedMpegTsOffset(combined);
-      }
-    }
-
-    if (tsOffset !== -1) {
-      const strippedPrefix = Buffer.from(combined.subarray(tsOffset));
-      if (eof) {
-        return { stripped: true, tsOffset, bufferedBody: strippedPrefix };
-      }
-      return {
-        stripped: true,
-        tsOffset,
-        stream: createStallGuardedReaderStream(reader, {
-          stallTimeoutMs,
-          signal,
-          initialChunks: [strippedPrefix],
-        }),
-      };
-    }
-
-    if (eof) {
-      return { stripped: false, bufferedBody: combined };
-    }
-    return {
-      stripped: false,
-      stream: createStallGuardedReaderStream(reader, {
-        stallTimeoutMs,
-        signal,
-        initialChunks: [combined],
-      }),
-    };
-  } catch (err) {
-    await reader.cancel().catch(() => {});
-    throw err;
-  }
-}
-
-export async function proxyHlsRequest({
-  token,
-  rangeHeader = null,
-  stream = false,
-  signal = null,
-  method = 'GET',
-  stallTimeoutMs = STREAM_STALL_TIMEOUT_MS,
-  apiPublicUrl = env.apiPublicUrl,
-}) {
-  if (!token) {
-    throw new HttpError(400, 'Missing token query parameter');
-  }
-
-  const claims = verifyHlsProxyToken(token);
-  if (!claims.url || typeof claims.url !== 'string') {
-    throw new HttpError(401, 'Playback token missing target URL', 'Unauthorized');
-  }
-
-  const cleanRange = sanitizeRangeHeader(rangeHeader);
-  const normalizedMethod = String(method || 'GET').trim().toUpperCase();
-  const claimHeaders = claims.headers || {};
-  const isShortProxy = typeof claims.sessionId === 'string' && claims.sessionId.startsWith('short:');
-  const playlistCacheControl = isShortProxy ? SHORT_PLAYLIST_CACHE_CONTROL : 'no-store';
-
-  const rewritePlaylist = (manifestText, baseUrl) => {
-    const rewritten = rewriteHlsManifest({
-      manifestText,
-      baseUrl,
-      maxResolutionHeight: parseResolutionHeight(claims.maxResolution),
-      signUrl: (resolvedUrl) => {
-        const childToken = signHlsProxyToken({
-          url: resolvedUrl,
-          headers: claimHeaders,
-          sessionId: claims.sessionId,
-          episodeId: claims.episodeId,
-          maxResolution: claims.maxResolution ?? null,
-        });
-        return buildProxiedHlsUrl({
-          apiPublicUrl: apiPublicUrl || env.apiPublicUrl,
-          token: childToken,
-        });
-      },
-    });
-    return {
-      status: 200,
-      isPlaylist: true,
-      contentType: 'application/vnd.apple.mpegurl; charset=utf-8',
-      cacheControl: playlistCacheControl,
-      contentRange: null,
-      acceptRanges: null,
-      body: rewritten,
-    };
-  };
-
-  if (normalizedMethod === 'HEAD') {
-    if (!cleanRange) {
-      const cachedPlaylist = getCachedPlaylist(claims.url, claimHeaders);
-      if (cachedPlaylist) {
-        return {
-          status: 200,
-          isPlaylist: true,
-          contentType: 'application/vnd.apple.mpegurl; charset=utf-8',
-          contentLength: null,
-          cacheControl: playlistCacheControl,
-          contentRange: null,
-          acceptRanges: null,
-          body: Buffer.alloc(0),
-        };
-      }
-    }
-    const cachedSegForHead = getCachedSegment(claims.url, claimHeaders, cleanRange);
-    if (cachedSegForHead) {
-      return {
-        status: cachedSegForHead.status,
-        isPlaylist: false,
-        contentType: cachedSegForHead.contentType,
-        contentLength: String(cachedSegForHead.body.byteLength),
-        cacheControl: isShortProxy ? SHORT_SEGMENT_CACHE_CONTROL : 'private, max-age=30',
-        contentRange: cachedSegForHead.contentRange,
-        acceptRanges: cachedSegForHead.acceptRanges,
-        body: Buffer.alloc(0),
-      };
-    }
-    const headUpstreamHeaders = {
-      ...claimHeaders,
-      ...(cleanRange ? { range: cleanRange } : {}),
-    };
-    let { response: headRes, finalUrl: headFinalUrl } = await fetchWithSafeRedirects(
-      claims.url,
-      headUpstreamHeaders,
-      3,
-      { signal, method: 'HEAD' }
-    );
-    if (headRes.status === 405 || headRes.status === 501) {
-      headRes.body?.cancel?.().catch(() => {});
-      const fallbackProbe = await fetchWithSafeRedirects(
-        claims.url,
-        { ...claimHeaders, range: cleanRange || 'bytes=0-0' },
-        3,
-        { signal, method: 'GET' }
-      );
-      headRes = fallbackProbe.response;
-      headFinalUrl = fallbackProbe.finalUrl;
-    }
-    headRes.body?.cancel?.().catch(() => {});
-    if (!headRes.ok) {
-      throw new HttpError(502, `Upstream HLS origin returned HTTP ${headRes.status}`, 'Bad Gateway');
-    }
-    const rawHeadType = headRes.headers.get('content-type') || '';
-    const lowerHeadType = rawHeadType.trim().toLowerCase();
-    const isHeadPlaylist =
-      lowerHeadType.includes('mpegurl') || headFinalUrl.toLowerCase().split('?')[0].endsWith('.m3u8');
-    const headEncoding = (headRes.headers.get('content-encoding') || '').trim().toLowerCase();
-    const headLength =
-      isHeadPlaylist || (headEncoding && headEncoding !== 'identity')
-        ? null
-        : headRes.headers.get('content-length') || null;
-    const headAcceptRanges =
-      headRes.headers.get('accept-ranges') ||
-      (headRes.status === 206 || lowerHeadType.includes('mp4') || lowerHeadType.includes('webm')
-        ? 'bytes'
-        : null);
-    return {
-      status: headRes.status === 206 ? 206 : 200,
-      isPlaylist: isHeadPlaylist,
-      contentType: isHeadPlaylist
-        ? 'application/vnd.apple.mpegurl; charset=utf-8'
-        : rawHeadType || 'application/octet-stream',
-      contentLength: headLength,
-      cacheControl: isHeadPlaylist ? playlistCacheControl : headRes.headers.get('cache-control') || null,
-      contentRange: isHeadPlaylist ? null : headRes.headers.get('content-range') || null,
-      acceptRanges: isHeadPlaylist ? null : headAcceptRanges,
-      body: Buffer.alloc(0),
-    };
-  }
-
-  if (!cleanRange) {
-    const cachedPlaylist = getCachedPlaylist(claims.url, claimHeaders);
-    if (cachedPlaylist) {
-      return rewritePlaylist(cachedPlaylist.manifestText, cachedPlaylist.finalUrl);
-    }
-    if (isShortProxy && claims.url.toLowerCase().split('?')[0].endsWith('.m3u8')) {
-      const playlistEntry = await getOrFetchPlaylist({
-        url: claims.url,
-        headers: claimHeaders,
-        signal,
-      });
-      return rewritePlaylist(playlistEntry.manifestText, playlistEntry.finalUrl);
-    }
-  }
-
-  let cachedSegment = getCachedSegment(claims.url, claimHeaders, cleanRange);
-  if (!cachedSegment) {
-    const inFlight = waitForInFlightSegment(claims.url, claimHeaders, cleanRange, signal);
-    if (inFlight) {
-      try {
-        cachedSegment = await inFlight;
-      } catch (err) {
-        if (signal?.aborted) {
-          throw err;
-        }
-      }
-    }
-  }
-  if (cachedSegment) {
-    return {
-      status: cachedSegment.status,
-      isPlaylist: false,
-      contentType: cachedSegment.contentType,
-      contentLength: String(cachedSegment.body.byteLength),
-      cacheControl: isShortProxy ? SHORT_SEGMENT_CACHE_CONTROL : 'private, max-age=30',
-      contentRange: cachedSegment.contentRange,
-      acceptRanges: cachedSegment.acceptRanges,
-      body: cachedSegment.body,
-    };
-  }
-
-  const upstreamHeaders = {
-    ...claimHeaders,
-    ...(cleanRange ? { range: cleanRange } : {}),
-  };
-
-  const { response, finalUrl } = await fetchWithSafeRedirects(claims.url, upstreamHeaders, 3, {
-    signal,
-  });
-  if (!response.ok) {
-    throw new HttpError(502, `Upstream HLS origin returned HTTP ${response.status}`, 'Bad Gateway');
-  }
-
-  const contentType = response.headers.get('content-type') || '';
-  const lowerContentType = contentType.trim().toLowerCase();
-  const mimeType = lowerContentType.split(';')[0].trim();
-  const isPlaylist =
-    lowerContentType.includes('mpegurl') ||
-    finalUrl.toLowerCase().split('?')[0].endsWith('.m3u8');
-
-  const upstreamEncoding = (response.headers.get('content-encoding') || '').trim().toLowerCase();
-  const safeContentLength =
-    upstreamEncoding && upstreamEncoding !== 'identity'
-      ? null
-      : response.headers.get('content-length') || null;
-
-  if (isPlaylist) {
-    const manifestText = await response.text();
-    if (isShortProxy && !cleanRange && manifestText.trimStart().startsWith('#EXTM3U')) {
-      setCachedPlaylist(claims.url, claimHeaders, { finalUrl, manifestText });
-    }
-    return rewritePlaylist(manifestText, finalUrl);
-  }
-
-  const acceptRanges =
-    response.headers.get('accept-ranges') ||
-    (response.status === 206 ||
-    lowerContentType.includes('mp4') ||
-    lowerContentType.includes('webm')
-      ? 'bytes'
-      : null);
-
-  const parsedLength = safeContentLength !== null ? Number.parseInt(safeContentLength, 10) : null;
-  const canSniffLength =
-    parsedLength === null ||
-    (!Number.isNaN(parsedLength) && parsedLength >= 0 && parsedLength <= PLAYLIST_SNIFF_MAX_BYTES);
-
-  if ((mimeType === '' || mimeType === 'text/plain') && canSniffLength) {
-    const buf = Buffer.from(await response.arrayBuffer());
-    const textCandidate = buf.toString('utf8');
-    if (textCandidate.trimStart().startsWith('#EXTM3U')) {
-      if (isShortProxy && !cleanRange) {
-        setCachedPlaylist(claims.url, claimHeaders, { finalUrl, manifestText: textCandidate });
-      }
-      return rewritePlaylist(textCandidate, finalUrl);
-    }
-    const tsOffset = findDisguisedMpegTsOffset(buf);
-    if (tsOffset !== -1) {
-      const tsBuf = Buffer.from(buf.subarray(tsOffset));
-      const status = response.status === 206 ? 206 : 200;
-      if (isShortProxy && tsBuf.byteLength <= MAX_SINGLE_SEGMENT_BYTES) {
-        setCachedSegment(claims.url, claimHeaders, cleanRange, {
-          status,
-          contentType: 'video/mp2t',
-          body: tsBuf,
-          acceptRanges: null,
-          contentRange: null,
-        });
-      }
-      return {
-        status,
-        isPlaylist: false,
-        contentType: 'video/mp2t',
-        contentLength: String(tsBuf.byteLength),
-        cacheControl: isShortProxy
-          ? SHORT_SEGMENT_CACHE_CONTROL
-          : response.headers.get('cache-control') || null,
-        contentRange: null,
-        acceptRanges: null,
-        body: tsBuf,
-      };
-    }
-    const status = response.status === 206 ? 206 : 200;
-    const resolvedType = contentType || 'application/octet-stream';
-    const contentRange = response.headers.get('content-range') || null;
-    if (isShortProxy && buf.byteLength <= MAX_SINGLE_SEGMENT_BYTES) {
-      setCachedSegment(claims.url, claimHeaders, cleanRange, {
-        status,
-        contentType: resolvedType,
-        body: buf,
-        acceptRanges,
-        contentRange,
-      });
-    }
-    return {
-      status,
-      isPlaylist: false,
-      contentType: resolvedType,
-      contentLength: String(buf.byteLength),
-      cacheControl: isShortProxy
-        ? SHORT_SEGMENT_CACHE_CONTROL
-        : response.headers.get('cache-control') || null,
-      contentRange,
-      acceptRanges,
-      body: buf,
-    };
-  }
-
-  if (lowerContentType.startsWith('image/')) {
-    const rawBuf = Buffer.from(await response.arrayBuffer());
-    const tsOffset = findDisguisedMpegTsOffset(rawBuf);
-    if (tsOffset !== -1) {
-      const tsBuf = isShortProxy ? Buffer.from(rawBuf.subarray(tsOffset)) : rawBuf.subarray(tsOffset);
-      const status = response.status === 206 ? 206 : 200;
-      if (isShortProxy && tsBuf.byteLength <= MAX_SINGLE_SEGMENT_BYTES) {
-        setCachedSegment(claims.url, claimHeaders, cleanRange, {
-          status,
-          contentType: 'video/mp2t',
-          body: tsBuf,
-          acceptRanges: null,
-          contentRange: null,
-        });
-      }
-      return {
-        status,
-        isPlaylist: false,
-        contentType: 'video/mp2t',
-        contentLength: String(tsBuf.byteLength),
-        cacheControl: isShortProxy
-          ? SHORT_SEGMENT_CACHE_CONTROL
-          : response.headers.get('cache-control') || null,
-        contentRange: null,
-        acceptRanges: null,
-        body: tsBuf,
-      };
-    }
-    return {
-      status: response.status === 206 ? 206 : 200,
-      isPlaylist: false,
-      contentType: contentType || 'application/octet-stream',
-      contentLength: String(rawBuf.byteLength),
-      cacheControl: response.headers.get('cache-control') || null,
-      contentRange: response.headers.get('content-range') || null,
-      acceptRanges,
-      body: rawBuf,
-    };
-  }
-
-  const isTsSegment =
-    lowerContentType.includes('mp2t') || finalUrl.toLowerCase().split('?')[0].endsWith('.ts');
-  const isBinaryDisguisedCandidate = BINARY_DISGUISED_MIME_TYPES.has(mimeType);
-  const shouldCacheShortTs =
-    isShortProxy &&
-    !cleanRange &&
-    isTsSegment &&
-    parsedLength !== null &&
-    !Number.isNaN(parsedLength) &&
-    parsedLength >= 0 &&
-    parsedLength <= MAX_SINGLE_SEGMENT_BYTES;
-
-  if (stream && response.body && !shouldCacheShortTs) {
-    if (isBinaryDisguisedCandidate) {
-      const peeked = await peekAndStripDisguisedTsStream(response.body, {
-        stallTimeoutMs,
-        signal,
-      });
-      const status = response.status === 206 ? 206 : 200;
-      if (peeked.stripped) {
-        const adjustedLength = peeked.bufferedBody
-          ? String(peeked.bufferedBody.byteLength)
-          : parsedLength !== null && !Number.isNaN(parsedLength)
-            ? String(Math.max(0, parsedLength - peeked.tsOffset))
-            : null;
-        return {
-          status,
-          isPlaylist: false,
-          contentType: 'video/mp2t',
-          contentLength: adjustedLength,
-          cacheControl: isShortProxy
-            ? SHORT_SEGMENT_CACHE_CONTROL
-            : response.headers.get('cache-control') || null,
-          contentRange: null,
-          acceptRanges: null,
-          ...(peeked.stream ? { stream: peeked.stream } : { body: peeked.bufferedBody }),
-        };
-      }
-      return {
-        status,
-        isPlaylist: false,
-        contentType: contentType || 'application/octet-stream',
-        contentLength: peeked.bufferedBody ? String(peeked.bufferedBody.byteLength) : safeContentLength,
-        cacheControl: response.headers.get('cache-control') || null,
-        contentRange: response.headers.get('content-range') || null,
-        acceptRanges,
-        ...(peeked.stream ? { stream: peeked.stream } : { body: peeked.bufferedBody }),
-      };
-    }
-    return {
-      status: response.status === 206 ? 206 : 200,
-      isPlaylist: false,
-      contentType: contentType || 'application/octet-stream',
-      contentLength: safeContentLength,
-      cacheControl: response.headers.get('cache-control') || null,
-      contentRange: response.headers.get('content-range') || null,
-      acceptRanges,
-      stream: createStallGuardedWebStream(response.body, { stallTimeoutMs, signal }),
-    };
-  }
-
-  const rawBody = Buffer.from(await response.arrayBuffer());
-  const status = response.status === 206 ? 206 : 200;
-  if (isBinaryDisguisedCandidate) {
-    const tsOffset = findDisguisedMpegTsOffset(rawBody);
-    if (tsOffset !== -1) {
-      const tsBuf = Buffer.from(rawBody.subarray(tsOffset));
-      if (isShortProxy && tsBuf.byteLength <= MAX_SINGLE_SEGMENT_BYTES) {
-        setCachedSegment(claims.url, claimHeaders, cleanRange, {
-          status,
-          contentType: 'video/mp2t',
-          body: tsBuf,
-          acceptRanges: null,
-          contentRange: null,
-        });
-      }
-      return {
-        status,
-        isPlaylist: false,
-        contentType: 'video/mp2t',
-        contentLength: String(tsBuf.byteLength),
-        cacheControl: isShortProxy
-          ? SHORT_SEGMENT_CACHE_CONTROL
-          : response.headers.get('cache-control') || null,
-        contentRange: null,
-        acceptRanges: null,
-        body: tsBuf,
-      };
-    }
-  }
-  const body = rawBody;
-  const resolvedType = contentType || 'application/octet-stream';
-  const contentRange = response.headers.get('content-range') || null;
-  if (isShortProxy && body.byteLength <= MAX_SINGLE_SEGMENT_BYTES) {
-    setCachedSegment(claims.url, claimHeaders, cleanRange, {
-      status,
-      contentType: resolvedType,
-      body,
-      acceptRanges,
-      contentRange,
-    });
-  }
-  return {
-    status,
-    isPlaylist: false,
-    contentType: resolvedType,
-    contentLength: isShortProxy ? String(body.byteLength) : safeContentLength,
-    cacheControl: isShortProxy
-      ? SHORT_SEGMENT_CACHE_CONTROL
-      : response.headers.get('cache-control') || null,
-    contentRange,
-    acceptRanges,
-    body,
-  };
 }
 
 export function releaseLiveLeasesForDevice(userId, deviceFingerprint) {

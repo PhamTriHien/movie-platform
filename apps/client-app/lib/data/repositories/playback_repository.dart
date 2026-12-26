@@ -29,7 +29,15 @@ class PlaybackRepository {
   final String Function()? _activeProfileIdProvider;
   final UserActivityBus? activityBus;
   final http.Client? _httpClient;
+  http.Client? _ownedHttpClient;
   final Map<String, ({String? stage, String? stageLabel})> _asrJobStages = {};
+
+  http.Client get _client => _httpClient ?? (_ownedHttpClient ??= http.Client());
+
+  void dispose() {
+    _ownedHttpClient?.close();
+    _ownedHttpClient = null;
+  }
 
   String get _activeProfileId =>
       _activeProfileIdProvider?.call() ?? ViewerProfile.defaultProfileId;
@@ -69,26 +77,20 @@ class PlaybackRepository {
     );
   }
 
-  PlaybackSession _resolveSessionSubtitles(PlaybackSession session) {
-    if (session.subtitles.isEmpty) return session;
-    final resolvedSubs =
-        session.subtitles.map(_resolveSubtitleTrack).toList(growable: false);
-    return PlaybackSession(
-      sessionId: session.sessionId,
-      episodeId: session.episodeId,
-      streamType: session.streamType,
-      manifestUrl: session.manifestUrl,
-      directManifestUrl: session.directManifestUrl,
-      maxResolution: session.maxResolution,
-      resumePositionSeconds: session.resumePositionSeconds,
-      drm: session.drm,
+  PlaybackSession _resolveSessionAssets(PlaybackSession session) {
+    final hasSubtitles = session.subtitles.isNotEmpty;
+    final rawTrickplay = session.trickplayUrl?.trim();
+    final hasTrickplay = rawTrickplay != null && rawTrickplay.isNotEmpty;
+    if (!hasSubtitles && !hasTrickplay) return session;
+    final resolvedSubs = hasSubtitles
+        ? session.subtitles.map(_resolveSubtitleTrack).toList(growable: false)
+        : session.subtitles;
+    final resolvedTrickplay = hasTrickplay
+        ? _apiClient.resolveApiUrl(rawTrickplay)
+        : session.trickplayUrl;
+    return session.copyWith(
       subtitles: resolvedSubs,
-      expiresAt: session.expiresAt,
-      activeSourceId: session.activeSourceId,
-      sources: session.sources,
-      skipMarkers: session.skipMarkers,
-      entitlement: session.entitlement,
-      capabilities: session.capabilities,
+      trickplayUrl: resolvedTrickplay,
     );
   }
 
@@ -141,7 +143,7 @@ class PlaybackRepository {
       '/v1/playback/session',
       body: body,
     );
-    return _resolveSessionSubtitles(
+    return _resolveSessionAssets(
       PlaybackSession.fromJson(json as Map<String, dynamic>),
     );
   }
@@ -450,7 +452,8 @@ class PlaybackRepository {
     final rawJob = map['progressiveJob'];
     return AiDubCuesResult(
       cues: raw
-          .map((item) => AiDubCue.fromJson(item as Map<String, dynamic>))
+          .whereType<Map>()
+          .map((item) => AiDubCue.fromJson(Map<String, dynamic>.from(item)))
           .toList(growable: false),
       track: rawTrack is Map<String, dynamic>
           ? _resolveSubtitleTrack(SubtitleTrack.fromJson(rawTrack))
@@ -488,7 +491,8 @@ class PlaybackRepository {
     final map = json as Map<String, dynamic>;
     final raw = (map['cues'] as List<dynamic>?) ?? const [];
     return raw
-        .map((item) => AiDubCue.fromJson(item as Map<String, dynamic>))
+        .whereType<Map>()
+        .map((item) => AiDubCue.fromJson(Map<String, dynamic>.from(item)))
         .toList(growable: false);
   }
 
@@ -548,6 +552,8 @@ class PlaybackRepository {
     required int episodeNumber,
     int? introStartSeconds,
     int? introEndSeconds,
+    int? recapStartSeconds,
+    int? recapEndSeconds,
     int? outroStartSeconds,
     bool applyToSeries = false,
   }) async {
@@ -558,6 +564,8 @@ class PlaybackRepository {
         'episodeNumber': episodeNumber,
         'introStartSeconds': ?introStartSeconds,
         'introEndSeconds': ?introEndSeconds,
+        'recapStartSeconds': ?recapStartSeconds,
+        'recapEndSeconds': ?recapEndSeconds,
         'outroStartSeconds': ?outroStartSeconds,
         'applyToSeries': applyToSeries,
       },
@@ -691,9 +699,8 @@ class PlaybackRepository {
     }
 
     try {
-      final response = await (_httpClient != null
-              ? _httpClient.get(uri, headers: headers)
-              : http.get(uri, headers: headers))
+      final response = await _client
+          .get(uri, headers: headers)
           .timeout(const Duration(seconds: 15));
       if (response.statusCode >= 200 && response.statusCode < 300) {
         return utf8.decode(response.bodyBytes, allowMalformed: true);
@@ -702,5 +709,207 @@ class PlaybackRepository {
     } catch (_) {
       return null;
     }
+  }
+
+  Future<({String cacheId, String status, String? trickplayUrl, int tileCount})>
+      requestTrickplay({
+    required String episodeId,
+    required String streamUrl,
+    Map<String, String>? headers,
+    int? intervalSeconds,
+  }) async {
+    final json = await _apiClient.postJson(
+      '/v1/playback/trickplay/generate',
+      body: {
+        'episodeId': episodeId.trim(),
+        'streamUrl': streamUrl.trim(),
+        if (headers != null && headers.isNotEmpty) 'headers': headers,
+        if (intervalSeconds != null && intervalSeconds > 0)
+          'intervalSeconds': intervalSeconds,
+      },
+      timeout: const Duration(seconds: 30),
+    );
+    final map = json is Map<String, dynamic>
+        ? json
+        : Map<String, dynamic>.from(json as Map);
+    final rawUrl = map['trickplayUrl']?.toString().trim();
+    final resolvedUrl = (rawUrl != null && rawUrl.isNotEmpty)
+        ? _apiClient.resolveApiUrl(rawUrl)
+        : null;
+    return (
+      cacheId: map['cacheId']?.toString() ?? '',
+      status: map['status']?.toString() ?? 'queued',
+      trickplayUrl: resolvedUrl,
+      tileCount: (map['tileCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Future<List<TrickplayCue>> fetchTrickplayCues(String trickplayVttUrl) async {
+    final trimmed = trickplayVttUrl.trim();
+    if (trimmed.isEmpty) return const <TrickplayCue>[];
+    final resolved = _apiClient.resolveApiUrl(trimmed);
+    final uri = Uri.tryParse(resolved);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return const <TrickplayCue>[];
+    }
+
+    final headers = <String, String>{
+      'Accept': 'text/vtt, text/plain, */*',
+    };
+    if (_isSameApiOrigin(uri)) {
+      final token = await _authSession.getValidAccessToken();
+      if (token != null && token.isNotEmpty) {
+        headers['Authorization'] = 'Bearer $token';
+      }
+    }
+
+    try {
+      final response = await _client
+          .get(uri, headers: headers)
+          .timeout(const Duration(seconds: 15));
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        final vttContent =
+            utf8.decode(response.bodyBytes, allowMalformed: true);
+        return parseTrickplayVtt(vttContent, resolved);
+      }
+      return const <TrickplayCue>[];
+    } catch (_) {
+      return const <TrickplayCue>[];
+    }
+  }
+
+  Future<List<OnlineDevice>> listOnlineDevices() async {
+    final json = await _apiClient.getJson('/v1/devices/online');
+    final map = json is Map<String, dynamic>
+        ? json
+        : Map<String, dynamic>.from(json as Map);
+    final raw = (map['items'] as List<dynamic>?) ?? const [];
+    return raw
+        .whereType<Map>()
+        .map((item) => OnlineDevice.fromJson(Map<String, dynamic>.from(item)))
+        .where((device) => device.deviceId.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  Future<String?> _resolveSenderDeviceId(String? override) async {
+    final clean = override?.trim();
+    if (clean != null && clean.isNotEmpty) return clean;
+    try {
+      final fp = (await _authSession.getOrCreateDeviceFingerprint()).trim();
+      return fp.isNotEmpty ? fp : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String? _resolveSenderDeviceName(String? override) {
+    final clean = override?.trim();
+    if (clean != null && clean.isNotEmpty) return clean;
+    try {
+      final name = _authSession.getDeviceName().trim();
+      return name.isNotEmpty ? name : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<
+      ({
+        String handoffId,
+        String targetDeviceId,
+        int delivered,
+        bool online,
+        int expiresInSeconds,
+      })> sendPlaybackHandoff({
+    required String targetDeviceId,
+    required String titleSlug,
+    String? titleName,
+    String? episodeId,
+    String? episodeLabel,
+    String? sourceId,
+    double? positionSeconds,
+    double? durationSeconds,
+    bool? isPlaying,
+    double? playbackSpeed,
+    String? subtitleLanguage,
+    String? aiDubVoice,
+    String? senderDeviceId,
+    String? senderDeviceName,
+  }) async {
+    final resolvedSenderId = await _resolveSenderDeviceId(senderDeviceId);
+    final resolvedSenderName = _resolveSenderDeviceName(senderDeviceName);
+    final cleanTarget = targetDeviceId.trim();
+    final json = await _apiClient.postJson(
+      '/v1/devices/handoff',
+      body: {
+        'targetDeviceId': cleanTarget,
+        'titleSlug': titleSlug.trim(),
+        if (titleName != null && titleName.trim().isNotEmpty)
+          'titleName': titleName.trim(),
+        if (episodeId != null && episodeId.trim().isNotEmpty)
+          'episodeId': episodeId.trim(),
+        if (episodeLabel != null && episodeLabel.trim().isNotEmpty)
+          'episodeLabel': episodeLabel.trim(),
+        if (sourceId != null && sourceId.trim().isNotEmpty)
+          'sourceId': sourceId.trim(),
+        if (positionSeconds != null && positionSeconds.isFinite)
+          'positionSeconds': positionSeconds < 0 ? 0.0 : positionSeconds,
+        if (durationSeconds != null && durationSeconds.isFinite)
+          'durationSeconds': durationSeconds < 0 ? 0.0 : durationSeconds,
+        'isPlaying': ?isPlaying,
+        if (playbackSpeed != null && playbackSpeed.isFinite)
+          'playbackSpeed': playbackSpeed,
+        if (subtitleLanguage != null && subtitleLanguage.trim().isNotEmpty)
+          'subtitleLanguage': subtitleLanguage.trim(),
+        if (aiDubVoice != null && aiDubVoice.trim().isNotEmpty)
+          'aiDubVoice': aiDubVoice.trim(),
+        'senderDeviceId': ?resolvedSenderId,
+        'senderDeviceName': ?resolvedSenderName,
+      },
+    );
+    final map = json is Map<String, dynamic>
+        ? json
+        : Map<String, dynamic>.from(json as Map);
+    final delivered = (map['delivered'] as num?)?.toInt() ??
+        (map['delivered'] == true ? 1 : 0);
+    return (
+      handoffId: map['handoffId']?.toString() ?? '',
+      targetDeviceId: map['targetDeviceId']?.toString() ?? cleanTarget,
+      delivered: delivered,
+      online: (map['online'] as bool?) ?? (delivered > 0),
+      expiresInSeconds: (map['expiresInSeconds'] as num?)?.toInt() ?? 60,
+    );
+  }
+
+  Future<({String deviceId, String command, int delivered})> sendRemoteCommand({
+    required String deviceId,
+    required String command,
+    num? value,
+    String? senderDeviceId,
+    String? senderDeviceName,
+  }) async {
+    final resolvedSenderId = await _resolveSenderDeviceId(senderDeviceId);
+    final resolvedSenderName = _resolveSenderDeviceName(senderDeviceName);
+    final cleanDeviceId = deviceId.trim();
+    final cleanCommand = command.trim().toLowerCase();
+    final json = await _apiClient.postJson(
+      '/v1/devices/${Uri.encodeComponent(cleanDeviceId)}/remote-command',
+      body: {
+        'command': cleanCommand,
+        'value': ?value,
+        'senderDeviceId': ?resolvedSenderId,
+        'senderDeviceName': ?resolvedSenderName,
+      },
+    );
+    final map = json is Map<String, dynamic>
+        ? json
+        : Map<String, dynamic>.from(json as Map);
+    final delivered = (map['delivered'] as num?)?.toInt() ??
+        (map['delivered'] == true ? 1 : 0);
+    return (
+      deviceId: map['deviceId']?.toString() ?? cleanDeviceId,
+      command: map['command']?.toString() ?? cleanCommand,
+      delivered: delivered,
+    );
   }
 }

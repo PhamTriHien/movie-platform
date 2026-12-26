@@ -47,6 +47,17 @@ class DesktopOfflineVault {
     );
   }
 
+  Future<String?> downloadOfflineSubtitle({
+    required String episodeId,
+    required String subtitleUrl,
+    Map<String, String> headers = const {},
+    String? language,
+    bool Function()? isCancelled,
+  }) async =>
+      null;
+
+  Future<void> deleteLocalFile(String? filePath) async {}
+
   Future<void> deleteEpisodeVault(String episodeId) async {}
 
   Future<void> deleteVaultDirectory(String localManifestPath) async {}
@@ -54,4 +65,6 @@ class DesktopOfflineVault {
   Future<int> calculateTotalVaultSizeBytes() async => 0;
 
   Future<int> calculateEpisodeSizeBytes(String episodeId) async => 0;
+
+  void dispose() {}
 }

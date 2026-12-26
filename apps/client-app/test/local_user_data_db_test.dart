@@ -6,6 +6,7 @@ import 'package:movie_client_app/data/services/local_offline_db.dart';
 import 'package:movie_client_app/data/services/secure_key_value_store.dart';
 import 'package:movie_client_app/domain/models/offline_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
+import 'package:movie_client_app/domain/models/user_collection.dart';
 import 'package:movie_client_app/domain/models/viewer_profile.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -490,5 +491,260 @@ void main() {
       expect(isKidsSafeTitle(kidsMovie), isTrue);
       expect(isKidsSafeTitle(horrorMovie), isFalse);
     });
+
+    test(
+      'enables SQLite WAL + busy_timeout, serializes concurrent startup opens, and migrates v8 to v9 with subtitle columns',
+      () async {
+        final v8Db = await databaseFactoryFfi.openDatabase(
+          dbPath,
+          options: OpenDatabaseOptions(
+            version: 8,
+            onCreate: (db, version) async {
+              await db.execute('''
+                CREATE TABLE offline_downloads (
+                  id TEXT PRIMARY KEY,
+                  episode_id TEXT NOT NULL,
+                  title_slug TEXT NOT NULL,
+                  title_name TEXT NOT NULL,
+                  episode_title TEXT NOT NULL,
+                  poster_url TEXT,
+                  local_manifest_path TEXT NOT NULL,
+                  drm_mode TEXT NOT NULL,
+                  license_expires_at TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  progress_percent INTEGER NOT NULL DEFAULT 0,
+                  stream_type TEXT NOT NULL DEFAULT 'hls',
+                  drm_license_url TEXT,
+                  drm_token TEXT,
+                  offline_key_set_id TEXT,
+                  created_at TEXT NOT NULL
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)
+              ''');
+              await db.execute('''
+                CREATE TABLE viewer_profiles (
+                  id TEXT PRIMARY KEY,
+                  name TEXT NOT NULL,
+                  avatar_color_hex INTEGER NOT NULL,
+                  is_kids INTEGER NOT NULL DEFAULT 0,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT,
+                  pin_hash TEXT,
+                  max_maturity TEXT NOT NULL DEFAULT 'adult'
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE local_watch_progress (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  episode_id TEXT NOT NULL,
+                  title_id TEXT NOT NULL,
+                  title_slug TEXT NOT NULL,
+                  episode_slug TEXT NOT NULL,
+                  title_name TEXT NOT NULL,
+                  episode_title TEXT NOT NULL,
+                  poster_url TEXT,
+                  backdrop_url TEXT,
+                  poster_aspect TEXT,
+                  position_seconds INTEGER NOT NULL,
+                  duration_seconds INTEGER NOT NULL,
+                  completed INTEGER NOT NULL DEFAULT 0,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, episode_id)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE local_watchlist (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  title_id TEXT NOT NULL,
+                  slug TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  saved_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, title_id)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE local_search_history (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  query TEXT NOT NULL,
+                  searched_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, query)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE sync_tombstones (
+                  entity_type TEXT NOT NULL,
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  entity_id TEXT NOT NULL,
+                  deleted_at TEXT NOT NULL,
+                  PRIMARY KEY (entity_type, profile_id, entity_id)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE user_collections (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  id TEXT NOT NULL,
+                  name TEXT NOT NULL,
+                  title_slugs_json TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, id)
+                )
+              ''');
+            },
+          ),
+        );
+        await v8Db.close();
+
+        final LocalOfflineStore store = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: dbPath,
+        );
+        addTearDown(store.close);
+
+        await Future.wait([
+          store.listDownloads(),
+          store.listWatchlist(),
+          store.listCollections(),
+          store.getSetting('app_settings_v1'),
+        ]);
+
+        await store.upsertDownload(
+          LocalOfflineRecord(
+            id: 'dl-v9',
+            episodeId: 'ep-v9',
+            titleSlug: 'phim-v9',
+            titleName: 'Phim V9',
+            episodeTitle: 'Tập 1',
+            localManifestPath: '/vault/ep-v9/playlist.m3u8',
+            drmMode: OfflineDrmMode.desktopAes256,
+            licenseExpiresAt: DateTime.utc(2030, 1, 1),
+            status: OfflineDownloadStatus.active,
+            progressPercent: 100,
+            localSubtitlePath: '/vault/ep-v9/subtitle_vi.vtt',
+            subtitleLanguage: 'vi',
+            subtitleLabel: 'Tiếng Việt',
+            createdAt: DateTime.utc(2026, 6, 1),
+          ),
+        );
+
+        final saved = await store.getById('dl-v9');
+        expect(saved, isNotNull);
+        expect(saved!.localSubtitlePath, '/vault/ep-v9/subtitle_vi.vtt');
+        expect(saved.subtitleLanguage, 'vi');
+        expect(saved.subtitleLabel, 'Tiếng Việt');
+
+        await store.close();
+        final rawDb = await databaseFactoryFfi.openDatabase(dbPath);
+        addTearDown(rawDb.close);
+        final journalRows = await rawDb.rawQuery('PRAGMA journal_mode;');
+        expect(
+          journalRows.first.values.first.toString().toLowerCase(),
+          'wal',
+        );
+      },
+    );
+
+    test(
+      'exportBackupPayload and importBackupPayload validate schema and merge data cleanly',
+      () async {
+        final sourceDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: p.join(tempDir.path, 'backup_source.db'),
+        );
+        addTearDown(sourceDb.close);
+
+        await sourceDb.setSetting(
+          'app_settings_v1',
+          '{"themeMode":"oled","playbackSpeed":1.25}',
+        );
+        await sourceDb.upsertWatchlist(
+          const TitleSummary(
+            id: 't-bak-1',
+            slug: 'phim-sao-luu',
+            type: TitleType.movie,
+            title: 'Phim Sao Lưu',
+            genres: [],
+          ),
+          savedAt: DateTime.utc(2026, 7, 1, 12, 0),
+        );
+        await sourceDb.upsertCollection(
+          UserCollection(
+            id: 'col-bak-1',
+            name: 'Yêu thích',
+            titleSlugs: const ['phim-sao-luu', 'phim-khac'],
+            createdAt: DateTime.utc(2026, 7, 1, 10, 0),
+            updatedAt: DateTime.utc(2026, 7, 2, 10, 0),
+          ),
+        );
+        await sourceDb.upsertWatchProgress(
+          ContinueWatchingItem(
+            episodeId: 'ep-bak-1',
+            titleId: 't-bak-1',
+            titleSlug: 'phim-sao-luu',
+            episodeSlug: 'full',
+            title: 'Phim Sao Lưu',
+            episodeTitle: 'Full',
+            positionSeconds: 900,
+            durationSeconds: 3600,
+            completed: false,
+            updatedAt: DateTime.utc(2026, 7, 3, 8, 0),
+          ),
+        );
+
+        final payload = await sourceDb.exportBackupPayload();
+        expect(payload['version'], 1);
+        expect(payload['exportedAt'], isA<String>());
+        expect((payload['settings'] as Map)['themeMode'], 'oled');
+        expect(payload['watchlist'], hasLength(1));
+        expect(payload['collections'], hasLength(1));
+        expect(payload['watchHistory'], hasLength(1));
+
+        final targetDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: p.join(tempDir.path, 'backup_target.db'),
+        );
+        addTearDown(targetDb.close);
+
+        await targetDb.upsertCollection(
+          UserCollection(
+            id: 'col-bak-1',
+            name: 'Cũ',
+            titleSlugs: const ['phim-cu'],
+            createdAt: DateTime.utc(2026, 6, 1),
+            updatedAt: DateTime.utc(2026, 6, 2),
+          ),
+        );
+
+        await expectLater(
+          targetDb.importBackupPayload({'version': 99}),
+          throwsFormatException,
+        );
+        await expectLater(
+          targetDb.importBackupPayload({'version': 1, 'watchlist': 'invalid'}),
+          throwsFormatException,
+        );
+
+        final importedCount = await targetDb.importBackupPayload(payload);
+        expect(importedCount, 4);
+
+        final restoredWatchlist = await targetDb.listWatchlist();
+        expect(restoredWatchlist.map((t) => t.id), ['t-bak-1']);
+
+        final restoredCollections = await targetDb.listCollections();
+        expect(restoredCollections, hasLength(1));
+        expect(restoredCollections.first.name, 'Yêu thích');
+        expect(
+          restoredCollections.first.titleSlugs,
+          containsAll(['phim-cu', 'phim-sao-luu', 'phim-khac']),
+        );
+
+        final restoredHistory = await targetDb.listWatchHistory();
+        expect(restoredHistory, hasLength(1));
+        expect(restoredHistory.first.positionSeconds, 900);
+        expect(restoredHistory.first.durationSeconds, 3600);
+      },
+    );
   });
 }

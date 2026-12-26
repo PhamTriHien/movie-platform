@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../core/app_dependencies.dart';
+import '../data/repositories/playback_repository.dart';
+import '../domain/models/title_models.dart';
 import 'core/app_motion.dart';
 import 'core/app_shell.dart';
 import 'core/app_theme.dart';
@@ -10,15 +12,18 @@ import 'features/account/account_screen.dart';
 import 'features/admin/admin_screen.dart' deferred as admin_screen_lib;
 import 'features/home/home_screen.dart';
 import 'features/library/library_screen.dart';
-import 'features/notifications/notifications_screen.dart';
+import 'features/notifications/notifications_screen.dart'
+    deferred as notifications_screen_lib;
 import 'features/person/person_detail_screen.dart'
     deferred as person_detail_screen_lib;
 import 'features/plans/plans_screen.dart' deferred as plans_screen_lib;
 import 'features/rewards/rewards_screen.dart' deferred as rewards_screen_lib;
-import 'features/schedule/schedule_screen.dart';
+import 'features/schedule/schedule_screen.dart'
+    deferred as schedule_screen_lib;
 import 'features/search/search_screen.dart';
 import 'features/shorts/shorts_screen.dart' deferred as shorts_screen_lib;
-import 'features/support/support_screen.dart';
+import 'features/support/support_screen.dart'
+    deferred as support_screen_lib;
 import 'features/title_detail/title_detail_screen.dart'
     deferred as title_detail_screen_lib;
 import 'features/watch/watch_screen.dart' deferred as watch_screen_lib;
@@ -105,19 +110,22 @@ class _DeferredScreenLoaderState extends State<_DeferredScreenLoader> {
     if (_isLoaded) {
       return widget.builder(context);
     }
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
     if (_loadError != null) {
       return Scaffold(
-        backgroundColor: AppTheme.background,
+        backgroundColor: colors.background,
         body: Center(
           child: Padding(
             padding: const EdgeInsets.all(24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Icon(
+                Icon(
                   Icons.cloud_off_rounded,
                   size: 44,
-                  color: AppTheme.textSecondary,
+                  color: textTheme.bodySmall?.color,
                 ),
                 const SizedBox(height: 12),
                 const Text(
@@ -138,7 +146,19 @@ class _DeferredScreenLoaderState extends State<_DeferredScreenLoader> {
         ),
       );
     }
-    return const ColoredBox(color: AppTheme.background);
+    return ColoredBox(
+      color: colors.background,
+      child: Center(
+        child: SizedBox(
+          width: 28,
+          height: 28,
+          child: CircularProgressIndicator(
+            strokeWidth: 2.5,
+            color: colorScheme.primary,
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -172,15 +192,100 @@ String buildWatchRoute(
   String? episodeId,
   String? offlineId,
   String? partyCode,
+  String? sourceId,
+  int? resumeSeconds,
 }) {
   final base = '/watch/${Uri.encodeComponent(slug)}';
   final params = <String, String>{
     if (episodeId != null && episodeId.isNotEmpty) 'episodeId': episodeId,
     if (offlineId != null && offlineId.isNotEmpty) 'offlineId': offlineId,
     if (partyCode != null && partyCode.isNotEmpty) 'party': partyCode,
+    if (sourceId != null && sourceId.isNotEmpty) 'sourceId': sourceId,
+    if (resumeSeconds != null && resumeSeconds > 0)
+      'resume': '$resumeSeconds',
   };
   if (params.isEmpty) return base;
   return Uri(path: base, queryParameters: params).toString();
+}
+
+int? parseWatchResumeSeconds(Map<String, String> queryParameters) {
+  final raw = (queryParameters['resume'] ?? queryParameters['t'])?.trim();
+  if (raw == null || raw.isEmpty) return null;
+  final parsed = double.tryParse(raw);
+  if (parsed == null || !parsed.isFinite || parsed < 0) return null;
+  return parsed.round();
+}
+
+class _WatchResumeSeedBridge extends StatefulWidget {
+  const _WatchResumeSeedBridge({
+    required this.slug,
+    required this.episodeId,
+    required this.resumeSeconds,
+    required this.playbackRepository,
+    required this.childBuilder,
+  });
+
+  final String slug;
+  final String episodeId;
+  final int resumeSeconds;
+  final PlaybackRepository playbackRepository;
+  final WidgetBuilder childBuilder;
+
+  @override
+  State<_WatchResumeSeedBridge> createState() => _WatchResumeSeedBridgeState();
+}
+
+class _WatchResumeSeedBridgeState extends State<_WatchResumeSeedBridge> {
+  bool _seeded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _seedResumePosition();
+  }
+
+  Future<void> _seedResumePosition() async {
+    try {
+      await widget.playbackRepository.saveLocalWatchProgress(
+        ContinueWatchingItem(
+          episodeId: widget.episodeId,
+          titleId: '',
+          titleSlug: widget.slug,
+          episodeSlug: '',
+          title: '',
+          episodeTitle: '',
+          positionSeconds: widget.resumeSeconds,
+          durationSeconds: 0,
+          completed: false,
+          updatedAt: DateTime.now().toUtc(),
+        ),
+      );
+    } catch (_) {}
+    if (mounted) {
+      setState(() => _seeded = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_seeded) {
+      final colors = AppThemeColors.of(context);
+      return ColoredBox(
+        color: colors.background,
+        child: Center(
+          child: SizedBox(
+            width: 28,
+            height: 28,
+            child: CircularProgressIndicator(
+              strokeWidth: 2.5,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+          ),
+        ),
+      );
+    }
+    return widget.childBuilder(context);
+  }
 }
 
 String? normalizeDeepLinkUri(Uri uri) {
@@ -324,41 +429,44 @@ GoRouter createAppRouter(
       }
       return null;
     },
-    errorBuilder: (context, state) => Scaffold(
-      body: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(
-                Icons.explore_off_outlined,
-                size: 56,
-                color: AppTheme.textSecondary,
-              ),
-              const SizedBox(height: 16),
-              Text(
-                'Không tìm thấy trang',
-                style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                state.uri.path,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: AppTheme.textSecondary),
-              ),
-              const SizedBox(height: 20),
-              FilledButton(
-                onPressed: () => context.go('/'),
-                child: const Text('Về Trang chủ'),
-              ),
-            ],
+    errorBuilder: (context, state) {
+      final textTheme = Theme.of(context).textTheme;
+      return Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.explore_off_outlined,
+                  size: 56,
+                  color: textTheme.bodySmall?.color,
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  'Không tìm thấy trang',
+                  style: textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  state.uri.path,
+                  textAlign: TextAlign.center,
+                  style: textTheme.bodySmall,
+                ),
+                const SizedBox(height: 20),
+                FilledButton(
+                  onPressed: () => context.go('/'),
+                  child: const Text('Về Trang chủ'),
+                ),
+              ],
+            ),
           ),
         ),
-      ),
-    ),
+      );
+    },
     routes: [
       StatefulShellRoute(
         navigatorContainerBuilder: (context, navigationShell, children) {
@@ -371,6 +479,13 @@ GoRouter createAppRouter(
           return AppShell(
             navigationShell: navigationShell,
             onReselectHome: () => homeRetapSignal.value++,
+            connectivityMonitor: deps.connectivityMonitor,
+            realtimeEventsService: deps.realtimeEventsService,
+            pwaInstallService: deps.pwaInstallService,
+            catalogRepository: deps.catalogRepository,
+            profileRepository: deps.profileRepository,
+            settingsRepository: deps.settingsRepository,
+            playbackRepository: deps.playbackRepository,
           );
         },
         branches: [
@@ -462,9 +577,11 @@ GoRouter createAppRouter(
               GoRoute(
                 path: '/library',
                 pageBuilder: (context, state) {
-                  final tab =
-                      int.tryParse(state.uri.queryParameters['tab'] ?? '0') ??
-                          0;
+                  final rawTab =
+                      state.uri.queryParameters['tab']?.trim().toLowerCase();
+                  final tab = rawTab == 'downloads'
+                      ? 3
+                      : (int.tryParse(rawTab ?? '0') ?? 0);
                   return buildShellTabPage(
                     key: state.pageKey,
                     child: LibraryScreen(
@@ -508,9 +625,16 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: ScheduleScreen(
-            catalogRepository: deps.catalogRepository,
-            initialTab: state.uri.queryParameters['tab'],
+          child: _DeferredScreenLoader(
+            libraryKey: 'schedule',
+            loadLibrary: schedule_screen_lib.loadLibrary,
+            builder: (_) => schedule_screen_lib.ScheduleScreen(
+              catalogRepository: deps.catalogRepository,
+              profileRepository: deps.profileRepository,
+              commercialRepository: deps.commercialRepository,
+              activityBus: deps.activityBus,
+              initialTab: state.uri.queryParameters['tab'],
+            ),
           ),
         ),
       ),
@@ -519,9 +643,13 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: NotificationsScreen(
-            commercialRepository: deps.commercialRepository,
-            activityBus: deps.activityBus,
+          child: _DeferredScreenLoader(
+            libraryKey: 'notifications',
+            loadLibrary: notifications_screen_lib.loadLibrary,
+            builder: (_) => notifications_screen_lib.NotificationsScreen(
+              commercialRepository: deps.commercialRepository,
+              activityBus: deps.activityBus,
+            ),
           ),
         ),
       ),
@@ -530,9 +658,13 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: SupportScreen(
-            commercialRepository: deps.commercialRepository,
-            authSession: deps.authRepository,
+          child: _DeferredScreenLoader(
+            libraryKey: 'support',
+            loadLibrary: support_screen_lib.loadLibrary,
+            builder: (_) => support_screen_lib.SupportScreen(
+              commercialRepository: deps.commercialRepository,
+              authSession: deps.authRepository,
+            ),
           ),
         ),
       ),
@@ -641,16 +773,16 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) {
           final slug = state.pathParameters['slug']!;
-          return buildCinemaPlayerTransitionPage(
-            key: state.pageKey,
-            child: _DeferredScreenLoader(
-              libraryKey: 'watch',
-              loadLibrary: watch_screen_lib.loadLibrary,
-              builder: (_) => watch_screen_lib.WatchScreen(
+          final episodeId = state.uri.queryParameters['episodeId'];
+          final offlineId = state.uri.queryParameters['offlineId'];
+          final initialPartyCode = state.uri.queryParameters['party'];
+          final resumeSeconds =
+              parseWatchResumeSeconds(state.uri.queryParameters);
+          Widget buildWatch(BuildContext _) => watch_screen_lib.WatchScreen(
                 slug: slug,
-                episodeId: state.uri.queryParameters['episodeId'],
-                offlineId: state.uri.queryParameters['offlineId'],
-                initialPartyCode: state.uri.queryParameters['party'],
+                episodeId: episodeId,
+                offlineId: offlineId,
+                initialPartyCode: initialPartyCode,
                 catalogRepository: deps.catalogRepository,
                 playbackRepository: deps.playbackRepository,
                 offlineRepository: deps.offlineRepository,
@@ -664,7 +796,25 @@ GoRouter createAppRouter(
                 coinRepository: deps.coinRepository,
                 activityBus: deps.activityBus,
                 profileRepository: deps.profileRepository,
-              ),
+              );
+          final shouldSeedResume = resumeSeconds != null &&
+              resumeSeconds >= 5 &&
+              episodeId != null &&
+              episodeId.trim().isNotEmpty;
+          return buildCinemaPlayerTransitionPage(
+            key: state.pageKey,
+            child: _DeferredScreenLoader(
+              libraryKey: 'watch',
+              loadLibrary: watch_screen_lib.loadLibrary,
+              builder: (watchContext) => shouldSeedResume
+                  ? _WatchResumeSeedBridge(
+                      slug: slug,
+                      episodeId: episodeId.trim(),
+                      resumeSeconds: resumeSeconds,
+                      playbackRepository: deps.playbackRepository,
+                      childBuilder: buildWatch,
+                    )
+                  : buildWatch(watchContext),
             ),
           );
         },
@@ -837,7 +987,7 @@ class _FocusSafeBranchContainerState extends State<FocusSafeBranchContainer>
               child: SlideTransition(
                 position: slideAnimation,
                 child: ColoredBox(
-                  color: AppTheme.background,
+                  color: AppThemeColors.of(context).background,
                   child: child,
                 ),
               ),

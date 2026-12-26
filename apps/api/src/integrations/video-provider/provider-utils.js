@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import { HttpError } from '../../common/errors.js';
-import { assertSafeExternalUrl } from '../../common/ssrf.js';
+import { assertSafeExternalUrl, fetchWithSafeRedirects } from '../../common/ssrf.js';
 
 export const REQUEST_TIMEOUT_MS = 10000;
 const CIRCUIT_FAILURE_THRESHOLD = 3;
@@ -1021,12 +1021,12 @@ export async function probeDirectStreamPlayable(rawUrl, timeoutMs = 3500) {
     return false;
   }
   try {
-    const validated = await assertSafeExternalUrl(rawUrl);
-    const response = await fetch(validated.toString(), {
+    const { response } = await fetchWithSafeRedirects(rawUrl, {
       method: 'GET',
       headers: { Range: 'bytes=0-0' },
-      signal: AbortSignal.timeout(timeoutMs),
+      timeoutMs,
     });
+    response.body?.cancel?.().catch(() => {});
     return response.status === 200 || response.status === 206;
   } catch {
     return false;
@@ -1110,12 +1110,12 @@ export async function fetchWithTimeout(
 
   let response;
   try {
-    response = await fetch(validatedUrl.toString(), {
+    ({ response } = await fetchWithSafeRedirects(validatedUrl.toString(), {
       method,
       headers,
       body,
-      signal: AbortSignal.timeout(effectiveTimeoutMs),
-    });
+      timeoutMs: effectiveTimeoutMs,
+    }));
   } catch (err) {
     recordProviderFailure(resolvedKey, err);
     if (activeCtx && activeCtx.providerKey === resolvedKey) {

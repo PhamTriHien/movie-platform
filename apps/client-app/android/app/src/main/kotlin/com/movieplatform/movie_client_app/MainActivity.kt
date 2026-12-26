@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -24,6 +25,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import kotlin.math.roundToInt
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -37,6 +39,8 @@ class MainActivity : FlutterActivity() {
         private const val PIP_REQ_TOGGLE_PLAY_PAUSE = 2002
         private const val PIP_REQ_SEEK_FORWARD = 2003
         private const val VOICE_SEARCH_REQUEST_CODE = 2101
+        private const val MIN_PIP_ASPECT_RATIO = 0.418410
+        private const val MAX_PIP_ASPECT_RATIO = 2.39
     }
 
     private var deepLinkChannel: MethodChannel? = null
@@ -44,10 +48,15 @@ class MainActivity : FlutterActivity() {
     private var voiceSearchChannel: MethodChannel? = null
     private var pendingVoiceSearchResult: MethodChannel.Result? = null
     private var dubAudioManager: Media3DubAudioManager? = null
+    private var media3PlayerFactory: Media3PlayerFactory? = null
     private var isPlaybackActive: Boolean = false
     private var isPipPlaying: Boolean = false
     private var isPipAutoEnterEnabled: Boolean = false
     private var hasExplicitPipAutoEnter: Boolean = false
+    private var pipAspectRatio: Rational = Rational(16, 9)
+    private var pipSourceRect: Rect? = null
+    private var pipTitle: String? = null
+    private var pipSubtitle: String? = null
     private var isFullscreenState: Boolean = false
     private var initialDeepLink: String? = null
     private var isPipReceiverRegistered: Boolean = false
@@ -127,6 +136,56 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    private fun buildSafePipAspectRatio(width: Double?, height: Double?): Rational {
+        if (width == null || height == null || !width.isFinite() || !height.isFinite() ||
+            width <= 0.0 || height <= 0.0
+        ) {
+            return Rational(16, 9)
+        }
+        val ratio = width / height
+        if (ratio in MIN_PIP_ASPECT_RATIO..MAX_PIP_ASPECT_RATIO) {
+            val roundedW = width.roundToInt()
+            val roundedH = height.roundToInt()
+            if (roundedW > 0 && roundedH > 0) {
+                val roundedRatio = roundedW.toDouble() / roundedH.toDouble()
+                if (roundedRatio in MIN_PIP_ASPECT_RATIO..MAX_PIP_ASPECT_RATIO) {
+                    return Rational(roundedW, roundedH)
+                }
+            }
+        }
+        val clamped = ratio.coerceIn(MIN_PIP_ASPECT_RATIO, MAX_PIP_ASPECT_RATIO)
+        val numerator = (clamped * 1000.0).roundToInt().coerceIn(419, 2390)
+        return Rational(numerator, 1000)
+    }
+
+    private fun parseSourceRect(raw: Any?): Rect? {
+        val map = raw as? Map<*, *> ?: return null
+        val left = (map["left"] as? Number)?.toInt() ?: return null
+        val top = (map["top"] as? Number)?.toInt() ?: return null
+        val right = (map["right"] as? Number)?.toInt() ?: return null
+        val bottom = (map["bottom"] as? Number)?.toInt() ?: return null
+        if (right <= left || bottom <= top) return null
+        return Rect(left, top, right, bottom)
+    }
+
+    private fun applyOptionalPipArgs(call: MethodCall) {
+        val args = call.arguments as? Map<*, *> ?: return
+        if (args.containsKey("aspectWidth") || args.containsKey("aspectHeight")) {
+            val w = (args["aspectWidth"] as? Number)?.toDouble()
+            val h = (args["aspectHeight"] as? Number)?.toDouble()
+            pipAspectRatio = buildSafePipAspectRatio(w, h)
+        }
+        if (args.containsKey("sourceRect")) {
+            pipSourceRect = parseSourceRect(args["sourceRect"])
+        }
+        if (args.containsKey("title")) {
+            pipTitle = (args["title"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        if (args.containsKey("subtitle")) {
+            pipSubtitle = (args["subtitle"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        }
+    }
+
     @RequiresApi(Build.VERSION_CODES.O)
     private fun buildPictureInPictureParams(): PictureInPictureParams {
         val actions = listOf(
@@ -150,11 +209,18 @@ class MainActivity : FlutterActivity() {
             ),
         )
         val builder = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
+            .setAspectRatio(pipAspectRatio)
             .setActions(actions)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setAutoEnterEnabled(isPipAutoEnterEnabled)
             builder.setSeamlessResizeEnabled(true)
+            pipSourceRect?.takeIf { it.width() > 0 && it.height() > 0 }?.let {
+                builder.setSourceRectHint(it)
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pipTitle?.takeIf { it.isNotBlank() }?.let { builder.setTitle(it) }
+            pipSubtitle?.takeIf { it.isNotBlank() }?.let { builder.setSubtitle(it) }
         }
         return builder.build()
     }
@@ -222,41 +288,16 @@ class MainActivity : FlutterActivity() {
             messenger = messenger,
         )
 
+        media3PlayerFactory?.release()
         val playerFactory = Media3PlayerFactory(
             messenger = messenger,
             offlineManager = offlineManager,
         )
+        media3PlayerFactory = playerFactory
         flutterEngine.platformViewsController.registry.registerViewFactory(
             "com.movieplatform/media3_player_view",
             playerFactory,
         )
-        MethodChannel(messenger, "com.movieplatform/media3_player")
-            .setMethodCallHandler { call, result ->
-                when (call.method) {
-                    "setAudioEnhancement" -> {
-                        val mode = call.argument<String>("mode") ?: "normal"
-                        val defaultBoost = if (mode.equals("boost", ignoreCase = true)) 60 else 0
-                        val boostPercent =
-                            (call.argument<Number>("boostPercent"))?.toInt() ?: defaultBoost
-                        Media3PlayerPlatformView.applyOrQueueAudioEnhancement(mode, boostPercent)
-                        result.success(null)
-                    }
-                    "getPlaybackStats" -> {
-                        result.success(Media3PlayerPlatformView.getActivePlaybackStats())
-                    }
-                    "setAspectRatioPreset" -> {
-                        val preset = call.argument<String>("preset") ?: "default"
-                        Media3PlayerPlatformView.applyOrQueueAspectRatioPreset(preset)
-                        result.success(null)
-                    }
-                    "dispose" -> {
-                        Media3PlayerPlatformView.clearPendingAudioEnhancement()
-                        Media3PlayerPlatformView.clearPendingAspectRatioPreset()
-                        playerFactory.onMethodCall(call, result)
-                    }
-                    else -> playerFactory.onMethodCall(call, result)
-                }
-            }
 
         voiceSearchChannel = MethodChannel(messenger, "com.movieplatform/voice_search").apply {
             setMethodCallHandler { call, result ->
@@ -314,6 +355,7 @@ class MainActivity : FlutterActivity() {
                     "enterPictureInPicture" -> {
                         if (supportsPip() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             try {
+                                applyOptionalPipArgs(call)
                                 val entered = enterPictureInPictureMode(buildPictureInPictureParams())
                                 result.success(entered)
                             } catch (_: Exception) {
@@ -360,10 +402,38 @@ class MainActivity : FlutterActivity() {
                             isPipAutoEnterEnabled = autoEnter
                             hasExplicitPipAutoEnter = true
                         }
+                        applyOptionalPipArgs(call)
                         updatePictureInPictureParams()
                         result.success(true)
                     }
                     "updateMediaMetadata" -> {
+                        val title = call.argument<String>("title")
+                        val subtitle = call.argument<String>("subtitle")
+                            ?: call.argument<String>("artist")
+                            ?: call.argument<String>("album")
+                        val artworkUrl = call.argument<String>("artworkUrl")
+                        val isPlaying = call.argument<Boolean>("isPlaying")
+                        val canGoNext = call.argument<Boolean>("canGoNext")
+                        val canGoPrevious = call.argument<Boolean>("canGoPrevious")
+
+                        if (title != null) {
+                            pipTitle = title.trim().takeIf { it.isNotEmpty() }
+                        }
+                        if (subtitle != null) {
+                            pipSubtitle = subtitle.trim().takeIf { it.isNotEmpty() }
+                        }
+                        if (isPlaying != null) {
+                            isPipPlaying = isPlaying
+                        }
+                        updatePictureInPictureParams()
+                        Media3PlaybackService.updateMetadata(
+                            context = applicationContext,
+                            title = title,
+                            subtitle = subtitle,
+                            artworkUrl = artworkUrl,
+                            canGoNext = canGoNext,
+                            canGoPrevious = canGoPrevious,
+                        )
                         result.success(true)
                     }
                     "setScreenBrightness" -> {
@@ -408,6 +478,13 @@ class MainActivity : FlutterActivity() {
                     "isUnmeteredNetwork" -> result.success(isUnmeteredNetwork())
                     "setAlwaysOnTop" -> result.success(null)
                     else -> result.notImplemented()
+                }
+            }
+        }
+        Media3PlaybackService.setMediaCommandListener { command ->
+            runOnUiThread {
+                if (!isDestroyed) {
+                    windowControlsChannel?.invokeMethod("onMediaCommand", command)
                 }
             }
         }
@@ -482,6 +559,9 @@ class MainActivity : FlutterActivity() {
             }
             isPipReceiverRegistered = false
         }
+        Media3PlaybackService.setMediaCommandListener(null)
+        media3PlayerFactory?.release()
+        media3PlayerFactory = null
         dubAudioManager?.release()
         dubAudioManager = null
         pendingVoiceSearchResult?.success(null)

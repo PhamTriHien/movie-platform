@@ -13,6 +13,7 @@ import {
 } from '../../integrations/video-provider/multi-source.aggregator.js';
 import { clearPhimApiCache } from '../../integrations/video-provider/phimapi.live.js';
 import {
+  clearReminderTitleCacheForTests,
   createNotification,
   listNotifications,
   listTitleReminders,
@@ -113,6 +114,7 @@ test('syncTitleReminderAlerts repeatedly fires episode_update alerts for ongoing
   dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
   clearPhimApiCache();
   clearAggregatorCache();
+  clearReminderTitleCacheForTests();
 
   const userId = 'user-reminder-series-1';
   let currentSeriesEpisode = 'Tập 12';
@@ -183,12 +185,14 @@ test('syncTitleReminderAlerts repeatedly fires episode_update alerts for ongoing
     assert.equal(movieAfterFirst.isCompleted, true);
 
     clearPhimApiCache();
+    clearReminderTitleCacheForTests();
     const secondSyncSameEpisode = await syncTitleReminderAlerts({ userId });
     assert.equal(secondSyncSameEpisode.triggeredCount, 0);
 
     currentSeriesEpisode = 'Tập 13';
     currentSeriesCount = 13;
     clearPhimApiCache();
+    clearReminderTitleCacheForTests();
     const thirdSyncNewEpisode = await syncTitleReminderAlerts({ userId });
     assert.equal(thirdSyncNewEpisode.triggeredCount, 1);
     assert.match(thirdSyncNewEpisode.notifications[0].title, /Tập 13/);
@@ -202,6 +206,7 @@ test('syncTitleReminderAlerts repeatedly fires episode_update alerts for ongoing
     currentSeriesStatus = 'completed';
     currentSeriesCount = 14;
     clearPhimApiCache();
+    clearReminderTitleCacheForTests();
     const fourthSyncFinal = await syncTitleReminderAlerts({ userId });
     assert.equal(fourthSyncFinal.triggeredCount, 1);
     assert.match(fourthSyncFinal.notifications[0].title, /14/);
@@ -213,6 +218,7 @@ test('syncTitleReminderAlerts repeatedly fires episode_update alerts for ongoing
 
     const callsBeforeFifth = detailFetchCalls;
     clearPhimApiCache();
+    clearReminderTitleCacheForTests();
     const fifthSyncAfterCompleted = await syncTitleReminderAlerts({ userId });
     assert.equal(fifthSyncAfterCompleted.triggeredCount, 0);
     assert.equal(detailFetchCalls, callsBeforeFifth);
@@ -279,5 +285,97 @@ test('createNotification persists comment_reply category and emits realtime SSE 
     env.hasDatabaseUrl = originalHasDb;
     env.supabaseRestEnabled = originalSupabaseRest;
     await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('syncTitleReminderAlerts bounds title lookup concurrency to 4 and reuses short-TTL lookup cache', async () => {
+  const original = {
+    dataDir: env.dataDir,
+    hasDatabaseUrl: env.hasDatabaseUrl,
+    supabaseRestEnabled: env.supabaseRestEnabled,
+    phimApiBaseUrl: env.phimApiBaseUrl,
+    nguoncBaseUrl: env.nguoncBaseUrl,
+    vsmovBaseUrl: env.vsmovBaseUrl,
+    archiveBaseUrl: env.archiveBaseUrl,
+    fetch: globalThis.fetch,
+    lookup: dns.lookup,
+  };
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'notifications-concurrency-test-'));
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  env.nguoncBaseUrl = '';
+  env.vsmovBaseUrl = '';
+  env.archiveBaseUrl = '';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  clearPhimApiCache();
+  clearAggregatorCache();
+  clearReminderTitleCacheForTests();
+
+  let activeRequests = 0;
+  let maxObservedConcurrency = 0;
+  let totalFetches = 0;
+
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname !== 'phimapi.test' || !parsed.pathname.startsWith('/phim/')) {
+      return jsonResponse({ status: false }, 404);
+    }
+    const slug = parsed.pathname.replace(/^\/phim\//, '');
+    activeRequests += 1;
+    totalFetches += 1;
+    if (activeRequests > maxObservedConcurrency) {
+      maxObservedConcurrency = activeRequests;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    activeRequests -= 1;
+    return jsonResponse(
+      makePhimApiDetail({
+        slug,
+        name: `Series ${slug}`,
+        type: 'series',
+        status: 'ongoing',
+        episodeCurrent: 'Tập 5',
+        episodeCount: 5,
+      })
+    );
+  };
+
+  try {
+    const userId = 'user-concurrency-test';
+    for (let i = 1; i <= 8; i += 1) {
+      await upsertTitleReminder({
+        userId,
+        titleSlug: `series-conc-${i}`,
+        titleName: `Series ${i}`,
+        reminderType: 'new_episode',
+        lastKnownEpisode: 'Tập 5',
+      });
+    }
+
+    await syncTitleReminderAlerts({ userId });
+    assert.equal(totalFetches, 8);
+    assert.ok(maxObservedConcurrency >= 2 && maxObservedConcurrency <= 4);
+
+    clearPhimApiCache();
+    await syncTitleReminderAlerts({ userId });
+    assert.equal(totalFetches, 8);
+  } finally {
+    await flushEpisodeSlugIndex().catch(() => {});
+    globalThis.fetch = original.fetch;
+    dns.lookup = original.lookup;
+    env.dataDir = original.dataDir;
+    env.hasDatabaseUrl = original.hasDatabaseUrl;
+    env.supabaseRestEnabled = original.supabaseRestEnabled;
+    env.phimApiBaseUrl = original.phimApiBaseUrl;
+    env.nguoncBaseUrl = original.nguoncBaseUrl;
+    env.vsmovBaseUrl = original.vsmovBaseUrl;
+    env.archiveBaseUrl = original.archiveBaseUrl;
+    clearPhimApiCache();
+    clearAggregatorCache();
+    clearReminderTitleCacheForTests();
+    await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

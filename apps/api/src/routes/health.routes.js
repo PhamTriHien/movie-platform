@@ -84,15 +84,9 @@ async function pingSupabaseRest() {
 async function collectDiagnostics() {
   const diagnostics = {};
   try {
-    const [playbackMod, prewarmMod] = await Promise.all([
-      import('../modules/playback/playback.service.js'),
-      import('../modules/playback/hls-prewarm.cache.js'),
-    ]);
+    const playbackMod = await import('../modules/playback/playback.service.js');
     if (typeof playbackMod.getPlaybackHealthDiagnostics === 'function') {
       diagnostics.playback = playbackMod.getPlaybackHealthDiagnostics();
-    }
-    if (typeof prewarmMod.getHlsPrewarmStats === 'function') {
-      diagnostics.hlsPrewarm = prewarmMod.getHlsPrewarmStats();
     }
   } catch {
     // Diagnostics are non-fatal
@@ -166,7 +160,8 @@ async function collectDiagnostics() {
     // Diagnostics are non-fatal
   }
 
-  diagnostics.http = getHttpMetricsSnapshot();
+  const { routes: _routes, ...httpSummary } = getHttpMetricsSnapshot();
+  diagnostics.http = httpSummary;
   diagnostics.sse = getActiveSseStats();
 
   return diagnostics;
@@ -230,5 +225,7 @@ export async function getHealthSnapshot() {
 }
 
 healthRouter.get('/', async (_req, res) => {
-  res.json(await getHealthSnapshot());
+  const snapshot = await getHealthSnapshot();
+  const statusCode = snapshot.status === 'degraded' ? 503 : 200;
+  res.status(statusCode).json(snapshot);
 });

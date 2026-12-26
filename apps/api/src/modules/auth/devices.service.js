@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import * as redis from '../../cache/redis.js';
 import { HttpError } from '../../common/errors.js';
+import { listOnlineDevices, publishDeviceEvent } from '../../common/events.bus.js';
 import { createJsonStore } from '../../common/json-store.js';
 import { env } from '../../config/env.js';
 import { query, withTransaction } from '../../database/db.js';
@@ -9,8 +10,33 @@ import { isSupabaseRestEnabled, supabaseRestRequest } from '../../database/supab
 import { releaseLiveLeasesForDevice } from '../playback/playback.service.js';
 
 export const MAX_ACTIVE_DEVICES = 10;
-const VALID_PLATFORMS = new Set(['android', 'windows', 'macos', 'linux', 'web']);
+export const HANDOFF_TTL_SECONDS = 60;
+const HANDOFF_TTL_MS = HANDOFF_TTL_SECONDS * 1000;
+const MAX_HANDOFF_RECORDS = 2000;
+export const VALID_PLATFORMS = new Set([
+  'web',
+  'android',
+  'ios',
+  'windows',
+  'macos',
+  'linux',
+  'desktop',
+  'tv',
+  'android_tv',
+]);
+export const VALID_REMOTE_COMMANDS = new Set([
+  'play',
+  'pause',
+  'toggle_play',
+  'seek',
+  'seek_delta',
+  'volume',
+  'next_episode',
+  'prev_episode',
+  'stop',
+]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const handoffStore = new Map();
 
 const devicesStore = createJsonStore(
   () => path.join(env.dataDir, 'user-devices.json'),
@@ -402,4 +428,331 @@ export async function purgeUserDevices({ userId, accessToken = null }) {
     state.devices = state.devices.filter((item) => item.userId !== userId);
     return true;
   });
+}
+
+function pruneExpiredHandoffs(nowMs = Date.now()) {
+  for (const [handoffId, record] of handoffStore.entries()) {
+    if (!record || record.expiresAtMs <= nowMs) {
+      handoffStore.delete(handoffId);
+    }
+  }
+}
+
+function cleanOptionalText(value, maxLength) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const clean = value.replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ').trim();
+  if (!clean) {
+    return null;
+  }
+  return clean.slice(0, maxLength);
+}
+
+function cleanDeviceIdentifier(value, fieldName) {
+  const clean = cleanOptionalText(value, 128);
+  if (!clean) {
+    throw new HttpError(400, `${fieldName} is required`);
+  }
+  return clean;
+}
+
+async function resolveAlternateDeviceKey(userId, targetDeviceId, accessToken) {
+  try {
+    const devices = await listUserDevices(userId, { accessToken });
+    const match = devices.find(
+      (d) =>
+        !d.revokedAt &&
+        (d.id === targetDeviceId || d.deviceFingerprint === targetDeviceId)
+    );
+    if (!match) {
+      return null;
+    }
+    if (match.id === targetDeviceId && match.deviceFingerprint && match.deviceFingerprint !== targetDeviceId) {
+      return match.deviceFingerprint;
+    }
+    if (match.deviceFingerprint === targetDeviceId && match.id && match.id !== targetDeviceId) {
+      return match.id;
+    }
+  } catch {
+    // Non-fatal fallback lookup
+  }
+  return null;
+}
+
+export async function listOnlineUserDevices(userId, { accessToken = null } = {}) {
+  const [registeredDevices, liveDevices] = await Promise.all([
+    listUserDevices(userId, { accessToken }),
+    Promise.resolve(listOnlineDevices(userId)),
+  ]);
+
+  const liveById = new Map();
+  for (const live of liveDevices) {
+    if (live?.deviceId) {
+      liveById.set(live.deviceId, live);
+    }
+  }
+
+  const consumedLiveIds = new Set();
+  const items = [];
+
+  for (const device of registeredDevices) {
+    if (device.revokedAt) {
+      continue;
+    }
+    const live =
+      liveById.get(device.deviceFingerprint) ||
+      liveById.get(device.id) ||
+      null;
+    if (live) {
+      consumedLiveIds.add(live.deviceId);
+    }
+    items.push({
+      deviceId: live ? live.deviceId : device.deviceFingerprint || device.id,
+      registeredDeviceId: device.id,
+      deviceFingerprint: device.deviceFingerprint,
+      deviceName: live?.deviceName || device.deviceName,
+      platform: live?.platform || device.platform,
+      isOnline: Boolean(live),
+      connectedAt: live?.connectedAt ?? null,
+      lastSeenAt: live?.lastSeenAt ?? device.lastActiveAt ?? null,
+      connectionCount: live?.connectionCount ?? 0,
+    });
+  }
+
+  for (const live of liveDevices) {
+    if (!live?.deviceId || consumedLiveIds.has(live.deviceId)) {
+      continue;
+    }
+    items.push({
+      deviceId: live.deviceId,
+      registeredDeviceId: null,
+      deviceFingerprint: live.deviceId,
+      deviceName: live.deviceName || live.deviceId,
+      platform: live.platform || 'web',
+      isOnline: true,
+      connectedAt: live.connectedAt ?? null,
+      lastSeenAt: live.lastSeenAt ?? live.connectedAt ?? null,
+      connectionCount: live.connectionCount ?? 1,
+    });
+  }
+
+  items.sort((a, b) => {
+    if (a.isOnline !== b.isOnline) {
+      return a.isOnline ? -1 : 1;
+    }
+    return Date.parse(b.lastSeenAt || 0) - Date.parse(a.lastSeenAt || 0);
+  });
+
+  return { items };
+}
+
+export async function createDevicePlaybackHandoff({
+  userId,
+  accessToken = null,
+  targetDeviceId,
+  titleSlug,
+  titleName = null,
+  episodeId = null,
+  episodeLabel = null,
+  sourceId = null,
+  positionSeconds = 0,
+  durationSeconds = null,
+  isPlaying = true,
+  playbackSpeed = 1.0,
+  subtitleLanguage = null,
+  aiDubVoice = null,
+  senderDeviceId = null,
+  senderDeviceName = null,
+}) {
+  const cleanTargetDeviceId = cleanDeviceIdentifier(targetDeviceId, 'targetDeviceId');
+  const cleanTitleSlug = typeof titleSlug === 'string' ? titleSlug.trim() : '';
+  if (!cleanTitleSlug || cleanTitleSlug.length > 200 || /[\u0000-\u001f\u007f\s]/.test(cleanTitleSlug)) {
+    throw new HttpError(400, 'titleSlug is required');
+  }
+
+  let safePositionSeconds = 0;
+  if (positionSeconds !== undefined && positionSeconds !== null) {
+    const parsed = Number(positionSeconds);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new HttpError(400, 'positionSeconds must be a non-negative number');
+    }
+    safePositionSeconds = Math.round(parsed * 1000) / 1000;
+  }
+
+  let safeDurationSeconds = null;
+  if (durationSeconds !== undefined && durationSeconds !== null) {
+    const parsed = Number(durationSeconds);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new HttpError(400, 'durationSeconds must be a non-negative number');
+    }
+    safeDurationSeconds = Math.round(parsed * 1000) / 1000;
+  }
+
+  let safePlaybackSpeed = 1.0;
+  if (playbackSpeed !== undefined && playbackSpeed !== null) {
+    const parsed = Number(playbackSpeed);
+    if (!Number.isFinite(parsed) || parsed < 0.25 || parsed > 4.0) {
+      throw new HttpError(400, 'playbackSpeed must be between 0.25 and 4.0');
+    }
+    safePlaybackSpeed = Math.round(parsed * 100) / 100;
+  }
+
+  const revoked = await isDeviceRevoked({
+    userId,
+    deviceFingerprint: cleanTargetDeviceId,
+    accessToken,
+  });
+  if (revoked) {
+    throw new HttpError(403, 'Target device has been revoked', 'Forbidden');
+  }
+
+  const nowMs = Date.now();
+  if (handoffStore.size >= 200) {
+    pruneExpiredHandoffs(nowMs);
+  }
+  while (handoffStore.size >= MAX_HANDOFF_RECORDS) {
+    const oldestKey = handoffStore.keys().next().value;
+    if (oldestKey === undefined) break;
+    handoffStore.delete(oldestKey);
+  }
+
+  const handoffId = crypto.randomUUID();
+  const createdAt = new Date(nowMs).toISOString();
+  const expiresAtMs = nowMs + HANDOFF_TTL_MS;
+  const expiresAt = new Date(expiresAtMs).toISOString();
+
+  const payload = {
+    handoffId,
+    targetDeviceId: cleanTargetDeviceId,
+    titleSlug: cleanTitleSlug,
+    titleName: cleanOptionalText(titleName, 200),
+    episodeId: cleanOptionalText(episodeId, 128),
+    episodeLabel: cleanOptionalText(episodeLabel, 120),
+    sourceId: cleanOptionalText(sourceId, 128),
+    positionSeconds: safePositionSeconds,
+    durationSeconds: safeDurationSeconds,
+    isPlaying: isPlaying !== undefined ? Boolean(isPlaying) : true,
+    playbackSpeed: safePlaybackSpeed,
+    subtitleLanguage: cleanOptionalText(subtitleLanguage, 32),
+    aiDubVoice: cleanOptionalText(aiDubVoice, 64),
+    senderDeviceId: cleanOptionalText(senderDeviceId, 128),
+    senderDeviceName: cleanOptionalText(senderDeviceName, 120),
+    createdAt,
+    expiresAt,
+    expiresInSeconds: HANDOFF_TTL_SECONDS,
+  };
+
+  handoffStore.set(handoffId, {
+    userId,
+    payload,
+    expiresAtMs,
+  });
+
+  let result = publishDeviceEvent(userId, cleanTargetDeviceId, 'playback_handoff', payload);
+  if (result.delivered === 0) {
+    const altKey = await resolveAlternateDeviceKey(userId, cleanTargetDeviceId, accessToken);
+    if (altKey) {
+      result = publishDeviceEvent(userId, altKey, 'playback_handoff', payload);
+    }
+  }
+
+  return {
+    handoffId,
+    targetDeviceId: cleanTargetDeviceId,
+    delivered: result.delivered,
+    online: result.delivered > 0,
+    expiresInSeconds: HANDOFF_TTL_SECONDS,
+  };
+}
+
+export function getDeviceHandoffRecord(userId, handoffId) {
+  const entry = handoffStore.get(handoffId);
+  if (!entry) {
+    return null;
+  }
+  if (entry.expiresAtMs <= Date.now()) {
+    handoffStore.delete(handoffId);
+    return null;
+  }
+  if (entry.userId !== userId) {
+    return null;
+  }
+  return entry.payload;
+}
+
+export async function sendDeviceRemoteCommand({
+  userId,
+  accessToken = null,
+  deviceId,
+  command,
+  value = null,
+  senderDeviceId = null,
+  senderDeviceName = null,
+}) {
+  const cleanDeviceId = cleanDeviceIdentifier(deviceId, 'deviceId');
+  const cleanCommand = typeof command === 'string' ? command.trim().toLowerCase() : '';
+  if (!VALID_REMOTE_COMMANDS.has(cleanCommand)) {
+    throw new HttpError(400, 'Invalid remote command');
+  }
+
+  let normalizedValue = null;
+  if (cleanCommand === 'seek') {
+    const parsed = Number(value);
+    if (value === null || value === undefined || !Number.isFinite(parsed) || parsed < 0) {
+      throw new HttpError(400, 'seek command requires a non-negative numeric value');
+    }
+    normalizedValue = Math.round(parsed * 1000) / 1000;
+  } else if (cleanCommand === 'seek_delta') {
+    const parsed = Number(value);
+    if (value === null || value === undefined || !Number.isFinite(parsed) || Math.abs(parsed) > 3600) {
+      throw new HttpError(400, 'seek_delta command requires a finite numeric value within [-3600, 3600]');
+    }
+    normalizedValue = Math.round(parsed * 1000) / 1000;
+  } else if (cleanCommand === 'volume') {
+    const parsed = Number(value);
+    if (value === null || value === undefined || !Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+      throw new HttpError(400, 'volume command requires a finite numeric value between 0 and 100');
+    }
+    normalizedValue = Math.round(parsed * 1000) / 1000;
+  } else if (value !== undefined && value !== null) {
+    normalizedValue = value;
+  }
+
+  const revoked = await isDeviceRevoked({
+    userId,
+    deviceFingerprint: cleanDeviceId,
+    accessToken,
+  });
+  if (revoked) {
+    throw new HttpError(403, 'Target device has been revoked', 'Forbidden');
+  }
+
+  const payload = {
+    commandId: crypto.randomUUID(),
+    deviceId: cleanDeviceId,
+    command: cleanCommand,
+    value: normalizedValue,
+    senderDeviceId: cleanOptionalText(senderDeviceId, 128),
+    senderDeviceName: cleanOptionalText(senderDeviceName, 120),
+    issuedAt: new Date().toISOString(),
+  };
+
+  let result = publishDeviceEvent(userId, cleanDeviceId, 'remote_command', payload);
+  if (result.delivered === 0) {
+    const altKey = await resolveAlternateDeviceKey(userId, cleanDeviceId, accessToken);
+    if (altKey) {
+      result = publishDeviceEvent(userId, altKey, 'remote_command', payload);
+    }
+  }
+
+  return {
+    deviceId: cleanDeviceId,
+    command: cleanCommand,
+    delivered: result.delivered,
+  };
+}
+
+export function clearDeviceHandoffsForTests() {
+  handoffStore.clear();
 }

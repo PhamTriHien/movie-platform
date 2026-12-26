@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/player/android_media3_player_engine.dart';
@@ -7,35 +9,61 @@ import 'package:movie_client_app/player/app_player_engine.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  const methodChannel = MethodChannel('com.movieplatform/media3_player');
-  const eventChannel = MethodChannel('com.movieplatform/media3_player_events');
+  MethodChannel scopedMethodChannel(int viewId) =>
+      MethodChannel('com.movieplatform/media3_player_$viewId');
 
-  late List<MethodCall> recordedCalls;
+  MethodChannel scopedEventChannel(int viewId) =>
+      MethodChannel('com.movieplatform/media3_player_events_$viewId');
+
+  const legacyMethodChannel = MethodChannel('com.movieplatform/media3_player');
+
+  late Map<int, List<MethodCall>> recordedByView;
+  late List<MethodCall> legacyCalls;
+
+  void registerViewChannels(int viewId) {
+    recordedByView[viewId] = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(scopedMethodChannel(viewId),
+            (MethodCall call) async {
+      recordedByView[viewId]!.add(call);
+      return null;
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(scopedEventChannel(viewId),
+            (MethodCall call) async {
+      return null;
+    });
+  }
 
   setUp(() {
-    recordedCalls = <MethodCall>[];
+    recordedByView = <int, List<MethodCall>>{};
+    legacyCalls = <MethodCall>[];
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(methodChannel, (MethodCall call) async {
-      recordedCalls.add(call);
+        .setMockMethodCallHandler(legacyMethodChannel, (MethodCall call) async {
+      legacyCalls.add(call);
       return null;
     });
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(eventChannel, (MethodCall call) async {
-      return null;
-    });
+    registerViewChannels(1);
+    registerViewChannels(2);
   });
 
   tearDown(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(methodChannel, null);
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(eventChannel, null);
+        .setMockMethodCallHandler(legacyMethodChannel, null);
+    for (final viewId in recordedByView.keys) {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(scopedMethodChannel(viewId), null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(scopedEventChannel(viewId), null);
+    }
   });
 
-  test('load forwards title, subtitle, artworkUrl, and media parameters',
+  test('load forwards title, subtitle, artworkUrl, autoPlay, bufferProfile, and media parameters on scoped view channel',
       () async {
     final engine = AndroidMedia3PlayerEngine();
     addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
 
     await engine.load(
       const PlayerMediaSource(
@@ -43,6 +71,8 @@ void main() {
         streamType: 'hls',
         headers: {'Authorization': 'Bearer token-123'},
         initialPosition: Duration(seconds: 45),
+        bufferProfile: PlayerBufferProfile.shorts,
+        autoPlay: false,
         title: 'Hành Trình Điện Ảnh',
         subtitle: 'Tập 1 · Khởi đầu',
         artworkUrl: 'https://cdn.example.com/posters/film.jpg',
@@ -59,21 +89,116 @@ void main() {
       ),
     );
 
-    final loadCall = recordedCalls.singleWhere((c) => c.method == 'load');
+    expect(legacyCalls, isEmpty);
+    final loadCall =
+        recordedByView[1]!.singleWhere((c) => c.method == 'load');
     final args = Map<String, dynamic>.from(loadCall.arguments as Map);
     expect(args['uri'], 'https://cdn.example.com/hls/ep1/master.m3u8');
     expect(args['streamType'], 'hls');
     expect(args['initialPositionMs'], 45000);
+    expect(args['autoPlay'], isFalse);
+    expect(args['bufferProfile'], 'shorts');
     expect(args['title'], 'Hành Trình Điện Ảnh');
     expect(args['subtitle'], 'Tập 1 · Khởi đầu');
     expect(args['artworkUrl'], 'https://cdn.example.com/posters/film.jpg');
     expect((args['subtitles'] as List).length, 1);
   });
 
+  test('pre-mount commands queue cleanly and flush onto per-instance channel without touching legacy channel',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    final standby = AndroidMedia3PlayerEngine(
+      bufferProfile: 'shorts',
+      isPrimary: false,
+    );
+    addTearDown(standby.dispose);
+
+    await standby.setVolume(0.0);
+    await standby.load(
+      const PlayerMediaSource(
+        uri: 'https://cdn.example.com/shorts/next.m3u8',
+        streamType: 'hls',
+        bufferProfile: PlayerBufferProfile.shorts,
+        autoPlay: false,
+      ),
+    );
+
+    expect(legacyCalls, isEmpty);
+    expect(recordedByView[2], isEmpty);
+
+    final excludeFocus = standby.buildVideoView() as ExcludeFocus;
+    final androidView = excludeFocus.child as AndroidView;
+    final creationParams =
+        Map<String, dynamic>.from(androidView.creationParams as Map);
+    expect(creationParams['bufferProfile'], 'shorts');
+    expect(creationParams['isPrimary'], isFalse);
+
+    standby.onPlatformViewCreated(2);
+    await standby.flushForTesting();
+
+    expect(legacyCalls, isEmpty);
+    final methods = recordedByView[2]!.map((c) => c.method).toList();
+    expect(methods, ['setVolume', 'load']);
+
+    await standby.setPrimary(true);
+    final primaryCall =
+        recordedByView[2]!.singleWhere((c) => c.method == 'setPrimary');
+    expect(
+      Map<String, dynamic>.from(primaryCall.arguments as Map),
+      {'isPrimary': true},
+    );
+  });
+
+  test('multi-instance engines stay isolated across view channels and preserve subtitle delay',
+      () async {
+    final primary = AndroidMedia3PlayerEngine(isPrimary: true);
+    final standby = AndroidMedia3PlayerEngine(
+      bufferProfile: 'shorts',
+      isPrimary: false,
+    );
+    addTearDown(primary.dispose);
+    addTearDown(standby.dispose);
+
+    primary.onPlatformViewCreated(1);
+    standby.onPlatformViewCreated(2);
+    await Future.wait([primary.flushForTesting(), standby.flushForTesting()]);
+
+    const sub = SubtitleTrack(
+      id: 'sub-vi',
+      languageCode: 'vi',
+      label: 'Tiếng Việt',
+      format: 'vtt',
+      url: 'https://cdn.example.com/subs/vi.vtt',
+      isDefault: false,
+    );
+    await primary.selectSubtitle(sub);
+    await primary.addExternalSubtitle(sub);
+    await standby.pause();
+
+    final selectArgs = Map<String, dynamic>.from(
+      recordedByView[1]!
+          .singleWhere((c) => c.method == 'selectSubtitle')
+          .arguments as Map,
+    );
+    final addExtArgs = Map<String, dynamic>.from(
+      recordedByView[1]!
+          .singleWhere((c) => c.method == 'addExternalSubtitle')
+          .arguments as Map,
+    );
+    expect(selectArgs['resetDelay'], isFalse);
+    expect(addExtArgs['resetDelay'], isFalse);
+    expect(recordedByView[1]!.any((c) => c.method == 'pause'), isFalse);
+    expect(recordedByView[2]!.map((c) => c.method), ['pause']);
+  });
+
   test('setAudioEnhancement sends exact mode and boostPercent payloads',
       () async {
     final engine = AndroidMedia3PlayerEngine();
     addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
 
     await engine.setAudioEnhancement('normal');
     await engine.setAudioEnhancement('loudness');
@@ -81,7 +206,7 @@ void main() {
     await engine.setAudioEnhancement('boost');
     await engine.setAudioEnhancement('unknown_mode');
 
-    final calls = recordedCalls
+    final calls = recordedByView[1]!
         .where((c) => c.method == 'setAudioEnhancement')
         .map((c) => Map<String, dynamic>.from(c.arguments as Map))
         .toList(growable: false);
@@ -98,6 +223,8 @@ void main() {
   test('setSubtitleStyle forwards outlineEnabled and bottomOffset', () async {
     final engine = AndroidMedia3PlayerEngine();
     addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
 
     await engine.setSubtitleStyle(
       const SubtitleStyleConfig(
@@ -110,7 +237,7 @@ void main() {
     );
 
     final call =
-        recordedCalls.singleWhere((c) => c.method == 'setSubtitleStyle');
+        recordedByView[1]!.singleWhere((c) => c.method == 'setSubtitleStyle');
     final args = Map<String, dynamic>.from(call.arguments as Map);
     expect(args['fontSize'], 26.0);
     expect(args['colorHex'], 0xFFEAB308);

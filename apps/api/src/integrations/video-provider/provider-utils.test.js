@@ -3,9 +3,17 @@ import dns from 'node:dns/promises';
 import test from 'node:test';
 import { HttpError } from '../../common/errors.js';
 import {
+  clearSsrfDnsCache,
+  fetchWithSafeRedirects,
+  isBlockedIpv6,
+  readBufferWithLimit,
+} from '../../common/ssrf.js';
+import {
   damerauLevenshteinBounded,
   fetchJsonWithTimeout,
   fetchSafeJson,
+  fetchWithTimeout,
+  probeDirectStreamPlayable,
   foldCjkVariants,
   getProviderEffectiveTimeoutMs,
   getProviderHealthSummary,
@@ -200,4 +208,96 @@ test('CJK variant folding and bounded Damerau-Levenshtein fuzzy matching handle 
 
   assert.equal(matchesSearchKeyword(['Mắt Biếc'], 'cat'), false);
   assert.equal(matchesSearchKeyword(['Dune'], 'xyz'), false);
+});
+
+test('SSRF guard blocks NAT64/6to4/Teredo/site-local IPv6, validates redirect hops, and enforces streaming byte limits', async () => {
+  assert.equal(isBlockedIpv6('64:ff9b::127.0.0.1'), true);
+  assert.equal(isBlockedIpv6('64:ff9b:1::1'), true);
+  assert.equal(isBlockedIpv6('2002:7f00:0001::'), true);
+  assert.equal(isBlockedIpv6('2001:0000:4136:e378:8000:63bf:3fff:fdd2'), true);
+  assert.equal(isBlockedIpv6('fec0::1'), true);
+  assert.equal(isBlockedIpv6('2606:4700:4700::1111'), false);
+
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  clearSsrfDnsCache();
+  resetProviderHealthForTests();
+
+  dns.lookup = async (host) => {
+    if (host === 'internal.evil.test') {
+      return [{ address: '127.0.0.1', family: 4 }];
+    }
+    return [{ address: '93.184.216.34', family: 4 }];
+  };
+
+  const seenHeadersByUrl = new Map();
+  globalThis.fetch = async (url, init) => {
+    const target = String(url);
+    seenHeadersByUrl.set(target, init?.headers || {});
+    if (target === 'https://start.example.test/hop') {
+      return new Response('', {
+        status: 302,
+        headers: { location: 'https://cdn.other.test/final' },
+      });
+    }
+    if (target === 'https://cdn.other.test/final') {
+      return new Response('ok-body', { status: 200 });
+    }
+    if (target === 'https://start.example.test/to-local') {
+      return new Response('', {
+        status: 302,
+        headers: { location: 'http://internal.evil.test/secret' },
+      });
+    }
+    if (target === 'https://start.example.test/loop') {
+      return new Response('', {
+        status: 302,
+        headers: { location: 'https://start.example.test/loop' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const { response, finalUrl } = await fetchWithSafeRedirects('https://start.example.test/hop', {
+      headers: { Authorization: 'Bearer secret', 'X-Custom': 'keep' },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(finalUrl, 'https://cdn.other.test/final');
+    assert.equal(seenHeadersByUrl.get('https://cdn.other.test/final').Authorization, undefined);
+    assert.equal(seenHeadersByUrl.get('https://cdn.other.test/final')['X-Custom'], 'keep');
+
+    await assert.rejects(
+      () => fetchWithTimeout('https://start.example.test/to-local', { providerKey: 'redir-test' }),
+      (err) => err instanceof HttpError && err.statusCode === 403
+    );
+
+    assert.equal(await probeDirectStreamPlayable('https://start.example.test/to-local'), false);
+    assert.equal(await probeDirectStreamPlayable('https://start.example.test/hop'), true);
+
+    await assert.rejects(
+      () => fetchWithSafeRedirects('https://start.example.test/loop', { maxRedirects: 2 }),
+      (err) => err instanceof HttpError && err.statusCode === 502
+    );
+
+    const smallBuf = await readBufferWithLimit(new Response('hello world'), 64);
+    assert.equal(smallBuf.toString('utf8'), 'hello world');
+
+    const chunkedStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(60));
+        controller.enqueue(new Uint8Array(60));
+        controller.close();
+      },
+    });
+    await assert.rejects(
+      () => readBufferWithLimit(new Response(chunkedStream), 100),
+      (err) => err instanceof HttpError && err.statusCode === 413
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    dns.lookup = originalLookup;
+    clearSsrfDnsCache();
+    resetProviderHealthForTests();
+  }
 });

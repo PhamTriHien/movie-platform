@@ -32,6 +32,71 @@ let movielensLoading = false;
 let warmUpPromise = null;
 
 const cinemetaCache = createTtlCache(500);
+const DATASET_EXISTS_CACHE_TTL_MS = 30_000;
+
+let datasetExistsCache = {
+  dir: '',
+  imdbExists: false,
+  movielensExists: false,
+  checkedAtMs: 0,
+  inFlight: null,
+};
+
+async function fileExistsAsync(filePath) {
+  try {
+    await fsp.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function updateDatasetExistsCache(dir, patch) {
+  if (datasetExistsCache.dir !== dir) {
+    datasetExistsCache = {
+      dir,
+      imdbExists: false,
+      movielensExists: false,
+      checkedAtMs: Date.now(),
+      inFlight: null,
+      ...patch,
+    };
+    return;
+  }
+  Object.assign(datasetExistsCache, patch, { checkedAtMs: Date.now() });
+}
+
+function refreshDatasetExistsCacheAsync() {
+  const dir = getDatasetsDir();
+  if (datasetExistsCache.inFlight && datasetExistsCache.dir === dir) {
+    return datasetExistsCache.inFlight;
+  }
+  const imdbPath = getImdbFilePath();
+  const mlZipPath = getMovieLensZipPath();
+  const mlIndexPath = getMovieLensIndexPath();
+  const run = Promise.all([
+    fileExistsAsync(imdbPath),
+    fileExistsAsync(mlZipPath),
+    fileExistsAsync(mlIndexPath),
+  ])
+    .then(([imdbExists, zipExists, indexExists]) => {
+      if (getDatasetsDir() === dir) {
+        updateDatasetExistsCache(dir, {
+          imdbExists,
+          movielensExists: zipExists || indexExists,
+        });
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (datasetExistsCache.inFlight === run) {
+        datasetExistsCache.inFlight = null;
+      }
+    });
+  datasetExistsCache.dir = dir;
+  datasetExistsCache.inFlight = run;
+  return run;
+}
 
 function getDatasetsDir() {
   return path.join(env.dataDir, 'datasets');
@@ -114,7 +179,11 @@ async function downloadFileAtomically(url, destPath) {
 }
 
 export async function loadImdbDatasetFromFile(filePath = getImdbFilePath()) {
-  if (!fs.existsSync(filePath)) {
+  const exists = await fileExistsAsync(filePath);
+  if (filePath === getImdbFilePath()) {
+    updateDatasetExistsCache(getDatasetsDir(), { imdbExists: exists });
+  }
+  if (!exists) {
     return 0;
   }
 
@@ -167,7 +236,7 @@ export async function buildMovieLensIndexFromZip(
   zipPath = getMovieLensZipPath(),
   indexPath = getMovieLensIndexPath()
 ) {
-  if (!fs.existsSync(zipPath)) {
+  if (!(await fileExistsAsync(zipPath))) {
     return null;
   }
 
@@ -291,6 +360,9 @@ export async function buildMovieLensIndexFromZip(
 
     movielensIndex = indexPayload;
     movielensLoaded = true;
+    if (indexPath === getMovieLensIndexPath() || zipPath === getMovieLensZipPath()) {
+      updateDatasetExistsCache(getDatasetsDir(), { movielensExists: true });
+    }
     return indexPayload;
   } finally {
     movielensLoading = false;
@@ -301,7 +373,7 @@ export async function loadMovieLensIndexFromDisk(
   indexPath = getMovieLensIndexPath(),
   zipPath = getMovieLensZipPath()
 ) {
-  if (fs.existsSync(indexPath)) {
+  if (await fileExistsAsync(indexPath)) {
     movielensLoading = true;
     try {
       const raw = await fsp.readFile(indexPath, 'utf8');
@@ -313,13 +385,16 @@ export async function loadMovieLensIndexFromDisk(
         byTmdb: parsed?.byTmdb && typeof parsed.byTmdb === 'object' ? parsed.byTmdb : Object.create(null),
       };
       movielensLoaded = true;
+      if (indexPath === getMovieLensIndexPath()) {
+        updateDatasetExistsCache(getDatasetsDir(), { movielensExists: true });
+      }
       return movielensIndex;
     } finally {
       movielensLoading = false;
     }
   }
 
-  if (fs.existsSync(zipPath)) {
+  if (await fileExistsAsync(zipPath)) {
     return buildMovieLensIndexFromZip(zipPath, indexPath);
   }
 
@@ -417,15 +492,16 @@ export async function syncAllRatingsDatasets({ forceRefresh = false } = {}) {
   const mlZipPath = getMovieLensZipPath();
   const mlIndexPath = getMovieLensIndexPath();
 
-  if (forceRefresh || !fs.existsSync(imdbPath)) {
+  if (forceRefresh || !(await fileExistsAsync(imdbPath))) {
     await downloadFileAtomically(env.imdbRatingsDatasetUrl, imdbPath);
   }
-  if (forceRefresh || !fs.existsSync(mlZipPath)) {
+  if (forceRefresh || !(await fileExistsAsync(mlZipPath))) {
     await downloadFileAtomically(env.movielensDatasetUrl, mlZipPath);
   }
 
   const imdbCount = await loadImdbDatasetFromFile(imdbPath);
   const mlIndex = await buildMovieLensIndexFromZip(mlZipPath, mlIndexPath);
+  await refreshDatasetExistsCacheAsync();
 
   return {
     imdbCount,
@@ -445,10 +521,20 @@ export function warmUpRatingsDatasets() {
       const mlIndexPath = getMovieLensIndexPath();
       const mlZipPath = getMovieLensZipPath();
 
-      if (fs.existsSync(imdbPath)) {
+      const [hasImdb, hasMlIndex, hasMlZip] = await Promise.all([
+        fileExistsAsync(imdbPath),
+        fileExistsAsync(mlIndexPath),
+        fileExistsAsync(mlZipPath),
+      ]);
+      updateDatasetExistsCache(getDatasetsDir(), {
+        imdbExists: hasImdb,
+        movielensExists: hasMlIndex || hasMlZip,
+      });
+
+      if (hasImdb) {
         await loadImdbDatasetFromFile(imdbPath);
       }
-      if (fs.existsSync(mlIndexPath) || fs.existsSync(mlZipPath)) {
+      if (hasMlIndex || hasMlZip) {
         await loadMovieLensIndexFromDisk(mlIndexPath, mlZipPath);
       }
 
@@ -468,19 +554,29 @@ export function warmUpRatingsDatasets() {
 }
 
 export function getRatingsDatasetsStats() {
+  const dir = getDatasetsDir();
+  const now = Date.now();
+  const cacheValid =
+    datasetExistsCache.dir === dir &&
+    datasetExistsCache.checkedAtMs > 0 &&
+    now - datasetExistsCache.checkedAtMs < DATASET_EXISTS_CACHE_TTL_MS;
+  if (!cacheValid) {
+    void refreshDatasetExistsCacheAsync();
+  }
+  const sameDir = datasetExistsCache.dir === dir;
   return {
     imdb: {
       loaded: imdbLoaded,
       loading: imdbLoading,
       count: imdbMap.size,
-      fileExists: fs.existsSync(getImdbFilePath()),
+      fileExists: imdbLoaded || (sameDir && datasetExistsCache.imdbExists),
     },
     movielens: {
       loaded: movielensLoaded,
       loading: movielensLoading,
       moviesCount: movielensIndex.moviesCount,
       ratingsCount: movielensIndex.ratingsCount,
-      fileExists: fs.existsSync(getMovieLensZipPath()) || fs.existsSync(getMovieLensIndexPath()),
+      fileExists: movielensLoaded || (sameDir && datasetExistsCache.movielensExists),
     },
   };
 }
@@ -498,5 +594,12 @@ export function resetRatingsDatasetsForTests() {
   movielensLoaded = false;
   movielensLoading = false;
   warmUpPromise = null;
+  datasetExistsCache = {
+    dir: '',
+    imdbExists: false,
+    movielensExists: false,
+    checkedAtMs: 0,
+    inFlight: null,
+  };
   cinemetaCache.clear();
 }

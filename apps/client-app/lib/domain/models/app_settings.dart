@@ -4,6 +4,9 @@ class AppSettings {
     this.defaultQuality = 'auto',
     this.autoPlayNext = true,
     this.autoSkipIntro = false,
+    this.autoSkipRecap = false,
+    this.multiSpeakerDubbing = true,
+    this.ambientCinemaGlow = true,
     this.audioEnhancementMode = 'normal',
     this.subtitleFontSize = 22.0,
     this.subtitleColorHex = 0xFFFFFFFF,
@@ -73,6 +76,9 @@ class AppSettings {
   final String defaultQuality;
   final bool autoPlayNext;
   final bool autoSkipIntro;
+  final bool autoSkipRecap;
+  final bool multiSpeakerDubbing;
+  final bool ambientCinemaGlow;
   final String audioEnhancementMode;
   final double subtitleFontSize;
   final int subtitleColorHex;
@@ -143,6 +149,9 @@ class AppSettings {
     String? defaultQuality,
     bool? autoPlayNext,
     bool? autoSkipIntro,
+    bool? autoSkipRecap,
+    bool? multiSpeakerDubbing,
+    bool? ambientCinemaGlow,
     String? audioEnhancementMode,
     double? subtitleFontSize,
     int? subtitleColorHex,
@@ -172,6 +181,9 @@ class AppSettings {
       defaultQuality: defaultQuality ?? this.defaultQuality,
       autoPlayNext: autoPlayNext ?? this.autoPlayNext,
       autoSkipIntro: autoSkipIntro ?? this.autoSkipIntro,
+      autoSkipRecap: autoSkipRecap ?? this.autoSkipRecap,
+      multiSpeakerDubbing: multiSpeakerDubbing ?? this.multiSpeakerDubbing,
+      ambientCinemaGlow: ambientCinemaGlow ?? this.ambientCinemaGlow,
       audioEnhancementMode:
           allowedAudioEnhancementModes.contains(audioEnhancementMode)
               ? audioEnhancementMode!
@@ -221,6 +233,9 @@ class AppSettings {
         'defaultQuality': defaultQuality,
         'autoPlayNext': autoPlayNext,
         'autoSkipIntro': autoSkipIntro,
+        'autoSkipRecap': autoSkipRecap,
+        'multiSpeakerDubbing': multiSpeakerDubbing,
+        'ambientCinemaGlow': ambientCinemaGlow,
         'audioEnhancementMode': audioEnhancementMode,
         'subtitleFontSize': subtitleFontSize,
         'subtitleColorHex': subtitleColorHex,
@@ -275,6 +290,9 @@ class AppSettings {
           allowedQualities.contains(rawQuality) ? rawQuality! : 'auto',
       autoPlayNext: (json['autoPlayNext'] as bool?) ?? true,
       autoSkipIntro: (json['autoSkipIntro'] as bool?) ?? false,
+      autoSkipRecap: (json['autoSkipRecap'] as bool?) ?? false,
+      multiSpeakerDubbing: (json['multiSpeakerDubbing'] as bool?) ?? true,
+      ambientCinemaGlow: (json['ambientCinemaGlow'] as bool?) ?? true,
       audioEnhancementMode: allowedAudioEnhancementModes.contains(rawAudioMode)
           ? rawAudioMode!
           : 'normal',
@@ -326,6 +344,9 @@ class AppSettings {
         other.defaultQuality == defaultQuality &&
         other.autoPlayNext == autoPlayNext &&
         other.autoSkipIntro == autoSkipIntro &&
+        other.autoSkipRecap == autoSkipRecap &&
+        other.multiSpeakerDubbing == multiSpeakerDubbing &&
+        other.ambientCinemaGlow == ambientCinemaGlow &&
         other.audioEnhancementMode == audioEnhancementMode &&
         other.subtitleFontSize == subtitleFontSize &&
         other.subtitleColorHex == subtitleColorHex &&
@@ -356,6 +377,9 @@ class AppSettings {
         defaultQuality,
         autoPlayNext,
         autoSkipIntro,
+        autoSkipRecap,
+        multiSpeakerDubbing,
+        ambientCinemaGlow,
         audioEnhancementMode,
         subtitleFontSize,
         subtitleColorHex,

@@ -16,6 +16,8 @@ class AppBrandLogo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final primaryColor = Theme.of(context).colorScheme.primary;
     final radius = BorderRadius.circular(borderRadius);
     final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0);
     final cacheWidth = (size * dpr).round().clamp(48, 160);
@@ -23,10 +25,10 @@ class AppBrandLogo extends StatelessWidget {
       width: size,
       height: size,
       decoration: BoxDecoration(
-        color: AppTheme.surface,
+        color: colors.surface,
         borderRadius: radius,
         border: showBorder
-            ? Border.all(color: AppTheme.primary.withValues(alpha: 0.4))
+            ? Border.all(color: primaryColor.withValues(alpha: 0.4))
             : null,
       ),
       child: ClipRRect(
@@ -41,12 +43,12 @@ class AppBrandLogo extends StatelessWidget {
           semanticLabel: 'Rạp Phim Trực Tuyến',
           errorBuilder: (context, error, stackTrace) {
             return Container(
-              color: AppTheme.navIndicator,
+              color: primaryColor.withValues(alpha: 0.16),
               alignment: Alignment.center,
               child: Icon(
                 Icons.movie_filter,
                 size: size * 0.56,
-                color: AppTheme.primary,
+                color: primaryColor,
               ),
             );
           },

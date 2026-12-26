@@ -175,6 +175,10 @@ Win32Window::MessageHandler(HWND hwnd,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
   switch (message) {
+    case WM_CLOSE:
+      OnClose();
+      break;
+
     case WM_DESTROY:
       window_handle_ = nullptr;
       Destroy();
@@ -262,6 +266,10 @@ void Win32Window::SetQuitOnClose(bool quit_on_close) {
 bool Win32Window::OnCreate() {
   // No-op; provided for subclasses.
   return true;
+}
+
+void Win32Window::OnClose() {
+  // No-op; provided for subclasses.
 }
 
 void Win32Window::OnDestroy() {

@@ -236,6 +236,9 @@ class _SpeedTrackingPlayerEngine implements AppPlayerEngine {
   Future<void> stepFrame({required bool forward}) async {}
 
   @override
+  Future<void> setPrimary(bool isPrimary) async {}
+
+  @override
   Stream<PlayerSnapshot> get snapshotStream => _controller.stream;
 }
 

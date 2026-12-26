@@ -28,6 +28,7 @@ class DesktopOfflineVault {
   static const int macLength = 16;
   static const int keyLengthBytes = 32;
   static const int mp4ChunkSizeBytes = 512 * 1024;
+  static const int _mp4CheckpointBatchChunks = 8;
   static const int _maxConcurrentSegmentDownloads = 4;
   static const int _progressThrottleMs = 150;
   static const String _keyStorageName = 'movie_platform_desktop_vault_key_v1';
@@ -45,6 +46,13 @@ class DesktopOfflineVault {
   final Uuid _uuid = const Uuid();
 
   SecretKey? _cachedKey;
+  bool _disposed = false;
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _httpClient.close();
+  }
 
   Future<SecretKey> getOrCreateKey() async {
     if (_injectedSecretKey != null) {
@@ -707,7 +715,23 @@ class DesktopOfflineVault {
       onProgress(done, totalCount);
     }
 
-    Future<void> flushChunk(Uint8List plainChunk) async {
+    var chunksSinceCheckpoint = 0;
+
+    Future<void> flushPendingCheckpoint() async {
+      if (chunksSinceCheckpoint <= 0 || chunkEntries.isEmpty) return;
+      await _saveMp4Checkpoint(
+        episodeDir,
+        mediaUrl: mediaUrl,
+        totalBytes: totalHeaderBytes,
+        chunks: chunkEntries,
+      );
+      chunksSinceCheckpoint = 0;
+    }
+
+    Future<void> flushChunk(
+      Uint8List plainChunk, {
+      bool forceCheckpoint = false,
+    }) async {
       final encrypted = await encryptBytes(plainChunk);
       final fileName = 'chunk_${chunkIndex.toString().padLeft(5, '0')}.enc';
       chunkIndex++;
@@ -719,12 +743,11 @@ class DesktopOfflineVault {
         'length': plainChunk.length,
       });
       writtenOffset += plainChunk.length;
-      await _saveMp4Checkpoint(
-        episodeDir,
-        mediaUrl: mediaUrl,
-        totalBytes: totalHeaderBytes,
-        chunks: chunkEntries,
-      );
+      chunksSinceCheckpoint++;
+      if (forceCheckpoint ||
+          chunksSinceCheckpoint >= _mp4CheckpointBatchChunks) {
+        await flushPendingCheckpoint();
+      }
     }
 
     try {
@@ -782,7 +805,9 @@ class DesktopOfflineVault {
       }
 
       if (buffer.length > 0) {
-        await flushChunk(buffer.takeBytes());
+        await flushChunk(buffer.takeBytes(), forceCheckpoint: true);
+      } else if (chunksSinceCheckpoint > 0) {
+        await flushPendingCheckpoint();
       }
 
       if (writtenOffset <= 0 || chunkEntries.isEmpty) {
@@ -816,6 +841,10 @@ class DesktopOfflineVault {
       await _cleanupOrphanedTempFiles(episodeDir);
       if (isCancelled?.call() == true) {
         await _deletePartialDir(episodeDir);
+      } else if (chunksSinceCheckpoint > 0 && chunkEntries.isNotEmpty) {
+        try {
+          await flushPendingCheckpoint();
+        } catch (_) {}
       }
       rethrow;
     }
@@ -878,8 +907,14 @@ class DesktopOfflineVault {
     }
 
     final mp4VaultFile = File(p.join(episodeDir.path, 'mp4_vault.json'));
-    if (playlistName == 'mp4_vault.json' || await mp4VaultFile.exists()) {
+    final hasMp4Vault = await mp4VaultFile.exists();
+    if (playlistName == 'mp4_vault.json' || hasMp4Vault) {
       playlistName = 'video.mp4';
+    }
+
+    final mp4MetadataCache = _Mp4VaultMetadataCache();
+    if (hasMp4Vault) {
+      mp4MetadataCache.metadata = await _loadMp4VaultMetadata(mp4VaultFile);
     }
 
     final token = _uuid.v4().replaceAll('-', '');
@@ -893,7 +928,12 @@ class DesktopOfflineVault {
           expectedEpisodeId: episodeId,
           episodeDir: episodeDir,
           licenseExpiresAt: licenseExpiresAt,
+          mp4MetadataCache: mp4MetadataCache,
         );
+      } on SocketException {
+        // Client closed connection mid-transfer.
+      } on HttpException {
+        // Client aborted HTTP transfer.
       } catch (_) {
         try {
           request.response.statusCode = HttpStatus.internalServerError;
@@ -905,12 +945,77 @@ class DesktopOfflineVault {
     final playlistUrl =
         'http://127.0.0.1:${server.port}/$token/$episodeId/$playlistName';
 
-    return VaultProxySession(
+    return _DesktopVaultProxySession(
       playlistUrl: playlistUrl,
       token: token,
       server: server,
-      onClose: () => server.close(force: true),
+      mp4MetadataCache: mp4MetadataCache,
+      onClose: () async {
+        mp4MetadataCache.clear();
+        await server.close(force: true);
+      },
     );
+  }
+
+  Future<String?> downloadOfflineSubtitle({
+    required String episodeId,
+    required String subtitleUrl,
+    Map<String, String> headers = const {},
+    String? language,
+    bool Function()? isCancelled,
+  }) async {
+    final trimmed = subtitleUrl.trim();
+    if (trimmed.isEmpty) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        !uri.hasScheme ||
+        (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return null;
+    }
+    final response = await _getWithRetry(
+      uri,
+      headers,
+      timeout: const Duration(seconds: 20),
+      errorPrefix: 'Tải phụ đề thất bại',
+      isCancelled: isCancelled,
+    );
+    final content = utf8.decode(response.bodyBytes, allowMalformed: true).trim();
+    if (content.isEmpty) return null;
+
+    final episodeDir = await getEpisodeDirectory(episodeId);
+    final sanitizedLang = (language ?? '')
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9_-]'), '');
+    final fileName =
+        sanitizedLang.isEmpty ? 'subtitle.vtt' : 'subtitle_$sanitizedLang.vtt';
+    final targetFile = File(p.join(episodeDir.path, fileName));
+    await _writeStringAtomically(targetFile, content);
+    return targetFile.path;
+  }
+
+  Future<void> deleteLocalFile(String? filePath) async {
+    final trimmed = filePath?.trim() ?? '';
+    if (trimmed.isEmpty) return;
+    try {
+      final file = File(trimmed);
+      if (await file.exists()) {
+        await file.delete();
+      }
+      final parentDir = file.parent;
+      final root = await _resolveVaultRootIfExists();
+      if (root != null && await parentDir.exists()) {
+        final normalizedRoot = p.normalize(root.path);
+        final normalizedParent = p.normalize(parentDir.path);
+        if (normalizedParent != normalizedRoot &&
+            p.isWithin(normalizedRoot, normalizedParent)) {
+          final isEmpty = await parentDir.list(followLinks: false).isEmpty;
+          if (isEmpty) {
+            await parentDir.delete();
+          }
+        }
+      }
+    } catch (_) {}
   }
 
   Future<void> deleteEpisodeVault(String episodeId) async {
@@ -1001,6 +1106,7 @@ class DesktopOfflineVault {
     required String expectedEpisodeId,
     required Directory episodeDir,
     required DateTime licenseExpiresAt,
+    required _Mp4VaultMetadataCache mp4MetadataCache,
   }) async {
     final segments = request.uri.pathSegments;
     if (segments.length != 3) {
@@ -1030,11 +1136,12 @@ class DesktopOfflineVault {
 
     if (fileName == 'video.mp4') {
       final mp4VaultFile = File(p.join(episodeDir.path, 'mp4_vault.json'));
-      if (await mp4VaultFile.exists()) {
+      if (mp4MetadataCache.metadata != null || await mp4VaultFile.exists()) {
         await _handleMp4ProxyRequest(
           request: request,
           episodeDir: episodeDir,
           mp4VaultFile: mp4VaultFile,
+          metadataCache: mp4MetadataCache,
         );
         return;
       }
@@ -1072,11 +1179,7 @@ class DesktopOfflineVault {
     await request.response.close();
   }
 
-  Future<void> _handleMp4ProxyRequest({
-    required HttpRequest request,
-    required Directory episodeDir,
-    required File mp4VaultFile,
-  }) async {
+  Future<_Mp4VaultMetadata> _loadMp4VaultMetadata(File mp4VaultFile) async {
     final decoded =
         jsonDecode(await mp4VaultFile.readAsString()) as Map<String, dynamic>;
     final totalBytes = (decoded['totalBytes'] as num).toInt();
@@ -1085,7 +1188,58 @@ class DesktopOfflineVault {
     final chunks = rawChunks
         .map((c) => _Mp4VaultChunk.fromJson(c as Map<String, dynamic>))
         .toList(growable: false);
+    final rawChunkSize = (decoded['chunkSize'] as num?)?.toInt() ?? 0;
+    final chunkSize = rawChunkSize > 0
+        ? rawChunkSize
+        : (chunks.isNotEmpty && chunks.first.length > 0
+            ? chunks.first.length
+            : mp4ChunkSizeBytes);
+    return _Mp4VaultMetadata(
+      totalBytes: totalBytes,
+      chunkSize: chunkSize,
+      contentType: contentType,
+      chunks: chunks,
+    );
+  }
 
+  Future<_Mp4VaultMetadata> _getOrLoadMp4VaultMetadata(
+    File mp4VaultFile,
+    _Mp4VaultMetadataCache cache,
+  ) {
+    final cached = cache.metadata;
+    if (cached != null) {
+      return Future<_Mp4VaultMetadata>.value(cached);
+    }
+    final inFlight = cache.loadingFuture;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final future = _loadMp4VaultMetadata(mp4VaultFile).then((meta) {
+      cache.metadata = meta;
+      return meta;
+    }).whenComplete(() {
+      cache.loadingFuture = null;
+    });
+    cache.loadingFuture = future;
+    return future;
+  }
+
+  Future<void> _handleMp4ProxyRequest({
+    required HttpRequest request,
+    required Directory episodeDir,
+    required File mp4VaultFile,
+    required _Mp4VaultMetadataCache metadataCache,
+  }) async {
+    final metadata = await _getOrLoadMp4VaultMetadata(
+      mp4VaultFile,
+      metadataCache,
+    );
+    final totalBytes = metadata.totalBytes;
+    final chunkSize = metadata.chunkSize;
+    final contentType = metadata.contentType;
+    final chunks = metadata.chunks;
+
+    request.response.bufferOutput = false;
     request.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
     request.response.headers.set(HttpHeaders.contentTypeHeader, contentType);
 
@@ -1129,31 +1283,83 @@ class DesktopOfflineVault {
       return;
     }
 
-    for (final chunk in chunks) {
-      final chunkStart = chunk.offset;
-      final chunkEnd = chunkStart + chunk.length - 1;
-      if (chunkEnd < start || chunkStart > end) {
-        continue;
+    if (chunks.isNotEmpty) {
+      var startIndex =
+          chunkSize > 0 ? (start ~/ chunkSize).clamp(0, chunks.length - 1) : 0;
+      while (startIndex > 0 && chunks[startIndex].offset > start) {
+        startIndex--;
+      }
+      while (startIndex < chunks.length &&
+          chunks[startIndex].offset + chunks[startIndex].length - 1 < start) {
+        startIndex++;
       }
 
-      final chunkFile = File(p.join(episodeDir.path, chunk.file));
-      if (!await chunkFile.exists()) {
-        request.response.statusCode = HttpStatus.notFound;
-        await request.response.close();
+      var clientDisconnected = false;
+      unawaited(
+        request.response.done.then(
+          (_) => clientDisconnected = true,
+          onError: (_) => clientDisconnected = true,
+        ),
+      );
+
+      var wroteAnyBytes = false;
+      try {
+        for (var i = startIndex; i < chunks.length; i++) {
+          if (clientDisconnected) {
+            break;
+          }
+          final chunk = chunks[i];
+          final chunkStart = chunk.offset;
+          if (chunkStart > end) {
+            break;
+          }
+          final chunkEnd = chunkStart + chunk.length - 1;
+          if (chunkEnd < start) {
+            continue;
+          }
+
+          final chunkFile = File(p.join(episodeDir.path, chunk.file));
+          if (!await chunkFile.exists()) {
+            if (!wroteAnyBytes) {
+              request.response.statusCode = HttpStatus.notFound;
+            }
+            await request.response.close();
+            return;
+          }
+
+          final decrypted = await decryptBytes(await chunkFile.readAsBytes());
+          if (clientDisconnected) {
+            break;
+          }
+          final sliceStart = start > chunkStart ? start - chunkStart : 0;
+          final sliceEnd =
+              end < chunkEnd ? (end - chunkStart + 1) : decrypted.length;
+          if (sliceEnd > sliceStart) {
+            request.response.add(
+              Uint8List.sublistView(decrypted, sliceStart, sliceEnd),
+            );
+            wroteAnyBytes = true;
+            await request.response.flush();
+          }
+        }
+      } on SocketException {
         return;
-      }
-
-      final decrypted = await decryptBytes(await chunkFile.readAsBytes());
-      final sliceStart = start > chunkStart ? start - chunkStart : 0;
-      final sliceEnd = end < chunkEnd ? (end - chunkStart + 1) : decrypted.length;
-      if (sliceEnd > sliceStart) {
-        request.response.add(
-          Uint8List.sublistView(decrypted, sliceStart, sliceEnd),
-        );
+      } on HttpException {
+        return;
+      } on StateError {
+        return;
       }
     }
 
-    await request.response.close();
+    try {
+      await request.response.close();
+    } on SocketException {
+      // Client closed socket before close completed.
+    } on HttpException {
+      // Client aborted HTTP transfer.
+    } on StateError {
+      // Response stream already closed.
+    }
   }
 
   (int, int)? _parseByteRange(String header, int totalBytes) {
@@ -1553,5 +1759,47 @@ class _Mp4VaultChunk {
       offset: (json['offset'] as num).toInt(),
       length: (json['length'] as num).toInt(),
     );
+  }
+}
+
+class _Mp4VaultMetadata {
+  const _Mp4VaultMetadata({
+    required this.totalBytes,
+    required this.chunkSize,
+    required this.contentType,
+    required this.chunks,
+  });
+
+  final int totalBytes;
+  final int chunkSize;
+  final String contentType;
+  final List<_Mp4VaultChunk> chunks;
+}
+
+class _Mp4VaultMetadataCache {
+  _Mp4VaultMetadata? metadata;
+  Future<_Mp4VaultMetadata>? loadingFuture;
+
+  void clear() {
+    metadata = null;
+    loadingFuture = null;
+  }
+}
+
+class _DesktopVaultProxySession extends VaultProxySession {
+  const _DesktopVaultProxySession({
+    required super.playlistUrl,
+    required super.token,
+    required this._mp4MetadataCache,
+    super.server,
+    super.onClose,
+  });
+
+  final _Mp4VaultMetadataCache _mp4MetadataCache;
+
+  @override
+  Future<void> close() async {
+    _mp4MetadataCache.clear();
+    await super.close();
   }
 }

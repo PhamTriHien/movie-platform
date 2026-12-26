@@ -257,6 +257,106 @@ class _DockedIconButton extends StatelessWidget {
   }
 }
 
+const List<Color> _kAiDubSpeakerColors = <Color>[
+  Color(0xFF38BDF8),
+  Color(0xFFF472B6),
+  Color(0xFF34D399),
+  Color(0xFFFBBF24),
+  Color(0xFFA78BFA),
+  Color(0xFFFB7185),
+  Color(0xFF2DD4BF),
+  Color(0xFFFB923C),
+];
+
+Color _speakerAccentColor(String label) {
+  var hash = 0x811c9dc5;
+  for (final unit in label.trim().toLowerCase().codeUnits) {
+    hash ^= unit;
+    hash = (hash * 0x01000193) & 0x7fffffff;
+  }
+  return _kAiDubSpeakerColors[hash % _kAiDubSpeakerColors.length];
+}
+
+class _AiDubSpeakerBadge extends StatelessWidget {
+  const _AiDubSpeakerBadge({
+    required this.label,
+    this.compact = false,
+  });
+
+  final String label;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = _speakerAccentColor(label);
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 8 : 9,
+        vertical: compact ? 3 : 4,
+      ),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.18),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: accent.withValues(alpha: 0.65)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: compact ? 11 : 11.5,
+                fontWeight: FontWeight.w700,
+                color: accent,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AiDubLiveSpeakerOverlay extends StatelessWidget {
+  const _AiDubLiveSpeakerOverlay({required this.speakerListenable});
+
+  final ValueListenable<String?> speakerListenable;
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: ValueListenableBuilder<String?>(
+        valueListenable: speakerListenable,
+        builder: (context, speaker, _) {
+          final clean = speaker?.trim() ?? '';
+          return AnimatedSwitcher(
+            duration: AppMotion.duration(context, AppMotion.fast),
+            child: clean.isNotEmpty
+                ? DecoratedBox(
+                    key: ValueKey(clean),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: _AiDubSpeakerBadge(label: clean, compact: true),
+                  )
+                : const SizedBox.shrink(key: ValueKey('dub-speaker-idle')),
+          );
+        },
+      ),
+    );
+  }
+}
+
 class _TopCinemaBar extends StatelessWidget {
   const _TopCinemaBar({
     required this.title,
@@ -265,9 +365,11 @@ class _TopCinemaBar extends StatelessWidget {
     required this.isDesktop,
     required this.isWeb,
     required this.isTouch,
+    this.showHandoff = false,
     required this.showPip,
     required this.isAlwaysOnTop,
     required this.onBack,
+    this.onOpenHandoff,
     required this.onToggleAlwaysOnTop,
     required this.onEnterPip,
     required this.onLockTouch,
@@ -279,9 +381,11 @@ class _TopCinemaBar extends StatelessWidget {
   final bool isDesktop;
   final bool isWeb;
   final bool isTouch;
+  final bool showHandoff;
   final bool showPip;
   final bool isAlwaysOnTop;
   final VoidCallback onBack;
+  final VoidCallback? onOpenHandoff;
   final VoidCallback onToggleAlwaysOnTop;
   final VoidCallback onEnterPip;
   final VoidCallback onLockTouch;
@@ -363,25 +467,29 @@ class _TopCinemaBar extends StatelessWidget {
                         color: Colors.black.withValues(alpha: 0.55),
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
-                          color: AppTheme.primary.withValues(alpha: 0.7),
+                          color: AppThemeColors.of(context)
+                              .primary
+                              .withValues(alpha: 0.7),
                         ),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Icon(
+                          Icon(
                             Icons.bedtime_outlined,
                             size: 13,
-                            color: AppTheme.primary,
+                            color: AppThemeColors.of(context).primary,
                           ),
                           const SizedBox(width: 4),
                           Text(
                             formatDurationShort(remaining.inSeconds),
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w700,
-                              color: AppTheme.primary,
-                              fontFeatures: [FontFeature.tabularFigures()],
+                              color: AppThemeColors.of(context).primary,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                             ),
                           ),
                         ],
@@ -391,14 +499,23 @@ class _TopCinemaBar extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
+              if (showHandoff && onOpenHandoff != null) ...[
+                _GlassCircleButton(
+                  tooltip: 'Chuyển phát sang thiết bị khác',
+                  icon: Icons.cast_connected_rounded,
+                  onPressed: onOpenHandoff!,
+                ),
+                const SizedBox(width: 8),
+              ],
               if (isDesktop && !isWeb) ...[
                 _GlassCircleButton(
                   tooltip: isAlwaysOnTop ? 'Bỏ ghim nổi' : 'Ghim cửa sổ nổi',
                   icon: isAlwaysOnTop
                       ? Icons.push_pin_rounded
                       : Icons.push_pin_outlined,
-                  iconColor:
-                      isAlwaysOnTop ? AppTheme.primary : AppTheme.textPrimary,
+                  iconColor: isAlwaysOnTop
+                      ? AppThemeColors.of(context).primary
+                      : AppTheme.textPrimary,
                   onPressed: onToggleAlwaysOnTop,
                 ),
                 if (showPip) const SizedBox(width: 8),
@@ -462,7 +579,7 @@ class _GlassCircleButton extends StatelessWidget {
             ),
             border: Border.all(
               color: isFocused
-                  ? AppTheme.primary
+                  ? AppThemeColors.of(context).primary
                   : Colors.white.withValues(alpha: 0.14),
               width: isFocused ? 2.0 : 1.0,
             ),
@@ -481,6 +598,7 @@ class _PlayerPillButton extends StatelessWidget {
     this.highlighted = false,
     this.focused = false,
     this.showWarningDot = false,
+    this.unreadBadgeCount = 0,
   });
 
   final String? label;
@@ -488,9 +606,11 @@ class _PlayerPillButton extends StatelessWidget {
   final bool highlighted;
   final bool focused;
   final bool showWarningDot;
+  final int unreadBadgeCount;
 
   @override
   Widget build(BuildContext context) {
+    final accent = AppThemeColors.of(context).primary;
     return Container(
       padding: EdgeInsets.symmetric(
         horizontal: label == null ? 8 : 10,
@@ -498,14 +618,14 @@ class _PlayerPillButton extends StatelessWidget {
       ),
       decoration: BoxDecoration(
         color: highlighted
-            ? AppTheme.navIndicator
+            ? accent.withValues(alpha: 0.18)
             : Colors.white.withValues(alpha: 0.08),
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
           color: focused
-              ? AppTheme.primary
+              ? accent
               : highlighted
-                  ? AppTheme.primary.withValues(alpha: 0.65)
+                  ? accent.withValues(alpha: 0.65)
                   : Colors.white.withValues(alpha: 0.14),
           width: focused ? 2.0 : 1.0,
         ),
@@ -520,9 +640,34 @@ class _PlayerPillButton extends StatelessWidget {
                 Icon(
                   icon,
                   size: 16,
-                  color: highlighted ? AppTheme.primary : AppTheme.textPrimary,
+                  color: highlighted ? accent : AppTheme.textPrimary,
                 ),
-                if (showWarningDot)
+                if (unreadBadgeCount > 0)
+                  Positioned(
+                    top: -5,
+                    right: -6,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 0.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppTheme.danger,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: Colors.black, width: 1),
+                      ),
+                      child: Text(
+                        unreadBadgeCount > 9 ? '9+' : '$unreadBadgeCount',
+                        style: const TextStyle(
+                          fontSize: 9,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white,
+                          height: 1.1,
+                        ),
+                      ),
+                    ),
+                  )
+                else if (showWarningDot)
                   Positioned(
                     top: -2,
                     right: -2,
@@ -552,7 +697,7 @@ class _PlayerPillButton extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
-                  color: highlighted ? AppTheme.primary : AppTheme.textPrimary,
+                  color: highlighted ? accent : AppTheme.textPrimary,
                 ),
               ),
             ),
@@ -622,18 +767,24 @@ class _PlayerSourceMenuButtonState extends State<_PlayerSourceMenuButton> {
 class _CinemaScrubber extends StatefulWidget {
   const _CinemaScrubber({
     this.focusNode,
-    required this.position,
-    required this.buffered,
-    required this.duration,
+    required this.playbackSnapshotListenable,
+    this.skipMarkers,
+    this.abLoopStart,
+    this.abLoopEnd,
+    required this.trickplayCuesListenable,
+    this.trickplayImageHeaders,
     required this.isDesktop,
     required this.onSeek,
     required this.onInteract,
   });
 
   final FocusNode? focusNode;
-  final Duration position;
-  final Duration buffered;
-  final Duration duration;
+  final ValueListenable<PlayerSnapshot> playbackSnapshotListenable;
+  final SkipMarkers? skipMarkers;
+  final Duration? abLoopStart;
+  final Duration? abLoopEnd;
+  final ValueListenable<List<TrickplayCue>> trickplayCuesListenable;
+  final Map<String, String>? trickplayImageHeaders;
   final bool isDesktop;
   final ValueChanged<Duration> onSeek;
   final VoidCallback onInteract;
@@ -643,11 +794,17 @@ class _CinemaScrubber extends StatefulWidget {
 }
 
 class _CinemaScrubberState extends State<_CinemaScrubber> {
-  bool _isHovering = false;
-  bool _isDragging = false;
-  bool _isFocused = false;
-  double? _hoverFraction;
-  double? _dragFraction;
+  final ValueNotifier<ScrubberInteractionState> _interactionNotifier =
+      ValueNotifier<ScrubberInteractionState>(const ScrubberInteractionState());
+  Timer? _tvScrubCommitTimer;
+  Duration? _tvScrubTarget;
+
+  @override
+  void dispose() {
+    _tvScrubCommitTimer?.cancel();
+    _interactionNotifier.dispose();
+    super.dispose();
+  }
 
   double _fractionForDx(double dx, double width) {
     if (width <= 0) return 0.0;
@@ -655,19 +812,55 @@ class _CinemaScrubberState extends State<_CinemaScrubber> {
   }
 
   void _seekFromFraction(double fraction) {
-    final totalMs = widget.duration.inMilliseconds;
+    final totalMs =
+        widget.playbackSnapshotListenable.value.duration.inMilliseconds;
     if (totalMs <= 0) return;
     final targetMs = (totalMs * fraction.clamp(0.0, 1.0)).round();
     widget.onSeek(Duration(milliseconds: targetMs));
   }
 
-  void _seekByDeltaSeconds(int deltaSeconds) {
-    final totalMs = widget.duration.inMilliseconds;
+  void _commitTvScrub() {
+    _tvScrubCommitTimer?.cancel();
+    _tvScrubCommitTimer = null;
+    final target = _tvScrubTarget;
+    _tvScrubTarget = null;
+    _interactionNotifier.value =
+        _interactionNotifier.value.copyWith(clearTvScrubFraction: true);
+    if (target != null) {
+      widget.onSeek(target);
+    }
+  }
+
+  void _cancelTvScrub() {
+    _tvScrubCommitTimer?.cancel();
+    _tvScrubCommitTimer = null;
+    _tvScrubTarget = null;
+    if (_interactionNotifier.value.tvScrubFraction != null) {
+      _interactionNotifier.value =
+          _interactionNotifier.value.copyWith(clearTvScrubFraction: true);
+    }
+  }
+
+  void _stepFocusedScrub(int deltaSeconds) {
+    final snap = widget.playbackSnapshotListenable.value;
+    final totalMs = snap.duration.inMilliseconds;
     if (totalMs <= 0) return;
     widget.onInteract();
-    final targetMs =
-        (widget.position.inMilliseconds + deltaSeconds * 1000).clamp(0, totalMs);
-    widget.onSeek(Duration(milliseconds: targetMs));
+    final baseMs = (_tvScrubTarget ?? snap.position).inMilliseconds;
+    final targetMs = (baseMs + deltaSeconds * 1000).clamp(0, totalMs);
+    if (PlatformInfo.isAndroidTv) {
+      _tvScrubTarget = Duration(milliseconds: targetMs);
+      _interactionNotifier.value = _interactionNotifier.value.copyWith(
+        tvScrubFraction: targetMs / totalMs,
+      );
+      _tvScrubCommitTimer?.cancel();
+      _tvScrubCommitTimer = Timer(
+        const Duration(milliseconds: 350),
+        _commitTvScrub,
+      );
+    } else {
+      widget.onSeek(Duration(milliseconds: targetMs));
+    }
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
@@ -676,35 +869,41 @@ class _CinemaScrubberState extends State<_CinemaScrubber> {
     }
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowLeft) {
-      _seekByDeltaSeconds(-10);
+      _stepFocusedScrub(-10);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowRight) {
-      _seekByDeltaSeconds(10);
+      _stepFocusedScrub(10);
       return KeyEventResult.handled;
+    }
+    if (_tvScrubTarget != null) {
+      if (key == LogicalKeyboardKey.select ||
+          key == LogicalKeyboardKey.enter ||
+          key == LogicalKeyboardKey.numpadEnter) {
+        _commitTvScrub();
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.escape ||
+          key == LogicalKeyboardKey.goBack) {
+        _cancelTvScrub();
+        return KeyEventResult.handled;
+      }
     }
     return KeyEventResult.ignored;
   }
 
   @override
   Widget build(BuildContext context) {
-    final totalMs = widget.duration.inMilliseconds;
-    final currentFraction = totalMs > 0
-        ? (widget.position.inMilliseconds / totalMs).clamp(0.0, 1.0)
-        : 0.0;
-    final bufferedFraction = totalMs > 0
-        ? (widget.buffered.inMilliseconds / totalMs).clamp(0.0, 1.0)
-        : 0.0;
-    final effectiveFraction =
-        _isDragging ? (_dragFraction ?? currentFraction) : currentFraction;
-    final isExpanded = _isHovering || _isDragging || _isFocused;
+    final primaryColor = AppThemeColors.of(context).primary;
 
     return Focus(
       focusNode: widget.focusNode,
       onFocusChange: (focused) {
-        if (_isFocused != focused) {
-          setState(() => _isFocused = focused);
+        if (!focused && _tvScrubTarget != null) {
+          _commitTvScrub();
         }
+        _interactionNotifier.value =
+            _interactionNotifier.value.copyWith(isFocused: focused);
         if (focused) {
           widget.onInteract();
         }
@@ -713,190 +912,154 @@ class _CinemaScrubberState extends State<_CinemaScrubber> {
       child: LayoutBuilder(
         builder: (context, constraints) {
           final width = constraints.maxWidth;
-          final previewFraction = _isDragging
-              ? _dragFraction
-              : (_isFocused
-                  ? effectiveFraction
-                  : (widget.isDesktop ? _hoverFraction : null));
-          final previewSeconds = totalMs > 0 && previewFraction != null
-              ? ((totalMs * previewFraction) / 1000).round()
-              : null;
 
           return MouseRegion(
-            cursor: totalMs > 0
-                ? SystemMouseCursors.click
-                : MouseCursor.defer,
-            onEnter: (_) => setState(() => _isHovering = true),
-            onExit: (_) => setState(() {
-              _isHovering = false;
-              _hoverFraction = null;
-            }),
+            cursor: SystemMouseCursors.click,
+            onEnter: (_) {
+              _interactionNotifier.value =
+                  _interactionNotifier.value.copyWith(isHovering: true);
+            },
+            onExit: (_) {
+              _interactionNotifier.value = _interactionNotifier.value.copyWith(
+                isHovering: false,
+                clearHoverFraction: true,
+              );
+            },
             onHover: (event) {
               widget.onInteract();
-              setState(() {
-                _hoverFraction = _fractionForDx(event.localPosition.dx, width);
-              });
+              _interactionNotifier.value = _interactionNotifier.value.copyWith(
+                isHovering: true,
+                hoverFraction: _fractionForDx(event.localPosition.dx, width),
+              );
             },
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTapDown: totalMs > 0
-                  ? (details) {
-                      widget.onInteract();
-                      _seekFromFraction(
-                        _fractionForDx(details.localPosition.dx, width),
-                      );
-                    }
-                  : null,
-              onHorizontalDragStart: totalMs > 0
-                  ? (details) {
-                      widget.onInteract();
-                      setState(() {
-                        _isDragging = true;
-                        _dragFraction = _fractionForDx(
-                          details.localPosition.dx,
-                          width,
-                        );
-                      });
-                    }
-                  : null,
-              onHorizontalDragUpdate: totalMs > 0
-                  ? (details) {
-                      widget.onInteract();
-                      setState(() {
-                        _dragFraction = _fractionForDx(
-                          details.localPosition.dx,
-                          width,
-                        );
-                      });
-                    }
-                  : null,
-              onHorizontalDragEnd: totalMs > 0
-                  ? (_) {
-                      final target = _dragFraction;
-                      setState(() {
-                        _isDragging = false;
-                        _dragFraction = null;
-                      });
-                      if (target != null) {
-                        _seekFromFraction(target);
-                      }
-                    }
-                  : null,
+              onTapDown: (details) {
+                if (widget.playbackSnapshotListenable.value.duration <= Duration.zero) {
+                  return;
+                }
+                widget.onInteract();
+                _seekFromFraction(
+                  _fractionForDx(details.localPosition.dx, width),
+                );
+              },
+              onHorizontalDragStart: (details) {
+                if (widget.playbackSnapshotListenable.value.duration <= Duration.zero) {
+                  return;
+                }
+                widget.onInteract();
+                _interactionNotifier.value = _interactionNotifier.value.copyWith(
+                  isDragging: true,
+                  dragFraction: _fractionForDx(details.localPosition.dx, width),
+                );
+              },
+              onHorizontalDragUpdate: (details) {
+                if (!_interactionNotifier.value.isDragging) return;
+                widget.onInteract();
+                _interactionNotifier.value = _interactionNotifier.value.copyWith(
+                  dragFraction: _fractionForDx(details.localPosition.dx, width),
+                );
+              },
+              onHorizontalDragEnd: (_) {
+                final target = _interactionNotifier.value.dragFraction;
+                _interactionNotifier.value = _interactionNotifier.value.copyWith(
+                  isDragging: false,
+                  clearDragFraction: true,
+                );
+                if (target != null) {
+                  _seekFromFraction(target);
+                }
+              },
               onHorizontalDragCancel: () {
-                setState(() {
-                  _isDragging = false;
-                  _dragFraction = null;
-                });
+                _interactionNotifier.value = _interactionNotifier.value.copyWith(
+                  isDragging: false,
+                  clearDragFraction: true,
+                );
               },
               child: SizedBox(
                 height: 26,
+                width: width,
                 child: Stack(
                   clipBehavior: Clip.none,
                   alignment: Alignment.centerLeft,
                   children: [
-                    if (previewSeconds != null &&
-                        previewFraction != null &&
-                        isExpanded)
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 24,
-                        child: Align(
-                          alignment: Alignment(previewFraction * 2 - 1, 0),
-                          child: IgnorePointer(
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(minWidth: 52),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: const Color(0xE60B0D14),
-                                  borderRadius: BorderRadius.circular(6),
-                                  border: Border.all(
-                                    color: _isFocused
-                                        ? AppTheme.primary
-                                        : Colors.white24,
-                                    width: _isFocused ? 1.5 : 1.0,
-                                  ),
-                                ),
-                                child: Text(
-                                  formatDurationShort(previewSeconds),
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    color: AppTheme.textPrimary,
-                                    fontFeatures: [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
+                    RepaintBoundary(
+                      child: CustomPaint(
+                        size: Size(width, 26),
+                        painter: CinemaScrubberPainter(
+                          playbackSnapshotListenable:
+                              widget.playbackSnapshotListenable,
+                          interactionListenable: _interactionNotifier,
+                          skipMarkers: widget.skipMarkers,
+                          abLoopStart: widget.abLoopStart,
+                          abLoopEnd: widget.abLoopEnd,
+                          primaryColor: primaryColor,
                         ),
-                      ),
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 120),
-                      height: isExpanded ? 7.0 : 3.0,
-                      width: width,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.2),
-                        borderRadius: BorderRadius.circular(999),
-                        border: _isFocused
-                            ? Border.all(color: AppTheme.primary, width: 1.5)
-                            : null,
-                      ),
-                      child: Stack(
-                        children: [
-                          FractionallySizedBox(
-                            widthFactor: bufferedFraction,
-                            alignment: Alignment.centerLeft,
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.38),
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                            ),
-                          ),
-                          FractionallySizedBox(
-                            widthFactor: effectiveFraction,
-                            alignment: Alignment.centerLeft,
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: AppTheme.primary,
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                            ),
-                          ),
-                        ],
                       ),
                     ),
-                    if (totalMs > 0)
-                      Positioned(
-                        left: (effectiveFraction * width - (isExpanded ? 6.5 : 0))
-                            .clamp(0.0, math.max(0.0, width - 13.0)),
-                        child: AnimatedScale(
-                          scale: isExpanded ? 1.0 : 0.0,
-                          duration: const Duration(milliseconds: 120),
-                          child: Container(
-                            width: 13,
-                            height: 13,
-                            decoration: const BoxDecoration(
-                              color: AppTheme.primary,
-                              shape: BoxShape.circle,
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black54,
-                                  blurRadius: 4,
-                                ),
-                              ],
+                    ListenableBuilder(
+                      listenable: Listenable.merge([
+                        widget.playbackSnapshotListenable,
+                        _interactionNotifier,
+                        widget.trickplayCuesListenable,
+                      ]),
+                      builder: (context, _) {
+                        final interaction = _interactionNotifier.value;
+                        if (!interaction.isExpanded) {
+                          return const SizedBox.shrink();
+                        }
+                        final snap = widget.playbackSnapshotListenable.value;
+                        final totalMs = snap.duration.inMilliseconds;
+                        if (totalMs <= 0) return const SizedBox.shrink();
+                        final currentFraction =
+                            (snap.position.inMilliseconds / totalMs)
+                                .clamp(0.0, 1.0);
+                        final previewFraction = interaction.isDragging
+                            ? interaction.dragFraction
+                            : (interaction.tvScrubFraction ??
+                                (interaction.isFocused
+                                    ? currentFraction
+                                    : (widget.isDesktop
+                                        ? interaction.hoverFraction
+                                        : null)));
+                        if (previewFraction == null) {
+                          return const SizedBox.shrink();
+                        }
+                        final previewPos = Duration(
+                          milliseconds:
+                              (totalMs * previewFraction.clamp(0.0, 1.0))
+                                  .round(),
+                        );
+                        final cues = widget.trickplayCuesListenable.value;
+                        final hasCue = findTrickplayCueAt(
+                              cues,
+                              previewPos.inMilliseconds / 1000.0,
+                            ) !=
+                            null;
+                        const thumbCardWidth = 176.0;
+                        final cardWidth = hasCue ? thumbCardWidth : 68.0;
+                        final left = TrickplayPreviewCard.clampedLeft(
+                          fraction: previewFraction,
+                          trackWidth: width,
+                          cardWidth: cardWidth,
+                        );
+                        return Positioned(
+                          left: left,
+                          bottom: 30,
+                          child: IgnorePointer(
+                            child: TrickplayPreviewCard(
+                              position: previewPos,
+                              duration: snap.duration,
+                              cues: cues,
+                              imageHeaders: widget.trickplayImageHeaders,
+                              previewWidth: thumbCardWidth,
+                              highlighted: interaction.isFocused ||
+                                  interaction.tvScrubFraction != null,
                             ),
                           ),
-                        ),
-                      ),
+                        );
+                      },
+                    ),
                   ],
                 ),
               ),
@@ -908,12 +1071,13 @@ class _CinemaScrubberState extends State<_CinemaScrubber> {
   }
 }
 
-class _PreRollAdOverlay extends StatelessWidget {
+class _PreRollAdOverlay extends StatefulWidget {
   const _PreRollAdOverlay({
     required this.slot,
     required this.secondsRemaining,
     required this.canSkip,
     required this.skipRemainingSeconds,
+    this.onVisible,
     required this.onSkip,
     required this.onTapAd,
   });
@@ -922,11 +1086,33 @@ class _PreRollAdOverlay extends StatelessWidget {
   final int secondsRemaining;
   final bool canSkip;
   final int skipRemainingSeconds;
+  final VoidCallback? onVisible;
   final VoidCallback onSkip;
   final VoidCallback onTapAd;
 
   @override
+  State<_PreRollAdOverlay> createState() => _PreRollAdOverlayState();
+}
+
+class _PreRollAdOverlayState extends State<_PreRollAdOverlay> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        widget.onVisible?.call();
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final slot = widget.slot;
+    final secondsRemaining = widget.secondsRemaining;
+    final canSkip = widget.canSkip;
+    final skipRemainingSeconds = widget.skipRemainingSeconds;
+    final onSkip = widget.onSkip;
+    final onTapAd = widget.onTapAd;
     return Container(
       color: Colors.black.withValues(alpha: 0.9),
       padding: const EdgeInsets.all(24),
@@ -998,6 +1184,11 @@ class _BottomCinemaBar extends StatelessWidget {
     required this.snapshot,
     required this.playbackSnapshotListenable,
     this.scrubberFocusNode,
+    this.skipMarkers,
+    this.abLoopStart,
+    this.abLoopEnd,
+    required this.trickplayCuesListenable,
+    this.trickplayImageHeaders,
     required this.sources,
     required this.selectedSourceId,
     required this.hasEpisodes,
@@ -1010,6 +1201,7 @@ class _BottomCinemaBar extends StatelessWidget {
     this.hasWatchParty = false,
     this.isWatchPartyOpen = false,
     this.watchPartyCount = 0,
+    this.watchPartyUnreadCountListenable,
     this.hasSubtitles = true,
     required this.isSubtitlesOpen,
     required this.isSubtitleActive,
@@ -1044,6 +1236,11 @@ class _BottomCinemaBar extends StatelessWidget {
   final PlayerSnapshot snapshot;
   final ValueListenable<PlayerSnapshot> playbackSnapshotListenable;
   final FocusNode? scrubberFocusNode;
+  final SkipMarkers? skipMarkers;
+  final Duration? abLoopStart;
+  final Duration? abLoopEnd;
+  final ValueListenable<List<TrickplayCue>> trickplayCuesListenable;
+  final Map<String, String>? trickplayImageHeaders;
   final List<PlaybackSource> sources;
   final String? selectedSourceId;
   final bool hasEpisodes;
@@ -1056,6 +1253,7 @@ class _BottomCinemaBar extends StatelessWidget {
   final bool hasWatchParty;
   final bool isWatchPartyOpen;
   final int watchPartyCount;
+  final ValueListenable<int>? watchPartyUnreadCountListenable;
   final bool hasSubtitles;
   final bool isSubtitlesOpen;
   final bool isSubtitleActive;
@@ -1092,9 +1290,142 @@ class _BottomCinemaBar extends StatelessWidget {
     return formatPlaybackServerDisplayLabel(sources[idx], idx);
   }
 
+  void _showCompactOverflowSheet(BuildContext context) {
+    onInteract();
+    final colors = AppThemeColors.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: colors.surface,
+      builder: (sheetContext) {
+        return SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (hasEpisodes)
+                  ListTile(
+                    leading: const Icon(Icons.view_list_rounded),
+                    title: Text(
+                      currentEpisodeNumber != null
+                          ? 'Danh sách tập (Tập $currentEpisodeNumber/$totalEpisodes)'
+                          : 'Danh sách tập ($totalEpisodes tập)',
+                    ),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      onToggleEpisodes();
+                    },
+                  ),
+                if (hasSubtitles)
+                  ListTile(
+                    leading: Icon(
+                      Icons.subtitles_outlined,
+                      color: isSubtitleActive ? colors.primary : null,
+                    ),
+                    title: const Text('Phụ đề & Kiểu chữ'),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      onToggleSubtitles();
+                    },
+                  ),
+                if (hasAiDub)
+                  ListTile(
+                    leading: Icon(
+                      Icons.record_voice_over_outlined,
+                      color: isAiDubActive ? colors.primary : null,
+                    ),
+                    title: const Text('Lồng tiếng AI'),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      onToggleAiDub();
+                    },
+                  ),
+                if (hasWatchParty && onToggleWatchParty != null)
+                  ListTile(
+                    leading: const Icon(Icons.groups_outlined),
+                    title: Text(
+                      watchPartyCount > 0
+                          ? 'Xem chung ($watchPartyCount người)'
+                          : 'Xem chung',
+                    ),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      onToggleWatchParty!();
+                    },
+                  ),
+                if (hasCommunity)
+                  ListTile(
+                    leading: const Icon(Icons.forum_outlined),
+                    title: Text(
+                      communityCount > 0
+                          ? 'Bình luận & Đánh giá ($communityCount)'
+                          : 'Bình luận & Đánh giá',
+                    ),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      onToggleCommunity();
+                    },
+                  ),
+                if (sources.length > 1)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Máy chủ phát',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (var i = 0; i < sources.length; i++)
+                              ChoiceChip(
+                                label: Text(
+                                  formatPlaybackServerDisplayLabel(
+                                    sources[i],
+                                    i,
+                                  ),
+                                ),
+                                selected: sources[i].id == selectedSourceId,
+                                onSelected: (_) {
+                                  Navigator.of(sheetContext).pop();
+                                  onSourceChanged(sources[i].id);
+                                },
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ListTile(
+                  leading: const Icon(Icons.settings_rounded),
+                  title: const Text('Cài đặt phát'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    onToggleSettings();
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
     final width = MediaQuery.sizeOf(context).width;
+    final isNarrowPhone = width < 430;
     final showVolumeSlider = width >= 640;
 
     return DecoratedBox(
@@ -1117,19 +1448,17 @@ class _BottomCinemaBar extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              RepaintBoundary(
-                child: ValueListenableBuilder<PlayerSnapshot>(
-                  valueListenable: playbackSnapshotListenable,
-                  builder: (context, liveSnapshot, _) => _CinemaScrubber(
-                    focusNode: scrubberFocusNode,
-                    position: liveSnapshot.position,
-                    buffered: liveSnapshot.bufferedPosition,
-                    duration: liveSnapshot.duration,
-                    isDesktop: isDesktop,
-                    onSeek: onSeek,
-                    onInteract: onInteract,
-                  ),
-                ),
+              _CinemaScrubber(
+                focusNode: scrubberFocusNode,
+                playbackSnapshotListenable: playbackSnapshotListenable,
+                skipMarkers: skipMarkers,
+                abLoopStart: abLoopStart,
+                abLoopEnd: abLoopEnd,
+                trickplayCuesListenable: trickplayCuesListenable,
+                trickplayImageHeaders: trickplayImageHeaders,
+                isDesktop: isDesktop,
+                onSeek: onSeek,
+                onInteract: onInteract,
               ),
               const SizedBox(height: 4),
               Row(
@@ -1147,7 +1476,7 @@ class _BottomCinemaBar extends StatelessWidget {
                               snapshot.isPlaying
                                   ? Icons.pause_rounded
                                   : Icons.play_arrow_rounded,
-                              color: AppTheme.primary,
+                              color: colors.primary,
                               size: 26,
                             ),
                           ),
@@ -1163,7 +1492,7 @@ class _BottomCinemaBar extends StatelessWidget {
                             visualDensity: VisualDensity.compact,
                             icon: const Icon(Icons.forward_10, size: 20),
                           ),
-                          if (hasNextEpisode)
+                          if (hasNextEpisode && !isNarrowPhone)
                             IconButton(
                               tooltip: 'Tập tiếp theo',
                               onPressed: onNextEpisode,
@@ -1173,17 +1502,18 @@ class _BottomCinemaBar extends StatelessWidget {
                                 size: 24,
                               ),
                             ),
-                          IconButton(
-                            tooltip: isMuted ? 'Bật tiếng' : 'Tắt tiếng',
-                            onPressed: onToggleMute,
-                            visualDensity: VisualDensity.compact,
-                            icon: Icon(
-                              isMuted
-                                  ? Icons.volume_off_rounded
-                                  : Icons.volume_up_rounded,
-                              size: 20,
+                          if (!isNarrowPhone)
+                            IconButton(
+                              tooltip: isMuted ? 'Bật tiếng' : 'Tắt tiếng',
+                              onPressed: onToggleMute,
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(
+                                isMuted
+                                    ? Icons.volume_off_rounded
+                                    : Icons.volume_up_rounded,
+                                size: 20,
+                              ),
                             ),
-                          ),
                           if (showVolumeSlider)
                             SizedBox(
                               width: 72,
@@ -1245,128 +1575,199 @@ class _BottomCinemaBar extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  if (hasEpisodes) ...[
+                  if (isNarrowPhone) ...[
+                    if (watchPartyUnreadCountListenable != null)
+                      ValueListenableBuilder<int>(
+                        valueListenable: watchPartyUnreadCountListenable!,
+                        builder: (context, unread, _) => Tooltip(
+                          message: 'Thêm tùy chọn',
+                          child: TvFocusable(
+                            trackHover: false,
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: () => _showCompactOverflowSheet(context),
+                            showFocusRing: false,
+                            builder: (context, isFocused, isHovered) =>
+                                _PlayerPillButton(
+                              icon: Icons.more_vert_rounded,
+                              highlighted: isEpisodesOpen ||
+                                  isSubtitlesOpen ||
+                                  isAiDubOpen ||
+                                  isWatchPartyOpen ||
+                                  isSettingsOpen,
+                              focused: isFocused,
+                              showWarningDot: isAiDubError,
+                              unreadBadgeCount: unread,
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      Tooltip(
+                        message: 'Thêm tùy chọn',
+                        child: TvFocusable(
+                          trackHover: false,
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () => _showCompactOverflowSheet(context),
+                          showFocusRing: false,
+                          builder: (context, isFocused, isHovered) =>
+                              _PlayerPillButton(
+                            icon: Icons.more_vert_rounded,
+                            highlighted: isEpisodesOpen ||
+                                isSubtitlesOpen ||
+                                isAiDubOpen ||
+                                isWatchPartyOpen ||
+                                isSettingsOpen,
+                            focused: isFocused,
+                            showWarningDot: isAiDubError,
+                          ),
+                        ),
+                      ),
+                    const SizedBox(width: 4),
+                  ] else ...[
+                    if (hasEpisodes) ...[
+                      Tooltip(
+                        message: 'Danh sách tập',
+                        child: TvFocusable(
+                          trackHover: false,
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: onToggleEpisodes,
+                          showFocusRing: false,
+                          builder: (context, isFocused, isHovered) =>
+                              _PlayerPillButton(
+                            icon: Icons.view_list_rounded,
+                            label: currentEpisodeNumber != null
+                                ? 'Tập $currentEpisodeNumber/$totalEpisodes'
+                                : '$totalEpisodes tập',
+                            highlighted: isEpisodesOpen,
+                            focused: isFocused,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    if (hasCommunity) ...[
+                      Tooltip(
+                        message: 'Bình luận & Đánh giá',
+                        child: TvFocusable(
+                          trackHover: false,
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: onToggleCommunity,
+                          showFocusRing: false,
+                          builder: (context, isFocused, isHovered) =>
+                              _PlayerPillButton(
+                            icon: Icons.forum_outlined,
+                            label: communityCount > 0 ? '$communityCount' : null,
+                            highlighted: isCommunityOpen,
+                            focused: isFocused,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    if (hasWatchParty && onToggleWatchParty != null) ...[
+                      Tooltip(
+                        message: 'Xem chung',
+                        child: TvFocusable(
+                          trackHover: false,
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: onToggleWatchParty,
+                          showFocusRing: false,
+                          builder: (context, isFocused, isHovered) {
+                            final unreadListenable =
+                                watchPartyUnreadCountListenable;
+                            if (unreadListenable == null) {
+                              return _PlayerPillButton(
+                                icon: Icons.groups_outlined,
+                                label: watchPartyCount > 0
+                                    ? '$watchPartyCount'
+                                    : null,
+                                highlighted: isWatchPartyOpen,
+                                focused: isFocused,
+                              );
+                            }
+                            return ValueListenableBuilder<int>(
+                              valueListenable: unreadListenable,
+                              builder: (context, unread, _) =>
+                                  _PlayerPillButton(
+                                icon: Icons.groups_outlined,
+                                label: watchPartyCount > 0
+                                    ? '$watchPartyCount'
+                                    : null,
+                                highlighted: isWatchPartyOpen,
+                                focused: isFocused,
+                                unreadBadgeCount:
+                                    isWatchPartyOpen ? 0 : unread,
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    if (sources.length > 1) ...[
+                      _PlayerSourceMenuButton(
+                        sources: sources,
+                        selectedSourceId: selectedSourceId,
+                        activeLabel: _activeSourceLabel(),
+                        onOpened: onInteract,
+                        onSelected: onSourceChanged,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    if (hasSubtitles) ...[
+                      Tooltip(
+                        message: 'Phụ đề',
+                        child: TvFocusable(
+                          trackHover: false,
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: onToggleSubtitles,
+                          showFocusRing: false,
+                          builder: (context, isFocused, isHovered) =>
+                              _PlayerPillButton(
+                            icon: Icons.subtitles_outlined,
+                            highlighted: isSubtitlesOpen || isSubtitleActive,
+                            focused: isFocused,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    if (hasAiDub) ...[
+                      Tooltip(
+                        message: 'Lồng tiếng AI',
+                        child: TvFocusable(
+                          trackHover: false,
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: onToggleAiDub,
+                          showFocusRing: false,
+                          builder: (context, isFocused, isHovered) =>
+                              _PlayerPillButton(
+                            icon: Icons.record_voice_over_outlined,
+                            highlighted: isAiDubOpen || isAiDubActive,
+                            focused: isFocused,
+                            showWarningDot: isAiDubError,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                     Tooltip(
-                      message: 'Danh sách tập',
+                      message: 'Cài đặt phát',
                       child: TvFocusable(
                         trackHover: false,
                         borderRadius: BorderRadius.circular(8),
-                        onTap: onToggleEpisodes,
+                        onTap: onToggleSettings,
                         showFocusRing: false,
                         builder: (context, isFocused, isHovered) =>
                             _PlayerPillButton(
-                          icon: Icons.view_list_rounded,
-                          label: currentEpisodeNumber != null
-                              ? 'Tập $currentEpisodeNumber/$totalEpisodes'
-                              : '$totalEpisodes tập',
-                          highlighted: isEpisodesOpen,
+                          icon: Icons.settings_rounded,
+                          highlighted: isSettingsOpen,
                           focused: isFocused,
                         ),
                       ),
                     ),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 4),
                   ],
-                  if (hasCommunity) ...[
-                    Tooltip(
-                      message: 'Bình luận & Đánh giá',
-                      child: TvFocusable(
-                        trackHover: false,
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: onToggleCommunity,
-                        showFocusRing: false,
-                        builder: (context, isFocused, isHovered) =>
-                            _PlayerPillButton(
-                          icon: Icons.forum_outlined,
-                          label: communityCount > 0 ? '$communityCount' : null,
-                          highlighted: isCommunityOpen,
-                          focused: isFocused,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  if (hasWatchParty && onToggleWatchParty != null) ...[
-                    Tooltip(
-                      message: 'Xem chung',
-                      child: TvFocusable(
-                        trackHover: false,
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: onToggleWatchParty,
-                        showFocusRing: false,
-                        builder: (context, isFocused, isHovered) =>
-                            _PlayerPillButton(
-                          icon: Icons.groups_outlined,
-                          label: watchPartyCount > 0 ? '$watchPartyCount' : null,
-                          highlighted: isWatchPartyOpen,
-                          focused: isFocused,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  if (sources.length > 1) ...[
-                    _PlayerSourceMenuButton(
-                      sources: sources,
-                      selectedSourceId: selectedSourceId,
-                      activeLabel: _activeSourceLabel(),
-                      onOpened: onInteract,
-                      onSelected: onSourceChanged,
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  if (hasSubtitles) ...[
-                    Tooltip(
-                      message: 'Phụ đề',
-                      child: TvFocusable(
-                        trackHover: false,
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: onToggleSubtitles,
-                        showFocusRing: false,
-                        builder: (context, isFocused, isHovered) =>
-                            _PlayerPillButton(
-                          icon: Icons.subtitles_outlined,
-                          highlighted: isSubtitlesOpen || isSubtitleActive,
-                          focused: isFocused,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  if (hasAiDub) ...[
-                    Tooltip(
-                      message: 'Lồng tiếng AI',
-                      child: TvFocusable(
-                        trackHover: false,
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: onToggleAiDub,
-                        showFocusRing: false,
-                        builder: (context, isFocused, isHovered) =>
-                            _PlayerPillButton(
-                          icon: Icons.record_voice_over_outlined,
-                          highlighted: isAiDubOpen || isAiDubActive,
-                          focused: isFocused,
-                          showWarningDot: isAiDubError,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  Tooltip(
-                    message: 'Cài đặt phát',
-                    child: TvFocusable(
-                      trackHover: false,
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: onToggleSettings,
-                      showFocusRing: false,
-                      builder: (context, isFocused, isHovered) =>
-                          _PlayerPillButton(
-                        icon: Icons.settings_rounded,
-                        highlighted: isSettingsOpen,
-                        focused: isFocused,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
                   IconButton(
                     tooltip: isFullscreen ? 'Thu nhỏ' : 'Toàn màn hình',
                     onPressed: onToggleFullscreen,
@@ -1659,31 +2060,66 @@ class _ExternalSubtitleImportDialogState
 class _DualSubtitleOverlay extends StatelessWidget {
   const _DualSubtitleOverlay({
     required this.secondaryTextListenable,
+    required this.primaryTextListenable,
+    required this.showControlsListenable,
+    required this.isHudPinned,
+    required this.isTouchLocked,
+    required this.hasPrimaryTrack,
     required this.style,
   });
 
   final ValueListenable<String?> secondaryTextListenable;
+  final ValueListenable<String?> primaryTextListenable;
+  final ValueListenable<bool> showControlsListenable;
+  final bool isHudPinned;
+  final bool isTouchLocked;
+  final bool hasPrimaryTrack;
   final SubtitleStyleConfig style;
 
   @override
   Widget build(BuildContext context) {
     return RepaintBoundary(
-      child: ValueListenableBuilder<String?>(
-        valueListenable: secondaryTextListenable,
-        builder: (context, text, _) {
+      child: ListenableBuilder(
+        listenable: Listenable.merge([
+          secondaryTextListenable,
+          primaryTextListenable,
+          showControlsListenable,
+        ]),
+        builder: (context, _) {
+          final text = secondaryTextListenable.value;
           if (text == null || text.trim().isEmpty) {
             return const SizedBox.shrink();
           }
           final primaryFontSize = style.fontSize.clamp(12.0, 48.0);
           final secondaryFontSize = (primaryFontSize * 0.82).clamp(11.0, 28.0);
-          final bottomPadding = 24.0 +
-              style.bottomOffset.clamp(0.0, 120.0) +
-              (primaryFontSize * 2.2) +
-              12.0;
+          final controlsVisible =
+              !isTouchLocked && (showControlsListenable.value || isHudPinned);
+          final primaryText = primaryTextListenable.value?.trim() ?? '';
+          final int primaryLineCount;
+          if (!hasPrimaryTrack) {
+            primaryLineCount = 0;
+          } else if (primaryText.isNotEmpty) {
+            primaryLineCount = primaryText.split('\n').length.clamp(1, 4);
+          } else {
+            primaryLineCount = 0;
+          }
+          final baseFloor = math.max(
+            24.0 + style.bottomOffset.clamp(0.0, 120.0),
+            controlsVisible ? 104.0 : 24.0,
+          );
+          final primaryAllowance = primaryLineCount == 0
+              ? 0.0
+              : (primaryLineCount * primaryFontSize * 1.45) + 16.0;
+          final bottomPadding = baseFloor + primaryAllowance;
 
           return Align(
             alignment: Alignment.bottomCenter,
-            child: Padding(
+            child: AnimatedPadding(
+              duration: AppMotion.duration(
+                context,
+                const Duration(milliseconds: 160),
+              ),
+              curve: AppMotion.easeOut,
               padding: EdgeInsets.fromLTRB(28, 12, 28, bottomPadding),
               child: DecoratedBox(
                 decoration: BoxDecoration(
@@ -2348,6 +2784,8 @@ class _SkipMarkersDialog extends StatefulWidget {
 }
 
 class _SkipMarkersDialogState extends State<_SkipMarkersDialog> {
+  late final TextEditingController _recapStartController;
+  late final TextEditingController _recapEndController;
   late final TextEditingController _introStartController;
   late final TextEditingController _introEndController;
   late final TextEditingController _outroStartController;
@@ -2360,6 +2798,16 @@ class _SkipMarkersDialogState extends State<_SkipMarkersDialog> {
     super.initState();
     final existing = widget.viewModel.activeSession?.skipMarkers;
     final currentSec = widget.viewModel.playerSnapshot.position.inSeconds;
+    _recapStartController = TextEditingController(
+      text: existing?.recapStartSeconds != null
+          ? '${existing!.recapStartSeconds}'
+          : '',
+    );
+    _recapEndController = TextEditingController(
+      text: existing?.recapEndSeconds != null
+          ? '${existing!.recapEndSeconds}'
+          : '',
+    );
     _introStartController = TextEditingController(
       text: existing?.introStartSeconds != null
           ? '${existing!.introStartSeconds}'
@@ -2379,6 +2827,8 @@ class _SkipMarkersDialogState extends State<_SkipMarkersDialog> {
 
   @override
   void dispose() {
+    _recapStartController.dispose();
+    _recapEndController.dispose();
     _introStartController.dispose();
     _introEndController.dispose();
     _outroStartController.dispose();
@@ -2404,18 +2854,38 @@ class _SkipMarkersDialogState extends State<_SkipMarkersDialog> {
   }
 
   Future<void> _submit() async {
+    final rawRecapStart = _recapStartController.text.trim();
+    final rawRecapEnd = _recapEndController.text.trim();
     final rawIntroStart = _introStartController.text.trim();
     final rawIntroEnd = _introEndController.text.trim();
     final rawOutroStart = _outroStartController.text.trim();
 
+    final recapStart = _parseOptionalSeconds(rawRecapStart);
+    final recapEnd = _parseOptionalSeconds(rawRecapEnd);
     final introStart = _parseOptionalSeconds(rawIntroStart);
     final introEnd = _parseOptionalSeconds(rawIntroEnd);
     final outroStart = _parseOptionalSeconds(rawOutroStart);
 
-    if ((rawIntroStart.isNotEmpty && introStart == null) ||
+    if ((rawRecapStart.isNotEmpty && recapStart == null) ||
+        (rawRecapEnd.isNotEmpty && recapEnd == null) ||
+        (rawIntroStart.isNotEmpty && introStart == null) ||
         (rawIntroEnd.isNotEmpty && introEnd == null) ||
         (rawOutroStart.isNotEmpty && outroStart == null)) {
       setState(() => _error = 'Vui lòng nhập thời điểm hợp lệ (giây hoặc mm:ss).');
+      return;
+    }
+
+    final hasRecap = recapStart != null || recapEnd != null;
+    if (hasRecap && (recapStart == null || recapEnd == null)) {
+      setState(
+        () => _error = 'Cần nhập đủ cả mốc bắt đầu và kết thúc tóm tắt.',
+      );
+      return;
+    }
+    if (recapStart != null && recapEnd != null && recapEnd <= recapStart) {
+      setState(
+        () => _error = 'Mốc kết thúc tóm tắt phải lớn hơn mốc bắt đầu.',
+      );
       return;
     }
 
@@ -2432,8 +2902,10 @@ class _SkipMarkersDialogState extends State<_SkipMarkersDialog> {
       );
       return;
     }
-    if (!hasIntro && outroStart == null) {
-      setState(() => _error = 'Vui lòng nhập ít nhất mốc Intro hoặc Outro.');
+    if (!hasRecap && !hasIntro && outroStart == null) {
+      setState(
+        () => _error = 'Vui lòng nhập ít nhất mốc Tóm tắt, Intro hoặc Outro.',
+      );
       return;
     }
 
@@ -2445,6 +2917,8 @@ class _SkipMarkersDialogState extends State<_SkipMarkersDialog> {
       await widget.viewModel.submitSkipMarkers(
         introStartSeconds: introStart,
         introEndSeconds: introEnd,
+        recapStartSeconds: recapStart,
+        recapEndSeconds: recapEnd,
         outroStartSeconds: outroStart,
         applyToSeries: _applyToSeries,
       );
@@ -2470,6 +2944,46 @@ class _SkipMarkersDialogState extends State<_SkipMarkersDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _recapStartController,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Bắt đầu tóm tắt (giây, tùy chọn)',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Lấy thời điểm hiện tại',
+                    onPressed: () => _fillCurrentTime(_recapStartController),
+                    icon: const Icon(Icons.my_location_rounded, size: 18),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _recapEndController,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Kết thúc tóm tắt (giây, tùy chọn)',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Lấy thời điểm hiện tại',
+                    onPressed: () => _fillCurrentTime(_recapEndController),
+                    icon: const Icon(Icons.my_location_rounded, size: 18),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
               Row(
                 children: [
                   Expanded(

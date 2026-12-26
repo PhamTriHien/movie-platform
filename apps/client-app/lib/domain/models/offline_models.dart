@@ -30,7 +30,9 @@ enum OfflineDrmMode {
 }
 
 enum OfflineDownloadStatus {
+  downloading('downloading'),
   active('active'),
+  failed('failed'),
   revoked('revoked'),
   expired('expired');
 
@@ -38,8 +40,9 @@ enum OfflineDownloadStatus {
   final String value;
 
   static OfflineDownloadStatus fromString(String value) {
+    final normalized = value.trim().toLowerCase();
     return OfflineDownloadStatus.values.firstWhere(
-      (status) => status.value == value,
+      (status) => status.value == normalized,
       orElse: () => OfflineDownloadStatus.active,
     );
   }
@@ -125,6 +128,9 @@ class LocalOfflineRecord {
     this.drmLicenseUrl,
     this.drmToken,
     this.offlineKeySetId,
+    this.localSubtitlePath,
+    this.subtitleLanguage,
+    this.subtitleLabel,
   });
 
   final String id;
@@ -142,11 +148,18 @@ class LocalOfflineRecord {
   final String? drmLicenseUrl;
   final String? drmToken;
   final String? offlineKeySetId;
+  final String? localSubtitlePath;
+  final String? subtitleLanguage;
+  final String? subtitleLabel;
   final DateTime createdAt;
+
+  bool get isExpired =>
+      !DateTime.now().toUtc().isBefore(licenseExpiresAt.toUtc());
 
   bool get isPlayable =>
       status == OfflineDownloadStatus.active &&
-      DateTime.now().toUtc().isBefore(licenseExpiresAt.toUtc());
+      progressPercent >= 100 &&
+      !isExpired;
 
   LocalOfflineRecord copyWith({
     String? localManifestPath,
@@ -155,6 +168,9 @@ class LocalOfflineRecord {
     DateTime? licenseExpiresAt,
     String? streamType,
     String? offlineKeySetId,
+    String? localSubtitlePath,
+    String? subtitleLanguage,
+    String? subtitleLabel,
   }) {
     return LocalOfflineRecord(
       id: id,
@@ -172,6 +188,9 @@ class LocalOfflineRecord {
       drmLicenseUrl: drmLicenseUrl,
       drmToken: drmToken,
       offlineKeySetId: offlineKeySetId ?? this.offlineKeySetId,
+      localSubtitlePath: localSubtitlePath ?? this.localSubtitlePath,
+      subtitleLanguage: subtitleLanguage ?? this.subtitleLanguage,
+      subtitleLabel: subtitleLabel ?? this.subtitleLabel,
       createdAt: createdAt,
     );
   }
@@ -197,6 +216,9 @@ class LocalOfflineRecord {
       drmLicenseUrl: map['drm_license_url'] as String?,
       drmToken: map['drm_token'] as String?,
       offlineKeySetId: map['offline_key_set_id'] as String?,
+      localSubtitlePath: map['local_subtitle_path'] as String?,
+      subtitleLanguage: map['subtitle_language'] as String?,
+      subtitleLabel: map['subtitle_label'] as String?,
       createdAt: DateTime.parse(map['created_at'] as String),
     );
   }
@@ -217,6 +239,9 @@ class LocalOfflineRecord {
         'drm_license_url': drmLicenseUrl,
         'drm_token': drmToken,
         'offline_key_set_id': offlineKeySetId,
+        'local_subtitle_path': localSubtitlePath,
+        'subtitle_language': subtitleLanguage,
+        'subtitle_label': subtitleLabel,
         'created_at': createdAt.toIso8601String(),
       };
 }

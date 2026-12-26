@@ -24,6 +24,7 @@ import {
   _setNeuralTtsSynthesizerForTests,
   _setNeuralWorkerSpawnerForTests,
   AI_DUB_VOICES,
+  assignMultiSpeakerVoices,
   clearAiDubCaches,
   formatSsmlRate,
   loadAiDubCues,
@@ -47,6 +48,7 @@ import {
 import { signSubtitleProxyToken, verifySubtitleProxyToken } from './playback-token.service.js';
 import { resolveRequestPublicUrl } from './playback.routes.js';
 import {
+  _setStoryBibleDbQueryForTests,
   getStoryBibleGlossary,
   saveStoryBibleGlossary,
 } from './story-bible-store.service.js';
@@ -76,6 +78,7 @@ import {
   isLlmTranslationConfigured,
   localizeVietnameseFilmLines,
   mergeStoryBibleGlossary,
+  parseLlmTranslationResponse,
   preprocessSourceLinesForTranslation,
   translateBatchWithLlmResult,
 } from './subtitle-context-translator.js';
@@ -3975,6 +3978,486 @@ test('Story Bible glossary CRUD merges user entries into translation prompt and 
     env.translationLlmBaseUrl = origBase;
     env.translationLlmModel = origModel;
     env.phimApiBaseUrl = origPhimApi;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Python asr_transcribe v1.0.29: non-Chinese prompts, narrowed CUDA fallback, BatchedInferencePipeline, VRAM guard, and acoustic multi-speaker clustering', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptDir = path.resolve(testDir, '../../../scripts');
+  const pythonBin = env.asrPythonBin || 'python';
+  const pyCode = [
+    'import json, math, os, sys',
+    `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+    'import asr_transcribe as mod',
+    '',
+    '# 1. Prompt builder never injects Chinese prompt for non-Chinese languages, even with glossary_terms',
+    'p_en = mod._build_initial_prompt("en", title_hint="Interstellar", glossary_terms=["Cooper", "TARS"])',
+    'assert p_en and "简体中文" not in p_en and "Cooper" in p_en',
+    'p_ko = mod._build_initial_prompt("ko", title_hint="기생충", glossary_terms=["기택"])',
+    'assert p_ko and "简体中文" not in p_ko and "기택" in p_ko',
+    'p_ja = mod._build_initial_prompt("ja", title_hint="鬼滅の刃", glossary_terms=["炭治郎"])',
+    'assert p_ja and "简体中文" not in p_ja and "炭治郎" in p_ja',
+    'p_vi = mod._build_initial_prompt("vi", title_hint="Đất Rừng Phương Nam", glossary_terms=["An"])',
+    'assert p_vi and "简体中文" not in p_vi and "An" in p_vi',
+    'p_unlocked_en = mod._build_initial_prompt(None, title_hint="Dune", source_lang_hint="en", glossary_terms=["Arrakis"])',
+    'assert p_unlocked_en and "简体中文" not in p_unlocked_en and "Arrakis" in p_unlocked_en',
+    'p_zh = mod._build_initial_prompt("zh", title_hint="斗破苍穹", glossary_terms=["萧炎"])',
+    'assert p_zh and "简体中文" in p_zh and "萧炎" in p_zh',
+    '',
+    '# 2. Narrowed CUDA fallback: non-CUDA error does NOT downgrade device; BatchedInferencePipeline incompatibility falls back cleanly',
+    'assert mod._is_cuda_runtime_error(RuntimeError("CUDA out of memory")) is True',
+    'assert mod._is_cuda_runtime_error(RuntimeError("Library cublas64_12.dll missing")) is True',
+    'assert mod._is_cuda_runtime_error(ValueError("bad audio buffer")) is False',
+    'assert mod._is_cuda_runtime_error(OSError("network reset")) is False',
+    '',
+    'class FakeSeg:',
+    '    def __init__(self, start, end, text):',
+    '        self.start = start',
+    '        self.end = end',
+    '        self.text = text',
+    '        self.words = None',
+    '        self.no_speech_prob = 0.05',
+    '        self.compression_ratio = 1.1',
+    '        self.avg_logprob = -0.2',
+    'class FakeInfo:',
+    '    language = "en"',
+    '    language_probability = 0.95',
+    'batched_calls = []',
+    'model_calls = []',
+    'class FakeBatched:',
+    '    def __init__(self, model=None):',
+    '        self.model = model',
+    '    def transcribe(self, audio, **kwargs):',
+    '        batched_calls.append(kwargs.get("batch_size"))',
+    '        if getattr(self.model, "fail_batched", False):',
+    '            raise TypeError("unexpected batch_size")',
+    '        return [FakeSeg(0.0, 1.0, "Hello world")], FakeInfo()',
+    'class FakeCudaModel:',
+    '    def __init__(self, fail_batched=False, raise_err=None):',
+    '        self.fail_batched = fail_batched',
+    '        self.raise_err = raise_err',
+    '    def transcribe(self, audio, **kwargs):',
+    '        model_calls.append(kwargs)',
+    '        if self.raise_err is not None:',
+    '            raise self.raise_err',
+    '        return [FakeSeg(0.0, 1.0, "Fallback standard")], FakeInfo()',
+    '',
+    'orig_batched = mod.BatchedInferencePipeline',
+    'orig_vram = mod._probe_cuda_free_vram_bytes',
+    'orig_probe = mod._probe_cuda_dlls',
+    'orig_whisper = mod.WhisperModel',
+    'os.environ["ASR_CUDA_BATCH_SIZE"] = "6"',
+    'mod.BatchedInferencePipeline = FakeBatched',
+    'try:',
+    '    if mod.np is not None:',
+    '        dummy_audio = mod.np.zeros(16000, dtype=mod.np.float32)',
+    '        st1 = {"model": FakeCudaModel(), "device": "cuda", "compute_type": "int8_float16", "threads": 2, "model_name": "small", "beam_size": 2, "is_auto_model": True, "is_auto_beam": True}',
+    '        cues1, _, _ = mod._transcribe_with_fallback(st1, dummy_audio, 0.0, "en")',
+    '        assert cues1[0]["text"] == "Hello world" and batched_calls[-1] == 6',
+    '        st2 = {"model": FakeCudaModel(fail_batched=True), "device": "cuda", "compute_type": "int8_float16", "threads": 2, "model_name": "small", "beam_size": 2, "is_auto_model": True, "is_auto_beam": True}',
+    '        cues2, _, _ = mod._transcribe_with_fallback(st2, dummy_audio, 0.0, "en")',
+    '        assert cues2[0]["text"] == "Fallback standard" and st2["device"] == "cuda" and st2.get("batched_disabled") is True',
+    '        st3 = {"model": FakeCudaModel(fail_batched=True, raise_err=ValueError("bad stream payload")), "device": "cuda", "compute_type": "int8_float16", "threads": 2, "model_name": "small", "beam_size": 2, "is_auto_model": True, "is_auto_beam": True}',
+    '        raised_val = False',
+    '        try:',
+    '            mod._transcribe_with_fallback(st3, dummy_audio, 0.0, "en")',
+    '        except ValueError:',
+    '            raised_val = True',
+    '        assert raised_val and st3["device"] == "cuda"',
+    '',
+    '        # 3. VRAM guard downshifts small -> base when free VRAM < 2.2 GB',
+    '        loaded_names = []',
+    '        class OkCudaModel:',
+    '            def __init__(self, name, **kwargs):',
+    '                loaded_names.append((name, kwargs.get("device")))',
+    '            def transcribe(self, audio, **kwargs):',
+    '                return [], FakeInfo()',
+    '        mod._probe_cuda_dlls = lambda: True',
+    '        mod._probe_cuda_free_vram_bytes = lambda: int(1.5 * 1024 * 1024 * 1024)',
+    '        mod.WhisperModel = OkCudaModel',
+    '        _, dev_vram, _, m_vram, _, _, _ = mod.resolve_and_load_whisper_model("auto", 0, "cuda", "int8", 4)',
+    '        assert dev_vram == "cuda" and m_vram == "base", f"Expected base on low VRAM, got {m_vram}"',
+    '',
+    '        # 4. Acoustic multi-speaker F0 & clustering distinguishes deep male vs high female',
+    '        sr = 16000',
+    '        t = mod.np.arange(sr, dtype=mod.np.float32) / float(sr)',
+    '        male_wave = (0.35 * mod.np.sin(2.0 * math.pi * 110.0 * t) + 0.15 * mod.np.sin(2.0 * math.pi * 220.0 * t)).astype(mod.np.float32)',
+    '        female_wave = (0.35 * mod.np.sin(2.0 * math.pi * 235.0 * t) + 0.15 * mod.np.sin(2.0 * math.pi * 470.0 * t)).astype(mod.np.float32)',
+    '        a_male = mod.extract_segment_acoustics(male_wave, 0.0, 1.0)',
+    '        a_female = mod.extract_segment_acoustics(female_wave, 0.0, 1.0)',
+    '        assert a_male is not None and 95.0 <= a_male["f0"] <= 125.0, f"Unexpected male F0: {a_male}"',
+    '        assert a_female is not None and 215.0 <= a_female["f0"] <= 255.0, f"Unexpected female F0: {a_female}"',
+    '        clusterer = mod.EpisodeSpeakerClusterer()',
+    '        tag_m1 = clusterer.assign(a_male)',
+    '        tag_f1 = clusterer.assign(a_female)',
+    '        tag_m2 = clusterer.assign(a_male)',
+    '        assert tag_m1["speaker"] == "spk_1" and tag_m1["gender"] == "male" and tag_m1["pitchBand"] == "deep"',
+    '        assert tag_f1["speaker"] == "spk_2" and tag_f1["gender"] == "female" and tag_f1["pitchBand"] == "high"',
+    '        assert tag_m2["speaker"] == "spk_1"',
+    'finally:',
+    '    mod.BatchedInferencePipeline = orig_batched',
+    '    mod._probe_cuda_free_vram_bytes = orig_vram',
+    '    mod._probe_cuda_dlls = orig_probe',
+    '    mod.WhisperModel = orig_whisper',
+    '    os.environ.pop("ASR_CUDA_BATCH_SIZE", None)',
+    'print(json.dumps({"ok": True}))',
+  ].join('\n');
+
+  const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
+    encoding: 'utf8',
+    timeout: 45000,
+    windowsHide: true,
+  });
+  assert.equal(JSON.parse(rawOut.trim()).ok, true);
+});
+
+test('Python neural_tts_worker v1.0.29: default MAX_LOADED_MODELS=4, MAX_WORKER_THREADS=4, edgePitch forwarding, and 5ms cosine chunk fades', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptDir = path.resolve(testDir, '../../../scripts');
+  const pythonBin = env.asrPythonBin || 'python';
+  const pyCode = [
+    'import asyncio, json, sys',
+    `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+    'import neural_tts_worker as mod',
+    '',
+    'assert mod.MAX_LOADED_MODELS == 4, f"Expected 4, got {mod.MAX_LOADED_MODELS}"',
+    'assert mod.MAX_WORKER_THREADS == 4',
+    'assert mod._normalize_edge_pitch("-8Hz") == "-8Hz"',
+    'assert mod._normalize_edge_pitch("+6Hz") == "+6Hz"',
+    'assert mod._normalize_edge_pitch("invalid") == "+0Hz"',
+    '',
+    'captured_pitch = []',
+    'mod.HAS_EDGE_TTS = True',
+    'orig_edge = mod._edge_fallback_async',
+    'async def fake_edge(text, voice, rate, req_id=None, pitch="+0Hz"):',
+    '    captured_pitch.append((voice, pitch))',
+    '    return b"edge-mp3"',
+    'mod._edge_fallback_async = fake_edge',
+    'try:',
+    '    audio_bytes, _ = mod._synthesize_edge_fallback({"text": "Xin chào", "edgeVoice": "vi-VN-NamMinhNeural", "edgePitch": "-8Hz"}, 1.0, req_id="req-pitch-1")',
+    '    assert audio_bytes == b"edge-mp3"',
+    '    assert captured_pitch == [("vi-VN-NamMinhNeural", "-8Hz")]',
+    'finally:',
+    '    mod._edge_fallback_async = orig_edge',
+    '    mod._shutdown_edge_loop()',
+    '',
+    'if mod.np is not None:',
+    '    sr = 22050',
+    '    chunk = mod.np.full(sr // 5, 0.5, dtype=mod.np.float32)',
+    '    joined = mod._trim_and_join_chunks([chunk, chunk], sr)',
+    '    assert abs(float(joined[0])) < 1e-4, f"Expected fade-in at start, got {joined[0]}"',
+    '    assert abs(float(joined[-1])) < 1e-4, f"Expected fade-out at end, got {joined[-1]}"',
+    'print(json.dumps({"ok": True}))',
+  ].join('\n');
+
+  const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
+    encoding: 'utf8',
+    timeout: 30000,
+    windowsHide: true,
+  });
+  assert.equal(JSON.parse(rawOut.trim()).ok, true);
+});
+
+test('v1.0.29 Story Bible PG persistence + note formatting, indexed LLM partial recovery, batch 0 warmup, <v Speaker>/ASS speaker preservation, and deterministic multi-speaker voice routing', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'v1029-sub-dub-test-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+  const origFetch = globalThis.fetch;
+  const origLookup = dns.lookup;
+  const origProvider = env.translationLlmProvider;
+  const origKey = env.translationLlmApiKey;
+  const origBase = env.translationLlmBaseUrl;
+  const origModel = env.translationLlmModel;
+  const origTranslateBase = env.titleTranslateBaseUrl;
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  clearSubtitleCaches();
+  clearAiDubCaches();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  try {
+    // 1. Story Bible Postgres persistence + 42P01 fallback
+    env.hasDatabaseUrl = true;
+    const pgBibleTable = new Map();
+    _setStoryBibleDbQueryForTests(async (sql, params) => {
+      if (sql.includes('INSERT INTO movie.story_bible_glossaries')) {
+        pgBibleTable.set(params[0], {
+          title_slug: params[0],
+          entries: JSON.parse(params[1]),
+          updated_at: new Date().toISOString(),
+        });
+        return { rows: [], rowCount: 1 };
+      }
+      const row = pgBibleTable.get(params[0]);
+      return { rows: row ? [row] : [] };
+    });
+
+    await saveStoryBibleGlossary({
+      titleSlug: 'wuxia-hero',
+      entries: [
+        { source: '萧炎', target: 'Tiêu Viêm', note: 'Nam chính, gọi sư phụ bằng đệ tử' },
+        { source: '萧薰儿', target: 'Tiêu Huân Nhi', note: 'Nữ chính, dịu dàng' },
+      ],
+      userId: '00000000-0000-4000-8000-000000000001',
+    });
+    const pgBible = await getStoryBibleGlossary('wuxia-hero');
+    assert.equal(pgBible.entries.length, 2);
+    assert.equal(pgBible.entries[0].note, 'Nam chính, gọi sư phụ bằng đệ tử');
+
+    // PG 42P01 falls back seamlessly to JSON store
+    _setStoryBibleDbQueryForTests(async () => {
+      const err = new Error('relation "movie.story_bible_glossaries" does not exist');
+      err.code = '42P01';
+      throw err;
+    });
+    await saveStoryBibleGlossary({
+      titleSlug: 'wuxia-fallback',
+      entries: [{ source: '药老', target: 'Dược Lão', note: 'Sư phụ nam cao tuổi' }],
+      userId: 'u1',
+    });
+    const jsonFallbackBible = await getStoryBibleGlossary('wuxia-fallback');
+    assert.equal(jsonFallbackBible.entries.length, 1);
+    assert.equal(jsonFallbackBible.entries[0].note, 'Sư phụ nam cao tuổi');
+    _setStoryBibleDbQueryForTests(null);
+    env.hasDatabaseUrl = false;
+
+    // 2. WebVTT <v Speaker> and ASS Name/Style preserved on parsed cues while stripping tags from display text
+    const vttWithVoices = [
+      'WEBVTT',
+      '',
+      '00:00:01.000 --> 00:00:03.000',
+      '<v spk_1|male|deep>Xin chào mọi người!</v>',
+      '',
+      '00:00:04.000 --> 00:00:06.000',
+      '<v Tiêu Huân Nhi>Huynh đã về rồi sao?</v>',
+    ].join('\n');
+    const voiceCues = parseWebVttCues(vttWithVoices);
+    assert.equal(voiceCues.length, 2);
+    assert.equal(voiceCues[0].text, 'Xin chào mọi người!');
+    assert.equal(voiceCues[0].speaker, 'spk_1');
+    assert.equal(voiceCues[0].gender, 'male');
+    assert.equal(voiceCues[0].pitchBand, 'deep');
+    assert.equal(voiceCues[1].text, 'Huynh đã về rồi sao?');
+    assert.equal(voiceCues[1].speaker, 'Tiêu Huân Nhi');
+    const roundTripVtt = serializeWebVttCues(voiceCues);
+    assert.ok(roundTripVtt.includes('<v spk_1|male|deep>Xin chào mọi người!</v>'));
+    assert.ok(roundTripVtt.includes('<v Tiêu Huân Nhi>Huynh đã về rồi sao?</v>'));
+    const exportedSrt = convertWebVttToSrt(roundTripVtt);
+    assert.equal(exportedSrt.includes('<v '), false);
+    assert.ok(exportedSrt.includes('Xin chào mọi người!'));
+
+    const assWithActors = [
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 0,0:00:01.00,0:00:03.00,Default,Tiêu Viêm,0,0,0,,Ta đã trở về.',
+      'Dialogue: 0,0:00:04.00,0:00:06.00,HuânNhi,,0,0,0,,Mừng huynh trở về.',
+    ].join('\n');
+    const assActorCues = parseWebVttCues(assToWebVtt(assWithActors));
+    assert.equal(assActorCues[0].speaker, 'Tiêu Viêm');
+    assert.equal(assActorCues[0].text, 'Ta đã trở về.');
+    assert.equal(assActorCues[1].speaker, 'HuânNhi');
+    assert.equal(assActorCues[1].text, 'Mừng huynh trở về.');
+
+    // 3. parseLlmTranslationResponse supports indexed JSON items with partial recovery
+    const partialParsed = parseLlmTranslationResponse(
+      JSON.stringify({
+        items: [
+          { i: 0, t: 'Câu một' },
+          { i: 2, t: 'Câu ba' },
+          { i: 3, t: 'Câu bốn' },
+        ],
+        glossary: { '斗气': 'Đấu Khí' },
+      }),
+      4
+    );
+    assert.equal(partialParsed.partial, true);
+    assert.deepEqual(partialParsed.missingIndices, [1]);
+    assert.deepEqual(partialParsed.lines, ['Câu một', null, 'Câu ba', 'Câu bốn']);
+    assert.equal(partialParsed.glossary['斗气'], 'Đấu Khí');
+
+    // 4. Batch 0 warmup propagates Story Bible + note into batch 1 AND partial LLM line recovers via MT
+    env.translationLlmProvider = 'openai';
+    env.translationLlmApiKey = 'v1029-llm-key';
+    env.translationLlmBaseUrl = 'https://v1029-llm.test/v1';
+    env.translationLlmModel = 'gpt-4o-mini';
+    env.titleTranslateBaseUrl = 'https://v1029-mt.test/translate_a/single';
+
+    await saveStoryBibleGlossary({
+      titleSlug: 'wuxia-warmup',
+      entries: [{ source: '萧炎', target: 'Tiêu Viêm', note: 'Nam chính' }],
+      userId: 'u1',
+    });
+
+    const promptsSeen = [];
+    let mtFallbackInputs = [];
+    globalThis.fetch = async (url, init) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'v1029-llm.test') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const prompt = body.messages?.[0]?.content || '';
+        promptsSeen.push(prompt);
+        const match = prompt.match(/Đầu vào JSON:\s*(\[[\s\S]*\])$/);
+        const inputLines = match ? JSON.parse(match[1]) : [];
+        if (promptsSeen.length === 1) {
+          // Return indexed items missing index 1 to exercise partial recovery + emit glossary for batch 1
+          const items = inputLines
+            .map((line, idx) => (idx === 1 ? null : { i: idx, t: `LLM:${line}` }))
+            .filter(Boolean);
+          return jsonResponse({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    items,
+                    glossary: { '异火': 'Dị Hỏa' },
+                  }),
+                },
+              },
+            ],
+          });
+        }
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  items: inputLines.map((line, idx) => ({ i: idx, t: `LLM:${line}` })),
+                  glossary: {},
+                }),
+              },
+            },
+          ],
+        });
+      }
+      if (parsed.hostname === 'v1029-mt.test') {
+        const q = new URLSearchParams(String(init?.body || '')).get('q') || '';
+        mtFallbackInputs.push(q);
+        return jsonResponse([[[`MT:${q}`, q]]]);
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const twoBatchInput = [
+      ...Array.from({ length: 65 }, (_, i) => `BATCH0_L${i}_${'x'.repeat(55)}`),
+      ...Array.from({ length: 10 }, (_, i) => `BATCH1_L${i}_异火`),
+    ];
+    const warmedResult = await translateTextsWithMeta(twoBatchInput, {
+      titleSlug: 'wuxia-warmup',
+      title: 'Đấu Phá',
+      sourceLanguage: 'zh',
+    });
+    assert.equal(promptsSeen.length, 2);
+    assert.ok(promptsSeen[0].includes('萧炎 => Tiêu Viêm (Nam chính)'));
+    assert.ok(promptsSeen[1].includes('异火 => Dị Hỏa'));
+    assert.equal(mtFallbackInputs.length, 1);
+    assert.ok(warmedResult.lines[0].startsWith('LLM:BATCH0_L0_'));
+    assert.ok(warmedResult.lines[1].startsWith('MT:BATCH0_L1_'));
+    assert.ok(warmedResult.lines[2].startsWith('LLM:BATCH0_L2_'));
+
+    // 5. All 8 AI_DUB_VOICES carry distinct per-gender edgePitch values & forward to neural synthesizer
+    const femalePitches = new Set(
+      Object.values(AI_DUB_VOICES)
+        .filter((v) => v.edgeVoice === 'vi-VN-HoaiMyNeural')
+        .map((v) => v.edgePitch)
+    );
+    const malePitches = new Set(
+      Object.values(AI_DUB_VOICES)
+        .filter((v) => v.edgeVoice === 'vi-VN-NamMinhNeural')
+        .map((v) => v.edgePitch)
+    );
+    assert.equal(femalePitches.size, 4);
+    assert.equal(malePitches.size, 4);
+
+    let forwardedPitch = null;
+    _setNeuralTtsSynthesizerForTests(async (req) => {
+      forwardedPitch = req.edgePitch;
+      return { buffer: Buffer.from('MP3-PITCH'), engine: 'piper-neural', appliedRate: 1.0, fitRate: 1.0 };
+    });
+    await synthesizeVietnameseSpeech('Kiểm tra cao độ giọng nói', { voice: 'male_narrator' });
+    assert.equal(forwardedPitch, '-8Hz');
+    _setNeuralTtsSynthesizerForTests(null);
+
+    // 6. Deterministic multi-speaker router assigns distinct voices and preserves backward compat for untagged cues
+    const plainCues = [{ index: 0, startSeconds: 1, endSeconds: 3, text: 'Không có nhãn người nói' }];
+    assert.deepEqual(assignMultiSpeakerVoices(plainCues), plainCues);
+
+    await saveStoryBibleGlossary({
+      titleSlug: 'multi-speaker-drama',
+      entries: [
+        { source: 'Tiêu Huân Nhi', target: 'Tiêu Huân Nhi', note: 'Nữ chính dịu dàng' },
+      ],
+      userId: 'u1',
+    });
+
+    const multiSpeakerVtt = [
+      'WEBVTT',
+      '',
+      '00:00:01.000 --> 00:00:03.000',
+      '<v spk_1|male|deep>Đứng lại ngay!</v>',
+      '',
+      '00:00:04.000 --> 00:00:06.000',
+      '<v spk_2|female|high>Huynh cẩn thận!</v>',
+      '',
+      '00:00:07.000 --> 00:00:09.000',
+      '<v Tiêu Huân Nhi>Để muội giúp huynh.</v>',
+      '',
+      '00:00:10.000 --> 00:00:12.000',
+      '<v spk_1|male|deep>Đa tạ muội.</v>',
+    ].join('\n');
+
+    const dubbedLoaded = await loadAiDubCues({
+      vttText: multiSpeakerVtt,
+      context: { titleSlug: 'multi-speaker-drama' },
+    });
+    assert.equal(dubbedLoaded.totalCues, 4);
+    assert.equal(dubbedLoaded.cues[0].speaker, 'spk_1');
+    assert.equal(dubbedLoaded.cues[0].speakerName, 'Nhân vật 1');
+    assert.equal(dubbedLoaded.cues[0].gender, 'male');
+    assert.equal(dubbedLoaded.cues[0].suggestedVoice, 'male');
+
+    assert.equal(dubbedLoaded.cues[1].speaker, 'spk_2');
+    assert.equal(dubbedLoaded.cues[1].gender, 'female');
+    assert.equal(dubbedLoaded.cues[1].suggestedVoice, 'female');
+
+    assert.equal(dubbedLoaded.cues[2].speaker, 'Tiêu Huân Nhi');
+    assert.equal(dubbedLoaded.cues[2].speakerName, 'Tiêu Huân Nhi');
+    assert.equal(dubbedLoaded.cues[2].gender, 'female');
+    assert.notEqual(dubbedLoaded.cues[2].suggestedVoice, dubbedLoaded.cues[1].suggestedVoice);
+    assert.equal(dubbedLoaded.cues[3].suggestedVoice, dubbedLoaded.cues[0].suggestedVoice);
+
+    // 7. Streaming byte-cap rejects oversized external subtitle without buffering unbounded body
+    globalThis.fetch = async (url) => {
+      if (String(url) === 'https://huge-sub.test/oversized.vtt') {
+        return new Response('WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhello\n', {
+          status: 200,
+          headers: {
+            'content-type': 'text/vtt',
+            'content-length': String(5 * 1024 * 1024),
+          },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    await assert.rejects(
+      () => loadAiDubCues({ vttUrl: 'https://huge-sub.test/oversized.vtt' }),
+      (err) => err?.statusCode === 413
+    );
+  } finally {
+    _setStoryBibleDbQueryForTests(null);
+    _setNeuralTtsSynthesizerForTests(null);
+    clearSubtitleCaches();
+    clearAiDubCaches();
+    globalThis.fetch = origFetch;
+    dns.lookup = origLookup;
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    env.translationLlmProvider = origProvider;
+    env.translationLlmApiKey = origKey;
+    env.translationLlmBaseUrl = origBase;
+    env.translationLlmModel = origModel;
+    env.titleTranslateBaseUrl = origTranslateBase;
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

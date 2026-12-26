@@ -1,9 +1,8 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { validateAndSanitizeUserText } from '../../common/content-moderation.js';
 import { HttpError } from '../../common/errors.js';
+import { createJsonStore } from '../../common/json-store.js';
 import { env } from '../../config/env.js';
 import { query } from '../../database/db.js';
 import { isSupabaseRestEnabled, supabaseRestRequest } from '../../database/supabase-rest.js';
@@ -21,75 +20,46 @@ import { getCachedTitleMeta } from '../../integrations/video-provider/multi-sour
 import { deterministicUuid } from '../../integrations/video-provider/provider-utils.js';
 import { createNotification } from '../notifications/notifications.service.js';
 
-let fileWriteQueue = Promise.resolve();
-let episodeCommentsWriteQueue = Promise.resolve();
+const reviewsStore = createJsonStore(
+  () => path.join(env.dataDir, 'user-reviews.json'),
+  () => ({ reviews: [] })
+);
 
-function getReviewsFilePath() {
-  return path.join(env.dataDir, 'user-reviews.json');
-}
-
-function getEpisodeCommentsFilePath() {
-  return path.join(env.dataDir, 'episode-comments.json');
-}
+const episodeCommentsStore = createJsonStore(
+  () => path.join(env.dataDir, 'episode-comments.json'),
+  () => ({ comments: [] })
+);
 
 async function readJsonReviewsStore() {
-  const filePath = getReviewsFilePath();
-  if (!fs.existsSync(filePath)) {
-    return { reviews: [] };
-  }
-  try {
-    const raw = await fsp.readFile(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    return {
-      reviews: Array.isArray(parsed?.reviews) ? parsed.reviews : [],
-    };
-  } catch {
-    return { reviews: [] };
-  }
+  const parsed = await reviewsStore.read();
+  return {
+    reviews: Array.isArray(parsed?.reviews) ? parsed.reviews : [],
+  };
 }
 
-async function writeJsonReviewsStore(store) {
-  const filePath = getReviewsFilePath();
-  await fsp.mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fsp.writeFile(tempPath, JSON.stringify(store, null, 2), 'utf8');
-  await fsp.rename(tempPath, filePath);
-}
-
-function enqueueJsonMutation(fn) {
-  const run = fileWriteQueue.then(fn, fn);
-  fileWriteQueue = run.catch(() => {});
-  return run;
+function mutateJsonReviewsStore(fn) {
+  return reviewsStore.mutate((store) => {
+    if (!Array.isArray(store.reviews)) {
+      store.reviews = [];
+    }
+    return fn(store);
+  });
 }
 
 async function readJsonEpisodeCommentsStore() {
-  const filePath = getEpisodeCommentsFilePath();
-  if (!fs.existsSync(filePath)) {
-    return { comments: [] };
-  }
-  try {
-    const raw = await fsp.readFile(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    return {
-      comments: Array.isArray(parsed?.comments) ? parsed.comments : [],
-    };
-  } catch {
-    return { comments: [] };
-  }
+  const parsed = await episodeCommentsStore.read();
+  return {
+    comments: Array.isArray(parsed?.comments) ? parsed.comments : [],
+  };
 }
 
-async function writeJsonEpisodeCommentsStore(store) {
-  const filePath = getEpisodeCommentsFilePath();
-  await fsp.mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fsp.writeFile(tempPath, JSON.stringify(store, null, 2), 'utf8');
-  await fsp.rename(tempPath, filePath);
-}
-
-function enqueueEpisodeCommentsMutation(fn) {
-  const run = episodeCommentsWriteQueue.then(fn, fn);
-  episodeCommentsWriteQueue = run.catch(() => {});
-  return run;
+function mutateJsonEpisodeCommentsStore(fn) {
+  return episodeCommentsStore.mutate((store) => {
+    if (!Array.isArray(store.comments)) {
+      store.comments = [];
+    }
+    return fn(store);
+  });
 }
 
 function computeUserSummary(appReviews) {
@@ -559,8 +529,7 @@ export async function upsertTitleReview({
     };
   }
 
-  return enqueueJsonMutation(async () => {
-    const store = await readJsonReviewsStore();
+  return mutateJsonReviewsStore((store) => {
     const nowIso = new Date().toISOString();
 
     const existingIdx = store.reviews.findIndex((entry) => {
@@ -593,8 +562,6 @@ export async function upsertTitleReview({
       };
       store.reviews.push(savedRecord);
     }
-
-    await writeJsonReviewsStore(store);
 
     const titleReviews = store.reviews
       .filter((entry) => entry.titleSlug === cleanSlug)
@@ -668,8 +635,7 @@ export async function deleteTitleReview({
     return { deleted: true };
   }
 
-  return enqueueJsonMutation(async () => {
-    const store = await readJsonReviewsStore();
+  return mutateJsonReviewsStore((store) => {
     const idx = store.reviews.findIndex(
       (entry) => entry.id === cleanReviewId && entry.titleSlug === cleanSlug
     );
@@ -686,7 +652,6 @@ export async function deleteTitleReview({
     }
 
     store.reviews.splice(idx, 1);
-    await writeJsonReviewsStore(store);
     return { deleted: true };
   });
 }
@@ -1216,8 +1181,7 @@ export async function createEpisodeComment({
   }
 
   let jsonParentUserId = null;
-  const result = await enqueueEpisodeCommentsMutation(async () => {
-    const store = await readJsonEpisodeCommentsStore();
+  const result = await mutateJsonEpisodeCommentsStore((store) => {
     if (cleanParentId) {
       const parentEntry = store.comments.find(
         (entry) =>
@@ -1250,7 +1214,6 @@ export async function createEpisodeComment({
       updatedAt: now,
     };
     store.comments.push(saved);
-    await writeJsonEpisodeCommentsStore(store);
 
     const episodeRows = store.comments.filter(
       (entry) => entry.titleSlug === cleanSlug && entry.episodeId === cleanEpisodeId
@@ -1388,8 +1351,7 @@ export async function toggleEpisodeCommentLike({
     };
   }
 
-  return enqueueEpisodeCommentsMutation(async () => {
-    const store = await readJsonEpisodeCommentsStore();
+  return mutateJsonEpisodeCommentsStore((store) => {
     const target = store.comments.find(
       (entry) => entry.id === cleanCommentId && entry.titleSlug === cleanSlug
     );
@@ -1408,7 +1370,6 @@ export async function toggleEpisodeCommentLike({
       liked = true;
     }
     target.likeCount = target.likedActorKeys.length;
-    await writeJsonEpisodeCommentsStore(store);
 
     return {
       commentId: cleanCommentId,
@@ -1474,8 +1435,7 @@ export async function deleteEpisodeComment({
     return { deleted: true };
   }
 
-  return enqueueEpisodeCommentsMutation(async () => {
-    const store = await readJsonEpisodeCommentsStore();
+  return mutateJsonEpisodeCommentsStore((store) => {
     const idx = store.comments.findIndex(
       (entry) => entry.id === cleanCommentId && entry.titleSlug === cleanSlug
     );
@@ -1491,7 +1451,6 @@ export async function deleteEpisodeComment({
       throw new HttpError(403, 'You can only delete your own comment', 'Forbidden');
     }
     store.comments.splice(idx, 1);
-    await writeJsonEpisodeCommentsStore(store);
     return { deleted: true };
   });
 }

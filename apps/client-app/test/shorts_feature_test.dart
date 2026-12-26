@@ -212,6 +212,9 @@ class _FakePlayerEngine implements AppPlayerEngine {
   Future<void> stepFrame({required bool forward}) async {}
 
   @override
+  Future<void> setPrimary(bool isPrimary) async {}
+
+  @override
   Future<void> setSubtitleDelay(double delaySeconds) async {}
 
   @override

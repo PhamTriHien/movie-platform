@@ -140,10 +140,16 @@ class SearchViewModel extends ChangeNotifier {
   List<CountryOption> countries = const [];
   final ValueNotifier<List<String>> searchHistoryNotifier =
       ValueNotifier<List<String>>(const []);
+  final ValueNotifier<List<String>> suggestionsNotifier =
+      ValueNotifier<List<String>>(const []);
+  final ValueNotifier<String?> didYouMeanNotifier =
+      ValueNotifier<String?>(null);
+
   List<String> get searchHistory => searchHistoryNotifier.value;
-  List<String> suggestions = const [];
+  List<String> get suggestions => suggestionsNotifier.value;
+  String? get didYouMean => didYouMeanNotifier.value;
+
   List<String> trending = const [];
-  String? didYouMean;
   List<TitleSummary> results = const [];
   int total = 0;
   int currentPage = 1;
@@ -161,6 +167,19 @@ class SearchViewModel extends ChangeNotifier {
   int _serverLoadedCount = 0;
   bool _hasMoreServerPages = false;
   DateTime? _loadMoreErrorCooldownUntil;
+
+  void _setSuggestions(List<String> next) {
+    if (_disposed) return;
+    if (listEquals(suggestionsNotifier.value, next)) return;
+    suggestionsNotifier.value =
+        next.isEmpty ? const [] : List<String>.unmodifiable(next);
+  }
+
+  void _setDidYouMean(String? next) {
+    if (_disposed) return;
+    if (didYouMeanNotifier.value == next) return;
+    didYouMeanNotifier.value = next;
+  }
 
   bool get hasMore => _hasMoreServerPages;
 
@@ -210,8 +229,8 @@ class SearchViewModel extends ChangeNotifier {
   }) {
     _debounce?.cancel();
     _suggestionDebounce?.cancel();
-    suggestions = const [];
-    didYouMean = null;
+    _setSuggestions(const []);
+    _setDidYouMean(null);
     _lastSuggestedQuery = null;
     query = initialQuery?.trim() ?? '';
     final normalizedSort = _normalizeParam(initialSort);
@@ -285,14 +304,10 @@ class SearchViewModel extends ChangeNotifier {
     _suggestionDebounce?.cancel();
     final trimmed = value.trim();
     if (trimmed.isEmpty) {
-      final hadSuggestions = suggestions.isNotEmpty || didYouMean != null;
       _suggestionEpoch += 1;
-      suggestions = const [];
-      didYouMean = null;
       _lastSuggestedQuery = null;
-      if (hadSuggestions) {
-        notifyListeners();
-      }
+      _setSuggestions(const []);
+      _setDidYouMean(null);
     } else {
       _suggestionDebounce = Timer(
         _suggestionDebounceDelay,
@@ -320,22 +335,20 @@ class SearchViewModel extends ChangeNotifier {
     }
     _lastSuggestedQuery = trimmedQuery;
     if (updateDropdown) {
-      suggestions = response.suggestions;
+      _setSuggestions(response.suggestions);
     }
-    didYouMean = response.didYouMean;
+    _setDidYouMean(response.didYouMean);
     if (trending.isEmpty && response.trending.isNotEmpty) {
       trending = response.trending;
       _trendingLoaded = true;
+      notifyListeners();
     }
-    notifyListeners();
   }
 
   void clearSuggestions() {
     _suggestionDebounce?.cancel();
     _suggestionEpoch += 1;
-    if (suggestions.isEmpty) return;
-    suggestions = const [];
-    notifyListeners();
+    _setSuggestions(const []);
   }
 
   void setSort(String sortKey) {
@@ -412,8 +425,8 @@ class SearchViewModel extends ChangeNotifier {
     _debounce?.cancel();
     _suggestionDebounce?.cancel();
     _suggestionEpoch += 1;
-    suggestions = const [];
-    didYouMean = null;
+    _setSuggestions(const []);
+    _setDidYouMean(null);
     _lastSuggestedQuery = trimmed;
     await search(recordHistory: true);
   }
@@ -499,12 +512,12 @@ class SearchViewModel extends ChangeNotifier {
     final trimmedQuery = query.trim();
     if (trimmedQuery.isEmpty) {
       _suggestionDebounce?.cancel();
-      suggestions = const [];
-      didYouMean = null;
+      _setSuggestions(const []);
+      _setDidYouMean(null);
       _lastSuggestedQuery = null;
     } else if (recordHistory) {
       _suggestionDebounce?.cancel();
-      suggestions = const [];
+      _setSuggestions(const []);
     }
     if (recordHistory && trimmedQuery.isNotEmpty) {
       unawaited(_recordSearchHistoryNonBlocking(trimmedQuery));
@@ -588,6 +601,8 @@ class SearchViewModel extends ChangeNotifier {
     _debounce?.cancel();
     _suggestionDebounce?.cancel();
     searchHistoryNotifier.dispose();
+    suggestionsNotifier.dispose();
+    didYouMeanNotifier.dispose();
     super.dispose();
   }
 }

@@ -146,10 +146,31 @@ _MODEL_LOAD_LOCKS = {}
 _DOWNLOADING_MODELS = set()
 _DOWNLOAD_FAILED_AT = {}
 _DOWNLOAD_COOLDOWN_SEC = 300.0
+MAX_WORKER_THREADS = 4
+_EDGE_PITCH_RE = re.compile(r'^([+-]?)(\d{1,2})Hz$', re.IGNORECASE)
 try:
-    MAX_LOADED_MODELS = max(1, int(os.environ.get('TTS_MAX_LOADED_MODELS') or 2))
+    _raw_max_models = (
+        os.environ.get('AI_DUB_MAX_LOADED_MODELS')
+        or os.environ.get('TTS_MAX_LOADED_MODELS')
+        or 4
+    )
+    MAX_LOADED_MODELS = max(1, int(_raw_max_models))
 except (TypeError, ValueError):
-    MAX_LOADED_MODELS = 2
+    MAX_LOADED_MODELS = 4
+
+
+def _normalize_edge_pitch(raw_pitch):
+    text = str(raw_pitch or '').strip()
+    if not text:
+        return '+0Hz'
+    match = _EDGE_PITCH_RE.match(text)
+    if not match:
+        return '+0Hz'
+    sign = match.group(1) or '+'
+    val = int(match.group(2))
+    signed = -val if sign == '-' else val
+    clamped = max(-20, min(20, signed))
+    return f'+{clamped}Hz' if clamped >= 0 else f'{clamped}Hz'
 
 
 class _RequestCancelled(Exception):
@@ -338,6 +359,7 @@ def _trim_and_join_chunks(chunk_arrays, sample_rate):
     trimmed = []
     lead_pad = int(0.015 * sample_rate)
     tail_pad = int(0.025 * sample_rate)
+    fade_target = max(0, int(round(0.005 * sample_rate)))
     for arr in chunk_arrays:
         if arr is None or arr.size == 0:
             continue
@@ -347,7 +369,15 @@ def _trim_and_join_chunks(chunk_arrays, sample_rate):
         start = max(0, int(active[0]) - lead_pad)
         end = min(int(arr.size), int(active[-1]) + tail_pad)
         if end > start:
-            trimmed.append(arr[start:end])
+            seg = np.array(arr[start:end], dtype=np.float32, copy=True)
+            fade_len = min(fade_target, seg.size // 2)
+            if fade_len > 1:
+                angles = np.linspace(0.0, np.pi, fade_len, dtype=np.float32)
+                ramp_in = 0.5 * (1.0 - np.cos(angles))
+                ramp_out = 0.5 * (1.0 + np.cos(angles))
+                seg[:fade_len] *= ramp_in
+                seg[-fade_len:] *= ramp_out
+            trimmed.append(seg)
 
     if not trimmed:
         non_empty = [arr for arr in chunk_arrays if arr is not None and arr.size > 0]
@@ -564,15 +594,16 @@ def _shutdown_edge_loop():
         thread.join(timeout=2.0)
 
 
-async def _edge_fallback_async(text, voice_name, ssml_rate, req_id=None):
+async def _edge_fallback_async(text, voice_name, ssml_rate, req_id=None, pitch='+0Hz'):
     if _is_cancelled(req_id):
         raise _RequestCancelled()
     connector = _get_edge_connector()
+    safe_pitch = _normalize_edge_pitch(pitch)
     comm = edge_tts.Communicate(
         text=text,
         voice=voice_name,
         rate=ssml_rate,
-        pitch='+0Hz',
+        pitch=safe_pitch,
         connector=connector,
         connect_timeout=5,
         receive_timeout=8,
@@ -595,14 +626,22 @@ def _synthesize_edge_fallback(req, safe_rate, max_duration=None, req_id=None):
         raise _RequestCancelled()
     text = str(req.get('text') or '').strip()
     edge_voice = str(req.get('edgeVoice') or 'vi-VN-HoaiMyNeural').strip()
+    edge_pitch = _normalize_edge_pitch(req.get('edgePitch'))
     words = _count_spoken_words(text)
     est_dur = max(0.35, words / 4.8) if words > 0 else 1.0
     balanced_rate = compute_balanced_tempo(text, est_dur, safe_rate, max_duration)
     pct = round((balanced_rate - 1.0) * 100)
     ssml_rate = f'+{pct}%' if pct >= 0 else f'{pct}%'
     loop = _ensure_edge_loop()
+    edge_kwargs = {'req_id': req_id}
+    try:
+        edge_params = inspect.signature(_edge_fallback_async).parameters
+        if 'pitch' in edge_params:
+            edge_kwargs['pitch'] = edge_pitch
+    except (TypeError, ValueError):
+        pass
     fut = asyncio.run_coroutine_threadsafe(
-        _edge_fallback_async(text, edge_voice, ssml_rate, req_id=req_id),
+        _edge_fallback_async(text, edge_voice, ssml_rate, **edge_kwargs),
         loop,
     )
     clean_id = str(req_id or '').strip()
@@ -712,7 +751,7 @@ def process_request(req):
 
 def main():
     try:
-        with ThreadPoolExecutor(max_workers=3) as executor:
+        with ThreadPoolExecutor(max_workers=MAX_WORKER_THREADS) as executor:
             for raw_line in sys.stdin:
                 trimmed = raw_line.strip()
                 if not trimmed:

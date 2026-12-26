@@ -57,12 +57,6 @@ function isDocsEnabled() {
 }
 
 function clientIpKeyGenerator(req) {
-  if (Boolean(req.app?.get?.('trust proxy'))) {
-    const forwarded = req.get?.('x-forwarded-for');
-    if (typeof forwarded === 'string' && forwarded.trim()) {
-      return `ip:${forwarded.split(',')[0].trim()}`;
-    }
-  }
   return `ip:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
 }
 
@@ -87,11 +81,24 @@ export function createApp() {
     windowMs: 60_000,
     max: 45,
     keyPrefix: 'write',
-    skip: (req) =>
-      req.method === 'GET' ||
-      req.method === 'HEAD' ||
-      (req.baseUrl === '/v1/shorts' && req.path === '/prewarm') ||
-      (req.originalUrl || '').startsWith('/v1/shorts/prewarm'),
+    skip: (req) => {
+      const pathOnly = req.path || '';
+      const original = req.originalUrl || '';
+      return (
+        req.method === 'GET' ||
+        req.method === 'HEAD' ||
+        pathOnly.startsWith('/webhooks/') ||
+        original.startsWith('/v1/billing/webhooks/') ||
+        (req.baseUrl === '/v1/shorts' && pathOnly === '/prewarm') ||
+        original.startsWith('/v1/shorts/prewarm')
+      );
+    },
+  });
+  const shortsPrewarmLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 60,
+    keyPrefix: 'shorts-prewarm',
+    keyGenerator: clientIpKeyGenerator,
   });
   const imageProxyLimiter = createRateLimiter({
     windowMs: 60_000,
@@ -142,11 +149,11 @@ export function createApp() {
     },
   });
 
-  const corsOrigin = env.corsOrigins.includes('*') ? true : env.corsOrigins;
+  const isWildcardCors = env.corsOrigins.includes('*');
   app.use(
     cors({
-      origin: corsOrigin,
-      credentials: true,
+      origin: isWildcardCors ? '*' : env.corsOrigins,
+      credentials: !isWildcardCors,
       exposedHeaders: ['X-Request-Id'],
     })
   );
@@ -214,6 +221,7 @@ export function createApp() {
   app.use('/v1/activity', activityRouter);
   app.use('/v1/offline', offlineRouter);
   app.use('/v1/reviews', writeRateLimiter, reviewsRouter);
+  app.post('/v1/shorts/prewarm', shortsPrewarmLimiter);
   app.use('/v1/shorts', writeRateLimiter, shortsRouter);
   app.use('/v1/reports', writeRateLimiter, reportsRouter);
   app.use('/v1/notifications', notificationsRouter);

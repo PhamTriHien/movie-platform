@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { Router } from 'express';
 import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
@@ -37,6 +38,11 @@ import {
   getCachedCustomVtt,
   serveSignedSubtitleVtt,
 } from './subtitle.service.js';
+import {
+  resolveTrickplayAsset,
+  startTrickplayJob,
+  validateTrickplaySheetIndex,
+} from './trickplay.service.js';
 
 export const playbackRouter = Router();
 
@@ -150,6 +156,7 @@ playbackRouter.post('/heartbeat', optionalAuth, async (req, res) => {
     sessionId: body.sessionId,
     positionSeconds: body.positionSeconds,
     durationSeconds: body.durationSeconds,
+    isPlaying: typeof body.isPlaying === 'boolean' ? body.isPlaying : undefined,
     accessToken: req.accessToken ?? null,
     apiPublicUrl: resolveRequestPublicUrl(req),
   });
@@ -236,48 +243,72 @@ playbackRouter.get('/hls-proxy', async (req, res) => {
   };
   res.on('close', abortOnClose);
 
-  const proxied = await proxyHlsRequest({
-    token,
-    rangeHeader: req.get('range') || null,
-    stream: true,
-    signal: abortController.signal,
-    apiPublicUrl: resolveRequestPublicUrl(req),
-  });
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
-  res.setHeader('Content-Type', proxied.contentType);
-  if (proxied.contentLength) {
-    res.setHeader('Content-Length', proxied.contentLength);
-  }
-  if (proxied.cacheControl) {
-    res.setHeader('Cache-Control', proxied.cacheControl);
-  }
-  if (proxied.contentRange) {
-    res.setHeader('Content-Range', proxied.contentRange);
-  }
-  if (proxied.acceptRanges) {
-    res.setHeader('Accept-Ranges', proxied.acceptRanges);
-  }
+  try {
+    const proxied = await proxyHlsRequest({
+      token,
+      rangeHeader: req.get('range') || null,
+      stream: true,
+      signal: abortController.signal,
+      apiPublicUrl: resolveRequestPublicUrl(req),
+    });
+    if (res.writableEnded || abortController.signal.aborted) {
+      proxied.stream?.cancel?.().catch(() => {});
+      return undefined;
+    }
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    res.setHeader('Content-Type', proxied.contentType);
+    if (proxied.contentLength) {
+      res.setHeader('Content-Length', proxied.contentLength);
+    }
+    if (proxied.cacheControl) {
+      res.setHeader('Cache-Control', proxied.cacheControl);
+    }
+    if (proxied.contentRange) {
+      res.setHeader('Content-Range', proxied.contentRange);
+    }
+    if (proxied.acceptRanges) {
+      res.setHeader('Accept-Ranges', proxied.acceptRanges);
+    }
 
-  if (proxied.stream) {
-    res.status(proxied.status || 200);
-    const nodeStream = Readable.fromWeb(proxied.stream);
-    nodeStream.on('error', () => {
-      if (!res.headersSent) {
-        res.status(502).end();
-      } else {
-        res.end();
+    if (proxied.stream) {
+      res.status(proxied.status || 200);
+      const nodeStream = Readable.fromWeb(proxied.stream);
+      const destroyOnClose = () => {
+        if (!nodeStream.destroyed) {
+          nodeStream.destroy();
+        }
+      };
+      res.on('close', destroyOnClose);
+      try {
+        await pipeline(nodeStream, res);
+      } catch (err) {
+        if (
+          !abortController.signal.aborted &&
+          err?.code !== 'ERR_STREAM_PREMATURE_CLOSE' &&
+          err?.code !== 'ERR_STREAM_DESTROYED' &&
+          err?.name !== 'AbortError'
+        ) {
+          if (!res.headersSent) {
+            res.status(502).end();
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        }
+      } finally {
+        res.off?.('close', destroyOnClose);
+        if (!nodeStream.destroyed) {
+          nodeStream.destroy();
+        }
       }
-    });
-    res.on('close', () => {
-      nodeStream.destroy();
-    });
-    nodeStream.pipe(res);
-    return;
-  }
+      return undefined;
+    }
 
-  return res.status(proxied.status || 200).send(proxied.body);
+    return res.status(proxied.status || 200).send(proxied.body);
+  } finally {
+    res.off?.('close', abortOnClose);
+  }
 });
 
 export async function drmLicenseHandler(req, res) {
@@ -400,10 +431,49 @@ playbackRouter.post('/skip-markers', requireAuth, async (req, res) => {
     episodeNumber: body.episodeNumber,
     introStartSeconds: body.introStartSeconds,
     introEndSeconds: body.introEndSeconds,
+    recapStartSeconds: body.recapStartSeconds,
+    recapEndSeconds: body.recapEndSeconds,
     outroStartSeconds: body.outroStartSeconds,
     applyToSeries: Boolean(body.applyToSeries),
   });
   return res.json(result);
+});
+
+playbackRouter.post('/trickplay/generate', optionalAuth, async (req, res) => {
+  const body = req.body || {};
+  const result = await startTrickplayJob({
+    episodeId: body.episodeId,
+    streamUrl: body.streamUrl,
+    headers: body.headers ?? null,
+    intervalSeconds: body.intervalSeconds,
+    apiPublicUrl: resolveRequestPublicUrl(req),
+  });
+  return res.json(result);
+});
+
+playbackRouter.get('/trickplay/:cacheId/storyboard.vtt', async (req, res) => {
+  const { buffer, contentType } = await resolveTrickplayAsset(
+    req.params.cacheId,
+    'storyboard.vtt'
+  );
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  return res.status(200).send(buffer);
+});
+
+playbackRouter.get('/trickplay/:cacheId/sheet-:index.webp', async (req, res) => {
+  const safeIdx = validateTrickplaySheetIndex(req.params.index);
+  const { buffer, contentType } = await resolveTrickplayAsset(
+    req.params.cacheId,
+    `sheet-${safeIdx}.webp`
+  );
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  return res.status(200).send(buffer);
 });
 
 playbackRouter.get('/story-bible/:titleSlug', optionalAuth, async (req, res) => {

@@ -3,7 +3,153 @@ import { config } from '../config.js';
 import { withTransaction } from '../db.js';
 
 export const PENDING_PROGRESS_HASH = 'watch_progress:pending';
+const UPSERT_CHUNK_SIZE = 200;
 const CONDITIONAL_HDEL_CHUNK_SIZE = 200;
+const MAX_PG_INT = 2_147_483_647;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const BATCH_UPSERT_SQL = `INSERT INTO movie.live_watch_progress (
+  user_id, profile_id, episode_id, title_id, title_slug, episode_slug,
+  title_name, episode_title, poster_url, position_seconds, duration_seconds,
+  completed, updated_at
+)
+SELECT
+  u.user_id,
+  u.profile_id,
+  u.episode_id,
+  u.title_id,
+  u.title_slug,
+  u.episode_slug,
+  u.title_name,
+  u.episode_title,
+  u.poster_url,
+  u.position_seconds,
+  u.duration_seconds,
+  u.completed,
+  COALESCE(u.updated_at, now())
+FROM UNNEST(
+  $1::uuid[],
+  $2::text[],
+  $3::text[],
+  $4::text[],
+  $5::text[],
+  $6::text[],
+  $7::text[],
+  $8::text[],
+  $9::text[],
+  $10::integer[],
+  $11::integer[],
+  $12::boolean[],
+  $13::timestamptz[]
+) AS u(
+  user_id, profile_id, episode_id, title_id, title_slug, episode_slug,
+  title_name, episode_title, poster_url, position_seconds, duration_seconds,
+  completed, updated_at
+)
+ON CONFLICT (user_id, profile_id, episode_id)
+DO UPDATE SET
+  title_id = COALESCE(NULLIF(EXCLUDED.title_id, ''), movie.live_watch_progress.title_id),
+  title_slug = COALESCE(NULLIF(EXCLUDED.title_slug, ''), movie.live_watch_progress.title_slug),
+  episode_slug = COALESCE(NULLIF(EXCLUDED.episode_slug, ''), movie.live_watch_progress.episode_slug),
+  title_name = COALESCE(NULLIF(EXCLUDED.title_name, ''), movie.live_watch_progress.title_name),
+  episode_title = COALESCE(NULLIF(EXCLUDED.episode_title, ''), movie.live_watch_progress.episode_title),
+  poster_url = COALESCE(NULLIF(EXCLUDED.poster_url, ''), movie.live_watch_progress.poster_url),
+  position_seconds = EXCLUDED.position_seconds,
+  duration_seconds = GREATEST(movie.live_watch_progress.duration_seconds, EXCLUDED.duration_seconds),
+  completed =
+    GREATEST(movie.live_watch_progress.duration_seconds, EXCLUDED.duration_seconds) > 0
+    AND EXCLUDED.position_seconds >= ROUND(
+      GREATEST(movie.live_watch_progress.duration_seconds, EXCLUDED.duration_seconds) * 0.95
+    )::integer,
+  updated_at = EXCLUDED.updated_at
+WHERE movie.live_watch_progress.updated_at <= EXCLUDED.updated_at`;
+
+function clampPgInt(raw) {
+  const parsed = Number.parseInt(String(raw ?? 0), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return Math.min(parsed, MAX_PG_INT);
+}
+
+function parseValidIsoTimestamp(raw) {
+  if (!raw) return null;
+  const ms = Date.parse(String(raw));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function validateProgressEntry(field, rawJson) {
+  let item;
+  try {
+    item = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    return null;
+  }
+
+  const userId = typeof item.userId === 'string' ? item.userId.trim() : '';
+  const episodeId = typeof item.episodeId === 'string' ? item.episodeId.trim() : '';
+  const titleId = String(item.titleId || item.titleSlug || '').trim();
+  const titleSlug = String(item.titleSlug || item.titleId || '').trim();
+  if (!userId || !UUID_RE.test(userId) || !episodeId || !titleId) {
+    return null;
+  }
+
+  const profileId = parsePendingProgressField(field, item);
+  const episodeSlug = typeof item.episodeSlug === 'string' ? item.episodeSlug.trim() : '';
+  const titleName =
+    typeof item.titleName === 'string'
+      ? item.titleName.trim()
+      : typeof item.title === 'string'
+        ? item.title.trim()
+        : '';
+  const episodeTitle = typeof item.episodeTitle === 'string' ? item.episodeTitle.trim() : '';
+  const posterUrl =
+    typeof item.posterUrl === 'string' && item.posterUrl.trim() ? item.posterUrl.trim() : null;
+  const positionSeconds = clampPgInt(item.positionSeconds);
+  const durationSeconds = clampPgInt(item.durationSeconds);
+  const completed =
+    typeof item.completed === 'boolean'
+      ? item.completed
+      : durationSeconds > 0 && positionSeconds >= Math.round(durationSeconds * 0.95);
+  const updatedAt = parseValidIsoTimestamp(item.updatedAt);
+  const updatedAtMs = updatedAt ? Date.parse(updatedAt) : 0;
+
+  return {
+    userId,
+    profileId,
+    episodeId,
+    titleId,
+    titleSlug,
+    episodeSlug,
+    titleName,
+    episodeTitle,
+    posterUrl,
+    positionSeconds,
+    durationSeconds,
+    completed,
+    updatedAt,
+    updatedAtMs,
+  };
+}
+
+function buildUnnestParams(rows) {
+  return [
+    rows.map((r) => r.userId),
+    rows.map((r) => r.profileId),
+    rows.map((r) => r.episodeId),
+    rows.map((r) => r.titleId),
+    rows.map((r) => r.titleSlug),
+    rows.map((r) => r.episodeSlug),
+    rows.map((r) => r.titleName),
+    rows.map((r) => r.episodeTitle),
+    rows.map((r) => r.posterUrl),
+    rows.map((r) => r.positionSeconds),
+    rows.map((r) => r.durationSeconds),
+    rows.map((r) => r.completed),
+    rows.map((r) => r.updatedAt),
+  ];
+}
 
 export const CONDITIONAL_HDEL_LUA = `
 local hkey = KEYS[1]
@@ -88,93 +234,59 @@ export async function runFlushWatchProgressJob({
     }
 
     const processedEntries = [];
-    await withTransactionFn(async (client) => {
-      for (const [field, rawJson] of entries) {
-        let item;
-        try {
-          item = JSON.parse(rawJson);
-        } catch {
-          processedEntries.push([field, rawJson]);
-          continue;
-        }
+    const dedupedByKey = new Map();
 
-        const userId = typeof item?.userId === 'string' ? item.userId.trim() : '';
-        const episodeId = typeof item?.episodeId === 'string' ? item.episodeId.trim() : '';
-        const titleId = String(item?.titleId || item?.titleSlug || '').trim();
-        const titleSlug = String(item?.titleSlug || item?.titleId || '').trim();
-        if (!userId || !episodeId || !titleId) {
-          processedEntries.push([field, rawJson]);
-          continue;
-        }
-
-        const profileId = parsePendingProgressField(field, item);
-        const episodeSlug = typeof item.episodeSlug === 'string' ? item.episodeSlug.trim() : '';
-        const titleName = typeof item.titleName === 'string'
-          ? item.titleName.trim()
-          : typeof item.title === 'string'
-            ? item.title.trim()
-            : '';
-        const episodeTitle = typeof item.episodeTitle === 'string' ? item.episodeTitle.trim() : '';
-        const posterUrl =
-          typeof item.posterUrl === 'string' && item.posterUrl.trim()
-            ? item.posterUrl.trim()
-            : null;
-        const positionSeconds = Math.max(
-          0,
-          Number.parseInt(String(item.positionSeconds ?? 0), 10) || 0
-        );
-        const durationSeconds = Math.max(
-          0,
-          Number.parseInt(String(item.durationSeconds ?? 0), 10) || 0
-        );
-        const completed =
-          typeof item.completed === 'boolean'
-            ? item.completed
-            : durationSeconds > 0 && positionSeconds >= Math.round(durationSeconds * 0.95);
-
-        await client.query(
-          `INSERT INTO movie.live_watch_progress (
-             user_id, profile_id, episode_id, title_id, title_slug, episode_slug,
-             title_name, episode_title, poster_url, position_seconds, duration_seconds,
-             completed, updated_at
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE($13::timestamptz, now()))
-           ON CONFLICT (user_id, profile_id, episode_id)
-           DO UPDATE SET
-             title_id = COALESCE(NULLIF(EXCLUDED.title_id, ''), movie.live_watch_progress.title_id),
-             title_slug = COALESCE(NULLIF(EXCLUDED.title_slug, ''), movie.live_watch_progress.title_slug),
-             episode_slug = COALESCE(NULLIF(EXCLUDED.episode_slug, ''), movie.live_watch_progress.episode_slug),
-             title_name = COALESCE(NULLIF(EXCLUDED.title_name, ''), movie.live_watch_progress.title_name),
-             episode_title = COALESCE(NULLIF(EXCLUDED.episode_title, ''), movie.live_watch_progress.episode_title),
-             poster_url = COALESCE(NULLIF(EXCLUDED.poster_url, ''), movie.live_watch_progress.poster_url),
-             position_seconds = EXCLUDED.position_seconds,
-             duration_seconds = GREATEST(movie.live_watch_progress.duration_seconds, EXCLUDED.duration_seconds),
-             completed =
-               GREATEST(movie.live_watch_progress.duration_seconds, EXCLUDED.duration_seconds) > 0
-               AND EXCLUDED.position_seconds >= ROUND(
-                 GREATEST(movie.live_watch_progress.duration_seconds, EXCLUDED.duration_seconds) * 0.95
-               )::integer,
-             updated_at = EXCLUDED.updated_at
-           WHERE movie.live_watch_progress.updated_at <= EXCLUDED.updated_at`,
-          [
-            userId,
-            profileId,
-            episodeId,
-            titleId,
-            titleSlug,
-            episodeSlug,
-            titleName,
-            episodeTitle,
-            posterUrl,
-            positionSeconds,
-            durationSeconds,
-            completed,
-            item.updatedAt || null,
-          ]
-        );
+    for (const [field, rawJson] of entries) {
+      const validated = validateProgressEntry(field, rawJson);
+      if (!validated) {
         processedEntries.push([field, rawJson]);
+        continue;
       }
-    });
+      const dedupeKey = `${validated.userId}::${validated.profileId}::${validated.episodeId}`;
+      const existing = dedupedByKey.get(dedupeKey);
+      if (!existing) {
+        dedupedByKey.set(dedupeKey, {
+          record: validated,
+          rawEntries: [[field, rawJson]],
+        });
+      } else {
+        existing.rawEntries.push([field, rawJson]);
+        if (validated.updatedAtMs >= existing.record.updatedAtMs) {
+          existing.record = validated;
+        }
+      }
+    }
+
+    const validGroups = Array.from(dedupedByKey.values());
+    for (let i = 0; i < validGroups.length; i += UPSERT_CHUNK_SIZE) {
+      const chunkGroups = validGroups.slice(i, i + UPSERT_CHUNK_SIZE);
+      const chunkRecords = chunkGroups.map((g) => g.record);
+      try {
+        await withTransactionFn(async (client) => {
+          await client.query(BATCH_UPSERT_SQL, buildUnnestParams(chunkRecords));
+        });
+        for (const group of chunkGroups) {
+          processedEntries.push(...group.rawEntries);
+        }
+      } catch (batchErr) {
+        console.warn(
+          `Batched watch-progress upsert failed (${batchErr?.message || batchErr}); retrying ${chunkGroups.length} rows individually.`
+        );
+        for (const group of chunkGroups) {
+          try {
+            await withTransactionFn(async (client) => {
+              await client.query(BATCH_UPSERT_SQL, buildUnnestParams([group.record]));
+            });
+            processedEntries.push(...group.rawEntries);
+          } catch (rowErr) {
+            console.warn(
+              `Skipping invalid watch-progress row (${group.record.userId}:${group.record.episodeId}): ${rowErr?.message || rowErr}`
+            );
+            processedEntries.push(...group.rawEntries);
+          }
+        }
+      }
+    }
 
     let deleted = 0;
     for (let i = 0; i < processedEntries.length; i += CONDITIONAL_HDEL_CHUNK_SIZE) {

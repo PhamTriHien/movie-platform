@@ -1,6 +1,7 @@
 import { createApp } from './app.js';
 import { closeRedis } from './cache/redis.js';
 import { closeAllSseConnections } from './common/events.bus.js';
+import { flushAllJsonStores } from './common/json-store.js';
 import { logger } from './common/logger.js';
 import { env } from './config/env.js';
 import { closePool } from './database/db.js';
@@ -22,7 +23,6 @@ function withBoundedTimeout(promise, timeoutMs) {
     promise,
     new Promise((resolve) => {
       timer = setTimeout(resolve, timeoutMs);
-      timer.unref?.();
     }),
   ]).finally(() => {
     if (timer) {
@@ -55,38 +55,39 @@ async function shutdown(signal) {
   }
   shuttingDown = true;
   logger.info('api_server_shutdown_start', { signal });
-  clearInterval(homeWarmTimer);
-  closeAllSseConnections();
-
-  const flushTasks = [
-    flushTitleTranslationCache(),
-    typeof aggregatorState.flushEpisodeSlugIndex === 'function'
-      ? aggregatorState.flushEpisodeSlugIndex()
-      : Promise.resolve(),
-    typeof subtitleService.flushLineDiskCache === 'function'
-      ? subtitleService.flushLineDiskCache()
-      : Promise.resolve(),
-    closePool(),
-    closeRedis(),
-  ];
-
-  server.close(async () => {
-    try {
-      watchPartyWs.close();
-      shutdownNeuralTtsWorker();
-      shutdownAsrWorker();
-      clearAsrSubtitleJobs();
-      await withBoundedTimeout(Promise.allSettled(flushTasks), SHUTDOWN_FLUSH_TIMEOUT_MS);
-    } finally {
-      process.exit(0);
-    }
-  });
-  server.closeIdleConnections?.();
 
   setTimeout(() => {
     logger.error('api_server_shutdown_forced', { signal });
     process.exit(1);
   }, SHUTDOWN_FORCE_EXIT_MS).unref();
+
+  clearInterval(homeWarmTimer);
+  closeAllSseConnections();
+  watchPartyWs.close();
+
+  server.close(async () => {
+    try {
+      shutdownNeuralTtsWorker();
+      shutdownAsrWorker();
+      clearAsrSubtitleJobs();
+
+      const flushTasks = [
+        flushAllJsonStores(),
+        flushTitleTranslationCache(),
+        typeof aggregatorState.flushEpisodeSlugIndex === 'function'
+          ? aggregatorState.flushEpisodeSlugIndex()
+          : Promise.resolve(),
+        typeof subtitleService.flushLineDiskCache === 'function'
+          ? subtitleService.flushLineDiskCache()
+          : Promise.resolve(),
+      ];
+      await withBoundedTimeout(Promise.allSettled(flushTasks), SHUTDOWN_FLUSH_TIMEOUT_MS);
+      await withBoundedTimeout(Promise.allSettled([closePool(), closeRedis()]), SHUTDOWN_FLUSH_TIMEOUT_MS);
+    } finally {
+      process.exit(0);
+    }
+  });
+  server.closeIdleConnections?.();
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));

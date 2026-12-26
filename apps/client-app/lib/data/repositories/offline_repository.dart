@@ -21,6 +21,9 @@ class PreparedOfflinePlayback {
     this.drmToken,
     this.offlineKeySetId,
     this.vaultSession,
+    this.localSubtitlePath,
+    this.subtitleLanguage,
+    this.subtitleLabel,
   });
 
   final String uri;
@@ -29,6 +32,9 @@ class PreparedOfflinePlayback {
   final String? drmToken;
   final String? offlineKeySetId;
   final VaultProxySession? vaultSession;
+  final String? localSubtitlePath;
+  final String? subtitleLanguage;
+  final String? subtitleLabel;
 }
 
 class OfflineWifiOnlyException implements Exception {
@@ -105,7 +111,7 @@ class OfflineRepository {
 
   final ApiClient _apiClient;
   final AuthSessionPort _authSession;
-  final LocalOfflineDb _localDb;
+  final LocalOfflineStore _localDb;
   final DesktopOfflineVault _desktopVault;
   final AndroidMedia3OfflineBridge _androidBridge;
   final Future<bool> Function()? isUnmeteredNetworkCheck;
@@ -311,6 +317,13 @@ class OfflineRepository {
           ),
         );
       } else if (event.status == 'failed') {
+        unawaited(
+          _localDb.updateStatus(
+            id: event.id,
+            status: OfflineDownloadStatus.failed,
+            progressPercent: event.progressPercent.clamp(0, 99),
+          ),
+        );
         final label = current != null && current.episodeTitle.isNotEmpty
             ? '${current.titleName} - ${current.episodeTitle}'
             : 'tập phim';
@@ -324,20 +337,27 @@ class OfflineRepository {
       return;
     }
 
+    final clampedPercent = event.progressPercent.clamp(0, 99);
+    final nextProgress = (clampedPercent / 100.0).clamp(0.0, 0.99);
+    final nextPaused = event.status == 'stopped';
+    final watch = _androidProgressWatches[episodeId];
+    final isBoundary = watch == null ||
+        clampedPercent <= 0 ||
+        (current != null && nextPaused != current.isPaused);
+    if (!isBoundary && watch.elapsedMilliseconds < _progressThrottleMs) {
+      return;
+    }
+    (_androidProgressWatches[episodeId] ??= Stopwatch())
+      ..reset()
+      ..start();
+    unawaited(
+      _localDb.updateStatus(
+        id: event.id,
+        status: OfflineDownloadStatus.downloading,
+        progressPercent: clampedPercent,
+      ),
+    );
     if (current != null) {
-      final nextProgress = (event.progressPercent / 100.0).clamp(0.0, 1.0);
-      final nextPaused = event.status == 'stopped';
-      final watch = _androidProgressWatches[episodeId];
-      final isBoundary = watch == null ||
-          nextProgress <= 0.0 ||
-          nextProgress >= 1.0 ||
-          nextPaused != current.isPaused;
-      if (!isBoundary && watch.elapsedMilliseconds < _progressThrottleMs) {
-        return;
-      }
-      (_androidProgressWatches[episodeId] ??= Stopwatch())
-        ..reset()
-        ..start();
       _setTask(
         current.copyWith(
           progress: nextProgress,
@@ -442,7 +462,11 @@ class OfflineRepository {
 
     final existingRecords = await _localDb.listDownloads();
     final downloadedIds = existingRecords
-        .where((r) => r.status == OfflineDownloadStatus.active)
+        .where(
+          (r) =>
+              r.status == OfflineDownloadStatus.active &&
+              r.progressPercent >= 100,
+        )
         .map((r) => r.episodeId)
         .toSet();
 
@@ -524,7 +548,11 @@ class OfflineRepository {
 
     final existingRecords = await _localDb.listDownloads();
     final downloadedIds = existingRecords
-        .where((r) => r.status == OfflineDownloadStatus.active)
+        .where(
+          (r) =>
+              r.status == OfflineDownloadStatus.active &&
+              r.progressPercent >= 100,
+        )
         .map((r) => r.episodeId)
         .toSet();
 
@@ -603,7 +631,8 @@ class OfflineRepository {
 
     final existingNext = await _localDb.getByEpisodeId(nextEpisode.id);
     if (existingNext != null &&
-        existingNext.status == OfflineDownloadStatus.active) {
+        existingNext.status == OfflineDownloadStatus.active &&
+        existingNext.progressPercent >= 100) {
       return didAct;
     }
     if (activeDownloads.value.containsKey(nextEpisode.id)) {
@@ -635,12 +664,23 @@ class OfflineRepository {
     }
   }
 
+  bool _isSameApiOrigin(Uri candidate) {
+    final apiUri = Uri.tryParse(_apiClient.resolveApiUrl('/'));
+    if (apiUri == null || !apiUri.hasScheme) return false;
+    return candidate.scheme == apiUri.scheme &&
+        candidate.host == apiUri.host &&
+        candidate.port == apiUri.port;
+  }
+
   Future<LocalOfflineRecord> authorizeAndDownload({
     required TitleDetail title,
     required EpisodeItem episode,
     int? maxHeight,
     bool useDefaultQualityIfNull = true,
     void Function(int completed, int total)? onProgress,
+    String? subtitleUrl,
+    String? subtitleLanguage,
+    String? subtitleLabel,
   }) async {
     if (PlatformInfo.isWeb) {
       throw UnsupportedError(
@@ -708,6 +748,7 @@ class OfflineRepository {
       String localManifestPath;
       String? offlineKeySetId;
       int progressPercent = 0;
+      OfflineDownloadStatus recordStatus = authItem.status;
       var keepActiveAfterReturn = false;
 
       if (PlatformInfo.isAndroid) {
@@ -734,8 +775,19 @@ class OfflineRepository {
             ? result.localManifestPath
             : manifestUrl;
         offlineKeySetId = result.keySetId;
-        progressPercent = result.progressPercent;
-        keepActiveAfterReturn = result.status != 'completed';
+        if (result.status == 'completed') {
+          recordStatus = OfflineDownloadStatus.active;
+          progressPercent = 100;
+          keepActiveAfterReturn = false;
+        } else if (result.status == 'failed') {
+          recordStatus = OfflineDownloadStatus.failed;
+          progressPercent = result.progressPercent.clamp(0, 99);
+          keepActiveAfterReturn = false;
+        } else {
+          recordStatus = OfflineDownloadStatus.downloading;
+          progressPercent = 0;
+          keepActiveAfterReturn = true;
+        }
       } else {
         final token = await _authSession.getValidAccessToken();
         final headers = <String, String>{
@@ -783,22 +835,12 @@ class OfflineRepository {
             waitIfPaused: waitIfPaused,
             onProgress: handleProgress,
           );
-        } else if (effectiveMaxHeight != null) {
-          localManifestPath =
-              await (_desktopVault as dynamic).downloadAndEncryptHls(
-            episodeId: episode.id,
-            manifestUrl: manifestUrl,
-            headers: headers,
-            maxHeight: effectiveMaxHeight,
-            isCancelled: () => _cancelledEpisodeIds.contains(episode.id),
-            waitIfPaused: waitIfPaused,
-            onProgress: handleProgress,
-          ) as String;
         } else {
           localManifestPath = await _desktopVault.downloadAndEncryptHls(
             episodeId: episode.id,
             manifestUrl: manifestUrl,
             headers: headers,
+            maxHeight: effectiveMaxHeight,
             isCancelled: () => _cancelledEpisodeIds.contains(episode.id),
             waitIfPaused: waitIfPaused,
             onProgress: handleProgress,
@@ -807,13 +849,45 @@ class OfflineRepository {
         progressPercent = 100;
       }
 
+      String? localSubtitlePath;
+      final trimmedSubUrl = subtitleUrl?.trim() ?? '';
+      if (trimmedSubUrl.isNotEmpty && !PlatformInfo.isWeb) {
+        final resolvedSubUrl = _apiClient.resolveApiUrl(trimmedSubUrl);
+        final subUri = Uri.tryParse(resolvedSubUrl);
+        final subHeaders = <String, String>{};
+        if (subUri != null && _isSameApiOrigin(subUri)) {
+          final token = await _authSession.getValidAccessToken();
+          if (token != null && token.isNotEmpty) {
+            subHeaders['Authorization'] = 'Bearer $token';
+          }
+        }
+        try {
+          localSubtitlePath = await _desktopVault.downloadOfflineSubtitle(
+            episodeId: episode.id,
+            subtitleUrl: resolvedSubUrl,
+            headers: subHeaders,
+            language: subtitleLanguage,
+            isCancelled: () => _cancelledEpisodeIds.contains(episode.id),
+          );
+        } on DownloadCancelledException {
+          rethrow;
+        } catch (_) {
+          localSubtitlePath = null;
+        }
+      }
+
       if (_cancelledEpisodeIds.contains(episode.id)) {
+        if (localSubtitlePath != null) {
+          await _desktopVault.deleteLocalFile(localSubtitlePath);
+        }
         if (!PlatformInfo.isAndroid) {
           await _desktopVault.deleteEpisodeVault(episode.id);
         }
         throw const DownloadCancelledException();
       }
 
+      final normalizedSubLang = subtitleLanguage?.trim();
+      final normalizedSubLabel = subtitleLabel?.trim();
       final record = LocalOfflineRecord(
         id: authItem.id,
         episodeId: episode.id,
@@ -824,12 +898,23 @@ class OfflineRepository {
         localManifestPath: localManifestPath,
         drmMode: authItem.drmMode,
         licenseExpiresAt: authItem.licenseExpiresAt,
-        status: authItem.status,
+        status: recordStatus,
         progressPercent: progressPercent,
         streamType: streamType,
         drmLicenseUrl: authItem.drmLicenseUrl,
         drmToken: authItem.drmToken,
         offlineKeySetId: offlineKeySetId,
+        localSubtitlePath: localSubtitlePath,
+        subtitleLanguage: localSubtitlePath != null &&
+                normalizedSubLang != null &&
+                normalizedSubLang.isNotEmpty
+            ? normalizedSubLang
+            : null,
+        subtitleLabel: localSubtitlePath != null &&
+                normalizedSubLabel != null &&
+                normalizedSubLabel.isNotEmpty
+            ? normalizedSubLabel
+            : null,
         createdAt: authItem.createdAt,
       );
 
@@ -867,12 +952,18 @@ class OfflineRepository {
 
         for (final local in localItems) {
           final remote = remoteById[local.id];
-          if (remote != null &&
-              (remote.status != local.status ||
-                  remote.licenseExpiresAt != local.licenseExpiresAt)) {
+          if (remote == null) continue;
+          final shouldApplyRemoteStatus =
+              remote.status == OfflineDownloadStatus.revoked ||
+                  remote.status == OfflineDownloadStatus.expired ||
+                  local.progressPercent >= 100;
+          final nextStatus =
+              shouldApplyRemoteStatus ? remote.status : local.status;
+          if (nextStatus != local.status ||
+              remote.licenseExpiresAt != local.licenseExpiresAt) {
             await _localDb.upsertDownload(
               local.copyWith(
-                status: remote.status,
+                status: nextStatus,
                 licenseExpiresAt: remote.licenseExpiresAt,
               ),
             );
@@ -889,12 +980,30 @@ class OfflineRepository {
         final byId = {for (final item in nativeDownloads) item.id: item};
         for (final local in localItems) {
           final native = byId[local.id];
-          if (native != null &&
-              (native.progressPercent != local.progressPercent ||
-                  native.keySetId != local.offlineKeySetId)) {
+          if (native == null) continue;
+          final isTerminalRemote = local.status == OfflineDownloadStatus.revoked ||
+              local.status == OfflineDownloadStatus.expired;
+          OfflineDownloadStatus nextStatus = local.status;
+          int nextProgress = native.progressPercent;
+          if (!isTerminalRemote) {
+            if (native.status == 'completed') {
+              nextStatus = OfflineDownloadStatus.active;
+              nextProgress = 100;
+            } else if (native.status == 'failed') {
+              nextStatus = OfflineDownloadStatus.failed;
+              nextProgress = native.progressPercent.clamp(0, 99);
+            } else {
+              nextStatus = OfflineDownloadStatus.downloading;
+              nextProgress = native.progressPercent.clamp(0, 99);
+            }
+          }
+          if (nextStatus != local.status ||
+              nextProgress != local.progressPercent ||
+              native.keySetId != local.offlineKeySetId) {
             await _localDb.upsertDownload(
               local.copyWith(
-                progressPercent: native.progressPercent,
+                status: nextStatus,
+                progressPercent: nextProgress,
                 offlineKeySetId: native.keySetId,
               ),
             );
@@ -950,6 +1059,9 @@ class OfflineRepository {
         drmLicenseUrl: record.drmLicenseUrl,
         drmToken: record.drmToken,
         offlineKeySetId: record.offlineKeySetId,
+        localSubtitlePath: record.localSubtitlePath,
+        subtitleLanguage: record.subtitleLanguage,
+        subtitleLabel: record.subtitleLabel,
       );
     }
 
@@ -968,6 +1080,9 @@ class OfflineRepository {
       uri: proxy.playlistUrl,
       streamType: streamType,
       vaultSession: proxy,
+      localSubtitlePath: record.localSubtitlePath,
+      subtitleLanguage: record.subtitleLanguage,
+      subtitleLabel: record.subtitleLabel,
     );
   }
 
@@ -982,6 +1097,9 @@ class OfflineRepository {
       }
     }
 
+    if (record.localSubtitlePath != null) {
+      await _desktopVault.deleteLocalFile(record.localSubtitlePath);
+    }
     if (PlatformInfo.isAndroid) {
       try {
         await _androidBridge.removeDownload(record.id);
@@ -1008,6 +1126,9 @@ class OfflineRepository {
           !nowUtc.isBefore(record.licenseExpiresAt.toUtc());
       if (!isExpired) continue;
 
+      if (record.localSubtitlePath != null) {
+        await _desktopVault.deleteLocalFile(record.localSubtitlePath);
+      }
       if (PlatformInfo.isAndroid) {
         try {
           await _androidBridge.removeDownload(record.id);

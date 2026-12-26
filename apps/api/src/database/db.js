@@ -1,9 +1,44 @@
 import pg from 'pg';
+import { logger } from '../common/logger.js';
 import { env, requireDatabaseUrl } from '../config/env.js';
 
 const { Pool } = pg;
+const STATEMENT_TIMEOUT_MS = 15_000;
+const QUERY_TIMEOUT_MS = 15_000;
+const SLOW_QUERY_THRESHOLD_MS = 1000;
+const DEFAULT_SEARCH_PATH_SCHEMAS = ['movie', 'extensions', 'public'];
+const SCHEMA_IDENT_RE = /^[a-z_][a-z0-9_]*$/i;
 
 let pool = null;
+
+function resolveSearchPathSchemas() {
+  const raw = String(process.env.DATABASE_SEARCH_PATH ?? '').trim();
+  if (!raw) {
+    return DEFAULT_SEARCH_PATH_SCHEMAS;
+  }
+  const parsed = raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => SCHEMA_IDENT_RE.test(part));
+  return parsed.length > 0 ? parsed : DEFAULT_SEARCH_PATH_SCHEMAS;
+}
+
+function supportsStartupSearchPathOption(connectionString) {
+  try {
+    const url = new URL(connectionString);
+    if (url.searchParams.has('options')) {
+      return false;
+    }
+    const host = url.hostname.toLowerCase();
+    const port = url.port;
+    if (host.includes('pooler.supabase.com') || port === '6543') {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function resolveSslRejectUnauthorized() {
   const raw = String(process.env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? '').trim().toLowerCase();
@@ -43,29 +78,51 @@ export function buildSslConfig(connectionString) {
 function getPool() {
   const connectionString = requireDatabaseUrl();
   if (!pool) {
-    pool = new Pool({
+    const searchPathSchemas = resolveSearchPathSchemas();
+    const searchPathCsv = searchPathSchemas.join(',');
+    const searchPathSql = `SET search_path TO ${searchPathSchemas.join(', ')}`;
+    const poolConfig = {
       connectionString,
       ssl: buildSslConfig(connectionString),
       max: 20,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000,
-    });
+      statement_timeout: STATEMENT_TIMEOUT_MS,
+      query_timeout: QUERY_TIMEOUT_MS,
+    };
+    if (supportsStartupSearchPathOption(connectionString)) {
+      poolConfig.options = `-c search_path=${searchPathCsv}`;
+    }
+
+    pool = new Pool(poolConfig);
 
     pool.on('connect', (client) => {
-      client.query('SET search_path TO movie, extensions, public').catch((err) => {
-        console.error('Failed to set PostgreSQL search_path:', err.message);
+      client.query(searchPathSql).catch((err) => {
+        logger.error('db_search_path_error', { error: err?.message || String(err) });
       });
     });
 
     pool.on('error', (err) => {
-      console.error('PostgreSQL pool error:', err.message);
+      logger.error('db_pool_error', { error: err?.message || String(err) });
     });
   }
   return pool;
 }
 
 export async function query(text, params = []) {
-  return getPool().query(text, params);
+  const startedAtNs = process.hrtime.bigint();
+  try {
+    return await getPool().query(text, params);
+  } finally {
+    const durationMs = Math.round(Number(process.hrtime.bigint() - startedAtNs) / 1e6);
+    if (durationMs > SLOW_QUERY_THRESHOLD_MS) {
+      const rawSql = typeof text === 'string' ? text : String(text?.text || '');
+      logger.warn('db_slow_query', {
+        durationMs,
+        sqlPreview: rawSql.replace(/\s+/g, ' ').trim().slice(0, 160),
+      });
+    }
+  }
 }
 
 export async function withTransaction(fn) {

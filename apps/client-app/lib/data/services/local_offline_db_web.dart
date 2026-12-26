@@ -9,8 +9,9 @@ import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
 import '../../domain/models/user_collection.dart';
 import '../../domain/models/viewer_profile.dart';
+import 'local_offline_store.dart';
 
-class LocalOfflineDb {
+class LocalOfflineDb implements LocalOfflineStore {
   LocalOfflineDb({
     Object? databaseFactoryOverride,
     String? databasePathOverride,
@@ -523,6 +524,7 @@ class LocalOfflineDb {
     return result;
   }
 
+  @override
   Future<void> markSyncEntityClean(
     String entityType, {
     required String profileId,
@@ -544,6 +546,7 @@ class LocalOfflineDb {
     await _writeDirtyMap(dirtyMap);
   }
 
+  @override
   Future<void> clearSyncDirtyBefore(DateTime cutoff) async {
     await _ensureInitialized();
     final dirtyMap = _readDirtyMap();
@@ -562,22 +565,28 @@ class LocalOfflineDb {
     }
   }
 
+  @override
   Future<void> upsertDownload(LocalOfflineRecord record) async {
     throw UnsupportedError('Tải ngoại tuyến chỉ hỗ trợ trên Windows và Android.');
   }
 
+  @override
   Future<List<LocalOfflineRecord>> listDownloads() async => const [];
 
+  @override
   Future<LocalOfflineRecord?> getById(String id) async => null;
 
+  @override
   Future<LocalOfflineRecord?> getByEpisodeId(String episodeId) async => null;
 
+  @override
   Future<void> updateStatus({
     required String id,
     required OfflineDownloadStatus status,
     int? progressPercent,
   }) async {}
 
+  @override
   Future<void> deleteDownload(String id) async {}
 
   Future<void> _upsertTombstone(SyncTombstone tombstone) async {
@@ -631,6 +640,7 @@ class LocalOfflineDb {
     }
   }
 
+  @override
   Future<List<SyncTombstone>> listSyncTombstones() async {
     await _ensureInitialized();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
@@ -654,6 +664,7 @@ class LocalOfflineDb {
         .toList(growable: false);
   }
 
+  @override
   Future<bool> isWatchHistoryPaused({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -663,6 +674,7 @@ class LocalOfflineDb {
     return raw == '1' || raw == 'true';
   }
 
+  @override
   Future<void> setWatchHistoryPaused(
     bool paused, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -673,11 +685,13 @@ class LocalOfflineDb {
     await _writeMapAsync('settings', map);
   }
 
+  @override
   Future<void> clearAllWatchHistory({
     String profileId = ViewerProfile.defaultProfileId,
   }) =>
       clearAllWatchProgress(profileId: profileId);
 
+  @override
   Future<List<UserCollection>> listCollections({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -694,6 +708,7 @@ class LocalOfflineDb {
     return rows.map(UserCollection.fromJson).toList(growable: false);
   }
 
+  @override
   Future<UserCollection> upsertCollection(
     UserCollection collection, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -721,6 +736,7 @@ class LocalOfflineDb {
     return collection;
   }
 
+  @override
   Future<void> deleteCollection(
     String id, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -746,6 +762,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> mergeProfileCollections(
     String profileId,
     List<UserCollection> remoteItems, {
@@ -855,6 +872,7 @@ class LocalOfflineDb {
     await _writeListAsync('user_collections', otherRows);
   }
 
+  @override
   Future<void> upsertWatchProgress(
     ContinueWatchingItem item, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -892,6 +910,7 @@ class LocalOfflineDb {
     await _markDirty(SyncTombstone.typeWatchProgress, profileId, item.episodeId);
   }
 
+  @override
   Future<List<ContinueWatchingItem>> listContinueWatching({
     int limit = 20,
     String profileId = ViewerProfile.defaultProfileId,
@@ -905,6 +924,7 @@ class LocalOfflineDb {
     return rows.take(limit).map(_mapProgress).toList(growable: false);
   }
 
+  @override
   Future<List<ContinueWatchingItem>> listWatchHistory({
     int limit = 60,
     String profileId = ViewerProfile.defaultProfileId,
@@ -918,6 +938,7 @@ class LocalOfflineDb {
     return rows.take(limit).map(_mapProgress).toList(growable: false);
   }
 
+  @override
   Future<ContinueWatchingItem?> getWatchProgressByEpisode(
     String episodeId, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -931,6 +952,7 @@ class LocalOfflineDb {
     return null;
   }
 
+  @override
   Future<ContinueWatchingItem?> getLatestWatchProgressByTitle(
     String titleSlug, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -945,6 +967,7 @@ class LocalOfflineDb {
     return _mapProgress(rows.first);
   }
 
+  @override
   Future<void> deleteWatchProgress(
     String episodeId, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -970,6 +993,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> upsertWatchlist(
     TitleSummary title, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -996,6 +1020,7 @@ class LocalOfflineDb {
     await _markDirty(SyncTombstone.typeWatchlist, profileId, title.id);
   }
 
+  @override
   Future<void> removeWatchlist(
     String titleId, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1021,6 +1046,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<List<TimestampedWatchlistItem>> listWatchlistWithTimestamps({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -1054,6 +1080,7 @@ class LocalOfflineDb {
     return result;
   }
 
+  @override
   Future<List<TitleSummary>> listWatchlist({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -1061,6 +1088,7 @@ class LocalOfflineDb {
     return items.map((e) => e.title).toList(growable: false);
   }
 
+  @override
   Future<bool> isInWatchlist(
     String titleId, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1071,6 +1099,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> addSearchQuery(
     String query, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1098,6 +1127,7 @@ class LocalOfflineDb {
     await _markDirty(SyncTombstone.typeSearchHistory, profileId, normalized);
   }
 
+  @override
   Future<List<TimestampedSearchHistoryItem>> listSearchHistoryWithTimestamps({
     int limit = 12,
     String profileId = ViewerProfile.defaultProfileId,
@@ -1123,6 +1153,7 @@ class LocalOfflineDb {
         .toList(growable: false);
   }
 
+  @override
   Future<List<String>> listSearchHistory({
     int limit = 12,
     String profileId = ViewerProfile.defaultProfileId,
@@ -1134,6 +1165,7 @@ class LocalOfflineDb {
     return items.map((e) => e.query).toList(growable: false);
   }
 
+  @override
   Future<void> deleteSearchQuery(
     String query, {
     String profileId = ViewerProfile.defaultProfileId,
@@ -1161,6 +1193,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> clearSearchHistory({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -1188,6 +1221,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> clearAllWatchProgress({
     String profileId = ViewerProfile.defaultProfileId,
   }) async {
@@ -1215,6 +1249,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> clearUserSyncData() async {
     await _ensureInitialized();
     await _writeListAsync('watch_progress', const []);
@@ -1233,6 +1268,7 @@ class LocalOfflineDb {
     await _writeMapAsync('settings', settings);
   }
 
+  @override
   Future<void> replaceViewerProfiles(List<ViewerProfile> profiles) async {
     await _ensureInitialized();
     final epochZero = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
@@ -1256,6 +1292,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> mergeViewerProfiles(
     List<ViewerProfile> remoteProfiles, {
     required DateTime syncStartedAt,
@@ -1384,6 +1421,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> replaceProfileContinueWatching(
     String profileId,
     List<ContinueWatchingItem> items,
@@ -1412,6 +1450,7 @@ class LocalOfflineDb {
     await _writeListAsync('watch_progress', rows);
   }
 
+  @override
   Future<void> mergeProfileContinueWatching(
     String profileId,
     List<ContinueWatchingItem> remoteItems, {
@@ -1535,6 +1574,7 @@ class LocalOfflineDb {
     await _writeListAsync('watch_progress', otherRows);
   }
 
+  @override
   Future<void> replaceProfileWatchlist(
     String profileId,
     List<TitleSummary> items,
@@ -1556,6 +1596,7 @@ class LocalOfflineDb {
     await _writeListAsync('watchlist', rows);
   }
 
+  @override
   Future<void> mergeProfileWatchlist(
     String profileId,
     List<TimestampedWatchlistItem> remoteItems, {
@@ -1685,6 +1726,7 @@ class LocalOfflineDb {
     await _writeListAsync('watchlist', otherRows);
   }
 
+  @override
   Future<void> replaceProfileSearchHistory(
     String profileId,
     List<String> queries,
@@ -1710,6 +1752,7 @@ class LocalOfflineDb {
     await _writeListAsync('search_history', rows);
   }
 
+  @override
   Future<void> mergeProfileSearchHistory(
     String profileId,
     List<TimestampedSearchHistoryItem> remoteItems, {
@@ -1845,6 +1888,7 @@ class LocalOfflineDb {
     await _writeListAsync('search_history', otherRows);
   }
 
+  @override
   Future<List<ViewerProfile>> listViewerProfiles() async {
     await _ensureInitialized();
     final raw = _readList('viewer_profiles');
@@ -1867,6 +1911,7 @@ class LocalOfflineDb {
     return raw.map(ViewerProfile.fromDbMap).toList(growable: false);
   }
 
+  @override
   Future<void> upsertViewerProfile(ViewerProfile profile) async {
     await _ensureInitialized();
     final rows = _readList('viewer_profiles');
@@ -1880,6 +1925,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<void> deleteViewerProfile(String profileId) async {
     await _ensureInitialized();
     if (profileId == ViewerProfile.defaultProfileId) {
@@ -1936,6 +1982,7 @@ class LocalOfflineDb {
     );
   }
 
+  @override
   Future<String?> getSetting(String key) async {
     await _ensureInitialized();
     if (key.startsWith('cached_')) {
@@ -1948,6 +1995,7 @@ class LocalOfflineDb {
     return map[key]?.toString();
   }
 
+  @override
   Future<void> setSetting(String key, String value) async {
     await _ensureInitialized();
     if (key.startsWith('cached_')) {
@@ -1977,6 +2025,348 @@ class LocalOfflineDb {
     );
   }
 
+  @override
+  Future<Map<String, dynamic>> exportBackupPayload() async {
+    await _ensureInitialized();
+    final settingsRaw = await getSetting('app_settings_v1');
+    var settingsMap = <String, dynamic>{};
+    if (settingsRaw != null && settingsRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(settingsRaw);
+        if (decoded is Map<String, dynamic>) {
+          settingsMap = decoded;
+        } else if (decoded is Map) {
+          settingsMap = Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
+    }
+
+    final watchlistRows = _readList('watchlist');
+    watchlistRows.sort(
+      (a, b) => (b['saved_at']?.toString() ?? '')
+          .compareTo(a['saved_at']?.toString() ?? ''),
+    );
+    final watchlist = <Map<String, dynamic>>[];
+    for (final row in watchlistRows) {
+      final rawPayload = row['payload_json'];
+      Map<String, dynamic>? payloadMap;
+      if (rawPayload is Map<String, dynamic>) {
+        payloadMap = Map<String, dynamic>.from(rawPayload);
+      } else if (rawPayload is Map) {
+        payloadMap = Map<String, dynamic>.from(rawPayload);
+      }
+      if (payloadMap == null) continue;
+      payloadMap['savedAt'] = row['saved_at']?.toString();
+      payloadMap['profileId'] =
+          row['profile_id']?.toString() ?? ViewerProfile.defaultProfileId;
+      watchlist.add(payloadMap);
+    }
+
+    final collectionRows = _readList('user_collections');
+    collectionRows.sort(
+      (a, b) => (b['updatedAt']?.toString() ?? b['updated_at']?.toString() ?? '')
+          .compareTo(
+        a['updatedAt']?.toString() ?? a['updated_at']?.toString() ?? '',
+      ),
+    );
+    final collections = collectionRows.map((row) {
+      final col = UserCollection.fromJson(row);
+      return <String, dynamic>{
+        ...col.toJson(),
+        'profileId':
+            row['profile_id']?.toString() ?? ViewerProfile.defaultProfileId,
+      };
+    }).where((c) => (c['id']?.toString() ?? '').isNotEmpty).toList(growable: false);
+
+    final progressRows = _readList('watch_progress');
+    progressRows.sort(
+      (a, b) => (b['updated_at']?.toString() ?? '')
+          .compareTo(a['updated_at']?.toString() ?? ''),
+    );
+    final watchHistory = progressRows.map((row) {
+      final item = _mapProgress(row);
+      return <String, dynamic>{
+        ...item.toJson(),
+        'profileId':
+            row['profile_id']?.toString() ?? ViewerProfile.defaultProfileId,
+      };
+    }).toList(growable: false);
+
+    return <String, dynamic>{
+      'version': 1,
+      'exportedAt': DateTime.now().toUtc().toIso8601String(),
+      'settings': settingsMap,
+      'watchlist': watchlist,
+      'collections': collections,
+      'watchHistory': watchHistory,
+    };
+  }
+
+  @override
+  Future<int> importBackupPayload(Map<String, dynamic> payload) async {
+    final rawVersion = payload['version'];
+    final version = rawVersion is int
+        ? rawVersion
+        : (rawVersion is num && rawVersion == rawVersion.toInt()
+            ? rawVersion.toInt()
+            : null);
+    if (version != 1) {
+      throw const FormatException(
+        'Phiên bản bản sao lưu không hợp lệ hoặc không được hỗ trợ.',
+      );
+    }
+
+    final rawSettings = payload['settings'];
+    if (rawSettings != null && rawSettings is! Map) {
+      throw const FormatException(
+        'Dữ liệu cài đặt trong bản sao lưu không hợp lệ.',
+      );
+    }
+    final rawWatchlist = payload['watchlist'];
+    if (rawWatchlist != null && rawWatchlist is! List) {
+      throw const FormatException('Dữ liệu danh sách xem sau không hợp lệ.');
+    }
+    final rawCollections = payload['collections'];
+    if (rawCollections != null && rawCollections is! List) {
+      throw const FormatException('Dữ liệu bộ sưu tập không hợp lệ.');
+    }
+    final rawWatchHistory = payload['watchHistory'];
+    if (rawWatchHistory != null && rawWatchHistory is! List) {
+      throw const FormatException('Dữ liệu lịch sử xem không hợp lệ.');
+    }
+
+    await _ensureInitialized();
+    var importedCount = 0;
+    final nowUtc = DateTime.now().toUtc();
+
+    if (rawSettings is Map && rawSettings.isNotEmpty) {
+      final incomingSettings = Map<String, dynamic>.from(rawSettings);
+      final settingsStore = _readMap('settings');
+      final mergedSettings = <String, dynamic>{};
+      final rawExisting = settingsStore['app_settings_v1']?.toString();
+      if (rawExisting != null && rawExisting.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(rawExisting);
+          if (decoded is Map) {
+            mergedSettings.addAll(Map<String, dynamic>.from(decoded));
+          }
+        } catch (_) {}
+      }
+      mergedSettings.addAll(incomingSettings);
+      settingsStore['app_settings_v1'] = jsonEncode(mergedSettings);
+      settingsStore['settings_updated_at_v1'] = nowUtc.toIso8601String();
+      await _writeMapAsync('settings', settingsStore);
+      importedCount += 1;
+    }
+
+    if (rawWatchlist is List && rawWatchlist.isNotEmpty) {
+      final rows = _readList('watchlist');
+      var changed = false;
+      for (final entry in rawWatchlist) {
+        if (entry is! Map) continue;
+        final map = Map<String, dynamic>.from(entry);
+        final profileRaw =
+            (map['profileId'] ?? map['profile_id'])?.toString().trim();
+        final profileId = (profileRaw != null && profileRaw.isNotEmpty)
+            ? profileRaw
+            : ViewerProfile.defaultProfileId;
+        final rawTitle = map['title'] is Map
+            ? Map<String, dynamic>.from(map['title'] as Map)
+            : map;
+        TitleSummary title;
+        try {
+          title = TitleSummary.fromJson(rawTitle);
+        } catch (_) {
+          continue;
+        }
+        if (title.id.trim().isEmpty ||
+            title.slug.trim().isEmpty ||
+            title.title.trim().isEmpty) {
+          continue;
+        }
+        final savedAt = DateTime.tryParse(
+              (map['savedAt'] ?? map['saved_at'])?.toString() ?? '',
+            )?.toUtc() ??
+            nowUtc;
+        final idx = rows.indexWhere(
+          (r) => r['profile_id'] == profileId && r['title_id'] == title.id,
+        );
+        if (idx >= 0) {
+          final existingSaved = DateTime.tryParse(
+            rows[idx]['saved_at']?.toString() ?? '',
+          )?.toUtc();
+          if (existingSaved != null && existingSaved.isAfter(savedAt)) {
+            continue;
+          }
+          rows.removeAt(idx);
+        }
+        rows.insert(0, {
+          'profile_id': profileId,
+          'title_id': title.id,
+          'slug': title.slug,
+          'payload_json': title.toJson(),
+          'saved_at': savedAt.toIso8601String(),
+        });
+        changed = true;
+        await _deleteTombstone(
+          entityType: SyncTombstone.typeWatchlist,
+          profileId: profileId,
+          entityId: title.id,
+        );
+        await _markDirty(SyncTombstone.typeWatchlist, profileId, title.id);
+        importedCount += 1;
+      }
+      if (changed) {
+        await _writeListAsync('watchlist', rows);
+      }
+    }
+
+    if (rawCollections is List && rawCollections.isNotEmpty) {
+      final rows = _readList('user_collections');
+      var changed = false;
+      for (final entry in rawCollections) {
+        if (entry is! Map) continue;
+        final map = Map<String, dynamic>.from(entry);
+        final profileRaw =
+            (map['profileId'] ?? map['profile_id'])?.toString().trim();
+        final profileId = (profileRaw != null && profileRaw.isNotEmpty)
+            ? profileRaw
+            : ViewerProfile.defaultProfileId;
+        final incoming = UserCollection.fromJson(map);
+        if (incoming.id.trim().isEmpty || incoming.name.trim().isEmpty) {
+          continue;
+        }
+        var mergedCol = incoming;
+        final idx = rows.indexWhere(
+          (r) => r['profile_id'] == profileId && r['id'] == incoming.id,
+        );
+        if (idx >= 0) {
+          final existing = UserCollection.fromJson(rows[idx]);
+          final unionSlugs = <String>[...existing.titleSlugs];
+          for (final s in incoming.titleSlugs) {
+            if (!unionSlugs.contains(s)) {
+              unionSlugs.add(s);
+            }
+          }
+          if (existing.updatedAt.toUtc().isAfter(incoming.updatedAt.toUtc())) {
+            mergedCol = existing.copyWith(titleSlugs: unionSlugs);
+          } else {
+            mergedCol = incoming.copyWith(titleSlugs: unionSlugs);
+          }
+          rows.removeAt(idx);
+        }
+        rows.add({
+          'profile_id': profileId,
+          ...mergedCol.toJson(),
+        });
+        changed = true;
+        await _deleteTombstone(
+          entityType: _collectionTombstoneType,
+          profileId: profileId,
+          entityId: mergedCol.id,
+        );
+        await _markDirty(_collectionTombstoneType, profileId, mergedCol.id);
+        importedCount += 1;
+      }
+      if (changed) {
+        await _writeListAsync('user_collections', rows);
+      }
+    }
+
+    if (rawWatchHistory is List && rawWatchHistory.isNotEmpty) {
+      final rows = _readList('watch_progress');
+      var changed = false;
+      for (final entry in rawWatchHistory) {
+        if (entry is! Map) continue;
+        final map = Map<String, dynamic>.from(entry);
+        if (map['completed'] is num) {
+          map['completed'] = (map['completed'] as num) != 0;
+        }
+        final profileRaw =
+            (map['profileId'] ?? map['profile_id'])?.toString().trim();
+        final profileId = (profileRaw != null && profileRaw.isNotEmpty)
+            ? profileRaw
+            : ViewerProfile.defaultProfileId;
+        ContinueWatchingItem incoming;
+        try {
+          incoming = ContinueWatchingItem.fromJson(map);
+        } catch (_) {
+          continue;
+        }
+        if (incoming.episodeId.trim().isEmpty ||
+            incoming.titleSlug.trim().isEmpty) {
+          continue;
+        }
+        var mergedItem = incoming;
+        final idx = rows.indexWhere(
+          (r) =>
+              r['profile_id'] == profileId &&
+              r['episode_id'] == incoming.episodeId,
+        );
+        if (idx >= 0) {
+          final existing = _mapProgress(rows[idx]);
+          final preferExisting = existing.updatedAt
+                  .toUtc()
+                  .isAfter(incoming.updatedAt.toUtc()) ||
+              (!incoming.updatedAt
+                      .toUtc()
+                      .isAfter(existing.updatedAt.toUtc()) &&
+                  existing.positionSeconds > incoming.positionSeconds);
+          final winner = preferExisting ? existing : incoming;
+          final other = preferExisting ? incoming : existing;
+          final bestDuration = winner.durationSeconds >= other.durationSeconds
+              ? winner.durationSeconds
+              : other.durationSeconds;
+          mergedItem = winner.copyWith(
+            title: winner.title.trim().isNotEmpty ? winner.title : other.title,
+            episodeTitle: winner.episodeTitle.trim().isNotEmpty
+                ? winner.episodeTitle
+                : other.episodeTitle,
+            posterUrl: winner.posterUrl ?? other.posterUrl,
+            backdropUrl: winner.backdropUrl ?? other.backdropUrl,
+            posterAspect: winner.posterAspect ?? other.posterAspect,
+            durationSeconds: bestDuration,
+          );
+          rows.removeAt(idx);
+        }
+        rows.add({
+          'profile_id': profileId,
+          'episode_id': mergedItem.episodeId,
+          'title_id': mergedItem.titleId,
+          'title_slug': mergedItem.titleSlug,
+          'episode_slug': mergedItem.episodeSlug,
+          'title_name': mergedItem.title,
+          'episode_title': mergedItem.episodeTitle,
+          'poster_url': mergedItem.posterUrl,
+          'backdrop_url': mergedItem.backdropUrl,
+          'poster_aspect': mergedItem.posterAspect,
+          'position_seconds': mergedItem.positionSeconds,
+          'duration_seconds': mergedItem.durationSeconds,
+          'completed': mergedItem.completed,
+          'updated_at': mergedItem.updatedAt.toUtc().toIso8601String(),
+        });
+        changed = true;
+        await _deleteTombstone(
+          entityType: SyncTombstone.typeWatchProgress,
+          profileId: profileId,
+          entityId: mergedItem.episodeId,
+        );
+        await _markDirty(
+          SyncTombstone.typeWatchProgress,
+          profileId,
+          mergedItem.episodeId,
+        );
+        importedCount += 1;
+      }
+      if (changed) {
+        await _writeListAsync('watch_progress', rows);
+      }
+    }
+
+    return importedCount;
+  }
+
+  @override
   Future<void> close() async {
     try {
       _idb?.close();
