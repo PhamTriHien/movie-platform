@@ -271,11 +271,13 @@ void main() {
       });
 
       final pausedGate = Completer<void>();
+      final reachedPause = Completer<void>();
       var pauseAfterFirstSegment = false;
       var completedSegments = 0;
+      Future<String>? downloadFuture;
 
       try {
-        final downloadFuture = vault.downloadAndEncryptHls(
+        downloadFuture = vault.downloadAndEncryptHls(
           episodeId: 'ep-pause-1',
           manifestUrl: 'http://127.0.0.1:${originServer.port}/stream/media.m3u8',
           onProgress: (completed, total) {
@@ -286,12 +288,16 @@ void main() {
           },
           waitIfPaused: () async {
             if (pauseAfterFirstSegment && !pausedGate.isCompleted) {
+              if (!reachedPause.isCompleted) {
+                reachedPause.complete();
+              }
               await pausedGate.future;
             }
           },
         );
 
-        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await reachedPause.future.timeout(const Duration(seconds: 5));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
         expect(completedSegments, 1);
 
         pausedGate.complete();
@@ -302,6 +308,9 @@ void main() {
         if (!pausedGate.isCompleted) {
           pausedGate.complete();
         }
+        try {
+          await downloadFuture?.timeout(const Duration(seconds: 5));
+        } catch (_) {}
         await originServer.close(force: true);
       }
     });

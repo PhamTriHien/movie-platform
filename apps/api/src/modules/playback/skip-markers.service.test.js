@@ -823,12 +823,14 @@ test('v1.0.32 Skip Markers: SAVEPOINT prevents 25P02 on 42703 fallback, per-fiel
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skip-markers-v1032-'));
   const origDataDir = env.dataDir;
   const origHasDb = env.hasDatabaseUrl;
+  const origSigningSecret = env.playbackSigningSecret;
   const origFetch = globalThis.fetch;
   const origLookup = dns.lookup;
   const origPhimBase = env.phimApiBaseUrl;
 
   env.dataDir = tempDir;
   env.hasDatabaseUrl = true;
+  env.playbackSigningSecret = 'test-skip-markers-signing-secret-v1032';
   dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
   clearAutoSkipCache();
 
@@ -1061,6 +1063,7 @@ test('v1.0.32 Skip Markers: SAVEPOINT prevents 25P02 on 42703 fallback, per-fiel
     dns.lookup = origLookup;
     env.dataDir = origDataDir;
     env.hasDatabaseUrl = origHasDb;
+    env.playbackSigningSecret = origSigningSecret;
     env.phimApiBaseUrl = origPhimBase;
     await fs.rm(tempDir, { recursive: true, force: true });
   }
