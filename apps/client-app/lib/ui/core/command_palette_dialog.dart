@@ -12,6 +12,7 @@ import '../../domain/models/viewer_profile.dart';
 import '../app_router.dart';
 import 'app_theme.dart';
 import 'fade_in_network_image.dart';
+import 'keyboard_shortcuts_dialog.dart';
 import 'proxied_image_url.dart';
 import 'tv_focus_utils.dart';
 import 'user_error_formatter.dart';
@@ -134,6 +135,7 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
     _listScrollController.dispose();
     _pinController.dispose();
     _pinFocusNode.dispose();
+    _entryKeys.clear();
     super.dispose();
   }
 
@@ -244,6 +246,19 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
       _pendingPinProfile = null;
       _profileError = null;
     });
+  }
+
+  void _openKeyboardShortcuts() {
+    if (_closing) return;
+    _closePalette();
+    if (widget.hostContext.mounted) {
+      unawaited(showKeyboardShortcutsDialog(widget.hostContext));
+    }
+  }
+
+  void _pruneEntryKeys(List<_PaletteEntry> entries) {
+    final activeIds = <String>{for (final entry in entries) entry.id};
+    _entryKeys.removeWhere((id, _) => !activeIds.contains(id));
   }
 
   bool _profileNeedsPin(ViewerProfile target) {
@@ -412,6 +427,33 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
         keywords: const ['plans', 'vip', 'goi hoi vien', 'goi cuoc'],
         onExecute: () => _navigateAndClose('/plans'),
       ),
+      _PaletteEntry(
+        id: 'nav:/notifications',
+        section: _PaletteSection.navigation,
+        label: 'Thông báo',
+        subtitle: 'Cập nhật tập mới, phản hồi và tin hệ thống',
+        icon: Icons.notifications_outlined,
+        keywords: const ['notifications', 'thong bao', 'cap nhat', 'tin nhan'],
+        onExecute: () => _navigateAndClose('/notifications'),
+      ),
+      _PaletteEntry(
+        id: 'nav:/rewards',
+        section: _PaletteSection.navigation,
+        label: 'Nhận xu & Quà tặng',
+        subtitle: 'Điểm danh, nhiệm vụ và đổi quà hội viên',
+        icon: Icons.card_giftcard_rounded,
+        keywords: const ['rewards', 'nhan xu', 'qua tang', 'doi thuong', 'xu'],
+        onExecute: () => _navigateAndClose('/rewards'),
+      ),
+      _PaletteEntry(
+        id: 'nav:/support',
+        section: _PaletteSection.navigation,
+        label: 'Hỗ trợ & Báo lỗi',
+        subtitle: 'Gửi yêu cầu hỗ trợ hoặc báo sự cố phát phim',
+        icon: Icons.support_agent_rounded,
+        keywords: const ['support', 'ho tro', 'bao loi', 'tro giup', 'lien he'],
+        onExecute: () => _navigateAndClose('/support'),
+      ),
     ];
 
     for (final item in navCandidates) {
@@ -474,6 +516,18 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
         ),
       );
     }
+
+    actionCandidates.add(
+      _PaletteEntry(
+        id: 'action:keyboard-shortcuts',
+        section: _PaletteSection.actions,
+        label: 'Xem bảng phím tắt',
+        subtitle: 'Phím tắt điều hướng, trình phát và điều khiển TV',
+        icon: Icons.keyboard_rounded,
+        keywords: const ['phim tat', 'shortcuts', 'keyboard', 'ban phim'],
+        onExecute: _openKeyboardShortcuts,
+      ),
+    );
 
     for (final item in actionCandidates) {
       if (query.isEmpty ||
@@ -622,6 +676,7 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
     required TextTheme textTheme,
   }) {
     final entries = _buildEntries();
+    _pruneEntryKeys(entries);
     _clampSelection(entries.length);
     final hasQuery = _queryController.text.trim().isNotEmpty;
 

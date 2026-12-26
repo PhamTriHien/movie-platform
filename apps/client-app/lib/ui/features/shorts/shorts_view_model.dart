@@ -3,15 +3,21 @@ import 'dart:collection';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 
 import '../../../core/platform/platform_info.dart';
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
+import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/playback_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/review_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/shorts_repository.dart';
+import '../../../data/services/api_client.dart';
+import '../../../data/services/local_offline_store.dart';
+import '../../../domain/models/playback_models.dart';
+import '../../../domain/models/review_models.dart';
 import '../../../domain/models/short_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
@@ -20,6 +26,7 @@ import '../../../player/ai_dubbing_engine.dart';
 import '../../../player/ai_dubbing_models.dart';
 import '../../../player/android_media3_player_engine.dart';
 import '../../../player/app_player_engine.dart';
+import '../../core/user_error_formatter.dart';
 
 class ShortsViewModel extends ChangeNotifier {
   ShortsViewModel({
@@ -33,6 +40,8 @@ class ShortsViewModel extends ChangeNotifier {
     this.settingsRepository,
     this.profileRepository,
     this.activityBus,
+    this.localDb,
+    this.commercialRepository,
     AiDubbingEngine Function()? aiDubbingEngineFactory,
     this.pageLoadDebounce = const Duration(milliseconds: 130),
     this.isWebOverride,
@@ -62,6 +71,10 @@ class ShortsViewModel extends ChangeNotifier {
   static const String vietsubModeOff = 'off';
   static const String vietsubModeSubOnly = 'sub_only';
   static const String vietsubModeSubAndDub = 'sub_and_dub';
+  static const String _voicePreviewSampleText =
+      'Xin chào, đây là giọng đọc lồng tiếng tự nhiên.';
+  static const int _maxWatchHistoryEntries = 60;
+  static const int _watchHistoryMinPositionMs = 2000;
 
   final ShortsRepository shortsRepository;
   final CatalogRepository catalogRepository;
@@ -73,6 +86,8 @@ class ShortsViewModel extends ChangeNotifier {
   final SettingsRepository? settingsRepository;
   final ProfileRepository? profileRepository;
   final UserActivityBus? activityBus;
+  final LocalOfflineStore? localDb;
+  final CommercialRepository? commercialRepository;
   final AiDubbingEngine Function() _aiDubbingEngineFactory;
   final Duration pageLoadDebounce;
   final bool? isWebOverride;
@@ -125,6 +140,7 @@ class ShortsViewModel extends ChangeNotifier {
   bool aiAutoplayBlocked = false;
   AiDubVoiceProfile aiVoice = AiDubVoiceProfile.female;
   bool _multiSpeakerDubbing = true;
+  bool isPreviewingVoice = false;
   bool _lastLoadedIsKids = false;
 
   bool get isAiDubAudioEnabled => vietsubMode == vietsubModeSubAndDub;
@@ -191,12 +207,18 @@ class ShortsViewModel extends ChangeNotifier {
   List<String> _normalizedCueTexts = const [];
   final Set<String> _spokenCueKeys = <String>{};
   final LinkedHashSet<String> _seenShortIds = LinkedHashSet<String>();
+  final List<ShortWatchHistoryEntry> _recentWatchedShorts =
+      <ShortWatchHistoryEntry>[];
+  bool _recordedHistoryForCurrentView = false;
+  bool _isLoadingActiveMedia = false;
   static const int _maxSeenShortIds = 100;
 
   bool get _canPlayAudio =>
       isTabActive && !_isLifecycleInactive && !_isLifecycleBackgrounded;
 
   List<String> get seenShortIds => List<String>.unmodifiable(_seenShortIds);
+  List<ShortWatchHistoryEntry> get recentWatchedShorts =>
+      List<ShortWatchHistoryEntry>.unmodifiable(_recentWatchedShorts);
 
   void _markShortSeen(String shortId) {
     final id = shortId.trim();
@@ -428,6 +450,22 @@ class ShortsViewModel extends ChangeNotifier {
     }
     _lastPositionSeconds = posSec;
 
+    if (!_isLoadingActiveMedia &&
+        !_recordedHistoryForCurrentView &&
+        _activeLoadedIndex == currentIndex &&
+        snapshot.status != PlayerStatus.idle &&
+        snapshot.status != PlayerStatus.error &&
+        snapshot.position.inMilliseconds >= _watchHistoryMinPositionMs) {
+      final item = currentItem;
+      if (item != null && item.shortId.trim().isNotEmpty) {
+        _recordedHistoryForCurrentView = true;
+        final durSec = snapshot.duration.inSeconds > 0
+            ? snapshot.duration.inSeconds
+            : item.durationSeconds;
+        unawaited(_recordShortWatched(item, snapshot.position.inSeconds, durSec));
+      }
+    }
+
     if (snapshot.status == PlayerStatus.playing) {
       _autoplayWatchdogTimer?.cancel();
       _autoplayWatchdogTimer = null;
@@ -547,6 +585,9 @@ class ShortsViewModel extends ChangeNotifier {
     _autoplayWatchdogTimer?.cancel();
     _autoplayWatchdogTimer = null;
     _resetSpeedBoost();
+    if (isPreviewingVoice) {
+      _cancelVoicePreview();
+    }
     unawaited(_playerEngine?.pause());
     if (_isAiDubSpeaking && !_isAiDubPaused) {
       _isAiDubPaused = true;
@@ -648,6 +689,7 @@ class ShortsViewModel extends ChangeNotifier {
     errorMessage = null;
     itemErrorMessage = null;
     _activeLoadedIndex = null;
+    _recordedHistoryForCurrentView = false;
     isSavedCurrent = false;
     isUserPaused = false;
     showPlayPauseFeedback = false;
@@ -698,6 +740,7 @@ class ShortsViewModel extends ChangeNotifier {
       hasMore = response.hasMore;
       currentIndex = 0;
       _activeLoadedIndex = null;
+      _recordedHistoryForCurrentView = false;
       _standbyEpoch += 1;
       _standbyLoadedIndex = null;
       _standbyShortId = null;
@@ -775,6 +818,7 @@ class ShortsViewModel extends ChangeNotifier {
     showPlayPauseFeedback = false;
     itemErrorMessage = null;
     _lastPositionSeconds = 0.0;
+    _recordedHistoryForCurrentView = false;
     _autoplayWatchdogTimer?.cancel();
     _autoplayWatchdogTimer = null;
     unawaited(_stopAiAndRelease(keepEnabledFlag: false));
@@ -828,6 +872,8 @@ class ShortsViewModel extends ChangeNotifier {
     _standbyEngineSlotId = previousActiveSlot;
     _activeLoadedIndex = index;
     _activeEngineBoundPageIndex = index;
+    _recordedHistoryForCurrentView = false;
+    _isLoadingActiveMedia = false;
     _standbyLoadedIndex = null;
     _standbyShortId = null;
 
@@ -1096,6 +1142,8 @@ class ShortsViewModel extends ChangeNotifier {
     }
     _activeLoadedIndex = index;
     _activeEngineBoundPageIndex = index;
+    _recordedHistoryForCurrentView = false;
+    _isLoadingActiveMedia = true;
     _lastPositionSeconds = 0.0;
     _safeNotify();
 
@@ -1114,6 +1162,7 @@ class ShortsViewModel extends ChangeNotifier {
         ),
       );
       if (_disposed || epoch != _loadEpoch || currentIndex != index) return;
+      _isLoadingActiveMedia = false;
       if (isUserPaused || !_canPlayAudio) {
         await engine.pause();
       } else {
@@ -1121,9 +1170,14 @@ class ShortsViewModel extends ChangeNotifier {
       }
     } catch (_) {
       if (_disposed || epoch != _loadEpoch || currentIndex != index) return;
+      _isLoadingActiveMedia = false;
       itemErrorMessage = 'Không thể phát video này. Vui lòng thử lại.';
       _safeNotify();
       return;
+    } finally {
+      if (epoch == _loadEpoch) {
+        _isLoadingActiveMedia = false;
+      }
     }
 
     unawaited(_prewarmAndPreloadNeighbors(index));
@@ -1207,6 +1261,7 @@ class ShortsViewModel extends ChangeNotifier {
       );
       _updateItemAt(idx, updated);
       _activeLoadedIndex = null;
+      _recordedHistoryForCurrentView = false;
       _standbyEpoch += 1;
       _standbyLoadedIndex = null;
       _standbyShortId = null;
@@ -1302,6 +1357,7 @@ class ShortsViewModel extends ChangeNotifier {
       ),
     );
     _activeLoadedIndex = null;
+    _recordedHistoryForCurrentView = false;
     _standbyEpoch += 1;
     _standbyLoadedIndex = null;
     _standbyShortId = null;
@@ -1367,6 +1423,9 @@ class ShortsViewModel extends ChangeNotifier {
 
   void _resetAiDubForSeek() {
     _spokenCueKeys.clear();
+    if (isPreviewingVoice) {
+      _cancelVoicePreview();
+    }
     if (!isAiEnabled || !isAiDubAudioEnabled) return;
     if (_isAiDubSpeaking || _activeSpokenCueKey != null) {
       _aiPlaybackEpoch += 1;
@@ -1534,6 +1593,186 @@ class ShortsViewModel extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> _recordShortWatched(
+    ShortVideoItem item,
+    int positionSeconds,
+    int durationSeconds,
+  ) async {
+    final shortId = item.shortId.trim();
+    if (_disposed || shortId.isEmpty) return;
+    final entry = ShortWatchHistoryEntry(
+      shortId: shortId,
+      title: item.title.trim().isNotEmpty ? item.title.trim() : shortId,
+      posterUrl:
+          item.displayPosterUrl.isNotEmpty ? item.displayPosterUrl : null,
+      watchedAt: DateTime.now().toUtc(),
+      positionSeconds: positionSeconds < 0 ? 0 : positionSeconds,
+      durationSeconds: durationSeconds < 0 ? 0 : durationSeconds,
+    );
+    _recentWatchedShorts.removeWhere((e) => e.shortId == entry.shortId);
+    _recentWatchedShorts.insert(0, entry);
+    if (_recentWatchedShorts.length > _maxWatchHistoryEntries) {
+      _recentWatchedShorts.removeRange(
+        _maxWatchHistoryEntries,
+        _recentWatchedShorts.length,
+      );
+    }
+    try {
+      await localDb?.upsertShortWatchHistory(entry);
+    } catch (_) {}
+  }
+
+  Future<List<ShortWatchHistoryEntry>> loadWatchHistory({
+    int limit = 60,
+  }) async {
+    if (_disposed || limit <= 0) return const [];
+    final db = localDb;
+    if (db != null) {
+      try {
+        final persisted = await db.listShortWatchHistory(limit: limit);
+        if (!_disposed) {
+          _recentWatchedShorts
+            ..clear()
+            ..addAll(persisted.take(_maxWatchHistoryEntries));
+        }
+        return persisted;
+      } catch (_) {}
+    }
+    return List<ShortWatchHistoryEntry>.unmodifiable(
+      _recentWatchedShorts.take(limit),
+    );
+  }
+
+  Future<void> clearWatchHistory() async {
+    _recentWatchedShorts.clear();
+    try {
+      await localDb?.clearShortWatchHistory();
+    } catch (_) {}
+    _safeNotify();
+  }
+
+  Future<int?> openHistoryEntry(ShortWatchHistoryEntry entry) async {
+    if (_disposed) return null;
+    final shortId = entry.shortId.trim();
+    if (shortId.isEmpty) return null;
+    final existingIdx = items.indexWhere((e) => e.shortId == shortId);
+    if (existingIdx >= 0) {
+      return existingIdx;
+    }
+    try {
+      final payload = await shortsRepository.fetchStream(shortId);
+      if (_disposed) return null;
+      final resolvedShortId =
+          payload.shortId.isNotEmpty ? payload.shortId : shortId;
+      final latestIdx = items.indexWhere((e) => e.shortId == resolvedShortId);
+      if (latestIdx >= 0) {
+        return latestIdx;
+      }
+      final newItem = ShortVideoItem(
+        shortId: resolvedShortId,
+        titleId:
+            payload.titleSlug.isNotEmpty ? payload.titleSlug : resolvedShortId,
+        titleSlug: payload.titleSlug,
+        episodeId: payload.episodeId,
+        episodeNumber: payload.episodeNumber,
+        episodeTotal: payload.episodeTotal,
+        episodeLabel: payload.episodeLabel,
+        tab: activeTab,
+        title: entry.title.isNotEmpty ? entry.title : resolvedShortId,
+        posterUrl: entry.posterUrl,
+        aspectRatio: payload.aspectRatio,
+        isVertical: payload.isVertical,
+        durationSeconds: payload.durationSeconds > 0
+            ? payload.durationSeconds
+            : entry.durationSeconds,
+        streamUrl: payload.streamUrl,
+        streamType: payload.streamType,
+        headers: payload.headers,
+        supportsAiSubtitles:
+            payload.titleSlug.isNotEmpty && payload.episodeId.isNotEmpty,
+        nextEpisodeShortId: payload.nextEpisodeShortId,
+      );
+      final insertIndex =
+          items.isEmpty ? 0 : (currentIndex + 1).clamp(0, items.length);
+      final nextItems = List<ShortVideoItem>.from(items)
+        ..insert(insertIndex, newItem);
+      items = nextItems;
+      _standbyEpoch += 1;
+      _standbyLoadedIndex = null;
+      _standbyShortId = null;
+      _safeNotify();
+      return insertIndex;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> deleteComment({
+    required String slug,
+    required String commentId,
+  }) {
+    return reviewRepository.deleteEpisodeComment(
+      slug: slug,
+      commentId: commentId,
+    );
+  }
+
+  Future<String?> reportComment({
+    required ShortVideoItem item,
+    required EpisodeCommentItem comment,
+    required String reason,
+    String details = '',
+  }) async {
+    final cleanReason = reason.trim();
+    if (cleanReason.length < 2) {
+      return 'Vui lòng nhập lý do báo cáo.';
+    }
+    final episodeId =
+        comment.episodeId.isNotEmpty ? comment.episodeId : item.episodeId;
+    final injectedRepo = commercialRepository;
+    if (injectedRepo != null) {
+      try {
+        await injectedRepo.createReport(
+          reportType: 'comment_abuse',
+          titleSlug: item.titleSlug,
+          episodeId: episodeId,
+          targetId: comment.id,
+          reporterEmail: authSession.currentEmail,
+          reason: cleanReason,
+          details: details,
+        );
+        return null;
+      } catch (e) {
+        return formatUserError(e);
+      }
+    }
+    final httpClient = http.Client();
+    try {
+      final fallbackRepo = CommercialRepository(
+        apiClient: ApiClient(
+          baseUrlProvider: () => authSession.apiBaseUrl,
+          tokenProvider: authSession.getValidAccessToken,
+          httpClient: httpClient,
+        ),
+        authSession: authSession,
+      );
+      await fallbackRepo.createReport(
+        reportType: 'comment_abuse',
+        titleSlug: item.titleSlug,
+        episodeId: episodeId,
+        targetId: comment.id,
+        reporterEmail: authSession.currentEmail,
+        reason: cleanReason,
+        details: details,
+      );
+      return null;
+    } catch (e) {
+      return formatUserError(e);
+    } finally {
+      httpClient.close();
+    }
+  }
+
   String _normalizeVietsubMode(String mode) {
     switch (mode) {
       case vietsubModeSubOnly:
@@ -1596,6 +1835,7 @@ class ShortsViewModel extends ChangeNotifier {
     _aiPlaybackEpoch += 1;
     _isAiDubSpeaking = false;
     _isAiDubPaused = false;
+    isPreviewingVoice = false;
     _activeSpokenCueKey = null;
     _activeSpokenVoice = null;
     aiAutoplayBlocked = false;
@@ -1658,9 +1898,165 @@ class ShortsViewModel extends ChangeNotifier {
     await setVietsubMode(targetMode);
   }
 
+  void _cancelVoicePreview({bool stopEngine = true, bool notify = true}) {
+    if (!isPreviewingVoice) return;
+    _aiPlaybackEpoch += 1;
+    isPreviewingVoice = false;
+    _activeSpokenVoice = null;
+    if (stopEngine) {
+      unawaited(_aiDubbingEngine?.stop().catchError((_) {}));
+    }
+    if (!_isAiDubSpeaking) {
+      unawaited(_setDucked(false).catchError((_) {}));
+    }
+    if (notify) {
+      _safeNotify();
+    }
+  }
+
+  Future<void> setMultiSpeakerDubbing(bool enabled) async {
+    if (_disposed || _multiSpeakerDubbing == enabled) return;
+    _multiSpeakerDubbing = enabled;
+    _aiDubbingEngine?.cancelPrefetches();
+    if (!isPreviewingVoice &&
+        isAiEnabled &&
+        isAiDubAudioEnabled &&
+        _isAiDubSpeaking) {
+      _aiPlaybackEpoch += 1;
+      _isAiDubSpeaking = false;
+      _isAiDubPaused = false;
+      final prevKey = _activeSpokenCueKey;
+      _activeSpokenCueKey = null;
+      _activeSpokenVoice = null;
+      if (prevKey != null) {
+        _spokenCueKeys.remove(prevKey);
+      }
+      await _aiDubbingEngine?.stop();
+      await _setDucked(false);
+      _syncAiWithSnapshot(playbackSnapshotNotifier.value);
+    }
+    _safeNotify();
+    final repo = settingsRepository;
+    if (repo != null && repo.current.multiSpeakerDubbing != enabled) {
+      try {
+        await repo.update(
+          repo.current.copyWith(multiSpeakerDubbing: enabled),
+        );
+      } catch (_) {}
+    }
+  }
+
+  Future<void> previewAiVoice(AiDubVoiceProfile voice) async {
+    if (_disposed) return;
+    if (isPreviewingVoice) {
+      _cancelVoicePreview(notify: false);
+    }
+    final previewEpoch = ++_aiPlaybackEpoch;
+    final previewIndex = currentIndex;
+    final previewShortId = currentItem?.shortId;
+
+    if (_isAiDubSpeaking) {
+      _isAiDubSpeaking = false;
+      _isAiDubPaused = false;
+      final prevKey = _activeSpokenCueKey;
+      _activeSpokenCueKey = null;
+      if (prevKey != null) {
+        _spokenCueKeys.remove(prevKey);
+      }
+    }
+
+    isPreviewingVoice = true;
+    _activeSpokenVoice = voice;
+    aiAutoplayBlocked = false;
+    _safeNotify();
+
+    final dubEngine = _ensureAiDubbingEngine();
+    try {
+      await dubEngine.prime();
+    } catch (_) {}
+    if (_disposed ||
+        previewEpoch != _aiPlaybackEpoch ||
+        currentIndex != previewIndex ||
+        currentItem?.shortId != previewShortId) {
+      if (previewEpoch == _aiPlaybackEpoch && isPreviewingVoice) {
+        isPreviewingVoice = false;
+        _activeSpokenVoice = null;
+        _safeNotify();
+      }
+      return;
+    }
+
+    final effectiveRate = AiDubCueScheduler.computeEffectiveDubRate(
+      videoPlaybackSpeed: 1.0,
+      voice: voice,
+    );
+    final url = playbackRepository.buildAiDubTtsUrl(
+      _voicePreviewSampleText,
+      voice: voice.id,
+      rate: effectiveRate,
+    );
+
+    unawaited(
+      dubEngine
+          .playUrl(
+            url,
+            rate: effectiveRate,
+            preservePitch: voice.preservePitch,
+            volume: 1.0,
+            shouldStartPlayback: () =>
+                !_disposed &&
+                isPreviewingVoice &&
+                previewEpoch == _aiPlaybackEpoch &&
+                currentIndex == previewIndex &&
+                currentItem?.shortId == previewShortId,
+            onPlaybackStarted: () {
+              if (_disposed || previewEpoch != _aiPlaybackEpoch) return;
+              if (!isMuted) {
+                unawaited(_setDucked(true));
+              }
+            },
+            onCompleted: () {
+              if (_disposed || previewEpoch != _aiPlaybackEpoch) return;
+              isPreviewingVoice = false;
+              _activeSpokenVoice = null;
+              unawaited(_setDucked(false));
+              if (isAiEnabled && isAiDubAudioEnabled && _canPlayAudio) {
+                _syncAiWithSnapshot(playbackSnapshotNotifier.value);
+              }
+              _safeNotify();
+            },
+            onAutoplayBlocked: () {
+              if (_disposed || previewEpoch != _aiPlaybackEpoch) return;
+              isPreviewingVoice = false;
+              _activeSpokenVoice = null;
+              aiAutoplayBlocked = true;
+              unawaited(_setDucked(false));
+              _safeNotify();
+            },
+            onError: () {
+              if (_disposed || previewEpoch != _aiPlaybackEpoch) return;
+              isPreviewingVoice = false;
+              _activeSpokenVoice = null;
+              unawaited(_setDucked(false));
+              _safeNotify();
+            },
+          )
+          .catchError((_) {
+            if (_disposed || previewEpoch != _aiPlaybackEpoch) return;
+            isPreviewingVoice = false;
+            _activeSpokenVoice = null;
+            unawaited(_setDucked(false));
+            _safeNotify();
+          }),
+    );
+  }
+
   Future<void> setAiVoice(AiDubVoiceProfile voice) async {
     if (_disposed) return;
     if (aiVoice == voice) return;
+    if (isPreviewingVoice) {
+      _cancelVoicePreview(notify: false);
+    }
     aiVoice = voice;
     _aiDubbingEngine?.cancelPrefetches();
     if (isAiEnabled && isAiDubAudioEnabled && _isAiDubSpeaking) {
@@ -1994,7 +2390,7 @@ class ShortsViewModel extends ChangeNotifier {
       return;
     }
 
-    if (_isAiDubSpeaking) {
+    if (_isAiDubSpeaking || isPreviewingVoice) {
       return;
     }
 
@@ -2167,6 +2563,7 @@ class ShortsViewModel extends ChangeNotifier {
 
     _isAiDubSpeaking = false;
     _isAiDubPaused = false;
+    isPreviewingVoice = false;
     _activeSpokenCueKey = null;
     _activeSpokenVoice = null;
     _consecutiveAiPollErrors = 0;
@@ -2199,6 +2596,8 @@ class ShortsViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    isPreviewingVoice = false;
+    _aiPlaybackEpoch += 1;
     activityBus?.removeListener(_handleActivityBusChanged);
     settingsRepository?.removeListener(_handleSettingsChanged);
     profileRepository?.removeListener(_handleProfileChanged);

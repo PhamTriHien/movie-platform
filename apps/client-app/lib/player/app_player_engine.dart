@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/widgets.dart';
 
 import '../domain/models/playback_models.dart';
@@ -63,6 +65,9 @@ class SubtitleStyleConfig {
     this.outlineEnabled = true,
     this.bottomOffset = 0.0,
     this.fontWeight = FontWeight.w600,
+    this.fontFamily = 'sans',
+    this.edgeStyle = 'outline',
+    this.backgroundColorHex = 0x000000,
   });
 
   final double fontSize;
@@ -71,6 +76,9 @@ class SubtitleStyleConfig {
   final bool outlineEnabled;
   final double bottomOffset;
   final FontWeight fontWeight;
+  final String fontFamily;
+  final String edgeStyle;
+  final int backgroundColorHex;
 
   SubtitleStyleConfig copyWith({
     double? fontSize,
@@ -79,6 +87,9 @@ class SubtitleStyleConfig {
     bool? outlineEnabled,
     double? bottomOffset,
     FontWeight? fontWeight,
+    String? fontFamily,
+    String? edgeStyle,
+    int? backgroundColorHex,
   }) {
     return SubtitleStyleConfig(
       fontSize: fontSize ?? this.fontSize,
@@ -87,8 +98,39 @@ class SubtitleStyleConfig {
       outlineEnabled: outlineEnabled ?? this.outlineEnabled,
       bottomOffset: bottomOffset ?? this.bottomOffset,
       fontWeight: fontWeight ?? this.fontWeight,
+      fontFamily: fontFamily ?? this.fontFamily,
+      edgeStyle: edgeStyle ?? this.edgeStyle,
+      backgroundColorHex: backgroundColorHex ?? this.backgroundColorHex,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is SubtitleStyleConfig &&
+        other.fontSize == fontSize &&
+        other.colorHex == colorHex &&
+        other.backgroundOpacity == backgroundOpacity &&
+        other.outlineEnabled == outlineEnabled &&
+        other.bottomOffset == bottomOffset &&
+        other.fontWeight == fontWeight &&
+        other.fontFamily == fontFamily &&
+        other.edgeStyle == edgeStyle &&
+        other.backgroundColorHex == backgroundColorHex;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        fontSize,
+        colorHex,
+        backgroundOpacity,
+        outlineEnabled,
+        bottomOffset,
+        fontWeight,
+        fontFamily,
+        edgeStyle,
+        backgroundColorHex,
+      );
 }
 
 class PlayerSnapshot {
@@ -247,6 +289,9 @@ abstract class AppPlayerEngine {
   Future<void> setPlaybackSpeed(double speed);
   Future<void> setVolume(double volume);
   Future<void> setAudioEnhancement(String mode) async {}
+  Future<void> setVideoTrackDisabled(bool disabled) async {}
+  Future<void> setEqualizerBands(List<double> gainsDb) async {}
+  Future<Uint8List?> captureFrame() async => null;
   Future<void> selectSubtitle(SubtitleTrack? track);
   Future<void> addExternalSubtitle(SubtitleTrack track);
   Future<void> setSubtitleStyle(SubtitleStyleConfig style);

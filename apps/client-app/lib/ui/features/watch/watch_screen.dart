@@ -23,6 +23,7 @@ import '../../../data/repositories/review_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/watch_party_repository.dart';
 import '../../../data/services/realtime_events_service.dart';
+import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/coin_models.dart';
 import '../../../domain/models/commercial_models.dart';
 import '../../../domain/models/playback_models.dart';
@@ -45,6 +46,7 @@ import 'cinema_scrubber_painter.dart';
 import 'trickplay_preview_card.dart';
 import 'watch_community_section.dart';
 import 'watch_handoff_sheet.dart';
+import 'watch_moment_storage.dart';
 import 'watch_view_model.dart';
 
 part 'watch_overlay_panels.dart';
@@ -163,7 +165,6 @@ class _WatchScreenState extends State<WatchScreen> {
   bool get _isModalDialogOpen => _openModalDialogCount > 0;
   bool _isInPip = false;
   bool _pipHovering = false;
-  StreamSubscription<String>? _mediaCommandSub;
   final ValueNotifier<bool> _longPressSpeedActiveNotifier =
       ValueNotifier<bool>(false);
   final ValueNotifier<({Duration target, int deltaSeconds})?>
@@ -210,13 +211,10 @@ class _WatchScreenState extends State<WatchScreen> {
   void _attachWindowControlListeners(WindowControlPort control) {
     _isInPip = control.isInPictureInPicture.value;
     control.isInPictureInPicture.addListener(_onPipModeChanged);
-    _mediaCommandSub = control.mediaCommands.listen(_onWindowMediaCommand);
   }
 
   void _detachWindowControlListeners(WindowControlPort control) {
     control.isInPictureInPicture.removeListener(_onPipModeChanged);
-    _mediaCommandSub?.cancel();
-    _mediaCommandSub = null;
   }
 
   void _onPipModeChanged() {
@@ -231,43 +229,6 @@ class _WatchScreenState extends State<WatchScreen> {
         _viewModel.setWatchPartyPanelOpen(false);
       }
     });
-  }
-
-  void _onWindowMediaCommand(String command) {
-    if (!mounted) return;
-    final canControlPlayback = _viewModel.capabilities.supportsNativeControls &&
-        _viewModel.activeAdSlot == null &&
-        _viewModel.lockedEpisodeDetails == null;
-    switch (command) {
-      case 'play':
-        if (canControlPlayback && !_viewModel.playerSnapshot.isPlaying) {
-          unawaited(_viewModel.togglePlayPause());
-        }
-      case 'pause':
-        if (canControlPlayback && _viewModel.playerSnapshot.isPlaying) {
-          unawaited(_viewModel.togglePlayPause());
-        }
-      case 'togglePlayPause':
-        if (canControlPlayback) {
-          unawaited(_viewModel.togglePlayPause());
-        }
-      case 'seekBackward':
-        if (canControlPlayback) {
-          unawaited(_viewModel.seekBySeconds(-10));
-        }
-      case 'seekForward':
-        if (canControlPlayback) {
-          unawaited(_viewModel.seekBySeconds(10));
-        }
-      case 'next':
-        if (_viewModel.hasNextEpisode) {
-          unawaited(_viewModel.playNextEpisode());
-        }
-      case 'previous':
-        if (_viewModel.hasPreviousEpisode) {
-          unawaited(_viewModel.playPreviousEpisode());
-        }
-    }
   }
 
   WatchViewModel _createViewModel() {
@@ -594,6 +555,66 @@ class _WatchScreenState extends State<WatchScreen> {
     await _runWithModalGuard(() async {
       await showWatchHandoffSheet(context, viewModel: _viewModel);
     });
+  }
+
+  Future<void> _showSaveMomentDialog() async {
+    _viewModel.onUserInteraction();
+    final posSec = _viewModel.playerSnapshot.position.inSeconds;
+    final noteController = TextEditingController();
+    try {
+      await _runWithModalGuard(() async {
+        final confirmed = await showAppDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Row(
+              children: [
+                const Icon(
+                  Icons.bookmark_add_rounded,
+                  size: 20,
+                  color: AppTheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Ghim khoảnh khắc · ${formatDurationShort(posSec)}',
+                    style: const TextStyle(fontSize: 16),
+                  ),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 360,
+              child: TextField(
+                controller: noteController,
+                autofocus: true,
+                maxLength: 120,
+                textInputAction: TextInputAction.done,
+                onSubmitted: (_) => Navigator.of(dialogContext).pop(true),
+                decoration: const InputDecoration(
+                  hintText: 'Thêm ghi chú (không bắt buộc)...',
+                  isDense: true,
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('Hủy'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('Lưu khoảnh khắc'),
+              ),
+            ],
+          ),
+        );
+        if (confirmed == true && mounted) {
+          await _viewModel.captureAndSaveMoment(note: noteController.text);
+        }
+      });
+    } finally {
+      noteController.dispose();
+    }
   }
 
   void _showCenterFlash(IconData icon) {
@@ -1358,6 +1379,35 @@ class _WatchScreenState extends State<WatchScreen> {
                               subtitleStyle: _viewModel.subtitleStyle,
                             ),
                           ),
+                          ValueListenableBuilder<bool>(
+                            valueListenable:
+                                _viewModel.audioEqController.audioOnlyNotifier,
+                            builder: (context, isAudioOnly, _) {
+                              if (!isAudioOnly) {
+                                return const SizedBox.shrink();
+                              }
+                              final rawPoster =
+                                  _viewModel.offlineRecord?.posterUrl ??
+                                      _viewModel.detail?.posterUrl ??
+                                      _viewModel.detail?.backdropUrl;
+                              final posterUrl =
+                                  (rawPoster != null && rawPoster.trim().isNotEmpty)
+                                      ? resolveDisplayImageUrl(
+                                          rawPoster,
+                                          apiBaseUrl:
+                                              widget.authSession.apiBaseUrl,
+                                          maxWidth: 420,
+                                        )
+                                      : null;
+                              return Positioned.fill(
+                                child: _AudioOnlyBackdrop(
+                                  posterUrl: posterUrl,
+                                  title: _primaryTitle(),
+                                  subtitle: _secondarySubtitle(),
+                                ),
+                              );
+                            },
+                          ),
                           if (capabilities.supportsSubtitles)
                             Positioned.fill(
                               child: IgnorePointer(
@@ -1374,6 +1424,10 @@ class _WatchScreenState extends State<WatchScreen> {
                                       _viewModel.selectedSubtitle != null &&
                                           _viewModel.subtitlesEnabled,
                                   style: _viewModel.subtitleStyle,
+                                  secondaryScale:
+                                      _viewModel.secondarySubtitleScale,
+                                  secondaryColorHex:
+                                      _viewModel.secondarySubtitleColorHex,
                                 ),
                               ),
                             ),
@@ -1566,6 +1620,21 @@ class _WatchScreenState extends State<WatchScreen> {
                       child: const SizedBox.expand(),
                     ),
                   ),
+                ValueListenableBuilder<bool>(
+                  valueListenable:
+                      _viewModel.audioEqController.audioOnlyNotifier,
+                  builder: (context, isAudioOnly, _) {
+                    if (!isAudioOnly) return const SizedBox.shrink();
+                    return Align(
+                      alignment: const Alignment(0, 0.36),
+                      child: FilledButton.tonalIcon(
+                        onPressed: () => _viewModel.setAudioOnlyMode(false),
+                        icon: const Icon(Icons.videocam_rounded, size: 18),
+                        label: const Text('Bật lại hình ảnh'),
+                      ),
+                    );
+                  },
+                ),
                 Center(
                   child: ValueListenableBuilder<bool>(
                     valueListenable: _viewModel.showControlsNotifier,
@@ -2131,6 +2200,8 @@ class _WatchScreenState extends State<WatchScreen> {
                       subtitle: _secondarySubtitle(),
                       sleepTimerRemainingListenable:
                           _viewModel.sleepTimerRemainingNotifier,
+                      audioOnlyListenable:
+                          _viewModel.audioEqController.audioOnlyNotifier,
                       isDesktop: !isTouch && !PlatformInfo.isWeb,
                       isWeb: PlatformInfo.isWeb,
                       isTouch: isTouch,
@@ -2140,6 +2211,12 @@ class _WatchScreenState extends State<WatchScreen> {
                           !PlatformInfo.isAndroidTv,
                       isAlwaysOnTop: _viewModel.isAlwaysOnTop,
                       onBack: _handleBack,
+                      onCaptureMoment: capabilities.supportsNativeControls
+                          ? _showSaveMomentDialog
+                          : null,
+                      onToggleAudioOnly: capabilities.supportsNativeControls
+                          ? _viewModel.toggleAudioOnlyMode
+                          : null,
                       onOpenHandoff: _openHandoffSheet,
                       onToggleAlwaysOnTop: _viewModel.toggleAlwaysOnTop,
                       onEnterPip: _viewModel.togglePictureInPicture,
@@ -2180,6 +2257,8 @@ class _WatchScreenState extends State<WatchScreen> {
                       skipMarkers: _viewModel.activeSession?.skipMarkers,
                       abLoopStart: _viewModel.abLoopStart,
                       abLoopEnd: _viewModel.abLoopEnd,
+                      momentsListenable:
+                          _viewModel.momentsController.momentsNotifier,
                       trickplayCuesListenable: _viewModel.trickplayCuesNotifier,
                       trickplayImageHeaders: _viewModel.trickplayImageHeaders,
                       sources: _viewModel.availableSources,
@@ -2240,6 +2319,7 @@ class _WatchScreenState extends State<WatchScreen> {
                           _togglePanel(_WatchOverlayPanel.settings),
                       onToggleFullscreen: _viewModel.toggleFullscreen,
                       onNextEpisode: _viewModel.playNextEpisode,
+                      onCaptureMoment: _showSaveMomentDialog,
                       onInteract: _viewModel.onUserInteraction,
                     ),
                   ),

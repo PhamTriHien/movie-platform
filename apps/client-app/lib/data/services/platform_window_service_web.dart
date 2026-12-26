@@ -341,6 +341,43 @@ class PlatformWindowService implements WindowControlPort {
     }
   }
 
+  @override
+  Future<bool> setMinimizeToTray(bool enabled) async => false;
+
+  @override
+  Future<bool> syncWatchNextProgram({
+    required String internalProviderId,
+    required String title,
+    required String intentUri,
+    String? description,
+    String? posterArtUri,
+    int lastPlaybackPositionMillis = 0,
+    int durationMillis = 0,
+    String watchNextType = 'continue',
+    String contentType = 'movie',
+    String? episodeTitle,
+    int? seasonNumber,
+    int? episodeNumber,
+  }) async =>
+      false;
+
+  @override
+  Future<bool> removeWatchNextProgram(String internalProviderId) async => false;
+
+  @override
+  Future<bool> shareText({
+    required String text,
+    String? subject,
+  }) async =>
+      false;
+
+  @override
+  Future<bool> saveJsonDocument({
+    required String fileName,
+    required String content,
+  }) async =>
+      false;
+
   void dispose() {
     if (_disposed) return;
     _disposed = true;

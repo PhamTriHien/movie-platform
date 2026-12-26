@@ -31,4 +31,5 @@
             </vector>
         </aapt:attr>
     </foreground>
+    <monochrome android:drawable="@drawable/ic_notification_movie" />
 </adaptive-icon>

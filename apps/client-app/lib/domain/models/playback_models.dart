@@ -36,6 +36,8 @@ class PlaybackSource {
     required this.manifestUrl,
     required this.directManifestUrl,
     this.isDefault = false,
+    this.healthScore,
+    this.latencyMs,
   });
 
   final String id;
@@ -45,8 +47,16 @@ class PlaybackSource {
   final String manifestUrl;
   final String directManifestUrl;
   final bool isDefault;
+  final int? healthScore;
+  final int? latencyMs;
 
   bool get isEmbed => streamType.toLowerCase() == 'embed';
+
+  static int? _parseOptInt(Object? raw) {
+    if (raw == null) return null;
+    if (raw is num) return raw.isFinite ? raw.round() : null;
+    return int.tryParse(raw.toString().trim());
+  }
 
   factory PlaybackSource.fromJson(Map<String, dynamic> json) {
     final manifest = json['manifestUrl'] as String? ?? '';
@@ -58,6 +68,8 @@ class PlaybackSource {
       manifestUrl: manifest,
       directManifestUrl: json['directManifestUrl'] as String? ?? manifest,
       isDefault: (json['isDefault'] as bool?) ?? false,
+      healthScore: _parseOptInt(json['healthScore']),
+      latencyMs: _parseOptInt(json['latencyMs']),
     );
   }
 
@@ -69,6 +81,8 @@ class PlaybackSource {
         'manifestUrl': manifestUrl,
         'directManifestUrl': directManifestUrl,
         'isDefault': isDefault,
+        if (healthScore != null) 'healthScore': healthScore,
+        if (latencyMs != null) 'latencyMs': latencyMs,
       };
 }
 
@@ -1088,6 +1102,127 @@ class PlaybackHeartbeatResponse {
   }
 }
 
+class DevicePlaybackState {
+  const DevicePlaybackState({
+    this.titleSlug,
+    this.titleName,
+    this.episodeId,
+    this.episodeLabel,
+    this.positionSeconds = 0.0,
+    this.durationSeconds,
+    this.isPlaying = false,
+    this.volume,
+    this.updatedAt,
+  });
+
+  final String? titleSlug;
+  final String? titleName;
+  final String? episodeId;
+  final String? episodeLabel;
+  final double positionSeconds;
+  final double? durationSeconds;
+  final bool isPlaying;
+  final double? volume;
+  final DateTime? updatedAt;
+
+  static String? _cleanOpt(Object? raw) {
+    final text = raw?.toString().trim();
+    return (text != null && text.isNotEmpty) ? text : null;
+  }
+
+  static double? _parseOptDouble(Object? raw) {
+    if (raw == null) return null;
+    final parsed = raw is num
+        ? raw.toDouble()
+        : double.tryParse(raw.toString().trim());
+    if (parsed == null || !parsed.isFinite) return null;
+    return parsed;
+  }
+
+  factory DevicePlaybackState.fromJson(Map<String, dynamic> json) {
+    final rawPos = _parseOptDouble(json['positionSeconds']) ?? 0.0;
+    final rawDur = _parseOptDouble(json['durationSeconds']);
+    final rawVol = _parseOptDouble(json['volume']);
+    final rawUpdated = _cleanOpt(json['updatedAt']);
+    return DevicePlaybackState(
+      titleSlug: _cleanOpt(json['titleSlug']),
+      titleName: _cleanOpt(json['titleName']),
+      episodeId: _cleanOpt(json['episodeId']),
+      episodeLabel: _cleanOpt(json['episodeLabel']),
+      positionSeconds: rawPos >= 0 ? rawPos : 0.0,
+      durationSeconds: rawDur != null && rawDur >= 0 ? rawDur : null,
+      isPlaying: (json['isPlaying'] as bool?) ?? false,
+      volume: rawVol?.clamp(0.0, 100.0).toDouble(),
+      updatedAt: rawUpdated != null ? DateTime.tryParse(rawUpdated) : null,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        if (titleSlug != null && titleSlug!.isNotEmpty) 'titleSlug': titleSlug,
+        if (titleName != null && titleName!.isNotEmpty) 'titleName': titleName,
+        if (episodeId != null && episodeId!.isNotEmpty) 'episodeId': episodeId,
+        if (episodeLabel != null && episodeLabel!.isNotEmpty)
+          'episodeLabel': episodeLabel,
+        'positionSeconds': positionSeconds,
+        if (durationSeconds != null) 'durationSeconds': durationSeconds,
+        'isPlaying': isPlaying,
+        if (volume != null) 'volume': volume,
+        if (updatedAt != null) 'updatedAt': updatedAt!.toIso8601String(),
+      };
+
+  DevicePlaybackState copyWith({
+    String? titleSlug,
+    String? titleName,
+    String? episodeId,
+    String? episodeLabel,
+    double? positionSeconds,
+    double? durationSeconds,
+    bool? isPlaying,
+    double? volume,
+    DateTime? updatedAt,
+  }) {
+    return DevicePlaybackState(
+      titleSlug: titleSlug ?? this.titleSlug,
+      titleName: titleName ?? this.titleName,
+      episodeId: episodeId ?? this.episodeId,
+      episodeLabel: episodeLabel ?? this.episodeLabel,
+      positionSeconds: positionSeconds ?? this.positionSeconds,
+      durationSeconds: durationSeconds ?? this.durationSeconds,
+      isPlaying: isPlaying ?? this.isPlaying,
+      volume: volume ?? this.volume,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is DevicePlaybackState &&
+        other.titleSlug == titleSlug &&
+        other.titleName == titleName &&
+        other.episodeId == episodeId &&
+        other.episodeLabel == episodeLabel &&
+        other.positionSeconds == positionSeconds &&
+        other.durationSeconds == durationSeconds &&
+        other.isPlaying == isPlaying &&
+        other.volume == volume &&
+        other.updatedAt == updatedAt;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        titleSlug,
+        titleName,
+        episodeId,
+        episodeLabel,
+        positionSeconds,
+        durationSeconds,
+        isPlaying,
+        volume,
+        updatedAt,
+      );
+}
+
 class OnlineDevice {
   const OnlineDevice({
     required this.deviceId,
@@ -1096,6 +1231,7 @@ class OnlineDevice {
     required this.isOnline,
     this.connectedAt,
     this.lastSeenAt,
+    this.playbackState,
   });
 
   final String deviceId;
@@ -1104,6 +1240,7 @@ class OnlineDevice {
   final bool isOnline;
   final DateTime? connectedAt;
   final DateTime? lastSeenAt;
+  final DevicePlaybackState? playbackState;
 
   factory OnlineDevice.fromJson(Map<String, dynamic> json) {
     DateTime? parseDate(Object? raw) {
@@ -1111,6 +1248,15 @@ class OnlineDevice {
       if (text == null || text.isEmpty) return null;
       return DateTime.tryParse(text);
     }
+
+    final rawPlaybackState = json['playbackState'];
+    final playbackState = rawPlaybackState is Map<String, dynamic>
+        ? DevicePlaybackState.fromJson(rawPlaybackState)
+        : (rawPlaybackState is Map
+            ? DevicePlaybackState.fromJson(
+                Map<String, dynamic>.from(rawPlaybackState),
+              )
+            : null);
 
     final deviceId = json['deviceId']?.toString().trim() ?? '';
     final rawName = json['deviceName']?.toString().trim() ?? '';
@@ -1121,6 +1267,29 @@ class OnlineDevice {
       isOnline: (json['isOnline'] as bool?) ?? false,
       connectedAt: parseDate(json['connectedAt']),
       lastSeenAt: parseDate(json['lastSeenAt']),
+      playbackState: playbackState,
+    );
+  }
+
+  OnlineDevice copyWith({
+    String? deviceId,
+    String? deviceName,
+    String? platform,
+    bool? isOnline,
+    DateTime? connectedAt,
+    DateTime? lastSeenAt,
+    DevicePlaybackState? playbackState,
+    bool clearPlaybackState = false,
+  }) {
+    return OnlineDevice(
+      deviceId: deviceId ?? this.deviceId,
+      deviceName: deviceName ?? this.deviceName,
+      platform: platform ?? this.platform,
+      isOnline: isOnline ?? this.isOnline,
+      connectedAt: connectedAt ?? this.connectedAt,
+      lastSeenAt: lastSeenAt ?? this.lastSeenAt,
+      playbackState:
+          clearPlaybackState ? null : (playbackState ?? this.playbackState),
     );
   }
 
@@ -1131,6 +1300,7 @@ class OnlineDevice {
         'isOnline': isOnline,
         if (connectedAt != null) 'connectedAt': connectedAt!.toIso8601String(),
         if (lastSeenAt != null) 'lastSeenAt': lastSeenAt!.toIso8601String(),
+        if (playbackState != null) 'playbackState': playbackState!.toJson(),
       };
 }
 
@@ -1254,5 +1424,347 @@ class RemoteControlCommand {
         if (value != null) 'value': value,
         if (senderDeviceId != null) 'senderDeviceId': senderDeviceId,
         if (senderDeviceName != null) 'senderDeviceName': senderDeviceName,
+      };
+}
+
+class RemoteCommandAck {
+  const RemoteCommandAck({
+    required this.deviceId,
+    required this.command,
+    required this.ok,
+    this.positionSeconds,
+    this.isPlaying,
+    this.volume,
+    this.error,
+    this.commandId,
+    this.targetDeviceId,
+    this.ackedAt,
+  });
+
+  final String deviceId;
+  final String command;
+  final bool ok;
+  final double? positionSeconds;
+  final bool? isPlaying;
+  final double? volume;
+  final String? error;
+  final String? commandId;
+  final String? targetDeviceId;
+  final DateTime? ackedAt;
+
+  static String? _cleanOpt(Object? raw) {
+    final text = raw?.toString().trim();
+    return (text != null && text.isNotEmpty) ? text : null;
+  }
+
+  static double? _parseOptDouble(Object? raw) {
+    if (raw == null) return null;
+    final parsed = raw is num
+        ? raw.toDouble()
+        : double.tryParse(raw.toString().trim());
+    if (parsed == null || !parsed.isFinite) return null;
+    return parsed;
+  }
+
+  factory RemoteCommandAck.fromJson(Map<String, dynamic> json) {
+    final rawPos = _parseOptDouble(json['positionSeconds']);
+    final rawVol = _parseOptDouble(json['volume']);
+    final rawAckedAt = _cleanOpt(json['ackedAt']);
+    return RemoteCommandAck(
+      deviceId: json['deviceId']?.toString().trim() ?? '',
+      command: json['command']?.toString().trim().toLowerCase() ?? '',
+      ok: (json['ok'] as bool?) ?? false,
+      positionSeconds: rawPos != null && rawPos >= 0 ? rawPos : null,
+      isPlaying: json['isPlaying'] is bool ? json['isPlaying'] as bool : null,
+      volume: rawVol?.clamp(0.0, 100.0).toDouble(),
+      error: _cleanOpt(json['error']),
+      commandId: _cleanOpt(json['commandId']),
+      targetDeviceId: _cleanOpt(json['targetDeviceId']),
+      ackedAt: rawAckedAt != null ? DateTime.tryParse(rawAckedAt) : null,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'deviceId': deviceId,
+        'command': command,
+        'ok': ok,
+        if (positionSeconds != null) 'positionSeconds': positionSeconds,
+        if (isPlaying != null) 'isPlaying': isPlaying,
+        if (volume != null) 'volume': volume,
+        if (error != null) 'error': error,
+        if (commandId != null) 'commandId': commandId,
+        if (targetDeviceId != null) 'targetDeviceId': targetDeviceId,
+        if (ackedAt != null) 'ackedAt': ackedAt!.toIso8601String(),
+      };
+}
+
+class TimestampMoment {
+  const TimestampMoment({
+    required this.id,
+    required this.episodeId,
+    required this.titleSlug,
+    required this.titleName,
+    this.episodeLabel,
+    required this.positionSeconds,
+    this.note,
+    this.thumbnailPath,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String episodeId;
+  final String titleSlug;
+  final String titleName;
+  final String? episodeLabel;
+  final int positionSeconds;
+  final String? note;
+  final String? thumbnailPath;
+  final DateTime createdAt;
+
+  static String? _cleanOpt(Object? raw) {
+    final text = raw?.toString().trim();
+    return (text != null && text.isNotEmpty) ? text : null;
+  }
+
+  static int _parseNonNegInt(Object? raw) {
+    final parsed = raw is num
+        ? raw.toInt()
+        : int.tryParse(raw?.toString().trim() ?? '');
+    if (parsed == null || parsed < 0) return 0;
+    return parsed;
+  }
+
+  factory TimestampMoment.fromMap(Map<String, dynamic> map) {
+    final rawCreated = (map['created_at'] ?? map['createdAt'])?.toString();
+    final createdAt = DateTime.tryParse(rawCreated ?? '')?.toUtc() ??
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    return TimestampMoment(
+      id: (map['id']?.toString() ?? '').trim(),
+      episodeId:
+          ((map['episode_id'] ?? map['episodeId'])?.toString() ?? '').trim(),
+      titleSlug:
+          ((map['title_slug'] ?? map['titleSlug'])?.toString() ?? '').trim(),
+      titleName:
+          ((map['title_name'] ?? map['titleName'])?.toString() ?? '').trim(),
+      episodeLabel: _cleanOpt(map['episode_title'] ?? map['episodeLabel']),
+      positionSeconds:
+          _parseNonNegInt(map['position_seconds'] ?? map['positionSeconds']),
+      note: _cleanOpt(map['note']),
+      thumbnailPath:
+          _cleanOpt(map['thumbnail_path'] ?? map['thumbnailPath']),
+      createdAt: createdAt,
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'id': id,
+        'episode_id': episodeId,
+        'title_slug': titleSlug,
+        'title_name': titleName,
+        'episode_title': episodeLabel,
+        'position_seconds': positionSeconds < 0 ? 0 : positionSeconds,
+        'note': note,
+        'thumbnail_path': thumbnailPath,
+        'created_at': createdAt.toUtc().toIso8601String(),
+      };
+
+  factory TimestampMoment.fromJson(Map<String, dynamic> json) =>
+      TimestampMoment.fromMap(json);
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'episodeId': episodeId,
+        'titleSlug': titleSlug,
+        'titleName': titleName,
+        if (episodeLabel != null) 'episodeLabel': episodeLabel,
+        'positionSeconds': positionSeconds < 0 ? 0 : positionSeconds,
+        if (note != null) 'note': note,
+        if (thumbnailPath != null) 'thumbnailPath': thumbnailPath,
+        'createdAt': createdAt.toUtc().toIso8601String(),
+      };
+
+  TimestampMoment copyWith({
+    String? id,
+    String? episodeId,
+    String? titleSlug,
+    String? titleName,
+    String? episodeLabel,
+    int? positionSeconds,
+    String? note,
+    String? thumbnailPath,
+    DateTime? createdAt,
+  }) {
+    return TimestampMoment(
+      id: id ?? this.id,
+      episodeId: episodeId ?? this.episodeId,
+      titleSlug: titleSlug ?? this.titleSlug,
+      titleName: titleName ?? this.titleName,
+      episodeLabel: episodeLabel ?? this.episodeLabel,
+      positionSeconds: positionSeconds ?? this.positionSeconds,
+      note: note ?? this.note,
+      thumbnailPath: thumbnailPath ?? this.thumbnailPath,
+      createdAt: createdAt ?? this.createdAt,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is TimestampMoment &&
+        other.id == id &&
+        other.episodeId == episodeId &&
+        other.titleSlug == titleSlug &&
+        other.titleName == titleName &&
+        other.episodeLabel == episodeLabel &&
+        other.positionSeconds == positionSeconds &&
+        other.note == note &&
+        other.thumbnailPath == thumbnailPath &&
+        other.createdAt == createdAt;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        id,
+        episodeId,
+        titleSlug,
+        titleName,
+        episodeLabel,
+        positionSeconds,
+        note,
+        thumbnailPath,
+        createdAt,
+      );
+}
+
+class ShortWatchHistoryEntry {
+  const ShortWatchHistoryEntry({
+    required this.shortId,
+    required this.title,
+    this.posterUrl,
+    required this.watchedAt,
+    this.positionSeconds = 0,
+    this.durationSeconds = 0,
+  });
+
+  final String shortId;
+  final String title;
+  final String? posterUrl;
+  final DateTime watchedAt;
+  final int positionSeconds;
+  final int durationSeconds;
+
+  static String? _cleanOpt(Object? raw) {
+    final text = raw?.toString().trim();
+    return (text != null && text.isNotEmpty) ? text : null;
+  }
+
+  static int _parseNonNegInt(Object? raw) {
+    final parsed = raw is num
+        ? raw.toInt()
+        : int.tryParse(raw?.toString().trim() ?? '');
+    if (parsed == null || parsed < 0) return 0;
+    return parsed;
+  }
+
+  factory ShortWatchHistoryEntry.fromMap(Map<String, dynamic> map) {
+    final rawWatched = (map['watched_at'] ?? map['watchedAt'])?.toString();
+    final watchedAt = DateTime.tryParse(rawWatched ?? '')?.toUtc() ??
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    return ShortWatchHistoryEntry(
+      shortId: ((map['short_id'] ?? map['shortId'])?.toString() ?? '').trim(),
+      title: (map['title']?.toString() ?? '').trim(),
+      posterUrl: _cleanOpt(map['poster_url'] ?? map['posterUrl']),
+      watchedAt: watchedAt,
+      positionSeconds:
+          _parseNonNegInt(map['position_seconds'] ?? map['positionSeconds']),
+      durationSeconds:
+          _parseNonNegInt(map['duration_seconds'] ?? map['durationSeconds']),
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'short_id': shortId,
+        'title': title,
+        'poster_url': posterUrl,
+        'position_seconds': positionSeconds < 0 ? 0 : positionSeconds,
+        'duration_seconds': durationSeconds < 0 ? 0 : durationSeconds,
+        'watched_at': watchedAt.toUtc().toIso8601String(),
+      };
+
+  factory ShortWatchHistoryEntry.fromJson(Map<String, dynamic> json) =>
+      ShortWatchHistoryEntry.fromMap(json);
+
+  Map<String, dynamic> toJson() => {
+        'shortId': shortId,
+        'title': title,
+        if (posterUrl != null) 'posterUrl': posterUrl,
+        'positionSeconds': positionSeconds < 0 ? 0 : positionSeconds,
+        'durationSeconds': durationSeconds < 0 ? 0 : durationSeconds,
+        'watchedAt': watchedAt.toUtc().toIso8601String(),
+      };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ShortWatchHistoryEntry &&
+        other.shortId == shortId &&
+        other.title == title &&
+        other.posterUrl == posterUrl &&
+        other.watchedAt == watchedAt &&
+        other.positionSeconds == positionSeconds &&
+        other.durationSeconds == durationSeconds;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        shortId,
+        title,
+        posterUrl,
+        watchedAt,
+        positionSeconds,
+        durationSeconds,
+      );
+}
+
+class SubtitleAutoSyncResult {
+  const SubtitleAutoSyncResult({
+    required this.shiftSeconds,
+    required this.confidence,
+    required this.matchedOnsets,
+    required this.method,
+  });
+
+  final double shiftSeconds;
+  final double confidence;
+  final int matchedOnsets;
+  final String method;
+
+  factory SubtitleAutoSyncResult.fromJson(Map<String, dynamic> json) {
+    final rawShift = json['shiftSeconds'];
+    final parsedShift = rawShift is num
+        ? rawShift.toDouble()
+        : double.tryParse(rawShift?.toString().trim() ?? '') ?? 0.0;
+    final rawConf = json['confidence'];
+    final parsedConf = rawConf is num
+        ? rawConf.toDouble()
+        : double.tryParse(rawConf?.toString().trim() ?? '') ?? 0.0;
+    final rawMatched = json['matchedOnsets'];
+    final parsedMatched = rawMatched is num
+        ? rawMatched.toInt()
+        : int.tryParse(rawMatched?.toString().trim() ?? '') ?? 0;
+    return SubtitleAutoSyncResult(
+      shiftSeconds: parsedShift.isFinite ? parsedShift : 0.0,
+      confidence:
+          parsedConf.isFinite ? parsedConf.clamp(0.0, 1.0).toDouble() : 0.0,
+      matchedOnsets: parsedMatched < 0 ? 0 : parsedMatched,
+      method: json['method']?.toString().trim() ?? '',
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'shiftSeconds': shiftSeconds,
+        'confidence': confidence,
+        'matchedOnsets': matchedOnsets,
+        'method': method,
       };
 }

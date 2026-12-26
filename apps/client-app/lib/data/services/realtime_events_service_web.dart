@@ -82,6 +82,8 @@ Future<RealtimeSseConnection> openRealtimeSseConnection({
       'sync_invalidated',
       'playback_handoff',
       'remote_command',
+      'device_playback_state',
+      'remote_command_ack',
       'message',
     ]) {
       addListener(

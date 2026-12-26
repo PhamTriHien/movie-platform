@@ -182,10 +182,13 @@ extension _LibraryDownloadsTab on _LibraryScreenState {
 
   Widget _buildDownloadRecordCard(LocalOfflineRecord record) {
     final colors = AppThemeColors.of(context);
-    final primary = Theme.of(context).colorScheme.primary;
+    final scheme = Theme.of(context).colorScheme;
+    final primary = scheme.primary;
     final isDownloading = record.status == OfflineDownloadStatus.downloading;
     final isFailed = record.status == OfflineDownloadStatus.failed;
     final isRetrying = _viewModel.isRetryingDownload(record.id);
+    final selectionMode = _viewModel.isSelectionMode && !isDownloading;
+    final selected = _viewModel.isSelected(record.id);
 
     final posterUrl = resolveDisplayImageUrl(
       record.posterUrl,
@@ -198,22 +201,55 @@ extension _LibraryDownloadsTab on _LibraryScreenState {
     final double? downloadingProgress =
         record.progressPercent > 0 ? (record.progressPercent / 100.0).clamp(0.0, 1.0) : null;
 
-    return Card(
-      margin: const EdgeInsets.only(bottom: 12),
-      shape: isFailed
-          ? RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: AppTheme.danger.withValues(alpha: 0.5)),
-            )
+    final ShapeBorder? cardShape;
+    if (selectionMode) {
+      cardShape = RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: selected ? primary : scheme.outlineVariant,
+          width: selected ? 2 : 1,
+        ),
+      );
+    } else if (isFailed) {
+      cardShape = RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: AppTheme.danger.withValues(alpha: 0.5)),
+      );
+    } else {
+      cardShape = null;
+    }
+
+    return GestureDetector(
+      onLongPress: isDownloading
+          ? null
+          : () => _enterSelectionOnLongPress(record.id),
+      onTap: selectionMode
+          ? () => _viewModel.toggleSelection(record.id)
           : null,
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Container(
+      child: Card(
+        margin: const EdgeInsets.only(bottom: 12),
+        color: selectionMode && selected
+            ? Color.alphaBlend(
+                primary.withValues(alpha: 0.1),
+                colors.surface,
+              )
+            : null,
+        shape: cardShape,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  if (selectionMode) ...[
+                    Checkbox(
+                      value: selected,
+                      onChanged: (_) => _viewModel.toggleSelection(record.id),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                  Container(
                   width: 56,
                   height: 80,
                   decoration: BoxDecoration(
@@ -320,54 +356,56 @@ extension _LibraryDownloadsTab on _LibraryScreenState {
                     ],
                   ),
                 ),
-                const SizedBox(width: 8),
-                if (isFailed)
-                  FilledButton.tonalIcon(
-                    onPressed: isRetrying
-                        ? null
-                        : () => _handleRetryFailedDownload(record),
-                    icon: isRetrying
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.refresh_rounded, size: 18),
-                    label: Text(isRetrying ? 'Đang tải...' : 'Tải lại'),
-                  )
-                else if (isDownloading)
-                  TextButton.icon(
-                    onPressed: _viewModel.isCancellingDownload(record.id)
-                        ? null
-                        : () async {
-                            await _viewModel.cancelDownload(
-                              record.episodeId,
-                              record: record,
-                            );
-                          },
-                    icon: const Icon(Icons.close, size: 16),
-                    label: const Text('Hủy'),
-                  )
-                else
-                  FilledButton.tonalIcon(
-                    onPressed: record.isPlayable
-                        ? () => context.push(
-                              buildWatchRoute(
-                                record.titleSlug,
-                                offlineId: record.id,
-                              ),
+                if (!selectionMode) ...[
+                  const SizedBox(width: 8),
+                  if (isFailed)
+                    FilledButton.tonalIcon(
+                      onPressed: isRetrying
+                          ? null
+                          : () => _handleRetryFailedDownload(record),
+                      icon: isRetrying
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
                             )
-                        : null,
-                    icon: const Icon(Icons.play_arrow_rounded),
-                    label: const Text('Phát'),
-                  ),
-                if (!isDownloading) ...[
-                  const SizedBox(width: 4),
-                  IconButton(
-                    tooltip: 'Xóa bản tải',
-                    onPressed: () => _viewModel.removeDownload(record),
-                    icon: const Icon(Icons.delete_outline),
-                  ),
+                          : const Icon(Icons.refresh_rounded, size: 18),
+                      label: Text(isRetrying ? 'Đang tải...' : 'Tải lại'),
+                    )
+                  else if (isDownloading)
+                    TextButton.icon(
+                      onPressed: _viewModel.isCancellingDownload(record.id)
+                          ? null
+                          : () async {
+                              await _viewModel.cancelDownload(
+                                record.episodeId,
+                                record: record,
+                              );
+                            },
+                      icon: const Icon(Icons.close, size: 16),
+                      label: const Text('Hủy'),
+                    )
+                  else
+                    FilledButton.tonalIcon(
+                      onPressed: record.isPlayable
+                          ? () => context.push(
+                                buildWatchRoute(
+                                  record.titleSlug,
+                                  offlineId: record.id,
+                                ),
+                              )
+                          : null,
+                      icon: const Icon(Icons.play_arrow_rounded),
+                      label: const Text('Phát'),
+                    ),
+                  if (!isDownloading) ...[
+                    const SizedBox(width: 4),
+                    IconButton(
+                      tooltip: 'Xóa bản tải',
+                      onPressed: () => _viewModel.removeDownload(record),
+                      icon: const Icon(Icons.delete_outline),
+                    ),
+                  ],
                 ],
               ],
             ),
@@ -381,6 +419,7 @@ extension _LibraryDownloadsTab on _LibraryScreenState {
           ],
         ),
       ),
+    ),
     );
   }
 

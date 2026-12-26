@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'movie-platform-v3';
+const CACHE_VERSION = 'movie-platform-v4';
 const APP_SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 const ACTIVE_CACHES = new Set([APP_SHELL_CACHE, RUNTIME_CACHE]);
@@ -6,6 +6,7 @@ const MAX_RUNTIME_ENTRIES = 80;
 
 const PRECACHE_URLS = [
   './index.html',
+  './offline.html',
   './manifest.json',
   './favicon.png',
   './vendor/hls.min.js',
@@ -167,6 +168,10 @@ self.addEventListener('fetch', (event) => {
           return response;
         })
         .catch(async () => {
+          const offlinePage = await caches.match('./offline.html');
+          if (offlinePage) {
+            return offlinePage;
+          }
           const cached = await caches.match('./index.html');
           return cached || offlineResponse();
         })

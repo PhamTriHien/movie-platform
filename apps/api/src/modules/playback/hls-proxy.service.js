@@ -24,6 +24,7 @@ import {
   signHlsProxyToken,
   verifyHlsProxyToken,
 } from './playback-token.service.js';
+import { recordCdnOutcome } from './cdn-health.service.js';
 
 const STREAM_STALL_TIMEOUT_MS = 25_000;
 const PLAYLIST_SNIFF_MAX_BYTES = 524288;
@@ -46,7 +47,7 @@ function sanitizeRangeHeader(rawRange) {
   return /^bytes=(?:\d+-\d*|-\d+)$/i.test(trimmed) ? trimmed : null;
 }
 
-function readChunkWithStallTimeout(reader, stallTimeoutMs, signal) {
+function readChunkWithStallTimeout(reader, stallTimeoutMs, signal, onStall = null) {
   if (signal?.aborted) {
     return Promise.reject(new HttpError(504, 'Upstream media stream aborted', 'Gateway Timeout'));
   }
@@ -68,6 +69,9 @@ function readChunkWithStallTimeout(reader, stallTimeoutMs, signal) {
       settled = true;
       cleanup();
       reader.cancel().catch(() => {});
+      try {
+        onStall?.();
+      } catch {}
       reject(new HttpError(504, 'Upstream media stream stalled', 'Gateway Timeout'));
     }, stallTimeoutMs);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -91,7 +95,7 @@ function readChunkWithStallTimeout(reader, stallTimeoutMs, signal) {
 
 function createStallGuardedReaderStream(
   reader,
-  { stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, signal = null, initialChunks = [] } = {}
+  { stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, signal = null, initialChunks = [], onStall = null } = {}
 ) {
   const pending = initialChunks.filter((chunk) => chunk && chunk.byteLength > 0);
   return new ReadableStream({
@@ -101,7 +105,7 @@ function createStallGuardedReaderStream(
         return;
       }
       try {
-        const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal);
+        const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal, onStall);
         if (done) {
           controller.close();
           return;
@@ -121,15 +125,15 @@ function createStallGuardedReaderStream(
 
 function createStallGuardedWebStream(
   webStream,
-  { stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, signal = null, initialChunks = [] } = {}
+  { stallTimeoutMs = STREAM_STALL_TIMEOUT_MS, signal = null, initialChunks = [], onStall = null } = {}
 ) {
   const reader = webStream.getReader();
-  return createStallGuardedReaderStream(reader, { stallTimeoutMs, signal, initialChunks });
+  return createStallGuardedReaderStream(reader, { stallTimeoutMs, signal, initialChunks, onStall });
 }
 
 async function peekAndStripDisguisedTsStream(
   webStream,
-  { stallTimeoutMs, signal, expectedLength = null }
+  { stallTimeoutMs, signal, expectedLength = null, onStall = null }
 ) {
   const reader = webStream.getReader();
   const chunks = [];
@@ -141,7 +145,7 @@ async function peekAndStripDisguisedTsStream(
 
   try {
     while (totalBytes < 6) {
-      const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal);
+      const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal, onStall);
       if (done) {
         eof = true;
         break;
@@ -169,13 +173,14 @@ async function peekAndStripDisguisedTsStream(
           stallTimeoutMs,
           signal,
           initialChunks: [combined],
+          onStall,
         }),
       };
     }
 
     let tsOffset = findDisguisedMpegTsOffset(combined);
     while (tsOffset === -1 && !isFullyBuffered() && totalBytes < DISGUISED_TS_MAX_PREFIX_BYTES) {
-      const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal);
+      const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal, onStall);
       if (done) {
         eof = true;
         break;
@@ -202,6 +207,7 @@ async function peekAndStripDisguisedTsStream(
           stallTimeoutMs,
           signal,
           initialChunks: [strippedPrefix],
+          onStall,
         }),
       };
     }
@@ -216,6 +222,7 @@ async function peekAndStripDisguisedTsStream(
         stallTimeoutMs,
         signal,
         initialChunks: [combined],
+        onStall,
       }),
     };
   } catch (err) {
@@ -224,14 +231,14 @@ async function peekAndStripDisguisedTsStream(
   }
 }
 
-async function peekBoundedPrefixStream(webStream, maxBytes, { stallTimeoutMs, signal }) {
+async function peekBoundedPrefixStream(webStream, maxBytes, { stallTimeoutMs, signal, onStall = null }) {
   const reader = webStream.getReader();
   const chunks = [];
   let totalBytes = 0;
 
   try {
     while (totalBytes <= maxBytes) {
-      const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal);
+      const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal, onStall);
       if (done) {
         const body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
         return { exceeded: false, body, reader: null };
@@ -354,22 +361,43 @@ export async function proxyHlsRequest({
       ...claimHeaders,
       ...(cleanRange ? { range: cleanRange } : {}),
     };
-    let { response: headRes, finalUrl: headFinalUrl } = await fetchWithSafeRedirects(
-      claims.url,
-      headUpstreamHeaders,
-      3,
-      { signal, method: 'HEAD' }
-    );
-    if (headRes.status === 405 || headRes.status === 501) {
-      headRes.body?.cancel?.().catch(() => {});
-      const fallbackProbe = await fetchWithSafeRedirects(
+    const headStartedAt = Date.now();
+    let headRes;
+    let headFinalUrl;
+    try {
+      const probe = await fetchWithSafeRedirects(
         claims.url,
-        { ...claimHeaders, range: cleanRange || 'bytes=0-0' },
+        headUpstreamHeaders,
         3,
-        { signal, method: 'GET' }
+        { signal, method: 'HEAD' }
       );
-      headRes = fallbackProbe.response;
-      headFinalUrl = fallbackProbe.finalUrl;
+      headRes = probe.response;
+      headFinalUrl = probe.finalUrl;
+      if (headRes.status === 405 || headRes.status === 501) {
+        headRes.body?.cancel?.().catch(() => {});
+        const fallbackProbe = await fetchWithSafeRedirects(
+          claims.url,
+          { ...claimHeaders, range: cleanRange || 'bytes=0-0' },
+          3,
+          { signal, method: 'GET' }
+        );
+        headRes = fallbackProbe.response;
+        headFinalUrl = fallbackProbe.finalUrl;
+      }
+      recordCdnOutcome(headFinalUrl || claims.url, {
+        ok: headRes.ok,
+        latencyMs: Date.now() - headStartedAt,
+        statusCode: headRes.status,
+      });
+    } catch (err) {
+      if (!signal?.aborted && !(err instanceof HttpError && err.statusCode === 403)) {
+        recordCdnOutcome(claims.url, {
+          ok: false,
+          latencyMs: Date.now() - headStartedAt,
+          statusCode: 0,
+        });
+      }
+      throw err;
     }
     headRes.body?.cancel?.().catch(() => {});
     if (!headRes.ok) {
@@ -449,9 +477,37 @@ export async function proxyHlsRequest({
     ...(cleanRange ? { range: cleanRange } : {}),
   };
 
-  const { response, finalUrl } = await fetchWithSafeRedirects(claims.url, upstreamHeaders, 3, {
-    signal,
-  });
+  const fetchStartedAt = Date.now();
+  let response;
+  let finalUrl;
+  try {
+    const fetched = await fetchWithSafeRedirects(claims.url, upstreamHeaders, 3, {
+      signal,
+    });
+    response = fetched.response;
+    finalUrl = fetched.finalUrl;
+    recordCdnOutcome(finalUrl || claims.url, {
+      ok: response.ok,
+      latencyMs: Date.now() - fetchStartedAt,
+      statusCode: response.status,
+    });
+  } catch (err) {
+    if (!signal?.aborted && !(err instanceof HttpError && err.statusCode === 403)) {
+      recordCdnOutcome(claims.url, {
+        ok: false,
+        latencyMs: Date.now() - fetchStartedAt,
+        statusCode: 0,
+      });
+    }
+    throw err;
+  }
+  const onStreamStall = () => {
+    recordCdnOutcome(finalUrl || claims.url, {
+      ok: false,
+      stalled: true,
+      statusCode: 504,
+    });
+  };
   if (!response.ok) {
     throw new HttpError(502, `Upstream HLS origin returned HTTP ${response.status}`, 'Bad Gateway');
   }
@@ -500,6 +556,7 @@ export async function proxyHlsRequest({
       const peeked = await peekBoundedPrefixStream(response.body, PLAYLIST_SNIFF_MAX_BYTES, {
         stallTimeoutMs,
         signal,
+        onStall: onStreamStall,
       });
       if (peeked.exceeded) {
         const tsOffset = findDisguisedMpegTsOffset(peeked.prefix);
@@ -509,6 +566,7 @@ export async function proxyHlsRequest({
             stallTimeoutMs,
             signal,
             initialChunks: [strippedPrefix],
+            onStall: onStreamStall,
           });
           if (stream) {
             return {
@@ -542,6 +600,7 @@ export async function proxyHlsRequest({
           stallTimeoutMs,
           signal,
           initialChunks: [peeked.prefix],
+          onStall: onStreamStall,
         });
         const resolvedType = contentType || 'application/octet-stream';
         if (stream) {
@@ -650,6 +709,7 @@ export async function proxyHlsRequest({
         stallTimeoutMs,
         signal,
         expectedLength: parsedLength,
+        onStall: onStreamStall,
       });
       const status = response.status === 206 ? 206 : 200;
       if (peeked.stripped) {
@@ -690,7 +750,11 @@ export async function proxyHlsRequest({
       cacheControl: response.headers.get('cache-control') || null,
       contentRange: response.headers.get('content-range') || null,
       acceptRanges,
-      stream: createStallGuardedWebStream(response.body, { stallTimeoutMs, signal }),
+      stream: createStallGuardedWebStream(response.body, {
+        stallTimeoutMs,
+        signal,
+        onStall: onStreamStall,
+      }),
     };
   }
 

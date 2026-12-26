@@ -30,9 +30,16 @@ class _SupportScreenState extends State<SupportScreen> {
   final _reasonController = TextEditingController();
   final _detailsController = TextEditingController();
 
+  static final RegExp _emailPattern = RegExp(
+    r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$',
+  );
+
   String _reportType = 'support';
   bool _isSubmitting = false;
   bool _isLoadingReports = false;
+  String? _reportsError;
+  String? _emailError;
+  int _reportsEpoch = 0;
   List<ContentReportItem> _myReports = const [];
 
   @override
@@ -54,22 +61,42 @@ class _SupportScreenState extends State<SupportScreen> {
   }
 
   Future<void> _loadMyReports() async {
-    setState(() => _isLoadingReports = true);
+    final epoch = ++_reportsEpoch;
+    setState(() {
+      _isLoadingReports = true;
+      _reportsError = null;
+    });
     try {
       final items = await widget.commercialRepository.fetchMyReports();
-      if (!mounted) return;
-      setState(() => _myReports = items);
-    } catch (_) {
+      if (!mounted || epoch != _reportsEpoch) return;
+      setState(() {
+        _myReports = items;
+        _reportsError = null;
+      });
+    } catch (e) {
+      if (!mounted || epoch != _reportsEpoch) return;
+      setState(() => _reportsError = formatUserError(e));
     } finally {
-      if (mounted) {
+      if (mounted && epoch == _reportsEpoch) {
         setState(() => _isLoadingReports = false);
       }
     }
   }
 
   Future<void> _submitTicket() async {
+    final email = _emailController.text.trim();
     final reason = _reasonController.text.trim();
     final details = _detailsController.text.trim();
+    if (email.isNotEmpty && !_emailPattern.hasMatch(email)) {
+      setState(() => _emailError = 'Email liên hệ không đúng định dạng.');
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Vui lòng nhập địa chỉ email hợp lệ.')),
+      );
+      return;
+    }
+    if (_emailError != null) {
+      setState(() => _emailError = null);
+    }
     if (reason.length < 2) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Vui lòng nhập tiêu đề hoặc lý do.')),
@@ -92,7 +119,7 @@ class _SupportScreenState extends State<SupportScreen> {
       await widget.commercialRepository.createReport(
         reportType: _reportType,
         titleSlug: _titleSlugController.text.trim(),
-        reporterEmail: _emailController.text.trim(),
+        reporterEmail: email,
         reason: reason,
         details: details,
       );
@@ -121,16 +148,57 @@ class _SupportScreenState extends State<SupportScreen> {
   }
 
   String _statusLabel(String status) {
-    switch (status) {
+    switch (status.toLowerCase()) {
       case 'resolved':
-        return 'Đã xử lý';
+        return 'Đã giải quyết';
       case 'dismissed':
+      case 'closed':
         return 'Đã đóng';
       case 'in_review':
-        return 'Đang xem xét';
+      case 'in_progress':
+        return 'Đang xử lý';
       default:
         return 'Đang chờ';
     }
+  }
+
+  Color _statusColor(String status, ColorScheme colorScheme) {
+    switch (status.toLowerCase()) {
+      case 'resolved':
+        return AppTheme.success;
+      case 'dismissed':
+      case 'closed':
+        return AppTheme.textSecondary;
+      case 'in_review':
+      case 'in_progress':
+        return const Color(0xFF38BDF8);
+      default:
+        return colorScheme.primary;
+    }
+  }
+
+  String _reportTypeLabel(String reportType) {
+    switch (reportType.toLowerCase()) {
+      case 'copyright_dmca':
+        return 'Bản quyền & DMCA';
+      case 'subtitle_issue':
+        return 'Lỗi nội dung / Phụ đề';
+      case 'broken_stream':
+        return 'Lỗi phát phim';
+      case 'review':
+        return 'Báo cáo bình luận';
+      default:
+        return 'Hỗ trợ';
+    }
+  }
+
+  String _formatViDateTime(DateTime dt) {
+    final local = dt.toLocal();
+    final hh = local.hour.toString().padLeft(2, '0');
+    final mm = local.minute.toString().padLeft(2, '0');
+    final dd = local.day.toString().padLeft(2, '0');
+    final mo = local.month.toString().padLeft(2, '0');
+    return '$hh:$mm · $dd/$mo/${local.year}';
   }
 
   @override
@@ -197,8 +265,17 @@ class _SupportScreenState extends State<SupportScreen> {
                           focusNode: focusNode,
                           controller: _emailController,
                           keyboardType: TextInputType.emailAddress,
-                          decoration: const InputDecoration(
+                          onChanged: (value) {
+                            if (_emailError == null) return;
+                            final trimmed = value.trim();
+                            if (trimmed.isEmpty ||
+                                _emailPattern.hasMatch(trimmed)) {
+                              setState(() => _emailError = null);
+                            }
+                          },
+                          decoration: InputDecoration(
                             labelText: 'Email liên hệ',
+                            errorText: _emailError,
                           ),
                         ),
                       ),
@@ -315,41 +392,36 @@ class _SupportScreenState extends State<SupportScreen> {
                                     ),
                                   ),
                                 )
-                              : _myReports.isEmpty
-                                  ? const Text(
-                                      'Bạn chưa gửi yêu cầu hỗ trợ nào.',
-                                      key: ValueKey('support-empty'),
-                                      style: TextStyle(
-                                        color: AppTheme.textSecondary,
-                                      ),
-                                    )
-                                  : Column(
-                                      key: const ValueKey('support-list'),
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        for (final item in _myReports)
-                                          ListTile(
-                                            contentPadding: EdgeInsets.zero,
-                                            title: Text(
-                                              item.reason,
-                                              style: const TextStyle(
-                                                fontWeight: FontWeight.w600,
-                                              ),
-                                            ),
-                                            subtitle: Text(
-                                              item.resolutionNote != null &&
-                                                      item.resolutionNote!
-                                                          .isNotEmpty
-                                                  ? '${_statusLabel(item.status)} · ${item.resolutionNote}'
-                                                  : _statusLabel(item.status),
-                                              style: const TextStyle(
-                                                color: AppTheme.textSecondary,
-                                                fontSize: 13,
-                                              ),
-                                            ),
+                              : _reportsError != null && _myReports.isEmpty
+                                  ? _buildReportsErrorCard(context)
+                                  : _myReports.isEmpty
+                                      ? const Text(
+                                          'Bạn chưa gửi yêu cầu hỗ trợ nào.',
+                                          key: ValueKey('support-empty'),
+                                          style: TextStyle(
+                                            color: AppTheme.textSecondary,
                                           ),
-                                      ],
-                                    ),
+                                        )
+                                      : Column(
+                                          key: const ValueKey('support-list'),
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            if (_reportsError != null) ...[
+                                              _buildReportsErrorCard(context),
+                                              const SizedBox(height: 10),
+                                            ],
+                                            for (var i = 0;
+                                                i < _myReports.length;
+                                                i++) ...[
+                                              if (i > 0)
+                                                const SizedBox(height: 10),
+                                              _buildReportTile(
+                                                context,
+                                                _myReports[i],
+                                              ),
+                                            ],
+                                          ],
+                                        ),
                         ),
                       ],
                     ),
@@ -425,6 +497,131 @@ class _SupportScreenState extends State<SupportScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildReportsErrorCard(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
+    return Container(
+      key: const ValueKey('support-error'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: colors.surfaceElevated,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colorScheme.error.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.error_outline, color: colorScheme.error, size: 22),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              _reportsError ?? 'Không thể tải danh sách yêu cầu hỗ trợ.',
+              style: TextStyle(color: colorScheme.onSurface, fontSize: 13),
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton.tonal(
+            onPressed: _isLoadingReports ? null : _loadMyReports,
+            child: const Text('Thử lại'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildReportTile(BuildContext context, ContentReportItem item) {
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
+    final statusColor = _statusColor(item.status, colorScheme);
+    final note = item.resolutionNote?.trim();
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: colors.surfaceElevated,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colorScheme.outline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  item.reason,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w600,
+                    color: colorScheme.onSurface,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: statusColor.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: statusColor.withValues(alpha: 0.45)),
+                ),
+                child: Text(
+                  _statusLabel(item.status),
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: statusColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: colors.surface,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: colorScheme.outline),
+                ),
+                child: Text(
+                  _reportTypeLabel(item.reportType),
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
+              ),
+              Text(
+                _formatViDateTime(item.createdAt),
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+            ],
+          ),
+          if (note != null && note.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Phản hồi: $note',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.35,
+                color: colorScheme.onSurface.withValues(alpha: 0.85),
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

@@ -423,6 +423,231 @@ sheet-zero.webp#xywh=0,0,0,90
       expect(fromLegacy.multiSpeakerDubbing, isTrue);
       expect(fromLegacy.ambientCinemaGlow, isTrue);
     });
+
+    test(
+      'AppSettings v1.0.31 fields serialize, clamp/sanitize, clear quiet hours, and evaluate isInQuietHours',
+      () {
+        const defaults = AppSettings();
+        expect(defaults.autoSkipOutro, isFalse);
+        expect(defaults.bingeCountdownSeconds, 5);
+        expect(defaults.subtitleFontFamily, 'sans');
+        expect(defaults.subtitleEdgeStyle, 'outline');
+        expect(defaults.subtitleBackgroundColorHex, 0x000000);
+        expect(defaults.secondarySubtitleScale, 0.85);
+        expect(defaults.secondarySubtitleColorHex, 0xFFE2E8F0);
+        expect(defaults.audioEqGainsDb, const [0.0, 0.0, 0.0, 0.0, 0.0]);
+        expect(defaults.minimizeToTray, isFalse);
+        expect(defaults.tasteGenres, isEmpty);
+        expect(defaults.tastePickerDismissed, isFalse);
+        expect(defaults.quietHoursStartHour, isNull);
+        expect(defaults.quietHoursEndHour, isNull);
+        expect(defaults.mutedNotificationTypes, isEmpty);
+        expect(defaults.isInQuietHours(DateTime(2026, 12, 26, 2)), isFalse);
+
+        final updated = defaults.copyWith(
+          autoSkipOutro: true,
+          bingeCountdownSeconds: 10,
+          subtitleFontFamily: 'serif',
+          subtitleEdgeStyle: 'raised',
+          subtitleBackgroundColorHex: 0x112233,
+          secondarySubtitleScale: 1.1,
+          secondarySubtitleColorHex: 0xFFCBD5E1,
+          audioEqGainsDb: const [-18.0, -3.5, 0.0, 4.5, 25.0],
+          minimizeToTray: true,
+          tasteGenres: const ['hanh-dong', 'sci-fi', 'hanh-dong', ' '],
+          tastePickerDismissed: true,
+          quietHoursStartHour: 23,
+          quietHoursEndHour: 7,
+          mutedNotificationTypes: const ['promo', 'system', 'promo'],
+        );
+
+        expect(updated.autoSkipOutro, isTrue);
+        expect(updated.bingeCountdownSeconds, 10);
+        expect(updated.subtitleFontFamily, 'serif');
+        expect(updated.subtitleEdgeStyle, 'raised');
+        expect(updated.subtitleBackgroundColorHex, 0x112233);
+        expect(updated.secondarySubtitleScale, 1.1);
+        expect(updated.secondarySubtitleColorHex, 0xFFCBD5E1);
+        expect(updated.audioEqGainsDb, const [-12.0, -3.5, 0.0, 4.5, 12.0]);
+        expect(updated.minimizeToTray, isTrue);
+        expect(updated.tasteGenres, const ['hanh-dong', 'sci-fi']);
+        expect(updated.tastePickerDismissed, isTrue);
+        expect(updated.quietHoursStartHour, 23);
+        expect(updated.quietHoursEndHour, 7);
+        expect(updated.mutedNotificationTypes, const ['promo', 'system']);
+
+        // Wrap-around quiet hours (23 -> 7)
+        expect(updated.isInQuietHours(DateTime(2026, 12, 26, 22, 59)), isFalse);
+        expect(updated.isInQuietHours(DateTime(2026, 12, 26, 23, 0)), isTrue);
+        expect(updated.isInQuietHours(DateTime(2026, 12, 26, 0, 30)), isTrue);
+        expect(updated.isInQuietHours(DateTime(2026, 12, 26, 6, 59)), isTrue);
+        expect(updated.isInQuietHours(DateTime(2026, 12, 26, 7, 0)), isFalse);
+
+        // Non-wrap quiet hours (9 -> 17)
+        final daytimeQuiet = updated.copyWith(
+          quietHoursStartHour: 9,
+          quietHoursEndHour: 17,
+        );
+        expect(daytimeQuiet.isInQuietHours(DateTime(2026, 12, 26, 8)), isFalse);
+        expect(daytimeQuiet.isInQuietHours(DateTime(2026, 12, 26, 9)), isTrue);
+        expect(daytimeQuiet.isInQuietHours(DateTime(2026, 12, 26, 16)), isTrue);
+        expect(daytimeQuiet.isInQuietHours(DateTime(2026, 12, 26, 17)), isFalse);
+
+        // Equal start/end means disabled
+        final zeroWindow = updated.copyWith(
+          quietHoursStartHour: 22,
+          quietHoursEndHour: 22,
+        );
+        expect(zeroWindow.isInQuietHours(DateTime(2026, 12, 26, 22)), isFalse);
+
+        final roundTrip = AppSettings.fromJson(updated.toJson());
+        expect(roundTrip, equals(updated));
+        expect(roundTrip.hashCode, equals(updated.hashCode));
+
+        final clearedQuiet = updated.copyWith(clearQuietHours: true);
+        expect(clearedQuiet.quietHoursStartHour, isNull);
+        expect(clearedQuiet.quietHoursEndHour, isNull);
+        expect(clearedQuiet.toJson().containsKey('quietHoursStartHour'), isFalse);
+
+        final sanitized = AppSettings.fromJson({
+          'bingeCountdownSeconds': 99,
+          'subtitleFontFamily': 'comic-sans',
+          'subtitleEdgeStyle': 'glow',
+          'audioEqGainsDb': [15, -20],
+          'quietHoursStartHour': 30,
+          'quietHoursEndHour': -2,
+        });
+        expect(sanitized.bingeCountdownSeconds, 10);
+        expect(sanitized.subtitleFontFamily, 'sans');
+        expect(sanitized.subtitleEdgeStyle, 'outline');
+        expect(sanitized.audioEqGainsDb, const [12.0, -12.0, 0.0, 0.0, 0.0]);
+        expect(sanitized.quietHoursStartHour, 23);
+        expect(sanitized.quietHoursEndHour, 0);
+      },
+    );
+
+    test(
+      'PlaybackSource healthScore/latencyMs, DevicePlaybackState, OnlineDevice.playbackState, RemoteCommandAck, TimestampMoment, ShortWatchHistoryEntry & SubtitleAutoSyncResult roundtrip',
+      () {
+        final source = PlaybackSource.fromJson({
+          'id': 'src-1',
+          'label': 'Máy chủ 1',
+          'serverName': 'Máy chủ 1',
+          'streamType': 'hls',
+          'manifestUrl': 'https://cdn.example/a.m3u8',
+          'directManifestUrl': 'https://cdn.example/a.m3u8',
+          'isDefault': true,
+          'healthScore': 92,
+          'latencyMs': 115,
+        });
+        expect(source.healthScore, 92);
+        expect(source.latencyMs, 115);
+        expect(source.toJson()['healthScore'], 92);
+        expect(source.toJson()['latencyMs'], 115);
+
+        final legacySource = PlaybackSource.fromJson({
+          'id': 'src-2',
+          'label': 'Máy chủ 2',
+          'serverName': 'Máy chủ 2',
+          'streamType': 'hls',
+          'manifestUrl': 'https://cdn.example/b.m3u8',
+        });
+        expect(legacySource.healthScore, isNull);
+        expect(legacySource.latencyMs, isNull);
+        expect(legacySource.toJson().containsKey('healthScore'), isFalse);
+
+        final device = OnlineDevice.fromJson({
+          'deviceId': 'fp-tv-living',
+          'deviceName': 'TV Phòng Khách',
+          'platform': 'android_tv',
+          'isOnline': true,
+          'playbackState': {
+            'titleSlug': 'inception-2010',
+            'titleName': 'Inception',
+            'episodeId': 'ep-full',
+            'episodeLabel': 'Full HD',
+            'positionSeconds': 1920.25,
+            'durationSeconds': 8880.0,
+            'isPlaying': true,
+            'volume': 75,
+            'updatedAt': '2026-12-26T15:00:00.000Z',
+          },
+        });
+        expect(device.playbackState, isNotNull);
+        expect(device.playbackState!.titleSlug, 'inception-2010');
+        expect(device.playbackState!.positionSeconds, 1920.25);
+        expect(device.playbackState!.durationSeconds, 8880.0);
+        expect(device.playbackState!.isPlaying, isTrue);
+        expect(device.playbackState!.volume, 75.0);
+        expect(
+          OnlineDevice.fromJson(device.toJson()).playbackState,
+          equals(device.playbackState),
+        );
+
+        final pausedDevice = device.copyWith(
+          playbackState: device.playbackState!.copyWith(isPlaying: false),
+        );
+        expect(pausedDevice.playbackState!.isPlaying, isFalse);
+        expect(
+          pausedDevice.copyWith(clearPlaybackState: true).playbackState,
+          isNull,
+        );
+
+        final ack = RemoteCommandAck.fromJson({
+          'deviceId': 'fp-tv-living',
+          'command': 'SEEK_DELTA',
+          'ok': true,
+          'positionSeconds': 1935.5,
+          'isPlaying': true,
+          'volume': 75,
+        });
+        expect(ack.deviceId, 'fp-tv-living');
+        expect(ack.command, 'seek_delta');
+        expect(ack.ok, isTrue);
+        expect(ack.positionSeconds, 1935.5);
+        expect(ack.isPlaying, isTrue);
+        expect(ack.volume, 75.0);
+        expect(ack.error, isNull);
+
+        final moment = TimestampMoment(
+          id: 'm-1',
+          episodeId: 'ep-1',
+          titleSlug: 'one-piece',
+          titleName: 'One Piece',
+          episodeLabel: 'Tập 1',
+          positionSeconds: 315,
+          note: 'Cảnh hay',
+          thumbnailPath: '/tmp/m1.png',
+          createdAt: DateTime.utc(2026, 12, 26, 10, 0),
+        );
+        expect(TimestampMoment.fromMap(moment.toMap()), equals(moment));
+        expect(TimestampMoment.fromJson(moment.toJson()), equals(moment));
+
+        final shortEntry = ShortWatchHistoryEntry(
+          shortId: 's-1',
+          title: 'Clip 1',
+          posterUrl: 'https://cdn.example/s1.jpg',
+          watchedAt: DateTime.utc(2026, 12, 26, 11, 0),
+          positionSeconds: 20,
+          durationSeconds: 45,
+        );
+        expect(
+          ShortWatchHistoryEntry.fromMap(shortEntry.toMap()),
+          equals(shortEntry),
+        );
+
+        final syncResult = SubtitleAutoSyncResult.fromJson({
+          'shiftSeconds': 3.2,
+          'confidence': 0.91,
+          'matchedOnsets': 5,
+          'method': 'audio-vad',
+        });
+        expect(syncResult.shiftSeconds, 3.2);
+        expect(syncResult.confidence, 0.91);
+        expect(syncResult.matchedOnsets, 5);
+        expect(syncResult.method, 'audio-vad');
+      },
+    );
   });
 
   group('CatalogRepository, PlaybackRepository & SettingsRepository upgrades', () {
@@ -936,6 +1161,247 @@ sheet-zero.webp#xywh=0,0,0,90
       );
       expect(seenStreamReq!.headers['Authorization'], 'Bearer legacy-jwt-token');
     });
+
+    test(
+      'parses device_playback_state and remote_command_ack SSE events onto typed streams',
+      () async {
+        final auth = _TestAuthSession();
+        final service = RealtimeEventsService(
+          authSession: auth,
+          enableRealtimeEvents: false,
+        );
+        addTearDown(service.dispose);
+
+        final playbackStates =
+            <({String deviceId, DevicePlaybackState state})>[];
+        final commandAcks = <RemoteCommandAck>[];
+        final s1 = service.devicePlaybackStates.listen(playbackStates.add);
+        final s2 = service.remoteCommandAcks.listen(commandAcks.add);
+        addTearDown(() async {
+          await s1.cancel();
+          await s2.cancel();
+        });
+
+        service.handleRawEvent(
+          'device_playback_state',
+          jsonEncode({
+            'deviceId': 'fp-living-room-tv',
+            'titleSlug': 'inception-2010',
+            'titleName': 'Inception',
+            'episodeId': 'ep-full',
+            'episodeLabel': 'Full HD',
+            'positionSeconds': 1920.25,
+            'durationSeconds': 8880,
+            'isPlaying': true,
+            'volume': 75,
+            'updatedAt': '2026-12-26T16:00:00.000Z',
+          }),
+          eventId: '101',
+        );
+
+        service.handleRawEvent(
+          'remote_command_ack',
+          jsonEncode({
+            'deviceId': 'fp-living-room-tv',
+            'targetDeviceId': 'fp-iphone-16',
+            'command': 'seek_delta',
+            'ok': true,
+            'positionSeconds': 1935.5,
+            'isPlaying': true,
+            'volume': 75,
+          }),
+          eventId: '102',
+        );
+
+        service.handleRawEvent(
+          'remote_command_ack',
+          jsonEncode({
+            'deviceId': 'fp-living-room-tv',
+            'command': 'next_episode',
+            'ok': false,
+            'error': 'No next episode available',
+          }),
+          eventId: '103',
+        );
+
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(playbackStates, hasLength(1));
+        expect(playbackStates.single.deviceId, 'fp-living-room-tv');
+        expect(playbackStates.single.state.titleSlug, 'inception-2010');
+        expect(playbackStates.single.state.positionSeconds, 1920.25);
+        expect(playbackStates.single.state.volume, 75.0);
+
+        expect(commandAcks, hasLength(2));
+        expect(commandAcks.first.deviceId, 'fp-living-room-tv');
+        expect(commandAcks.first.command, 'seek_delta');
+        expect(commandAcks.first.ok, isTrue);
+        expect(commandAcks.first.positionSeconds, 1935.5);
+        expect(commandAcks.last.ok, isFalse);
+        expect(commandAcks.last.error, 'No next episode available');
+        expect(service.lastEventId, '103');
+      },
+    );
+  });
+
+  group('PlaybackRepository v1.0.31 telemetry, handoff claim, auto-sync & moments', () {
+    test(
+      'supports sendDevicePlaybackState, sendRemoteCommandAck, claimHandoff, autoSyncSubtitles and local moments CRUD',
+      () async {
+        Map<String, dynamic>? capturedStateBody;
+        Map<String, dynamic>? capturedAckBody;
+        Map<String, dynamic>? capturedSyncBody;
+        var claimCalls = 0;
+
+        final mockHttp = MockClient((request) async {
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/devices/fp-tv-1/playback-state') {
+            capturedStateBody =
+                jsonDecode(request.body) as Map<String, dynamic>;
+            return _jsonResp({
+              'deviceId': 'fp-tv-1',
+              'delivered': 1,
+              'playbackState': capturedStateBody,
+            });
+          }
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/devices/fp-phone-1/remote-ack') {
+            capturedAckBody = jsonDecode(request.body) as Map<String, dynamic>;
+            return _jsonResp({
+              'deviceId': 'fp-phone-1',
+              'command': capturedAckBody?['command'],
+              'ok': capturedAckBody?['ok'],
+              'delivered': 1,
+            });
+          }
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/devices/handoff/hf-claim-1/claim') {
+            claimCalls += 1;
+            if (claimCalls == 1) {
+              return _jsonResp({
+                'handoffId': 'hf-claim-1',
+                'titleSlug': 'inception-2010',
+                'titleName': 'Inception',
+                'episodeId': 'ep-full',
+                'positionSeconds': 1842.5,
+                'isPlaying': true,
+                'claimed': true,
+              });
+            }
+            return _jsonResp({'message': 'Already claimed'}, 404);
+          }
+          if (request.method == 'POST' &&
+              request.url.path == '/v1/playback/subtitles/auto-sync') {
+            capturedSyncBody = jsonDecode(request.body) as Map<String, dynamic>;
+            return _jsonResp({
+              'shiftSeconds': -1.75,
+              'confidence': 0.88,
+              'matchedOnsets': 6,
+              'method': 'audio-vad',
+            });
+          }
+          return _jsonResp({'message': 'Error'}, 500);
+        });
+
+        final localDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: inMemoryDatabasePath,
+        );
+        final auth = _TestAuthSession(apiBaseUrl: 'https://stream.example.com');
+        final api = ApiClient(
+          baseUrl: 'https://stream.example.com',
+          httpClient: mockHttp,
+          tokenProvider: auth.getValidAccessToken,
+        );
+        final repo = PlaybackRepository(
+          apiClient: api,
+          authSession: auth,
+          localDb: localDb,
+          httpClient: mockHttp,
+        );
+        addTearDown(() async {
+          repo.dispose();
+          await localDb.close();
+        });
+
+        final stateOk = await repo.sendDevicePlaybackState(
+          deviceId: 'fp-tv-1',
+          state: const DevicePlaybackState(
+            titleSlug: 'inception-2010',
+            titleName: 'Inception',
+            episodeId: 'ep-full',
+            episodeLabel: 'Full HD',
+            positionSeconds: 1920.25,
+            durationSeconds: 8880,
+            isPlaying: true,
+            volume: 75,
+          ),
+        );
+        expect(stateOk, isTrue);
+        expect(capturedStateBody?['titleSlug'], 'inception-2010');
+        expect(capturedStateBody?['positionSeconds'], 1920.25);
+        expect(capturedStateBody?['volume'], 75.0);
+        expect(
+          await repo.sendDevicePlaybackState(
+            deviceId: 'fp-failing',
+            state: const DevicePlaybackState(isPlaying: false),
+          ),
+          isFalse,
+        );
+
+        final ackOk = await repo.sendRemoteCommandAck(
+          deviceId: 'fp-phone-1',
+          command: 'pause',
+          ok: true,
+          positionSeconds: 1925.0,
+          isPlaying: false,
+          volume: 75.0,
+        );
+        expect(ackOk, isTrue);
+        expect(capturedAckBody?['command'], 'pause');
+        expect(capturedAckBody?['ok'], isTrue);
+        expect(capturedAckBody?['responderDeviceId'], 'fp-living-room-tv');
+        expect(capturedAckBody?['positionSeconds'], 1925.0);
+
+        final firstClaim = await repo.claimHandoff('hf-claim-1');
+        expect(firstClaim, isNotNull);
+        expect(firstClaim!.handoffId, 'hf-claim-1');
+        expect(firstClaim.titleSlug, 'inception-2010');
+        expect(firstClaim.positionSeconds, 1842.5);
+
+        final secondClaim = await repo.claimHandoff('hf-claim-1');
+        expect(secondClaim, isNull);
+
+        final syncRes = await repo.autoSyncSubtitles(
+          streamUrl: 'https://cdn.example/video.m3u8',
+          episodeId: 'ep-1',
+          vttText: 'WEBVTT\n\n00:00:05.000 --> 00:00:07.000\nHello\n',
+        );
+        expect(capturedSyncBody?['streamUrl'], 'https://cdn.example/video.m3u8');
+        expect(capturedSyncBody?['episodeId'], 'ep-1');
+        expect(syncRes.shiftSeconds, -1.75);
+        expect(syncRes.confidence, 0.88);
+        expect(syncRes.matchedOnsets, 6);
+        expect(syncRes.method, 'audio-vad');
+
+        final moment = TimestampMoment(
+          id: 'repo-m-1',
+          episodeId: 'ep-1',
+          titleSlug: 'inception-2010',
+          titleName: 'Inception',
+          episodeLabel: 'Full',
+          positionSeconds: 512,
+          note: 'Con quay',
+          createdAt: DateTime.utc(2026, 12, 26, 17, 0),
+        );
+        await repo.saveTimestampMoment(moment);
+        final loaded = await repo.listTimestampMoments(episodeId: 'ep-1');
+        expect(loaded, [moment]);
+
+        await repo.deleteTimestampMoment('repo-m-1');
+        expect(await repo.listTimestampMoments(episodeId: 'ep-1'), isEmpty);
+      },
+    );
   });
 
   group('WatchPartyRepository clock sync, reconnectNow & dispose', () {

@@ -1,9 +1,11 @@
 import path from 'node:path';
 import { HttpError } from '../../common/errors.js';
 import { createJsonStore } from '../../common/json-store.js';
+import { fetchWithSafeRedirects } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
-import { query } from '../../database/db.js';
+import { query, withTransaction } from '../../database/db.js';
 import { canonicalTitleSlug } from '../../integrations/video-provider/multi-source.aggregator.js';
+import { createTtlCache } from '../../integrations/video-provider/provider-utils.js';
 
 const MAX_INTRO_END_SECONDS = 600;
 const MIN_INTRO_DURATION_EXCLUSIVE = 5;
@@ -12,6 +14,12 @@ const MIN_RECAP_DURATION_EXCLUSIVE = 5;
 const MIN_OUTRO_START_SECONDS = 60;
 const MAX_OUTRO_START_SECONDS = 86400;
 const MAX_EPISODE_NUMBER = 100000;
+const QUORUM_TOLERANCE_SECONDS = 10;
+const DEFAULT_PG_MIN_VOTES = 2;
+const ANISKIP_TIMEOUT_MS = 2500;
+const ANISKIP_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const ANISKIP_NEGATIVE_CACHE_TTL_MS = 60 * 60 * 1000;
+const ANISKIP_NEGATIVE_SENTINEL = { __empty: true };
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const FALLBACK_PG_CODES = new Set([
   '42P01',
@@ -28,8 +36,10 @@ const skipMarkersStore = createJsonStore(
   () => path.join(env.dataDir, 'skip-markers.json'),
   () => ({ version: 1, entries: {} })
 );
+const aniskipCache = createTtlCache(500);
 
 let dbQueryFn = query;
+let dbWithTransactionFn = withTransaction;
 
 function isFallbackableDbError(err) {
   const code = typeof err?.code === 'string' ? err.code : '';
@@ -74,6 +84,23 @@ function computeMedian(values) {
     return sorted[mid];
   }
   return Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+}
+
+function maxAgreeingClusterSize(items, agreesFn) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  let best = 1;
+  for (let i = 0; i < items.length; i += 1) {
+    let count = 0;
+    for (let j = 0; j < items.length; j += 1) {
+      if (agreesFn(items[i], items[j])) {
+        count += 1;
+      }
+    }
+    if (count > best) {
+      best = count;
+    }
+  }
+  return best;
 }
 
 function validateSubmissionBounds({
@@ -237,23 +264,25 @@ function formatSkipMarkersRecord(record) {
     return null;
   }
 
+  const resolvedSource = record.isAdminOverride
+    ? 'admin'
+    : record.source === 'admin' || record.source === 'aniskip' || record.source === 'auto'
+      ? record.source
+      : 'community';
+
   return {
     introStartSeconds,
     introEndSeconds,
     outroStartSeconds,
     ...(hasRecap ? { recapStartSeconds, recapEndSeconds } : {}),
-    source: record.isAdminOverride ? 'admin' : record.source === 'admin' ? 'admin' : 'community',
+    source: resolvedSource,
   };
 }
 
-function recomputeCommunityConsensus(votesMap) {
+function recomputeCommunityConsensus(votesMap, { minVotes = 1 } = {}) {
   const votes = votesMap && typeof votesMap === 'object' ? Object.values(votesMap) : [];
-  const introStarts = [];
-  const introEnds = [];
-  const introDurations = [];
-  const recapStarts = [];
-  const recapEnds = [];
-  const recapDurations = [];
+  const introPairs = [];
+  const recapPairs = [];
   const outroStarts = [];
 
   for (const vote of votes) {
@@ -269,9 +298,7 @@ function recomputeCommunityConsensus(votesMap) {
       const s = Math.round(Number(vote.introStartSeconds));
       const e = Math.round(Number(vote.introEndSeconds));
       if (s >= 0 && e > s + MIN_INTRO_DURATION_EXCLUSIVE && e <= MAX_INTRO_END_SECONDS) {
-        introStarts.push(s);
-        introEnds.push(e);
-        introDurations.push(e - s);
+        introPairs.push({ s, e, d: e - s });
       }
     }
     if (
@@ -285,9 +312,7 @@ function recomputeCommunityConsensus(votesMap) {
       const s = Math.round(Number(vote.recapStartSeconds));
       const e = Math.round(Number(vote.recapEndSeconds));
       if (s >= 0 && e > s + MIN_RECAP_DURATION_EXCLUSIVE && e <= MAX_RECAP_END_SECONDS) {
-        recapStarts.push(s);
-        recapEnds.push(e);
-        recapDurations.push(e - s);
+        recapPairs.push({ s, e, d: e - s });
       }
     }
     if (
@@ -302,15 +327,56 @@ function recomputeCommunityConsensus(votesMap) {
     }
   }
 
+  const introAgreement = maxAgreeingClusterSize(
+    introPairs,
+    (a, b) =>
+      Math.abs(a.s - b.s) <= QUORUM_TOLERANCE_SECONDS &&
+      Math.abs(a.e - b.e) <= QUORUM_TOLERANCE_SECONDS
+  );
+  const recapAgreement = maxAgreeingClusterSize(
+    recapPairs,
+    (a, b) =>
+      Math.abs(a.s - b.s) <= QUORUM_TOLERANCE_SECONDS &&
+      Math.abs(a.e - b.e) <= QUORUM_TOLERANCE_SECONDS
+  );
+  const outroAgreement = maxAgreeingClusterSize(
+    outroStarts,
+    (a, b) => Math.abs(a - b) <= QUORUM_TOLERANCE_SECONDS
+  );
+
+  const required = Math.max(1, Number.isInteger(minVotes) ? minVotes : 1);
+  const maxAgreeing = Math.max(introAgreement, recapAgreement, outroAgreement);
+  const quorumReached = votes.length > 0 && maxAgreeing >= required;
+  const voteCount = votes.length;
+  const confidenceScore =
+    voteCount === 0
+      ? 0
+      : Math.round(
+          Math.min(1, (maxAgreeing / Math.max(3, voteCount)) * (quorumReached ? 1 : 0.5)) * 100
+        ) / 100;
+
+  if (!quorumReached) {
+    return {
+      introStartSeconds: null,
+      introEndSeconds: null,
+      recapStartSeconds: null,
+      recapEndSeconds: null,
+      outroStartSeconds: null,
+      voteCount,
+      confidenceScore,
+      quorumReached: false,
+    };
+  }
+
   let introStartSeconds = null;
   let introEndSeconds = null;
-  if (introStarts.length > 0 && introEnds.length > 0) {
-    introStartSeconds = computeMedian(introStarts);
-    introEndSeconds = computeMedian(introEnds);
+  if (introPairs.length > 0) {
+    introStartSeconds = computeMedian(introPairs.map((p) => p.s));
+    introEndSeconds = computeMedian(introPairs.map((p) => p.e));
     if (introEndSeconds <= introStartSeconds + MIN_INTRO_DURATION_EXCLUSIVE) {
       const medianDuration = Math.max(
         MIN_INTRO_DURATION_EXCLUSIVE + 1,
-        computeMedian(introDurations)
+        computeMedian(introPairs.map((p) => p.d))
       );
       introEndSeconds = Math.min(MAX_INTRO_END_SECONDS, introStartSeconds + medianDuration);
     }
@@ -318,13 +384,13 @@ function recomputeCommunityConsensus(votesMap) {
 
   let recapStartSeconds = null;
   let recapEndSeconds = null;
-  if (recapStarts.length > 0 && recapEnds.length > 0) {
-    recapStartSeconds = computeMedian(recapStarts);
-    recapEndSeconds = computeMedian(recapEnds);
+  if (recapPairs.length > 0) {
+    recapStartSeconds = computeMedian(recapPairs.map((p) => p.s));
+    recapEndSeconds = computeMedian(recapPairs.map((p) => p.e));
     if (recapEndSeconds <= recapStartSeconds + MIN_RECAP_DURATION_EXCLUSIVE) {
       const medianDuration = Math.max(
         MIN_RECAP_DURATION_EXCLUSIVE + 1,
-        computeMedian(recapDurations)
+        computeMedian(recapPairs.map((p) => p.d))
       );
       recapEndSeconds = Math.min(MAX_RECAP_END_SECONDS, recapStartSeconds + medianDuration);
     }
@@ -338,10 +404,16 @@ function recomputeCommunityConsensus(votesMap) {
     recapStartSeconds,
     recapEndSeconds,
     outroStartSeconds,
+    voteCount,
+    confidenceScore,
+    quorumReached: true,
   };
 }
 
-function applySubmissionToRecord(existing, { titleSlug, episodeNumber, userId, isAdmin, validated }) {
+function applySubmissionToRecord(
+  existing,
+  { titleSlug, episodeNumber, userId, isAdmin, validated, minVotes = 1 }
+) {
   const nowIso = new Date().toISOString();
   const base =
     existing && typeof existing === 'object'
@@ -355,6 +427,8 @@ function applySubmissionToRecord(existing, { titleSlug, episodeNumber, userId, i
           outroStartSeconds: existing.outroStartSeconds ?? null,
           source: existing.isAdminOverride ? 'admin' : existing.source || 'community',
           isAdminOverride: Boolean(existing.isAdminOverride),
+          voteCount: Number(existing.voteCount ?? 0),
+          confidenceScore: Number(existing.confidenceScore ?? 0),
           votes:
             existing.votes && typeof existing.votes === 'object' && !Array.isArray(existing.votes)
               ? { ...existing.votes }
@@ -372,6 +446,8 @@ function applySubmissionToRecord(existing, { titleSlug, episodeNumber, userId, i
           outroStartSeconds: null,
           source: isAdmin ? 'admin' : 'community',
           isAdminOverride: Boolean(isAdmin),
+          voteCount: 0,
+          confidenceScore: 0,
           votes: {},
           updatedBy: null,
           updatedAt: nowIso,
@@ -399,14 +475,16 @@ function applySubmissionToRecord(existing, { titleSlug, episodeNumber, userId, i
     } else if (validated.clearOutro) {
       base.outroStartSeconds = null;
     }
+    base.voteCount = Math.max(1, Object.keys(base.votes).length);
+    base.confidenceScore = 1.0;
     base.updatedBy = userId;
     base.updatedAt = nowIso;
-    return base;
+    return { record: base, quorumReached: true };
   }
 
   const prevVote =
     base.votes[userId] && typeof base.votes[userId] === 'object' ? base.votes[userId] : {};
-  base.votes[userId] = {
+  const userVote = {
     introStartSeconds: validated.hasIntro
       ? validated.introStartSeconds
       : prevVote.introStartSeconds ?? null,
@@ -424,20 +502,27 @@ function applySubmissionToRecord(existing, { titleSlug, episodeNumber, userId, i
       : prevVote.outroStartSeconds ?? null,
     updatedAt: nowIso,
   };
+  base.votes[userId] = userVote;
 
+  let quorumReached = true;
   if (!base.isAdminOverride) {
-    const consensus = recomputeCommunityConsensus(base.votes);
-    base.introStartSeconds = consensus.introStartSeconds;
-    base.introEndSeconds = consensus.introEndSeconds;
-    base.recapStartSeconds = consensus.recapStartSeconds;
-    base.recapEndSeconds = consensus.recapEndSeconds;
-    base.outroStartSeconds = consensus.outroStartSeconds;
+    const consensus = recomputeCommunityConsensus(base.votes, { minVotes });
+    quorumReached = consensus.quorumReached;
+    base.voteCount = consensus.voteCount;
+    base.confidenceScore = consensus.confidenceScore;
+    if (consensus.quorumReached) {
+      base.introStartSeconds = consensus.introStartSeconds;
+      base.introEndSeconds = consensus.introEndSeconds;
+      base.recapStartSeconds = consensus.recapStartSeconds;
+      base.recapEndSeconds = consensus.recapEndSeconds;
+      base.outroStartSeconds = consensus.outroStartSeconds;
+    }
     base.source = 'community';
     base.updatedBy = userId;
     base.updatedAt = nowIso;
   }
 
-  return base;
+  return { record: base, quorumReached, submitterVote: userVote };
 }
 
 function parseSubmissionsToVotesMap(rawSubmissions) {
@@ -531,9 +616,11 @@ function mapDbRowToRecord(row) {
         recapEndSeconds = adminRecap.recapEndSeconds;
       }
     } else if (Object.keys(votes).length > 0) {
-      const consensus = recomputeCommunityConsensus(votes);
-      recapStartSeconds = consensus.recapStartSeconds;
-      recapEndSeconds = consensus.recapEndSeconds;
+      const consensus = recomputeCommunityConsensus(votes, { minVotes: DEFAULT_PG_MIN_VOTES });
+      if (consensus.quorumReached) {
+        recapStartSeconds = consensus.recapStartSeconds;
+        recapEndSeconds = consensus.recapEndSeconds;
+      }
     }
   }
   return {
@@ -544,6 +631,8 @@ function mapDbRowToRecord(row) {
     recapStartSeconds,
     recapEndSeconds,
     outroStartSeconds: row.outro_start_seconds ?? null,
+    voteCount: Number(row.vote_count ?? Object.keys(votes).length),
+    confidenceScore: Number(row.confidence_score ?? (row.is_admin_override ? 1.0 : 0)),
     source: row.is_admin_override ? 'admin' : 'community',
     isAdminOverride: Boolean(row.is_admin_override),
     votes,
@@ -559,7 +648,8 @@ async function querySkipMarkersFromPostgres(slugCandidates, episodeNumber) {
         episodeNumber > 0
           ? await dbQueryFn(
               `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
-                      outro_start_seconds, recap_start_seconds, recap_end_seconds, is_admin_override
+                      outro_start_seconds, recap_start_seconds, recap_end_seconds,
+                      vote_count, confidence_score, is_admin_override
                FROM movie.episode_skip_markers
                WHERE title_slug = $1 AND episode_number IN ($2, 0)
                ORDER BY CASE WHEN episode_number = $2 THEN 0 ELSE 1 END
@@ -568,7 +658,8 @@ async function querySkipMarkersFromPostgres(slugCandidates, episodeNumber) {
             )
           : await dbQueryFn(
               `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
-                      outro_start_seconds, recap_start_seconds, recap_end_seconds, is_admin_override
+                      outro_start_seconds, recap_start_seconds, recap_end_seconds,
+                      vote_count, confidence_score, is_admin_override
                FROM movie.episode_skip_markers
                WHERE title_slug = $1 AND episode_number = 0
                LIMIT 1`,
@@ -578,25 +669,50 @@ async function querySkipMarkersFromPostgres(slugCandidates, episodeNumber) {
       if (err?.code !== '42703') {
         throw err;
       }
-      res =
-        episodeNumber > 0
-          ? await dbQueryFn(
-              `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
-                      outro_start_seconds, submissions, is_admin_override
-               FROM movie.episode_skip_markers
-               WHERE title_slug = $1 AND episode_number IN ($2, 0)
-               ORDER BY CASE WHEN episode_number = $2 THEN 0 ELSE 1 END
-               LIMIT 1`,
-              [slug, episodeNumber]
-            )
-          : await dbQueryFn(
-              `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
-                      outro_start_seconds, submissions, is_admin_override
-               FROM movie.episode_skip_markers
-               WHERE title_slug = $1 AND episode_number = 0
-               LIMIT 1`,
-              [slug]
-            );
+      try {
+        res =
+          episodeNumber > 0
+            ? await dbQueryFn(
+                `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
+                        outro_start_seconds, recap_start_seconds, recap_end_seconds, is_admin_override
+                 FROM movie.episode_skip_markers
+                 WHERE title_slug = $1 AND episode_number IN ($2, 0)
+                 ORDER BY CASE WHEN episode_number = $2 THEN 0 ELSE 1 END
+                 LIMIT 1`,
+                [slug, episodeNumber]
+              )
+            : await dbQueryFn(
+                `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
+                        outro_start_seconds, recap_start_seconds, recap_end_seconds, is_admin_override
+                 FROM movie.episode_skip_markers
+                 WHERE title_slug = $1 AND episode_number = 0
+                 LIMIT 1`,
+                [slug]
+              );
+      } catch (err2) {
+        if (err2?.code !== '42703') {
+          throw err2;
+        }
+        res =
+          episodeNumber > 0
+            ? await dbQueryFn(
+                `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
+                        outro_start_seconds, submissions, is_admin_override
+                 FROM movie.episode_skip_markers
+                 WHERE title_slug = $1 AND episode_number IN ($2, 0)
+                 ORDER BY CASE WHEN episode_number = $2 THEN 0 ELSE 1 END
+                 LIMIT 1`,
+                [slug, episodeNumber]
+              )
+            : await dbQueryFn(
+                `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
+                        outro_start_seconds, submissions, is_admin_override
+                 FROM movie.episode_skip_markers
+                 WHERE title_slug = $1 AND episode_number = 0
+                 LIMIT 1`,
+                [slug]
+              );
+      }
     }
 
     const row = res?.rows?.[0];
@@ -610,137 +726,242 @@ async function querySkipMarkersFromPostgres(slugCandidates, episodeNumber) {
   return null;
 }
 
-async function submitSkipMarkersToPostgres({ titleSlug, episodeNumber, userId, isAdmin, validated }) {
-  let existingRes;
-  let supportsRecapCols = true;
-  try {
-    existingRes = await dbQueryFn(
-      `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
-              outro_start_seconds, recap_start_seconds, recap_end_seconds,
-              submissions, is_admin_override, updated_at
-       FROM movie.episode_skip_markers
-       WHERE title_slug = $1 AND episode_number = $2
-       LIMIT 1`,
-      [titleSlug, episodeNumber]
-    );
-  } catch (err) {
-    if (err?.code !== '42703') {
-      throw err;
-    }
-    supportsRecapCols = false;
-    existingRes = await dbQueryFn(
-      `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
-              outro_start_seconds, submissions, is_admin_override, updated_at
-       FROM movie.episode_skip_markers
-       WHERE title_slug = $1 AND episode_number = $2
-       LIMIT 1`,
-      [titleSlug, episodeNumber]
-    );
+async function runInSkipMarkerTx(fn) {
+  if (dbQueryFn !== query) {
+    return fn({ query: dbQueryFn });
   }
+  return dbWithTransactionFn(fn);
+}
 
-  const existingRecord = mapDbRowToRecord(existingRes?.rows?.[0] || null);
-  const nextRecord = applySubmissionToRecord(existingRecord, {
-    titleSlug,
-    episodeNumber,
-    userId,
-    isAdmin,
-    validated,
-  });
-  const submissionsArray = serializeVotesMapToSubmissionsArray(nextRecord.votes);
+async function submitSkipMarkersToPostgres({
+  titleSlug,
+  episodeNumber,
+  userId,
+  isAdmin,
+  validated,
+  minVotes = DEFAULT_PG_MIN_VOTES,
+}) {
+  return runInSkipMarkerTx(async (client) => {
+    const execQuery = (sql, params) => client.query(sql, params);
+    let existingRes;
+    let schemaLevel = 11;
 
-  if (supportsRecapCols) {
     try {
-      await dbQueryFn(
-        `INSERT INTO movie.episode_skip_markers (
-           title_slug,
-           episode_number,
-           intro_start_seconds,
-           intro_end_seconds,
-           outro_start_seconds,
-           submissions,
-           is_admin_override,
-           recap_start_seconds,
-           recap_end_seconds,
-           updated_at
-         )
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, now())
-         ON CONFLICT (title_slug, episode_number)
-         DO UPDATE SET
-           intro_start_seconds = EXCLUDED.intro_start_seconds,
-           intro_end_seconds = EXCLUDED.intro_end_seconds,
-           outro_start_seconds = EXCLUDED.outro_start_seconds,
-           submissions = EXCLUDED.submissions,
-           is_admin_override = EXCLUDED.is_admin_override,
-           recap_start_seconds = EXCLUDED.recap_start_seconds,
-           recap_end_seconds = EXCLUDED.recap_end_seconds,
-           updated_at = now()`,
-        [
-          nextRecord.titleSlug,
-          nextRecord.episodeNumber,
-          nextRecord.introStartSeconds,
-          nextRecord.introEndSeconds,
-          nextRecord.outroStartSeconds,
-          JSON.stringify(submissionsArray),
-          nextRecord.isAdminOverride,
-          nextRecord.recapStartSeconds,
-          nextRecord.recapEndSeconds,
-        ]
+      existingRes = await execQuery(
+        `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
+                outro_start_seconds, recap_start_seconds, recap_end_seconds,
+                vote_count, confidence_score, submissions, is_admin_override, updated_at
+         FROM movie.episode_skip_markers
+         WHERE title_slug = $1 AND episode_number = $2
+         LIMIT 1
+         FOR UPDATE`,
+        [titleSlug, episodeNumber]
       );
-      return formatSkipMarkersRecord(nextRecord);
     } catch (err) {
       if (err?.code !== '42703') {
         throw err;
       }
+      try {
+        schemaLevel = 9;
+        existingRes = await execQuery(
+          `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
+                  outro_start_seconds, recap_start_seconds, recap_end_seconds,
+                  submissions, is_admin_override, updated_at
+           FROM movie.episode_skip_markers
+           WHERE title_slug = $1 AND episode_number = $2
+           LIMIT 1
+           FOR UPDATE`,
+          [titleSlug, episodeNumber]
+        );
+      } catch (err2) {
+        if (err2?.code !== '42703') {
+          throw err2;
+        }
+        schemaLevel = 7;
+        existingRes = await execQuery(
+          `SELECT title_slug, episode_number, intro_start_seconds, intro_end_seconds,
+                  outro_start_seconds, submissions, is_admin_override, updated_at
+           FROM movie.episode_skip_markers
+           WHERE title_slug = $1 AND episode_number = $2
+           LIMIT 1
+           FOR UPDATE`,
+          [titleSlug, episodeNumber]
+        );
+      }
     }
-  }
 
-  const fallbackSubmissions =
-    nextRecord.isAdminOverride &&
-    nextRecord.recapStartSeconds !== null &&
-    nextRecord.recapEndSeconds !== null
-      ? [
-          ...submissionsArray,
-          {
-            userId: '__admin_recap__',
-            recapStartSeconds: nextRecord.recapStartSeconds,
-            recapEndSeconds: nextRecord.recapEndSeconds,
-            updatedAt: nextRecord.updatedAt,
-          },
-        ]
-      : submissionsArray;
+    const existingRecord = mapDbRowToRecord(existingRes?.rows?.[0] || null);
+    const { record: nextRecord, quorumReached, submitterVote } = applySubmissionToRecord(
+      existingRecord,
+      {
+        titleSlug,
+        episodeNumber,
+        userId,
+        isAdmin,
+        validated,
+        minVotes,
+      }
+    );
+    const submissionsArray = serializeVotesMapToSubmissionsArray(nextRecord.votes);
 
-  await dbQueryFn(
-    `INSERT INTO movie.episode_skip_markers (
-       title_slug,
-       episode_number,
-       intro_start_seconds,
-       intro_end_seconds,
-       outro_start_seconds,
-       submissions,
-       is_admin_override,
-       updated_at
-     )
-     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, now())
-     ON CONFLICT (title_slug, episode_number)
-     DO UPDATE SET
-       intro_start_seconds = EXCLUDED.intro_start_seconds,
-       intro_end_seconds = EXCLUDED.intro_end_seconds,
-       outro_start_seconds = EXCLUDED.outro_start_seconds,
-       submissions = EXCLUDED.submissions,
-       is_admin_override = EXCLUDED.is_admin_override,
-       updated_at = now()`,
-    [
-      nextRecord.titleSlug,
-      nextRecord.episodeNumber,
-      nextRecord.introStartSeconds,
-      nextRecord.introEndSeconds,
-      nextRecord.outroStartSeconds,
-      JSON.stringify(fallbackSubmissions),
-      nextRecord.isAdminOverride,
-    ]
-  );
+    const buildReturn = () => {
+      const authoritative = formatSkipMarkersRecord(nextRecord);
+      if (authoritative) {
+        return authoritative;
+      }
+      if (!quorumReached && submitterVote) {
+        return formatSkipMarkersRecord({ ...submitterVote, source: 'community' });
+      }
+      return null;
+    };
 
-  return formatSkipMarkersRecord(nextRecord);
+    if (schemaLevel === 11) {
+      try {
+        await execQuery(
+          `INSERT INTO movie.episode_skip_markers (
+             title_slug,
+             episode_number,
+             intro_start_seconds,
+             intro_end_seconds,
+             outro_start_seconds,
+             submissions,
+             is_admin_override,
+             recap_start_seconds,
+             recap_end_seconds,
+             vote_count,
+             confidence_score,
+             updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, now())
+           ON CONFLICT (title_slug, episode_number)
+           DO UPDATE SET
+             intro_start_seconds = EXCLUDED.intro_start_seconds,
+             intro_end_seconds = EXCLUDED.intro_end_seconds,
+             outro_start_seconds = EXCLUDED.outro_start_seconds,
+             submissions = EXCLUDED.submissions,
+             is_admin_override = EXCLUDED.is_admin_override,
+             recap_start_seconds = EXCLUDED.recap_start_seconds,
+             recap_end_seconds = EXCLUDED.recap_end_seconds,
+             vote_count = EXCLUDED.vote_count,
+             confidence_score = EXCLUDED.confidence_score,
+             updated_at = now()`,
+          [
+            nextRecord.titleSlug,
+            nextRecord.episodeNumber,
+            nextRecord.introStartSeconds,
+            nextRecord.introEndSeconds,
+            nextRecord.outroStartSeconds,
+            JSON.stringify(submissionsArray),
+            nextRecord.isAdminOverride,
+            nextRecord.recapStartSeconds,
+            nextRecord.recapEndSeconds,
+            nextRecord.voteCount,
+            nextRecord.confidenceScore,
+          ]
+        );
+        return buildReturn();
+      } catch (err) {
+        if (err?.code !== '42703') {
+          throw err;
+        }
+        schemaLevel = 9;
+      }
+    }
+
+    if (schemaLevel === 9) {
+      try {
+        await execQuery(
+          `INSERT INTO movie.episode_skip_markers (
+             title_slug,
+             episode_number,
+             intro_start_seconds,
+             intro_end_seconds,
+             outro_start_seconds,
+             submissions,
+             is_admin_override,
+             recap_start_seconds,
+             recap_end_seconds,
+             updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, now())
+           ON CONFLICT (title_slug, episode_number)
+           DO UPDATE SET
+             intro_start_seconds = EXCLUDED.intro_start_seconds,
+             intro_end_seconds = EXCLUDED.intro_end_seconds,
+             outro_start_seconds = EXCLUDED.outro_start_seconds,
+             submissions = EXCLUDED.submissions,
+             is_admin_override = EXCLUDED.is_admin_override,
+             recap_start_seconds = EXCLUDED.recap_start_seconds,
+             recap_end_seconds = EXCLUDED.recap_end_seconds,
+             updated_at = now()`,
+          [
+            nextRecord.titleSlug,
+            nextRecord.episodeNumber,
+            nextRecord.introStartSeconds,
+            nextRecord.introEndSeconds,
+            nextRecord.outroStartSeconds,
+            JSON.stringify(submissionsArray),
+            nextRecord.isAdminOverride,
+            nextRecord.recapStartSeconds,
+            nextRecord.recapEndSeconds,
+          ]
+        );
+        return buildReturn();
+      } catch (err) {
+        if (err?.code !== '42703') {
+          throw err;
+        }
+      }
+    }
+
+    const fallbackSubmissions =
+      nextRecord.isAdminOverride &&
+      nextRecord.recapStartSeconds !== null &&
+      nextRecord.recapEndSeconds !== null
+        ? [
+            ...submissionsArray,
+            {
+              userId: '__admin_recap__',
+              recapStartSeconds: nextRecord.recapStartSeconds,
+              recapEndSeconds: nextRecord.recapEndSeconds,
+              updatedAt: nextRecord.updatedAt,
+            },
+          ]
+        : submissionsArray;
+
+    await execQuery(
+      `INSERT INTO movie.episode_skip_markers (
+         title_slug,
+         episode_number,
+         intro_start_seconds,
+         intro_end_seconds,
+         outro_start_seconds,
+         submissions,
+         is_admin_override,
+         updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, now())
+       ON CONFLICT (title_slug, episode_number)
+       DO UPDATE SET
+         intro_start_seconds = EXCLUDED.intro_start_seconds,
+         intro_end_seconds = EXCLUDED.intro_end_seconds,
+         outro_start_seconds = EXCLUDED.outro_start_seconds,
+         submissions = EXCLUDED.submissions,
+         is_admin_override = EXCLUDED.is_admin_override,
+         updated_at = now()`,
+      [
+        nextRecord.titleSlug,
+        nextRecord.episodeNumber,
+        nextRecord.introStartSeconds,
+        nextRecord.introEndSeconds,
+        nextRecord.outroStartSeconds,
+        JSON.stringify(fallbackSubmissions),
+        nextRecord.isAdminOverride,
+      ]
+    );
+
+    return buildReturn();
+  });
 }
 
 function resolveSlugCandidates(normalizedSlug) {
@@ -797,6 +1018,7 @@ export async function submitSkipMarkers({
   recapEndSeconds,
   outroStartSeconds,
   applyToSeries = false,
+  minVotes = null,
 } = {}) {
   const userId = typeof user?.id === 'string' && user.id.trim() ? user.id.trim() : '';
   if (!userId) {
@@ -814,16 +1036,20 @@ export async function submitSkipMarkers({
     recapEndSeconds,
     outroStartSeconds,
   });
-  const isAdmin = user?.role === 'admin' || user?.isAdmin === true;
+  const isAdmin =
+    user?.role === 'admin' || user?.role === 'moderator' || user?.isAdmin === true;
 
   if (env.hasDatabaseUrl) {
     try {
+      const pgMinVotes =
+        Number.isInteger(minVotes) && minVotes >= 1 ? minVotes : DEFAULT_PG_MIN_VOTES;
       const skipMarkers = await submitSkipMarkersToPostgres({
         titleSlug: normalizedSlug,
         episodeNumber: normalizedEp,
         userId,
         isAdmin,
         validated,
+        minVotes: pgMinVotes,
       });
       return {
         titleSlug: normalizedSlug,
@@ -837,6 +1063,7 @@ export async function submitSkipMarkers({
     }
   }
 
+  const localMinVotes = Number.isInteger(minVotes) && minVotes >= 1 ? minVotes : 1;
   const skipMarkers = await skipMarkersStore.mutate((state) => {
     if (!state.entries || typeof state.entries !== 'object' || Array.isArray(state.entries)) {
       state.entries = {};
@@ -845,15 +1072,26 @@ export async function submitSkipMarkers({
     const existing = Object.prototype.hasOwnProperty.call(state.entries, storeKey)
       ? state.entries[storeKey]
       : null;
-    const nextRecord = applySubmissionToRecord(existing, {
-      titleSlug: normalizedSlug,
-      episodeNumber: normalizedEp,
-      userId,
-      isAdmin,
-      validated,
-    });
+    const { record: nextRecord, quorumReached, submitterVote } = applySubmissionToRecord(
+      existing,
+      {
+        titleSlug: normalizedSlug,
+        episodeNumber: normalizedEp,
+        userId,
+        isAdmin,
+        validated,
+        minVotes: localMinVotes,
+      }
+    );
     state.entries[storeKey] = nextRecord;
-    return formatSkipMarkersRecord(nextRecord);
+    const authoritative = formatSkipMarkersRecord(nextRecord);
+    if (authoritative) {
+      return authoritative;
+    }
+    if (!quorumReached && submitterVote) {
+      return formatSkipMarkersRecord({ ...submitterVote, source: 'community' });
+    }
+    return null;
   });
 
   return {
@@ -863,6 +1101,155 @@ export async function submitSkipMarkers({
   };
 }
 
+async function fetchAniSkipMarkers({ malId, episodeNumber, durationSeconds = 0 }) {
+  const parsedMalId = Number.parseInt(String(malId ?? '').trim(), 10);
+  const parsedEp = Number.parseInt(String(episodeNumber ?? '').trim(), 10);
+  if (!Number.isInteger(parsedMalId) || parsedMalId <= 0 || !Number.isInteger(parsedEp) || parsedEp <= 0) {
+    return null;
+  }
+
+  const cacheKey = `aniskip:${parsedMalId}:${parsedEp}`;
+  const cached = aniskipCache.get(cacheKey);
+  if (cached) {
+    return cached === ANISKIP_NEGATIVE_SENTINEL ? null : cached;
+  }
+
+  const params = new URLSearchParams();
+  params.append('types', 'op');
+  params.append('types', 'ed');
+  const safeDur = Number(durationSeconds);
+  if (Number.isFinite(safeDur) && safeDur > 0) {
+    params.set('episodeLength', String(Math.round(safeDur)));
+  }
+
+  const endpoint = `https://api.aniskip.com/v2/skip-times/${parsedMalId}/${parsedEp}?${params.toString()}`;
+  try {
+    const { response } = await fetchWithSafeRedirects(endpoint, {
+      headers: {
+        accept: 'application/json',
+        'user-agent': 'MoviePlatform/1.0',
+      },
+      maxRedirects: 2,
+      timeoutMs: ANISKIP_TIMEOUT_MS,
+    });
+    if (!response.ok) {
+      aniskipCache.set(cacheKey, ANISKIP_NEGATIVE_SENTINEL, ANISKIP_NEGATIVE_CACHE_TTL_MS);
+      return null;
+    }
+    const payload = await response.json();
+    const results = Array.isArray(payload?.results) ? payload.results : [];
+    if (!payload?.found || results.length === 0) {
+      aniskipCache.set(cacheKey, ANISKIP_NEGATIVE_SENTINEL, ANISKIP_NEGATIVE_CACHE_TTL_MS);
+      return null;
+    }
+
+    let introStartSeconds = null;
+    let introEndSeconds = null;
+    let outroStartSeconds = null;
+
+    for (const item of results) {
+      const skipType = String(item?.skipType || '').toLowerCase();
+      const startTime = Number(item?.interval?.startTime);
+      const endTime = Number(item?.interval?.endTime);
+      if (
+        skipType === 'op' &&
+        Number.isFinite(startTime) &&
+        Number.isFinite(endTime) &&
+        startTime >= 0 &&
+        endTime > startTime + MIN_INTRO_DURATION_EXCLUSIVE &&
+        endTime <= MAX_INTRO_END_SECONDS
+      ) {
+        introStartSeconds = Math.round(startTime);
+        introEndSeconds = Math.round(endTime);
+      } else if (
+        skipType === 'ed' &&
+        Number.isFinite(startTime) &&
+        startTime >= MIN_OUTRO_START_SECONDS &&
+        startTime <= MAX_OUTRO_START_SECONDS
+      ) {
+        outroStartSeconds = Math.round(startTime);
+      }
+    }
+
+    const formatted = formatSkipMarkersRecord({
+      introStartSeconds,
+      introEndSeconds,
+      outroStartSeconds,
+      source: 'aniskip',
+    });
+    if (!formatted) {
+      aniskipCache.set(cacheKey, ANISKIP_NEGATIVE_SENTINEL, ANISKIP_NEGATIVE_CACHE_TTL_MS);
+      return null;
+    }
+    aniskipCache.set(cacheKey, formatted, ANISKIP_CACHE_TTL_MS);
+    return formatted;
+  } catch {
+    aniskipCache.set(cacheKey, ANISKIP_NEGATIVE_SENTINEL, ANISKIP_NEGATIVE_CACHE_TTL_MS);
+    return null;
+  }
+}
+
+function detectOutroFromCueGap({ cues, durationSeconds }) {
+  const dur = Number(durationSeconds);
+  if (!Number.isFinite(dur) || dur <= 600 || !Array.isArray(cues) || cues.length < 4) {
+    return null;
+  }
+
+  let lastCueEnd = 0;
+  for (const cue of cues) {
+    const end = Number(cue?.endSeconds ?? cue?.end);
+    if (Number.isFinite(end) && end > lastCueEnd && end <= dur) {
+      lastCueEnd = end;
+    }
+  }
+  if (lastCueEnd < MIN_OUTRO_START_SECONDS) {
+    return null;
+  }
+
+  const trailingGap = dur - lastCueEnd;
+  const maxCreditsWindow = Math.min(360, dur * 0.25);
+  if (trailingGap < 35 || trailingGap > maxCreditsWindow) {
+    return null;
+  }
+
+  const outroStartSeconds = Math.min(
+    Math.round(dur - 5),
+    Math.max(MIN_OUTRO_START_SECONDS, Math.round(lastCueEnd + 2))
+  );
+  return formatSkipMarkersRecord({
+    introStartSeconds: null,
+    introEndSeconds: null,
+    outroStartSeconds,
+    source: 'auto',
+  });
+}
+
+export async function detectAutoSkipMarkers({
+  episodeId: _episodeId = null,
+  malId = null,
+  episodeNumber = 1,
+  durationSeconds = 0,
+  cues = null,
+} = {}) {
+  if (malId) {
+    const aniSkip = await fetchAniSkipMarkers({
+      malId,
+      episodeNumber,
+      durationSeconds,
+    });
+    if (aniSkip) {
+      return aniSkip;
+    }
+  }
+
+  return detectOutroFromCueGap({ cues, durationSeconds });
+}
+
+export function clearAutoSkipCache() {
+  aniskipCache.clear();
+}
+
 export function _setSkipMarkersDbQueryForTests(fn) {
   dbQueryFn = typeof fn === 'function' ? fn : query;
+  dbWithTransactionFn = typeof fn === 'function' ? (cb) => cb({ query: fn }) : withTransaction;
 }

@@ -5,6 +5,7 @@ import 'dart:js_interop';
 import 'package:web/web.dart' as web;
 
 import '../../domain/models/offline_models.dart';
+import '../../domain/models/playback_models.dart';
 import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
 import '../../domain/models/user_collection.dart';
@@ -2364,6 +2365,96 @@ class LocalOfflineDb implements LocalOfflineStore {
     }
 
     return importedCount;
+  }
+
+  @override
+  Future<List<TimestampMoment>> listTimestampMoments({
+    String? episodeId,
+    String? titleSlug,
+    int limit = 100,
+  }) async {
+    if (limit <= 0) return const [];
+    await _ensureInitialized();
+    final cleanEpisodeId = episodeId?.trim();
+    final cleanTitleSlug = titleSlug?.trim();
+    final items = _readList('timestamp_moments')
+        .map(TimestampMoment.fromMap)
+        .where((m) {
+      if (cleanEpisodeId != null &&
+          cleanEpisodeId.isNotEmpty &&
+          m.episodeId != cleanEpisodeId) {
+        return false;
+      }
+      if (cleanTitleSlug != null &&
+          cleanTitleSlug.isNotEmpty &&
+          m.titleSlug != cleanTitleSlug) {
+        return false;
+      }
+      return true;
+    }).toList();
+    if (cleanEpisodeId != null && cleanEpisodeId.isNotEmpty) {
+      items.sort((a, b) {
+        final posCmp = a.positionSeconds.compareTo(b.positionSeconds);
+        if (posCmp != 0) return posCmp;
+        return b.createdAt.compareTo(a.createdAt);
+      });
+    } else {
+      items.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    }
+    return items.take(limit).toList(growable: false);
+  }
+
+  @override
+  Future<void> upsertTimestampMoment(TimestampMoment moment) async {
+    if (moment.id.trim().isEmpty || moment.episodeId.trim().isEmpty) return;
+    await _ensureInitialized();
+    final rows = _readList('timestamp_moments');
+    rows.removeWhere((r) => (r['id']?.toString() ?? '') == moment.id);
+    rows.add(moment.toMap());
+    await _writeListAsync('timestamp_moments', rows);
+  }
+
+  @override
+  Future<void> deleteTimestampMoment(String id) async {
+    final cleanId = id.trim();
+    if (cleanId.isEmpty) return;
+    await _ensureInitialized();
+    final rows = _readList('timestamp_moments');
+    rows.removeWhere((r) => (r['id']?.toString() ?? '') == cleanId);
+    await _writeListAsync('timestamp_moments', rows);
+  }
+
+  @override
+  Future<List<ShortWatchHistoryEntry>> listShortWatchHistory({
+    int limit = 60,
+  }) async {
+    if (limit <= 0) return const [];
+    await _ensureInitialized();
+    final items = _readList('shorts_watch_history')
+        .map(ShortWatchHistoryEntry.fromMap)
+        .toList();
+    items.sort((a, b) => b.watchedAt.compareTo(a.watchedAt));
+    return items.take(limit).toList(growable: false);
+  }
+
+  @override
+  Future<void> upsertShortWatchHistory(ShortWatchHistoryEntry entry) async {
+    if (entry.shortId.trim().isEmpty) return;
+    await _ensureInitialized();
+    final rows = _readList('shorts_watch_history');
+    rows.removeWhere(
+      (r) =>
+          (r['short_id']?.toString() ?? r['shortId']?.toString() ?? '') ==
+          entry.shortId,
+    );
+    rows.add(entry.toMap());
+    await _writeListAsync('shorts_watch_history', rows);
+  }
+
+  @override
+  Future<void> clearShortWatchHistory() async {
+    await _ensureInitialized();
+    await _writeListAsync('shorts_watch_history', const []);
   }
 
   @override

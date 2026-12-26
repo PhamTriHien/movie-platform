@@ -13,15 +13,26 @@ import {
   consumeVoucherUsage,
   createAdminVoucher,
   createPayosCheckout,
+  createSingleUseRewardVoucher,
+  createTitleRentalCheckout,
   fetchActivePlansFromSupabaseRest,
+  getOrCreateReferralSummary,
   getPayosOrderStatus,
+  getTitleRentalStatus,
   getUserSubscriptionStatus,
+  hasActiveTitleRental,
   listActivePlans,
   listAdminVouchers,
+  listMyRentals,
   listUserTransactions,
   processPayosWebhook,
+  redeemReferralCode,
   releaseVoucherUsage,
+  validateVoucher,
 } from './billing.service.js';
+import * as referralsMod from './referrals.service.js';
+import * as rentalsMod from './rentals.service.js';
+import * as vouchersMod from './vouchers.service.js';
 import { buildWebhookSignatureData } from './payos.provider.js';
 
 function jsonResponse(body, status = 200) {
@@ -501,6 +512,82 @@ test('billing.service enforces atomic voucher capacity limit and releases vouche
     env.supabaseUrl = originalSupabaseUrl;
     env.supabasePublishableKey = originalPublishableKey;
     Object.assign(env.payos, originalPayos);
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.31 Billing split modules (vouchers, rentals, referrals) maintain facade parity and end-to-end flows', async () => {
+  assert.strictEqual(validateVoucher, vouchersMod.validateVoucher);
+  assert.strictEqual(createSingleUseRewardVoucher, vouchersMod.createSingleUseRewardVoucher);
+  assert.strictEqual(hasActiveTitleRental, rentalsMod.hasActiveTitleRental);
+  assert.strictEqual(getTitleRentalStatus, rentalsMod.getTitleRentalStatus);
+  assert.strictEqual(listMyRentals, rentalsMod.listMyRentals);
+  assert.strictEqual(createTitleRentalCheckout, rentalsMod.createTitleRentalCheckout);
+  assert.strictEqual(getOrCreateReferralSummary, referralsMod.getOrCreateReferralSummary);
+  assert.strictEqual(redeemReferralCode, referralsMod.redeemReferralCode);
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billing-split-e2e-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+  const origSupabaseRest = env.supabaseRestEnabled;
+  const origFetch = globalThis.fetch;
+  const origPayos = { ...env.payos };
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.payos.clientId = 'test-client-id';
+  env.payos.apiKey = 'test-api-key';
+  env.payos.checksumKey = 'test-checksum-key-32-bytes-secret';
+
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('payos.vn/v2/payment-requests')) {
+      const reqBody = JSON.parse(String(init?.body || '{}'));
+      return jsonResponse({
+        code: '00',
+        data: {
+          orderCode: reqBody.orderCode,
+          amount: reqBody.amount,
+          checkoutUrl: `https://payos.test/rental/${reqBody.orderCode}`,
+          qrCode: 'qr-rental',
+          paymentLinkId: `plink-${reqBody.orderCode}`,
+        },
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  try {
+    const reward = await createSingleUseRewardVoucher({ discountValue: 5000, userId: 'u-reward' });
+    assert.ok(reward.code.startsWith('XU'));
+    const checked = await validateVoucher({ titleSlug: 'rent-film', voucherCode: reward.code });
+    assert.equal(checked.discountVnd, 5000);
+    assert.equal(checked.finalAmountVnd, 24000);
+
+    const checkout = await createTitleRentalCheckout({
+      userId: 'u-rent-1',
+      slug: 'rent-film',
+      voucherCode: reward.code,
+    });
+    assert.equal(checkout.amountVnd, 24000);
+    const rentals = await listMyRentals('u-rent-1');
+    assert.equal(rentals.length, 1);
+    const statusBefore = await getTitleRentalStatus({ userId: 'u-rent-1', slug: 'rent-film' });
+    assert.equal(statusBefore.rented, false);
+
+    const refSummary = await getOrCreateReferralSummary('u-owner-1');
+    assert.ok(refSummary.code.startsWith('CINE'));
+    const redeemed = await redeemReferralCode({ userId: 'u-friend-1', code: refSummary.code });
+    assert.equal(redeemed.redeemed, true);
+    assert.equal(redeemed.rewardDays, 7);
+    const updatedSummary = await getOrCreateReferralSummary('u-owner-1');
+    assert.equal(updatedSummary.usesCount, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    env.supabaseRestEnabled = origSupabaseRest;
+    Object.assign(env.payos, origPayos);
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

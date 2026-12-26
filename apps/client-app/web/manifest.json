@@ -4,12 +4,36 @@
   "short_name": "Rạp Phim",
   "start_url": "/",
   "scope": "/",
+  "lang": "vi",
   "display": "standalone",
+  "display_override": [
+    "window-controls-overlay",
+    "standalone"
+  ],
   "background_color": "#0B0D14",
   "theme_color": "#0B0D14",
   "description": "Rạp Phim Trực Tuyến - Xem phim HD và 4K đa nền tảng.",
+  "categories": [
+    "entertainment",
+    "video"
+  ],
   "orientation": "any",
   "prefer_related_applications": false,
+  "share_target": {
+    "action": "/search",
+    "method": "GET",
+    "params": {
+      "title": "title",
+      "text": "q",
+      "url": "url"
+    }
+  },
+  "protocol_handlers": [
+    {
+      "protocol": "web+movieplatform",
+      "url": "/#/search?q=%s"
+    }
+  ],
   "shortcuts": [
     {
       "name": "Trang chủ",
@@ -42,6 +66,19 @@
       "short_name": "Phim ngắn",
       "description": "Xem nhanh các tập phim ngắn",
       "url": "/shorts",
+      "icons": [
+        {
+          "src": "icons/Icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Thư viện",
+      "short_name": "Thư viện",
+      "description": "Xem danh sách phim đã lưu và lịch sử xem",
+      "url": "/library",
       "icons": [
         {
           "src": "icons/Icon-192.png",

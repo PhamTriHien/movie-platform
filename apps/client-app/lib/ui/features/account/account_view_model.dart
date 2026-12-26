@@ -2,17 +2,20 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../../../core/platform/platform_info.dart';
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/billing_repository.dart';
 import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
+import '../../../data/services/platform_window_service.dart';
 import '../../../domain/models/api_error.dart';
 import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/auth_models.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../../domain/ports/window_control_port.dart';
 import '../../core/user_error_formatter.dart';
 
 typedef AppUpdateSnapshot = ({
@@ -32,11 +35,13 @@ class AccountViewModel extends ChangeNotifier {
     this.coinRepository,
     this.userSyncRepository,
     this.activityBus,
+    this.windowControl,
     this._loadAppVersion,
     this._checkAppUpdate,
   }) {
     _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
     _lastNotificationsVersion = activityBus?.notificationsVersion ?? 0;
+    _lastSyncedMinimizeToTray = _settingsRepository.current.minimizeToTray;
     _authSession.addListener(_onAuthChanged);
     _settingsRepository.addListener(_onSettingsChanged);
     _profileRepository?.addListener(_onProfilesChanged);
@@ -52,10 +57,12 @@ class AccountViewModel extends ChangeNotifier {
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
   final UserActivityBus? activityBus;
+  final WindowControlPort? windowControl;
   final Future<String> Function()? _loadAppVersion;
   final Future<AppUpdateSnapshot> Function()? _checkAppUpdate;
   int _lastEntitlementVersion = 0;
   int _lastNotificationsVersion = 0;
+  bool _lastSyncedMinimizeToTray = false;
 
   void _onActivityBusChanged() {
     if (_disposed) return;
@@ -116,8 +123,21 @@ class AccountViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> _syncMinimizeToTray(bool enabled) async {
+    if (!PlatformInfo.isWindows && windowControl == null) return;
+    try {
+      final control = windowControl ?? PlatformWindowService();
+      await control.setMinimizeToTray(enabled);
+    } catch (_) {}
+  }
+
   void _onSettingsChanged() {
     if (_disposed) return;
+    final nextTray = _settingsRepository.current.minimizeToTray;
+    if (nextTray != _lastSyncedMinimizeToTray) {
+      _lastSyncedMinimizeToTray = nextTray;
+      unawaited(_syncMinimizeToTray(nextTray));
+    }
     notifyListeners();
   }
 
@@ -252,6 +272,10 @@ class AccountViewModel extends ChangeNotifier {
         await refreshCoinBalance(notify: false);
       }
 
+      final trayEnabled = _settingsRepository.current.minimizeToTray;
+      _lastSyncedMinimizeToTray = trayEnabled;
+      unawaited(_syncMinimizeToTray(trayEnabled));
+
       Future<void> loadProfileTask() async {
         final fetched = await _billingRepository.fetchProfile();
         if (!_disposed) profile = fetched;
@@ -301,7 +325,12 @@ class AccountViewModel extends ChangeNotifier {
   }
 
   Future<void> updateSettings(AppSettings next) async {
+    final prevTray = _settingsRepository.current.minimizeToTray;
+    _lastSyncedMinimizeToTray = next.minimizeToTray;
     await _settingsRepository.update(next);
+    if (next.minimizeToTray != prevTray) {
+      unawaited(_syncMinimizeToTray(next.minimizeToTray));
+    }
   }
 
   Future<void> clearWatchHistory() async {
@@ -333,6 +362,8 @@ class AccountViewModel extends ChangeNotifier {
       if (!_disposed) {
         await _profileRepository?.load();
       }
+      activityBus?.notifyWatchlistChanged();
+      activityBus?.notifyWatchProgressChanged();
       return count;
     } finally {
       if (!_disposed) {

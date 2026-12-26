@@ -43,4 +43,28 @@ abstract class WindowControlPort {
   Future<void> syncThemeColor(String hex);
   Future<void> setScreenBrightness(double brightness);
   Future<void> setKeepScreenOn(bool enabled);
+  Future<bool> setMinimizeToTray(bool enabled);
+  Future<bool> syncWatchNextProgram({
+    required String internalProviderId,
+    required String title,
+    required String intentUri,
+    String? description,
+    String? posterArtUri,
+    int lastPlaybackPositionMillis = 0,
+    int durationMillis = 0,
+    String watchNextType = 'continue',
+    String contentType = 'movie',
+    String? episodeTitle,
+    int? seasonNumber,
+    int? episodeNumber,
+  });
+  Future<bool> removeWatchNextProgram(String internalProviderId);
+  Future<bool> shareText({
+    required String text,
+    String? subject,
+  });
+  Future<bool> saveJsonDocument({
+    required String fileName,
+    required String content,
+  });
 }

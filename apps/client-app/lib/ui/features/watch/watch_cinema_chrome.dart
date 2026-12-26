@@ -131,8 +131,9 @@ class _DockedEmbedTopBar extends StatelessWidget {
                             for (var i = 0; i < sources.length; i++)
                               PopupMenuItem<String>(
                                 value: sources[i].id,
-                                child: Text(
-                                  formatPlaybackServerDisplayLabel(
+                                child: _ServerMenuItemRow(
+                                  source: sources[i],
+                                  label: formatPlaybackServerDisplayLabel(
                                     sources[i],
                                     i,
                                   ),
@@ -357,11 +358,233 @@ class _AiDubLiveSpeakerOverlay extends StatelessWidget {
   }
 }
 
+class _ServerHealthBadge extends StatelessWidget {
+  const _ServerHealthBadge({required this.source});
+
+  final PlaybackSource source;
+
+  @override
+  Widget build(BuildContext context) {
+    final score = source.healthScore;
+    if (score == null) return const SizedBox.shrink();
+    final latency = source.latencyMs;
+    final Color dotColor;
+    final String statusLabel;
+    if (score >= 80 && (latency == null || latency <= 600)) {
+      dotColor = AppTheme.success;
+      statusLabel = 'Nhanh';
+    } else if (score >= 50) {
+      dotColor = const Color(0xFFF59E0B);
+      statusLabel = 'Ổn định';
+    } else {
+      dotColor = const Color(0xFFEF4444);
+      statusLabel = 'Chậm';
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(
+            color: dotColor,
+            shape: BoxShape.circle,
+          ),
+        ),
+        const SizedBox(width: 5),
+        Text(
+          statusLabel,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: dotColor,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ServerMenuItemRow extends StatelessWidget {
+  const _ServerMenuItemRow({
+    required this.source,
+    required this.label,
+  });
+
+  final PlaybackSource source;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        if (source.healthScore != null) ...[
+          const SizedBox(width: 10),
+          _ServerHealthBadge(source: source),
+        ],
+      ],
+    );
+  }
+}
+
+class _AudioOnlyBackdrop extends StatelessWidget {
+  const _AudioOnlyBackdrop({
+    this.posterUrl,
+    required this.title,
+    this.subtitle,
+  });
+
+  final String? posterUrl;
+  final String title;
+  final String? subtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    return IgnorePointer(
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              Color(0xFF101522),
+              Color(0xFF070A10),
+            ],
+          ),
+        ),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (posterUrl != null) ...[
+              Opacity(
+                opacity: 0.16,
+                child: FadeInNetworkImage(
+                  url: posterUrl!,
+                  fit: BoxFit.cover,
+                  cacheWidth: 420,
+                  filterQuality: FilterQuality.low,
+                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                ),
+              ),
+              const ColoredBox(color: Color(0xAA06080E)),
+            ],
+            Align(
+              alignment: const Alignment(0, -0.18),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 104,
+                      height: 146,
+                      clipBehavior: Clip.antiAlias,
+                      decoration: BoxDecoration(
+                        color: colors.surfaceElevated,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: colors.primary.withValues(alpha: 0.4),
+                        ),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x88000000),
+                            blurRadius: 20,
+                            offset: Offset(0, 8),
+                          ),
+                        ],
+                      ),
+                      child: posterUrl != null
+                          ? FadeInNetworkImage(
+                              url: posterUrl!,
+                              fit: BoxFit.cover,
+                              cacheWidth: 320,
+                              errorBuilder: (_, _, _) => Center(
+                                child: Icon(
+                                  Icons.headphones_rounded,
+                                  size: 40,
+                                  color: colors.primary,
+                                ),
+                              ),
+                            )
+                          : Center(
+                              child: Icon(
+                                Icons.headphones_rounded,
+                                size: 40,
+                                color: colors.primary,
+                              ),
+                            ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.headphones_rounded,
+                          size: 15,
+                          color: colors.primary,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Chế độ chỉ nghe âm thanh',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: colors.primary,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                        color: AppTheme.textPrimary,
+                      ),
+                    ),
+                    if (subtitle != null && subtitle!.isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        subtitle!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _TopCinemaBar extends StatelessWidget {
   const _TopCinemaBar({
     required this.title,
     this.subtitle,
     required this.sleepTimerRemainingListenable,
+    this.audioOnlyListenable,
     required this.isDesktop,
     required this.isWeb,
     required this.isTouch,
@@ -369,6 +592,8 @@ class _TopCinemaBar extends StatelessWidget {
     required this.showPip,
     required this.isAlwaysOnTop,
     required this.onBack,
+    this.onCaptureMoment,
+    this.onToggleAudioOnly,
     this.onOpenHandoff,
     required this.onToggleAlwaysOnTop,
     required this.onEnterPip,
@@ -378,6 +603,7 @@ class _TopCinemaBar extends StatelessWidget {
   final String title;
   final String? subtitle;
   final ValueListenable<Duration?> sleepTimerRemainingListenable;
+  final ValueListenable<bool>? audioOnlyListenable;
   final bool isDesktop;
   final bool isWeb;
   final bool isTouch;
@@ -385,6 +611,8 @@ class _TopCinemaBar extends StatelessWidget {
   final bool showPip;
   final bool isAlwaysOnTop;
   final VoidCallback onBack;
+  final VoidCallback? onCaptureMoment;
+  final VoidCallback? onToggleAudioOnly;
   final VoidCallback? onOpenHandoff;
   final VoidCallback onToggleAlwaysOnTop;
   final VoidCallback onEnterPip;
@@ -499,9 +727,33 @@ class _TopCinemaBar extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
+              if (onCaptureMoment != null) ...[
+                _GlassCircleButton(
+                  tooltip: 'Ghim khoảnh khắc',
+                  icon: Icons.bookmark_add_rounded,
+                  onPressed: onCaptureMoment!,
+                ),
+                const SizedBox(width: 8),
+              ],
+              if (onToggleAudioOnly != null && audioOnlyListenable != null) ...[
+                ValueListenableBuilder<bool>(
+                  valueListenable: audioOnlyListenable!,
+                  builder: (context, isAudioOnly, _) => _GlassCircleButton(
+                    tooltip: isAudioOnly
+                        ? 'Bật lại hình ảnh'
+                        : 'Chế độ chỉ nghe âm thanh',
+                    icon: Icons.headphones_rounded,
+                    iconColor: isAudioOnly
+                        ? AppThemeColors.of(context).primary
+                        : AppTheme.textPrimary,
+                    onPressed: onToggleAudioOnly!,
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
               if (showHandoff && onOpenHandoff != null) ...[
                 _GlassCircleButton(
-                  tooltip: 'Chuyển phát sang thiết bị khác',
+                  tooltip: 'Chuyển phát & Điều khiển từ xa',
                   icon: Icons.cast_connected_rounded,
                   onPressed: onOpenHandoff!,
                 ),
@@ -749,8 +1001,9 @@ class _PlayerSourceMenuButtonState extends State<_PlayerSourceMenuButton> {
           for (var i = 0; i < widget.sources.length; i++)
             PopupMenuItem(
               value: widget.sources[i].id,
-              child: Text(
-                formatPlaybackServerDisplayLabel(widget.sources[i], i),
+              child: _ServerMenuItemRow(
+                source: widget.sources[i],
+                label: formatPlaybackServerDisplayLabel(widget.sources[i], i),
               ),
             ),
         ],
@@ -771,6 +1024,7 @@ class _CinemaScrubber extends StatefulWidget {
     this.skipMarkers,
     this.abLoopStart,
     this.abLoopEnd,
+    this.momentsListenable,
     required this.trickplayCuesListenable,
     this.trickplayImageHeaders,
     required this.isDesktop,
@@ -783,6 +1037,7 @@ class _CinemaScrubber extends StatefulWidget {
   final SkipMarkers? skipMarkers;
   final Duration? abLoopStart;
   final Duration? abLoopEnd;
+  final ValueListenable<List<TimestampMoment>>? momentsListenable;
   final ValueListenable<List<TrickplayCue>> trickplayCuesListenable;
   final Map<String, String>? trickplayImageHeaders;
   final bool isDesktop;
@@ -935,10 +1190,32 @@ class _CinemaScrubberState extends State<_CinemaScrubber> {
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTapDown: (details) {
-                if (widget.playbackSnapshotListenable.value.duration <= Duration.zero) {
+                final totalMs = widget
+                    .playbackSnapshotListenable.value.duration.inMilliseconds;
+                if (totalMs <= 0) {
                   return;
                 }
                 widget.onInteract();
+                final moments =
+                    widget.momentsListenable?.value ?? const <TimestampMoment>[];
+                if (moments.isNotEmpty && width > 0) {
+                  TimestampMoment? nearest;
+                  var bestDx = 12.0;
+                  for (final moment in moments) {
+                    final pinX = ((moment.positionSeconds * 1000) / totalMs)
+                            .clamp(0.0, 1.0) *
+                        width;
+                    final dist = (details.localPosition.dx - pinX).abs();
+                    if (dist <= bestDx) {
+                      bestDx = dist;
+                      nearest = moment;
+                    }
+                  }
+                  if (nearest != null) {
+                    widget.onSeek(Duration(seconds: nearest.positionSeconds));
+                    return;
+                  }
+                }
                 _seekFromFraction(
                   _fractionForDx(details.localPosition.dx, width),
                 );
@@ -984,18 +1261,35 @@ class _CinemaScrubberState extends State<_CinemaScrubber> {
                   alignment: Alignment.centerLeft,
                   children: [
                     RepaintBoundary(
-                      child: CustomPaint(
-                        size: Size(width, 26),
-                        painter: CinemaScrubberPainter(
-                          playbackSnapshotListenable:
-                              widget.playbackSnapshotListenable,
-                          interactionListenable: _interactionNotifier,
-                          skipMarkers: widget.skipMarkers,
-                          abLoopStart: widget.abLoopStart,
-                          abLoopEnd: widget.abLoopEnd,
-                          primaryColor: primaryColor,
-                        ),
-                      ),
+                      child: widget.momentsListenable != null
+                          ? ValueListenableBuilder<List<TimestampMoment>>(
+                              valueListenable: widget.momentsListenable!,
+                              builder: (context, moments, _) => CustomPaint(
+                                size: Size(width, 26),
+                                painter: CinemaScrubberPainter(
+                                  playbackSnapshotListenable:
+                                      widget.playbackSnapshotListenable,
+                                  interactionListenable: _interactionNotifier,
+                                  skipMarkers: widget.skipMarkers,
+                                  abLoopStart: widget.abLoopStart,
+                                  abLoopEnd: widget.abLoopEnd,
+                                  moments: moments,
+                                  primaryColor: primaryColor,
+                                ),
+                              ),
+                            )
+                          : CustomPaint(
+                              size: Size(width, 26),
+                              painter: CinemaScrubberPainter(
+                                playbackSnapshotListenable:
+                                    widget.playbackSnapshotListenable,
+                                interactionListenable: _interactionNotifier,
+                                skipMarkers: widget.skipMarkers,
+                                abLoopStart: widget.abLoopStart,
+                                abLoopEnd: widget.abLoopEnd,
+                                primaryColor: primaryColor,
+                              ),
+                            ),
                     ),
                     ListenableBuilder(
                       listenable: Listenable.merge([
@@ -1187,6 +1481,7 @@ class _BottomCinemaBar extends StatelessWidget {
     this.skipMarkers,
     this.abLoopStart,
     this.abLoopEnd,
+    this.momentsListenable,
     required this.trickplayCuesListenable,
     this.trickplayImageHeaders,
     required this.sources,
@@ -1230,6 +1525,7 @@ class _BottomCinemaBar extends StatelessWidget {
     required this.onToggleSettings,
     required this.onToggleFullscreen,
     required this.onNextEpisode,
+    this.onCaptureMoment,
     required this.onInteract,
   });
 
@@ -1239,6 +1535,7 @@ class _BottomCinemaBar extends StatelessWidget {
   final SkipMarkers? skipMarkers;
   final Duration? abLoopStart;
   final Duration? abLoopEnd;
+  final ValueListenable<List<TimestampMoment>>? momentsListenable;
   final ValueListenable<List<TrickplayCue>> trickplayCuesListenable;
   final Map<String, String>? trickplayImageHeaders;
   final List<PlaybackSource> sources;
@@ -1282,6 +1579,7 @@ class _BottomCinemaBar extends StatelessWidget {
   final VoidCallback onToggleSettings;
   final VoidCallback onToggleFullscreen;
   final VoidCallback onNextEpisode;
+  final VoidCallback? onCaptureMoment;
   final VoidCallback onInteract;
 
   String _activeSourceLabel() {
@@ -1388,8 +1686,9 @@ class _BottomCinemaBar extends StatelessWidget {
                           children: [
                             for (var i = 0; i < sources.length; i++)
                               ChoiceChip(
-                                label: Text(
-                                  formatPlaybackServerDisplayLabel(
+                                label: _ServerMenuItemRow(
+                                  source: sources[i],
+                                  label: formatPlaybackServerDisplayLabel(
                                     sources[i],
                                     i,
                                   ),
@@ -1404,6 +1703,15 @@ class _BottomCinemaBar extends StatelessWidget {
                         ),
                       ],
                     ),
+                  ),
+                if (onCaptureMoment != null)
+                  ListTile(
+                    leading: const Icon(Icons.bookmark_add_rounded),
+                    title: const Text('Ghim khoảnh khắc'),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      onCaptureMoment!();
+                    },
                   ),
                 ListTile(
                   leading: const Icon(Icons.settings_rounded),
@@ -1454,6 +1762,7 @@ class _BottomCinemaBar extends StatelessWidget {
                 skipMarkers: skipMarkers,
                 abLoopStart: abLoopStart,
                 abLoopEnd: abLoopEnd,
+                momentsListenable: momentsListenable,
                 trickplayCuesListenable: trickplayCuesListenable,
                 trickplayImageHeaders: trickplayImageHeaders,
                 isDesktop: isDesktop,
@@ -2066,6 +2375,8 @@ class _DualSubtitleOverlay extends StatelessWidget {
     required this.isTouchLocked,
     required this.hasPrimaryTrack,
     required this.style,
+    this.secondaryScale = 0.85,
+    this.secondaryColorHex = 0xFFE2E8F0,
   });
 
   final ValueListenable<String?> secondaryTextListenable;
@@ -2075,6 +2386,8 @@ class _DualSubtitleOverlay extends StatelessWidget {
   final bool isTouchLocked;
   final bool hasPrimaryTrack;
   final SubtitleStyleConfig style;
+  final double secondaryScale;
+  final int secondaryColorHex;
 
   @override
   Widget build(BuildContext context) {
@@ -2091,7 +2404,9 @@ class _DualSubtitleOverlay extends StatelessWidget {
             return const SizedBox.shrink();
           }
           final primaryFontSize = style.fontSize.clamp(12.0, 48.0);
-          final secondaryFontSize = (primaryFontSize * 0.82).clamp(11.0, 28.0);
+          final secondaryFontSize =
+              (primaryFontSize * secondaryScale.clamp(0.5, 1.5))
+                  .clamp(10.0, 42.0);
           final controlsVisible =
               !isTouchLocked && (showControlsListenable.value || isHudPinned);
           final primaryText = primaryTextListenable.value?.trim() ?? '';
@@ -2111,6 +2426,19 @@ class _DualSubtitleOverlay extends StatelessWidget {
               ? 0.0
               : (primaryLineCount * primaryFontSize * 1.45) + 16.0;
           final bottomPadding = baseFloor + primaryAllowance;
+          final bgBaseColor =
+              Color(0xFF000000 | (style.backgroundColorHex & 0x00FFFFFF));
+          final bgOpacity = style.backgroundOpacity.clamp(0.0, 1.0);
+          final (fontFamily, fontFallback) =
+              switch (style.fontFamily.trim().toLowerCase()) {
+            'serif' => ('Georgia', const <String>['Times New Roman', 'serif']),
+            'rounded' => (
+                'BeVietnamPro',
+                const <String>['ui-rounded', 'Segoe UI', 'sans-serif'],
+              ),
+            'mono' => ('Consolas', const <String>['Courier New', 'monospace']),
+            _ => ('BeVietnamPro', const <String>['sans-serif']),
+          };
 
           return Align(
             alignment: Alignment.bottomCenter,
@@ -2123,7 +2451,7 @@ class _DualSubtitleOverlay extends StatelessWidget {
               padding: EdgeInsets.fromLTRB(28, 12, 28, bottomPadding),
               child: DecoratedBox(
                 decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.62),
+                  color: bgBaseColor.withValues(alpha: bgOpacity * 0.9),
                   borderRadius: BorderRadius.circular(6),
                 ),
                 child: Padding(
@@ -2138,7 +2466,9 @@ class _DualSubtitleOverlay extends StatelessWidget {
                       height: 1.32,
                       fontSize: secondaryFontSize,
                       fontWeight: FontWeight.w500,
-                      color: const Color(0xFFF3F4F6),
+                      fontFamily: fontFamily,
+                      fontFamilyFallback: fontFallback,
+                      color: Color(secondaryColorHex),
                       shadows: const [
                         Shadow(
                           color: Color(0xCC000000),

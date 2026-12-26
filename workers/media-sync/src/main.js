@@ -2,6 +2,7 @@ import { Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
 import { config } from './config.js';
 import { closePool } from './db.js';
+import { runCheckEpisodeDropsJob } from './jobs/check-episode-drops.job.js';
 import { runExpireEntitlementsJob } from './jobs/expire-entitlements.job.js';
 import { runFlushWatchProgressJob } from './jobs/flush-watch-progress.job.js';
 import { runSyncCatalogJob } from './jobs/sync-catalog.job.js';
@@ -67,6 +68,11 @@ async function startWorker() {
     { every: 5 * 60 * 1000 },
     { name: 'expire-entitlements', data: {}, opts: JOB_RETENTION_OPTS }
   );
+  await queue.upsertJobScheduler(
+    'check-episode-drops-schedule',
+    { every: 45 * 60 * 1000 },
+    { name: 'check-episode-drops', data: {}, opts: JOB_RETENTION_OPTS }
+  );
 
   const worker = new Worker(
     QUEUE_NAME,
@@ -78,6 +84,8 @@ async function startWorker() {
           return runFlushWatchProgressJob({ redisClient: sharedJobRedis });
         case 'expire-entitlements':
           return runExpireEntitlementsJob();
+        case 'check-episode-drops':
+          return runCheckEpisodeDropsJob();
         default:
           throw new Error(`Unknown job name: ${job.name}`);
       }

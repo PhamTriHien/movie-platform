@@ -289,6 +289,15 @@ extension _AccountSettingsSection on _AccountScreenState {
                 s.copyWith(ambientCinemaGlow: value),
               ),
             ),
+            if (PlatformInfo.isWindows)
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Thu gọn xuống khay hệ thống khi thu nhỏ'),
+                value: s.minimizeToTray,
+                onChanged: (value) => _viewModel.updateSettings(
+                  s.copyWith(minimizeToTray: value),
+                ),
+              ),
             const SizedBox(height: 8),
             const Text(
               'Màu nhấn',
@@ -568,26 +577,12 @@ extension _AccountSettingsSection on _AccountScreenState {
               runSpacing: 8,
               children: [
                 OutlinedButton.icon(
-                  onPressed: () async {
-                    await _viewModel.clearWatchHistory();
-                    if (!mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Đã xóa lịch sử xem.')),
-                    );
-                  },
+                  onPressed: _confirmClearWatchHistory,
                   icon: const Icon(Icons.history_toggle_off, size: 18),
                   label: const Text('Xóa lịch sử xem'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: () async {
-                    await _viewModel.clearSearchHistory();
-                    if (!mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Đã xóa lịch sử tìm kiếm.'),
-                      ),
-                    );
-                  },
+                  onPressed: _confirmClearSearchHistory,
                   icon: const Icon(Icons.manage_search, size: 18),
                   label: const Text('Xóa lịch sử tìm kiếm'),
                 ),
@@ -601,6 +596,70 @@ extension _AccountSettingsSection on _AccountScreenState {
           ],
         ),
       ),
+    );
+  }
+
+  Future<void> _confirmClearWatchHistory() async {
+    final confirmed = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Xóa lịch sử xem?'),
+        content: const Text(
+          'Toàn bộ lịch sử và tiến trình xem trên hồ sơ hiện tại sẽ bị xóa.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: FilledButton.styleFrom(
+              backgroundColor: AppTheme.danger,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text('Xóa lịch sử'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _viewModel.clearWatchHistory();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Đã xóa lịch sử xem.')),
+    );
+  }
+
+  Future<void> _confirmClearSearchHistory() async {
+    final confirmed = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Xóa lịch sử tìm kiếm?'),
+        content: const Text(
+          'Toàn bộ từ khóa tìm kiếm gần đây trên hồ sơ hiện tại sẽ bị xóa.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: FilledButton.styleFrom(
+              backgroundColor: AppTheme.danger,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text('Xóa lịch sử'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _viewModel.clearSearchHistory();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Đã xóa lịch sử tìm kiếm.')),
     );
   }
 
@@ -631,6 +690,29 @@ extension _AccountSettingsSection on _AccountScreenState {
         return;
       }
 
+      if (PlatformInfo.isAndroid) {
+        final windowControl = widget.windowControl ?? PlatformWindowService();
+        final saved = await windowControl.saveJsonDocument(
+          fileName: 'movie-platform-backup.json',
+          content: rawJson,
+        );
+        if (!mounted) return;
+        if (saved) {
+          messenger.showSnackBar(
+            const SnackBar(content: Text('Đã xuất tệp sao lưu thành công.')),
+          );
+          return;
+        }
+        await Clipboard.setData(ClipboardData(text: rawJson));
+        if (!mounted) return;
+        messenger.showSnackBar(
+          const SnackBar(
+            content: Text('Đã sao chép dữ liệu sao lưu vào bộ nhớ tạm.'),
+          ),
+        );
+        return;
+      }
+
       if (PlatformInfo.isDesktop) {
         final location = await getSaveLocation(
           suggestedName: fileName,
@@ -638,7 +720,7 @@ extension _AccountSettingsSection on _AccountScreenState {
             XTypeGroup(label: 'JSON', extensions: ['json']),
           ],
         );
-        if (location == null || !mounted) return;
+        if (location == null || location.path.isEmpty || !mounted) return;
         await xFile.saveTo(location.path);
         if (!mounted) return;
         messenger.showSnackBar(
@@ -647,6 +729,7 @@ extension _AccountSettingsSection on _AccountScreenState {
         return;
       }
 
+      var shouldFallbackToClipboard = false;
       try {
         final location = await getSaveLocation(
           suggestedName: fileName,
@@ -654,22 +737,24 @@ extension _AccountSettingsSection on _AccountScreenState {
             XTypeGroup(label: 'JSON', extensions: ['json']),
           ],
         );
-        if (location != null && location.path.isNotEmpty) {
-          await xFile.saveTo(location.path);
-          if (!mounted) return;
-          messenger.showSnackBar(
-            const SnackBar(content: Text('Đã xuất tệp sao lưu thành công.')),
-          );
+        if (location == null || location.path.isEmpty) {
           return;
         }
+        await xFile.saveTo(location.path);
+        if (!mounted) return;
+        messenger.showSnackBar(
+          const SnackBar(content: Text('Đã xuất tệp sao lưu thành công.')),
+        );
+        return;
       } on UnimplementedError {
-        // Mobile platforms without native save dialog fall back to clipboard.
+        shouldFallbackToClipboard = true;
       } on UnsupportedError {
-        // Fall back to clipboard below.
+        shouldFallbackToClipboard = true;
       } on MissingPluginException {
-        // Fall back to clipboard below.
+        shouldFallbackToClipboard = true;
       }
 
+      if (!shouldFallbackToClipboard) return;
       await Clipboard.setData(ClipboardData(text: rawJson));
       if (!mounted) return;
       messenger.showSnackBar(

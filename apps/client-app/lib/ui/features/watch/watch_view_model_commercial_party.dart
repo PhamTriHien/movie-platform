@@ -40,7 +40,15 @@ extension WatchViewModelCommercialParty on WatchViewModel {
 
   void _startAutoNextCountdown() {
     _autoNextTimer?.cancel();
-    autoNextCountdownSeconds = 5;
+    _autoNextTimer = null;
+    final countdown = bingeCountdownSeconds;
+    if (countdown <= 0) {
+      autoNextCountdownSeconds = null;
+      _notifyStateChanged();
+      unawaited(playNextEpisode());
+      return;
+    }
+    autoNextCountdownSeconds = countdown;
     _notifyStateChanged();
     _autoNextTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (_disposed) {
@@ -54,6 +62,7 @@ extension WatchViewModelCommercialParty on WatchViewModel {
       }
       if (current <= 1) {
         timer.cancel();
+        _autoNextTimer = null;
         autoNextCountdownSeconds = null;
         _notifyStateChanged();
         playNextEpisode();

@@ -4,6 +4,7 @@ from collections import OrderedDict
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from fractions import Fraction
 import gc
+import hashlib
 import inspect
 import io
 import json
@@ -220,10 +221,12 @@ def _build_ssl_context():
     )
 
 
-def _download_file(url, dest_path):
-    tmp_path = dest_path + '.tmp'
+def _download_file(url, dest_path, expected_sha256=None):
+    tmp_path = f'{dest_path}.{os.getpid()}.tmp'
     req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
     ssl_ctx = _build_ssl_context()
+    expected_digest = str(expected_sha256 or '').strip().lower()
+    hasher = hashlib.sha256() if expected_digest else None
     try:
         with urllib.request.urlopen(req, timeout=120, context=ssl_ctx) as resp, open(tmp_path, 'wb') as out:
             while True:
@@ -231,6 +234,15 @@ def _download_file(url, dest_path):
                 if not chunk:
                     break
                 out.write(chunk)
+                if hasher is not None:
+                    hasher.update(chunk)
+        if hasher is not None:
+            actual_digest = hasher.hexdigest().lower()
+            if actual_digest != expected_digest:
+                raise ValueError(
+                    f'SHA-256 checksum mismatch for {os.path.basename(dest_path)}: '
+                    f'expected {expected_digest}, got {actual_digest}'
+                )
         os.replace(tmp_path, dest_path)
     except Exception:
         try:
@@ -241,7 +253,15 @@ def _download_file(url, dest_path):
         raise
 
 
-def _start_background_model_download(key, onnx_path, json_path, onnx_url, json_url):
+def _start_background_model_download(
+    key,
+    onnx_path,
+    json_path,
+    onnx_url,
+    json_url,
+    onnx_sha256=None,
+    json_sha256=None,
+):
     now = time.monotonic()
     with _CACHE_LOCK:
         if key in _DOWNLOADING_MODELS:
@@ -254,9 +274,9 @@ def _start_background_model_download(key, onnx_path, json_path, onnx_url, json_u
     def _download_worker():
         try:
             if not (os.path.exists(onnx_path) and os.path.getsize(onnx_path) > 0):
-                _download_file(onnx_url, onnx_path)
+                _download_file(onnx_url, onnx_path, expected_sha256=onnx_sha256)
             if not (os.path.exists(json_path) and os.path.getsize(json_path) > 0):
-                _download_file(json_url, json_path)
+                _download_file(json_url, json_path, expected_sha256=json_sha256)
         except Exception:
             with _CACHE_LOCK:
                 _DOWNLOAD_FAILED_AT[key] = time.monotonic()
@@ -326,7 +346,17 @@ def _get_piper_voice(model_key):
     has_onnx = os.path.exists(onnx_path) and os.path.getsize(onnx_path) > 0
     has_json = os.path.exists(json_path) and os.path.getsize(json_path) > 0
     if not (has_onnx and has_json):
-        _start_background_model_download(key, onnx_path, json_path, onnx_url, json_url)
+        onnx_sha256 = (os.environ.get(f'TTS_MODEL_SHA256_{key.upper()}') or '').strip() or None
+        json_sha256 = (os.environ.get(f'TTS_MODEL_JSON_SHA256_{key.upper()}') or '').strip() or None
+        _start_background_model_download(
+            key,
+            onnx_path,
+            json_path,
+            onnx_url,
+            json_url,
+            onnx_sha256=onnx_sha256,
+            json_sha256=json_sha256,
+        )
         raise FileNotFoundError(f'Piper model {key} downloading in background')
 
     with _CACHE_LOCK:
@@ -348,11 +378,20 @@ def _get_piper_voice(model_key):
         return voice
 
 
-def _warmup_model(model_key):
+def _warmup_model(model_key, req_id=None):
+    key = str(model_key or 'cake_v3').strip()
+    if key not in MODEL_SOURCES:
+        key = 'cake_v3'
+    status = 'ready'
     try:
-        _get_piper_voice(model_key)
+        _get_piper_voice(key)
+    except FileNotFoundError:
+        status = 'downloading'
     except Exception:
-        pass
+        status = 'unavailable'
+    if req_id:
+        emit({'id': req_id, 'ok': True, 'type': 'warmup', 'modelKey': key, 'status': status})
+    return status
 
 
 def _trim_and_join_chunks(chunk_arrays, sample_rate):
@@ -767,8 +806,20 @@ def main():
                     _mark_cancelled(req.get('id'))
                     continue
                 if msg_type == 'warmup':
-                    model_key = str(req.get('modelKey') or 'cake_v3').strip()
-                    executor.submit(_warmup_model, model_key)
+                    req_id = str(req.get('id') or '').strip() or None
+                    raw_keys = req.get('modelKeys')
+                    if isinstance(raw_keys, list) and raw_keys:
+                        seen_keys = set()
+                        for raw_key in raw_keys:
+                            clean_key = str(raw_key or '').strip()
+                            if clean_key and clean_key in MODEL_SOURCES and clean_key not in seen_keys:
+                                seen_keys.add(clean_key)
+                                executor.submit(_warmup_model, clean_key, None)
+                        if req_id:
+                            emit({'id': req_id, 'ok': True, 'type': 'warmup', 'modelKeys': list(seen_keys)})
+                    else:
+                        model_key = str(req.get('modelKey') or 'cake_v3').strip()
+                        executor.submit(_warmup_model, model_key, req_id)
                     continue
                 executor.submit(process_request, req)
     finally:

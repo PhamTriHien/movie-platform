@@ -44,6 +44,9 @@ class PlansViewModel extends ChangeNotifier {
   bool _wasSignedIn = false;
   int _lastSyncVersion = 0;
   int _lastEntitlementVersion = 0;
+  int _loadEpoch = 0;
+  int _voucherEpoch = 0;
+  bool _suppressSelfEntitlementReload = false;
   bool _disposed = false;
 
   void _onActivityBusChanged() {
@@ -53,6 +56,7 @@ class PlansViewModel extends ChangeNotifier {
       return;
     }
     _lastEntitlementVersion = bus.entitlementVersion;
+    if (_suppressSelfEntitlementReload) return;
     load();
   }
 
@@ -99,6 +103,7 @@ class PlansViewModel extends ChangeNotifier {
   PayOsCheckoutResponse? latestCheckout;
 
   Future<void> load() async {
+    final requestEpoch = ++_loadEpoch;
     isLoading = true;
     errorMessage = null;
     notifyListeners();
@@ -110,23 +115,53 @@ class PlansViewModel extends ChangeNotifier {
         _billingRepository.fetchPlans(),
         _billingRepository.isGooglePlayAvailable(),
       ]);
+      if (_disposed || requestEpoch != _loadEpoch) return;
       plans = results[0] as List<PlanItem>;
       isGooglePlayAvailable = results[1] as bool;
       if (_authSession.isSignedIn) {
         await Future.wait([
           _loadSafely(() async {
-            subscription = await _billingRepository.fetchSubscriptionStatus();
-          }, () => subscription = null),
+            final next = await _billingRepository.fetchSubscriptionStatus();
+            if (!_disposed && requestEpoch == _loadEpoch) {
+              subscription = next;
+            }
+          }, () {
+            if (!_disposed && requestEpoch == _loadEpoch) {
+              subscription = null;
+            }
+          }),
           _loadSafely(() async {
-            transactions = await _billingRepository.fetchTransactions();
-          }, () => transactions = const []),
+            final next = await _billingRepository.fetchTransactions();
+            if (!_disposed && requestEpoch == _loadEpoch) {
+              transactions = next;
+            }
+          }, () {
+            if (!_disposed && requestEpoch == _loadEpoch) {
+              transactions = const [];
+            }
+          }),
           _loadSafely(() async {
-            myRentals = await _billingRepository.fetchMyRentals();
-          }, () => myRentals = const []),
+            final next = await _billingRepository.fetchMyRentals();
+            if (!_disposed && requestEpoch == _loadEpoch) {
+              myRentals = next;
+            }
+          }, () {
+            if (!_disposed && requestEpoch == _loadEpoch) {
+              myRentals = const [];
+            }
+          }),
           _loadSafely(() async {
-            referralSummary = await _billingRepository.fetchReferral();
-          }, () => referralSummary = null),
+            final next = await _billingRepository.fetchReferral();
+            if (!_disposed && requestEpoch == _loadEpoch) {
+              referralSummary = next;
+            }
+          }, () {
+            if (!_disposed && requestEpoch == _loadEpoch) {
+              referralSummary = null;
+            }
+          }),
         ]);
+        if (_disposed || requestEpoch != _loadEpoch) return;
       } else {
         subscription = null;
         transactions = const [];
@@ -134,10 +169,10 @@ class PlansViewModel extends ChangeNotifier {
         referralSummary = null;
       }
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || requestEpoch != _loadEpoch) return;
       errorMessage = formatUserError(e);
     } finally {
-      if (!_disposed) {
+      if (!_disposed && requestEpoch == _loadEpoch) {
         isLoading = false;
         notifyListeners();
       }
@@ -165,6 +200,7 @@ class PlansViewModel extends ChangeNotifier {
       return;
     }
 
+    final requestEpoch = ++_voucherEpoch;
     isValidatingVoucher = true;
     voucherErrorMessage = null;
     notifyListeners();
@@ -175,37 +211,63 @@ class PlansViewModel extends ChangeNotifier {
         baseAmountVnd: plan.priceVnd,
         voucherCode: trimmed,
       );
+      if (_disposed || requestEpoch != _voucherEpoch) return;
       voucherPreview = result;
       voucherPreviewPlanCode = plan.code;
     } catch (e) {
+      if (_disposed || requestEpoch != _voucherEpoch) return;
       voucherPreview = null;
       voucherPreviewPlanCode = null;
       voucherErrorMessage = formatUserError(e);
     } finally {
-      isValidatingVoucher = false;
-      notifyListeners();
+      if (!_disposed && requestEpoch == _voucherEpoch) {
+        isValidatingVoucher = false;
+        notifyListeners();
+      }
     }
   }
 
   void clearVoucher() {
+    _voucherEpoch += 1;
+    isValidatingVoucher = false;
     voucherPreview = null;
     voucherPreviewPlanCode = null;
     voucherErrorMessage = null;
-    notifyListeners();
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void _notifyEntitlementIfNeeded(int? beforeVersion) {
+    final bus = activityBus;
+    if (bus == null) return;
+    if (bus.entitlementVersion == beforeVersion) {
+      bus.notifyEntitlementChanged();
+    }
+    _lastEntitlementVersion = bus.entitlementVersion;
   }
 
   Future<String?> cancelSubscription() async {
     isCancelingSubscription = true;
     notifyListeners();
 
+    final beforeVersion = activityBus?.entitlementVersion;
+    _suppressSelfEntitlementReload = true;
     try {
-      subscription = await _billingRepository.cancelSubscription();
+      final nextStatus = await _billingRepository.cancelSubscription();
+      if (_disposed) return null;
+      subscription = nextStatus;
+      _notifyEntitlementIfNeeded(beforeVersion);
       return null;
     } catch (e) {
+      if (_disposed) return null;
       return formatUserError(e);
     } finally {
-      isCancelingSubscription = false;
-      notifyListeners();
+      _suppressSelfEntitlementReload = false;
+      if (!_disposed) {
+        isCancelingSubscription = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -223,23 +285,39 @@ class PlansViewModel extends ChangeNotifier {
     referralSuccessMessage = null;
     notifyListeners();
 
+    final beforeVersion = activityBus?.entitlementVersion;
+    _suppressSelfEntitlementReload = true;
     try {
       final result = await _billingRepository.redeemReferral(trimmed);
+      if (_disposed) return false;
       referralSuccessMessage =
           'Đã nhận thưởng +${result.rewardDays} ngày VIP thành công!';
       await _loadSafely(() async {
-        subscription = await _billingRepository.fetchSubscriptionStatus();
+        final nextSub = await _billingRepository.fetchSubscriptionStatus();
+        if (!_disposed) {
+          subscription = nextSub;
+        }
       }, () {});
+      if (_disposed) return false;
       await _loadSafely(() async {
-        referralSummary = await _billingRepository.fetchReferral();
+        final nextRef = await _billingRepository.fetchReferral();
+        if (!_disposed) {
+          referralSummary = nextRef;
+        }
       }, () {});
+      if (_disposed) return false;
+      _notifyEntitlementIfNeeded(beforeVersion);
       return true;
     } catch (e) {
+      if (_disposed) return false;
       referralErrorMessage = formatUserError(e);
       return false;
     } finally {
-      isRedeemingReferral = false;
-      notifyListeners();
+      _suppressSelfEntitlementReload = false;
+      if (!_disposed) {
+        isRedeemingReferral = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -272,18 +350,23 @@ class PlansViewModel extends ChangeNotifier {
         : 'movieplatform://plans';
 
     try {
-      latestCheckout = await _billingRepository.createPayOsCheckout(
+      final checkout = await _billingRepository.createPayOsCheckout(
         planCode: planCode,
         voucherCode: effectiveVoucher,
         returnUrl: '$returnBase?status=success',
         cancelUrl: '$returnBase?status=cancelled',
       );
+      if (_disposed) return null;
+      latestCheckout = checkout;
       return null;
     } catch (e) {
+      if (_disposed) return null;
       return formatUserError(e);
     } finally {
-      isCheckingOut = false;
-      notifyListeners();
+      if (!_disposed) {
+        isCheckingOut = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -292,16 +375,22 @@ class PlansViewModel extends ChangeNotifier {
     notifyListeners();
 
     try {
-      subscription = await _billingRepository.purchaseWithGooglePlay(plan);
+      final nextSub = await _billingRepository.purchaseWithGooglePlay(plan);
+      if (_disposed) return null;
+      subscription = nextSub;
       try {
-        transactions = await _billingRepository.fetchTransactions();
+        final nextTx = await _billingRepository.fetchTransactions();
+        if (!_disposed) {
+          transactions = nextTx;
+        }
       } catch (_) {}
       return null;
     } catch (e) {
+      if (_disposed) return null;
       return formatUserError(e);
     } finally {
-      isCheckingOut = false;
       if (!_disposed) {
+        isCheckingOut = false;
         notifyListeners();
       }
     }
@@ -314,8 +403,10 @@ class PlansViewModel extends ChangeNotifier {
 
     try {
       await _billingRepository.restoreGooglePlayPurchases();
+      if (_disposed) return null;
       await Future<void>.delayed(const Duration(milliseconds: 800));
-      if (_authSession.isSignedIn && !_disposed) {
+      if (_disposed) return null;
+      if (_authSession.isSignedIn) {
         await load();
       }
       if (!_disposed && restoreMessage == null) {
@@ -323,10 +414,11 @@ class PlansViewModel extends ChangeNotifier {
       }
       return null;
     } catch (e) {
+      if (_disposed) return null;
       return formatUserError(e);
     } finally {
-      isRestoringPurchases = false;
       if (!_disposed) {
+        isRestoringPurchases = false;
         notifyListeners();
       }
     }

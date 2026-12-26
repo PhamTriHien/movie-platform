@@ -13,13 +13,16 @@ import '../../data/repositories/profile_repository.dart';
 import '../../data/repositories/settings_repository.dart';
 import '../../data/services/pwa_install_service.dart';
 import '../../data/services/realtime_events_service.dart';
+import '../../domain/models/app_settings.dart';
 import '../../domain/models/playback_models.dart';
 import '../app_router.dart';
 import 'app_brand_logo.dart';
+import 'app_haptics.dart';
 import 'app_motion.dart';
 import 'app_theme.dart';
 import 'command_palette_dialog.dart';
 import 'hover_preview_card.dart';
+import 'keyboard_shortcuts_dialog.dart';
 import 'tv_focus_utils.dart';
 
 class _GlobalOverlayHostScope extends InheritedWidget {
@@ -74,6 +77,7 @@ class _GlobalOverlayHostState extends State<GlobalOverlayHost> {
   PlaybackHandoffEvent? _activeHandoff;
   bool _pwaUpdateBannerDismissed = false;
   bool _isCommandPaletteOpen = false;
+  bool _isKeyboardShortcutsOpen = false;
   bool _isWatchRoute = false;
 
   ConnectivityMonitor get _connectivityMonitor =>
@@ -168,6 +172,9 @@ class _GlobalOverlayHostState extends State<GlobalOverlayHost> {
 
   void _handleRealtimeEvent(RealtimeEvent event) {
     if (!mounted || event.type != 'notification') return;
+    if (_shouldSuppressNotificationToast(event, _settingsRepository?.current)) {
+      return;
+    }
     final toast = _parseRealtimeToast(event);
     if (toast == null) return;
 
@@ -243,7 +250,12 @@ class _GlobalOverlayHostState extends State<GlobalOverlayHost> {
   }
 
   Future<void> _openCommandPalette() async {
-    if (_isCommandPaletteOpen || _isWatchRoute || !mounted) return;
+    if (_isCommandPaletteOpen ||
+        _isKeyboardShortcutsOpen ||
+        _isWatchRoute ||
+        !mounted) {
+      return;
+    }
     final dialogContext = widget
         .router.routerDelegate.navigatorKey.currentState?.overlay?.context;
     if (dialogContext == null || !dialogContext.mounted) return;
@@ -259,6 +271,25 @@ class _GlobalOverlayHostState extends State<GlobalOverlayHost> {
       );
     } finally {
       _isCommandPaletteOpen = false;
+    }
+  }
+
+  Future<void> _openKeyboardShortcuts() async {
+    if (_isKeyboardShortcutsOpen ||
+        _isCommandPaletteOpen ||
+        _isWatchRoute ||
+        !mounted) {
+      return;
+    }
+    final dialogContext = widget
+        .router.routerDelegate.navigatorKey.currentState?.overlay?.context;
+    if (dialogContext == null || !dialogContext.mounted) return;
+    HoverPreviewController.instance.dismiss();
+    _isKeyboardShortcutsOpen = true;
+    try {
+      await showKeyboardShortcutsDialog(dialogContext);
+    } finally {
+      _isKeyboardShortcutsOpen = false;
     }
   }
 
@@ -318,6 +349,11 @@ class _GlobalOverlayHostState extends State<GlobalOverlayHost> {
                     _openCommandPalette,
                 const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
                     _openCommandPalette,
+                const SingleActivator(LogicalKeyboardKey.slash, control: true):
+                    _openKeyboardShortcuts,
+                const SingleActivator(LogicalKeyboardKey.slash, meta: true):
+                    _openKeyboardShortcuts,
+                const QuestionMarkShortcutActivator(): _openKeyboardShortcuts,
                 const SingleActivator(LogicalKeyboardKey.find): _openSearch,
               },
         child: content,
@@ -372,6 +408,35 @@ class _RealtimeToastData {
   final String body;
   final String category;
   final String? actionUrl;
+}
+
+bool _shouldSuppressNotificationToast(
+  RealtimeEvent event,
+  AppSettings? settings,
+) {
+  if (settings == null) return false;
+  if (settings.isInQuietHours()) return true;
+  if (settings.mutedNotificationTypes.isEmpty) return false;
+  final muted = settings.mutedNotificationTypes
+      .map((entry) => entry.trim().toLowerCase())
+      .where((entry) => entry.isNotEmpty)
+      .toSet();
+  if (muted.isEmpty) return false;
+  final candidates = <Object?>[
+    event.data['notificationType'],
+    event.data['notification_type'],
+    event.data['category'],
+    event.data['type'],
+  ];
+  for (final candidate in candidates) {
+    final normalized = candidate?.toString().trim().toLowerCase();
+    if (normalized != null &&
+        normalized.isNotEmpty &&
+        muted.contains(normalized)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 _RealtimeToastData? _parseRealtimeToast(RealtimeEvent event) {
@@ -898,6 +963,7 @@ class _AppShellState extends State<AppShell> {
   PlaybackHandoffEvent? _activeHandoff;
   bool _pwaUpdateBannerDismissed = false;
   bool _isCommandPaletteOpen = false;
+  bool _isKeyboardShortcutsOpen = false;
   bool _delegatedToRootOverlay = false;
 
   static const _destinations = <_NavDestination>[
@@ -983,6 +1049,12 @@ class _AppShellState extends State<AppShell> {
 
   void _handleRealtimeEvent(RealtimeEvent event) {
     if (!mounted || _delegatedToRootOverlay || event.type != 'notification') {
+      return;
+    }
+    if (_shouldSuppressNotificationToast(
+      event,
+      widget.settingsRepository?.current,
+    )) {
       return;
     }
     final toast = _parseRealtimeToast(event);
@@ -1104,7 +1176,7 @@ class _AppShellState extends State<AppShell> {
   }
 
   Future<void> _openCommandPalette() async {
-    if (_isCommandPaletteOpen || !mounted) return;
+    if (_isCommandPaletteOpen || _isKeyboardShortcutsOpen || !mounted) return;
     HoverPreviewController.instance.dismiss();
     _isCommandPaletteOpen = true;
     try {
@@ -1116,6 +1188,17 @@ class _AppShellState extends State<AppShell> {
       );
     } finally {
       _isCommandPaletteOpen = false;
+    }
+  }
+
+  Future<void> _openKeyboardShortcuts() async {
+    if (_isKeyboardShortcutsOpen || _isCommandPaletteOpen || !mounted) return;
+    HoverPreviewController.instance.dismiss();
+    _isKeyboardShortcutsOpen = true;
+    try {
+      await showKeyboardShortcutsDialog(context);
+    } finally {
+      _isKeyboardShortcutsOpen = false;
     }
   }
 
@@ -1217,9 +1300,7 @@ class _AppShellState extends State<AppShell> {
               top: false,
               bottom: false,
               child: Padding(
-                padding: isTv
-                    ? const EdgeInsets.symmetric(horizontal: 20, vertical: 12)
-                    : EdgeInsets.zero,
+                padding: isTv ? TvOverscanGuard.defaultPadding : EdgeInsets.zero,
                 child: Row(
                   children: [
                     _wrapDirectionalScope(
@@ -1255,8 +1336,12 @@ class _AppShellState extends State<AppShell> {
                               )
                             : null,
                         selectedIndex: selectedIndex,
-                        onDestinationSelected: (index) =>
-                            _onSelect(context, index),
+                        onDestinationSelected: (index) {
+                          if (index != selectedIndex) {
+                            AppHaptics.selection();
+                          }
+                          _onSelect(context, index);
+                        },
                         labelType: NavigationRailLabelType.all,
                         leading: Padding(
                           padding: const EdgeInsets.symmetric(vertical: 16),
@@ -1295,23 +1380,30 @@ class _AppShellState extends State<AppShell> {
               ),
             ),
           )
-        : Scaffold(
-            body: SafeArea(
-              top: false,
-              bottom: false,
-              child: bodyContent,
-            ),
-            bottomNavigationBar: _wrapDirectionalScope(
-              node: _navFocusScopeNode,
-              escapeDirection: TraversalDirection.up,
-              targetNode: _contentFocusScopeNode,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  border: Border(top: BorderSide(color: colorScheme.outline)),
-                ),
-                child: NavigationBar(
-                  selectedIndex: selectedIndex,
-                  onDestinationSelected: (index) => _onSelect(context, index),
+        : TvOverscanGuard(
+            enabled: isTv,
+            child: Scaffold(
+              body: SafeArea(
+                top: false,
+                bottom: false,
+                child: bodyContent,
+              ),
+              bottomNavigationBar: _wrapDirectionalScope(
+                node: _navFocusScopeNode,
+                escapeDirection: TraversalDirection.up,
+                targetNode: _contentFocusScopeNode,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    border: Border(top: BorderSide(color: colorScheme.outline)),
+                  ),
+                  child: NavigationBar(
+                    selectedIndex: selectedIndex,
+                    onDestinationSelected: (index) {
+                      if (index != selectedIndex) {
+                        AppHaptics.selection();
+                      }
+                      _onSelect(context, index);
+                    },
                   destinations: _destinations
                       .map(
                         (d) => NavigationDestination(
@@ -1321,6 +1413,7 @@ class _AppShellState extends State<AppShell> {
                         ),
                       )
                       .toList(growable: false),
+                  ),
                 ),
               ),
             ),
@@ -1334,6 +1427,11 @@ class _AppShellState extends State<AppShell> {
                   _openCommandPalette,
               const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
                   _openCommandPalette,
+              const SingleActivator(LogicalKeyboardKey.slash, control: true):
+                  _openKeyboardShortcuts,
+              const SingleActivator(LogicalKeyboardKey.slash, meta: true):
+                  _openKeyboardShortcuts,
+              const QuestionMarkShortcutActivator(): _openKeyboardShortcuts,
               const SingleActivator(LogicalKeyboardKey.find): _openSearch,
             },
             child: Stack(

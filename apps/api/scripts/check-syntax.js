@@ -11,6 +11,9 @@ const scriptsRoot = __dirname;
 function collectFilesByExtension(dir, ext) {
   const results = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory() && entry.name === '__pycache__') {
+      continue;
+    }
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       results.push(...collectFilesByExtension(fullPath, ext));
@@ -22,7 +25,9 @@ function collectFilesByExtension(dir, ext) {
 }
 
 function findPythonBinary() {
-  for (const candidate of ['python3', 'python']) {
+  const configured = String(process.env.ASR_PYTHON_BIN || '').trim();
+  const candidates = configured ? [configured, 'python3', 'python'] : ['python3', 'python'];
+  for (const candidate of candidates) {
     const probe = spawnSync(candidate, ['--version'], { stdio: 'ignore' });
     if (!probe.error && probe.status === 0) {
       return candidate;
@@ -57,6 +62,11 @@ if (pyFiles.length > 0) {
     } finally {
       fs.rmSync(pyCacheDir, { recursive: true, force: true });
     }
+  } else if (process.env.CI) {
+    console.error(
+      `Python interpreter not found on PATH in CI; cannot py_compile ${pyFiles.length} script(s).`
+    );
+    process.exit(1);
   } else {
     console.log(
       `Python interpreter not found on PATH; skipped py_compile for ${pyFiles.length} script(s).`
@@ -66,5 +76,7 @@ if (pyFiles.length > 0) {
 
 console.log(
   `Syntax check passed for ${jsFiles.length} JS files` +
-    (pyCheckedCount > 0 ? ` and ${pyCheckedCount} Python scripts.` : '.')
+    (pyCheckedCount > 0
+      ? ` and ${pyCheckedCount} Python scripts (${pyFiles.map((f) => path.basename(f)).join(', ')}).`
+      : '.')
 );

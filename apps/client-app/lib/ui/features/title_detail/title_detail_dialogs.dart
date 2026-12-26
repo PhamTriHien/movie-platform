@@ -339,10 +339,40 @@ extension _TitleDetailDialogs on _TitleDetailScreenState {
   }
 
   Future<void> _handleShare(TitleDetail detail) async {
-    final shareText = kIsWeb
+    final shareUrl = kIsWeb
         ? '${Uri.base.origin}${buildTitleRoute(detail.slug)}'
         : 'movieplatform://title/${Uri.encodeComponent(detail.slug)}';
-    await Clipboard.setData(ClipboardData(text: shareText));
+    final shareBody = '${detail.title}\n$shareUrl';
+
+    final host = context.findAncestorWidgetOfExactType<GlobalOverlayHost>();
+    final injectedWindowControl =
+        widget.windowControl ?? host?.dependencies?.windowControl;
+    if (widget.windowControl != null || (!kIsWeb && PlatformInfo.isAndroid)) {
+      var sharedNatively = false;
+      try {
+        if (injectedWindowControl != null) {
+          sharedNatively = await injectedWindowControl.shareText(
+            text: shareBody,
+            subject: detail.title,
+          );
+        } else {
+          final fallbackService = PlatformWindowService();
+          try {
+            sharedNatively = await fallbackService.shareText(
+              text: shareBody,
+              subject: detail.title,
+            );
+          } finally {
+            fallbackService.dispose();
+          }
+        }
+      } catch (_) {
+        sharedNatively = false;
+      }
+      if (sharedNatively) return;
+    }
+
+    await Clipboard.setData(ClipboardData(text: shareUrl));
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('Đã sao chép liên kết phim.')),

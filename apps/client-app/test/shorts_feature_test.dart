@@ -215,6 +215,15 @@ class _FakePlayerEngine implements AppPlayerEngine {
   Future<void> setPrimary(bool isPrimary) async {}
 
   @override
+  Future<void> setVideoTrackDisabled(bool disabled) async {}
+
+  @override
+  Future<void> setEqualizerBands(List<double> gainsDb) async {}
+
+  @override
+  Future<Uint8List?> captureFrame() async => null;
+
+  @override
   Future<void> setSubtitleDelay(double delaySeconds) async {}
 
   @override

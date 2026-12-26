@@ -9,7 +9,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { deflateRawSync, gzipSync } from 'node:zlib';
 import { createApp } from '../../app.js';
 import { env } from '../../config/env.js';
 import {
@@ -49,16 +49,22 @@ import { signSubtitleProxyToken, verifySubtitleProxyToken } from './playback-tok
 import { resolveRequestPublicUrl } from './playback.routes.js';
 import {
   _setStoryBibleDbQueryForTests,
+  extractSeedTermsFromMetadata,
   getStoryBibleGlossary,
   saveStoryBibleGlossary,
+  seedStoryBibleFromMetadata,
 } from './story-bible-store.service.js';
 import {
+  _setAutoSyncVadRunnerForTests,
   assToWebVtt,
+  autoSyncSubtitles,
   clearSubtitleCaches,
   compactSubtitleContext,
   convertWebVttToSrt,
   createCustomVietsubTrack,
   discoverImdbIdFromCinemeta,
+  estimateSubtitleShiftFromOnsets,
+  fetchSubdlCandidates,
   getCachedCustomVtt,
   parseWebVttCues,
   parseXTimestampMapOffset,
@@ -66,6 +72,7 @@ import {
   serializeWebVttCues,
   serveSignedSubtitleVtt,
   shiftWebVttCues,
+  shiftWebVttText,
   srtToWebVtt,
   storeCustomVtt,
   translateTextsToVietnamese,
@@ -4460,4 +4467,484 @@ test('v1.0.29 Story Bible PG persistence + note formatting, indexed LLM partial 
     env.titleTranslateBaseUrl = origTranslateBase;
     await fs.rm(tempDir, { recursive: true, force: true });
   }
+});
+
+function buildSingleFileZip(filename, contentBuffer) {
+  const nameBuf = Buffer.from(filename, 'utf8');
+  const compressed = deflateRawSync(contentBuffer);
+  const localHeader = Buffer.alloc(30);
+  localHeader.writeUInt32LE(0x04034b50, 0);
+  localHeader.writeUInt16LE(20, 4);
+  localHeader.writeUInt16LE(0, 6);
+  localHeader.writeUInt16LE(8, 8);
+  localHeader.writeUInt32LE(0, 14);
+  localHeader.writeUInt32LE(compressed.length, 18);
+  localHeader.writeUInt32LE(contentBuffer.length, 22);
+  localHeader.writeUInt16LE(nameBuf.length, 26);
+  localHeader.writeUInt16LE(0, 28);
+
+  const localRecord = Buffer.concat([localHeader, nameBuf, compressed]);
+  const cdOffset = localRecord.length;
+
+  const cdHeader = Buffer.alloc(46);
+  cdHeader.writeUInt32LE(0x02014b50, 0);
+  cdHeader.writeUInt16LE(20, 4);
+  cdHeader.writeUInt16LE(20, 6);
+  cdHeader.writeUInt16LE(0, 8);
+  cdHeader.writeUInt16LE(8, 10);
+  cdHeader.writeUInt32LE(0, 16);
+  cdHeader.writeUInt32LE(compressed.length, 20);
+  cdHeader.writeUInt32LE(contentBuffer.length, 24);
+  cdHeader.writeUInt16LE(nameBuf.length, 28);
+  cdHeader.writeUInt16LE(0, 30);
+  cdHeader.writeUInt16LE(0, 32);
+  cdHeader.writeUInt16LE(0, 34);
+  cdHeader.writeUInt16LE(0, 36);
+  cdHeader.writeUInt32LE(0, 38);
+  cdHeader.writeUInt32LE(0, 42);
+
+  const cdRecord = Buffer.concat([cdHeader, nameBuf]);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cdRecord.length, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([localRecord, cdRecord, eocd]);
+}
+
+test('v1.0.31 Subtitle Discovery 2.0 (SubDL + ZIP extraction), ?shift= on /subtitles/vtt & /subtitles/export, and POST /subtitles/auto-sync', async () => {
+  const origFetch = globalThis.fetch;
+  const origLookup = dns.lookup;
+  const origSecret = env.playbackSigningSecret;
+  const origSubdlKey = process.env.SUBDL_API_KEY;
+  const origEnvSubdlKey = env.subdlApiKey;
+
+  env.playbackSigningSecret = 'test-subtitle-v1031-secret-key-32b';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  clearSubtitleCaches();
+
+  const sampleSrt = [
+    '1',
+    '00:00:10,000 --> 00:00:12,000',
+    'Xin chào từ SubDL!',
+    '',
+    '2',
+    '00:00:15,500 --> 00:00:18,000',
+    'Dòng phụ đề thứ hai.',
+    '',
+  ].join('\n');
+  const zipPayload = buildSingleFileZip('movie.vi.srt', Buffer.from(sampleSrt, 'utf8'));
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. SubDL skips gracefully when unconfigured (zero network calls)
+    delete process.env.SUBDL_API_KEY;
+    delete env.subdlApiKey;
+    let subdlCalls = 0;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('subdl.com')) subdlCalls += 1;
+      return new Response('unexpected', { status: 500 });
+    };
+    const skipped = await fetchSubdlCandidates({ imdbId: 'tt1375666', titleType: 'movie' });
+    assert.deepEqual(skipped, []);
+    assert.equal(subdlCalls, 0);
+
+    // 2. SubDL returns ranked VI/EN tracks when configured and proxy extracts ZIP archives cleanly
+    process.env.SUBDL_API_KEY = 'test-subdl-key';
+    globalThis.fetch = async (url) => {
+      const href = String(url);
+      if (href.startsWith('https://api.subdl.com/api/v1/subtitles')) {
+        subdlCalls += 1;
+        return jsonResponse({
+          status: true,
+          subtitles: [
+            { lang: 'VI', url: '/subtitle/12345.zip', release_name: 'Inception.2010.BluRay' },
+            { lang: 'EN', url: '/subtitle/12346.zip', release_name: 'Inception.2010.EN' },
+          ],
+        });
+      }
+      if (href === 'https://dl.subdl.com/subtitle/12345.zip') {
+        return new Response(zipPayload, {
+          status: 200,
+          headers: { 'content-type': 'application/zip' },
+        });
+      }
+      if (href === 'https://subs.example/shift-test.vtt') {
+        return new Response(
+          'WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nLine one\n\n00:00:15.000 --> 00:00:17.000\nLine two\n',
+          { status: 200, headers: { 'content-type': 'text/vtt' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const subdlCands = await fetchSubdlCandidates({ imdbId: 'tt1375666', titleType: 'movie' });
+    assert.equal(subdlCalls, 1);
+    assert.equal(subdlCands.length, 2);
+    assert.equal(subdlCands[0].lang, 'vi');
+    assert.equal(subdlCands[0].url, 'https://dl.subdl.com/subtitle/12345.zip');
+
+    const subdlToken = signSubtitleProxyToken({ url: subdlCands[0].url });
+    const extractedVtt = await serveSignedSubtitleVtt(subdlToken);
+    assert.ok(extractedVtt.includes('Xin chào từ SubDL!'));
+
+    // 3. ?shift= works on GET /v1/playback/subtitles/vtt and /v1/playback/subtitles/export (clamped [-30, 30])
+    const shiftToken = signSubtitleProxyToken({ url: 'https://subs.example/shift-test.vtt' });
+    const vttShiftRes = await origFetch(
+      `${baseUrl}/v1/playback/subtitles/vtt?token=${encodeURIComponent(shiftToken)}&shift=2.5`
+    );
+    assert.equal(vttShiftRes.status, 200);
+    const shiftedVtt = await vttShiftRes.text();
+    assert.ok(shiftedVtt.includes('00:00:12.500 --> 00:00:14.500'), shiftedVtt);
+
+    const clampedVttRes = await origFetch(
+      `${baseUrl}/v1/playback/subtitles/vtt?token=${encodeURIComponent(shiftToken)}&shift=99`
+    );
+    assert.equal(clampedVttRes.status, 200);
+    assert.ok((await clampedVttRes.text()).includes('00:00:40.000 --> 00:00:42.000'));
+
+    const badShiftRes = await origFetch(
+      `${baseUrl}/v1/playback/subtitles/vtt?token=${encodeURIComponent(shiftToken)}&shift=notanumber`
+    );
+    assert.equal(badShiftRes.status, 400);
+
+    const exportTokenSrt = await origFetch(
+      `${baseUrl}/v1/playback/subtitles/export?token=${encodeURIComponent(shiftToken)}&format=srt&shift=-1.5`
+    );
+    assert.equal(exportTokenSrt.status, 200);
+    assert.ok((await exportTokenSrt.text()).includes('00:00:08,500 --> 00:00:10,500'));
+
+    const cachedId = '11111111-2222-4333-8444-555555555555';
+    storeCustomVtt(cachedId, 'WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nCached cue\n');
+    const exportCachedVtt = await origFetch(
+      `${baseUrl}/v1/playback/subtitles/export?cacheId=${encodeURIComponent(cachedId)}&format=vtt&shift=3`
+    );
+    assert.equal(exportCachedVtt.status, 200);
+    assert.ok((await exportCachedVtt.text()).includes('00:00:13.000 --> 00:00:15.000'));
+
+    const directShifted = shiftWebVttText('WEBVTT\n\n00:00:02.000 --> 00:00:06.000\nHi\n', -3);
+    assert.ok(directShifted.includes('00:00:00.000 --> 00:00:03.000'));
+
+    // 4. Auto-sync speech-onset cross-correlation & POST /v1/playback/subtitles/auto-sync
+    const speechIntervals = [
+      { start: 5.2, end: 7.4 },
+      { start: 11.2, end: 13.6 },
+      { start: 18.2, end: 20.5 },
+      { start: 25.2, end: 27.8 },
+      { start: 33.2, end: 35.9 },
+    ];
+    const shiftedCues = speechIntervals.map((iv) => ({ start: iv.start - 3.2, end: iv.end - 3.2 }));
+    const aligned = estimateSubtitleShiftFromOnsets(shiftedCues, speechIntervals);
+    assert.ok(Math.abs(aligned.shiftSeconds - 3.2) <= 0.15, `Expected ~3.2s shift, got ${aligned.shiftSeconds}`);
+    assert.ok(aligned.confidence >= 0.7, `Expected high confidence, got ${aligned.confidence}`);
+    assert.equal(aligned.matchedOnsets, 5);
+
+    const shiftedVttForSync = serializeWebVttCues(
+      shiftedCues.map((c, idx) => ({ startSeconds: c.start, endSeconds: c.end, text: `Cue ${idx + 1}` }))
+    );
+    const syncHttpRes = await origFetch(`${baseUrl}/v1/playback/subtitles/auto-sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        vttText: shiftedVttForSync,
+        speechIntervals,
+      }),
+    });
+    assert.equal(syncHttpRes.status, 200);
+    const syncBody = await syncHttpRes.json();
+    assert.ok(Math.abs(syncBody.shiftSeconds - 3.2) <= 0.15);
+    assert.equal(syncBody.method, 'speech-intervals');
+    assert.equal(syncBody.matchedOnsets, 5);
+
+    // VAD path via streamUrl
+    _setAutoSyncVadRunnerForTests(async () => speechIntervals);
+    const vadSyncRes = await origFetch(`${baseUrl}/v1/playback/subtitles/auto-sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        streamUrl: 'https://cdn.example/video.m3u8',
+        vttText: shiftedVttForSync,
+      }),
+    });
+    assert.equal(vadSyncRes.status, 200);
+    const vadBody = await vadSyncRes.json();
+    assert.equal(vadBody.method, 'audio-vad');
+    assert.ok(Math.abs(vadBody.shiftSeconds - 3.2) <= 0.15);
+
+    // Honest 422 when VAD finds no speech, and 400 when no audio reference provided
+    _setAutoSyncVadRunnerForTests(async () => []);
+    await assert.rejects(
+      () => autoSyncSubtitles({ streamUrl: 'https://cdn.example/silent.m3u8', vttText: shiftedVttForSync }),
+      (err) => err?.statusCode === 422
+    );
+    _setAutoSyncVadRunnerForTests(null);
+    await assert.rejects(
+      () => autoSyncSubtitles({ vttText: shiftedVttForSync }),
+      (err) => err?.statusCode === 400
+    );
+  } finally {
+    _setAutoSyncVadRunnerForTests(null);
+    clearSubtitleCaches();
+    await new Promise((resolve) => server.close(resolve));
+    globalThis.fetch = origFetch;
+    dns.lookup = origLookup;
+    env.playbackSigningSecret = origSecret;
+    if (origSubdlKey === undefined) delete process.env.SUBDL_API_KEY;
+    else process.env.SUBDL_API_KEY = origSubdlKey;
+    if (origEnvSubdlKey === undefined) delete env.subdlApiKey;
+    else env.subdlApiKey = origEnvSubdlKey;
+  }
+});
+
+test('v1.0.31 Story Bible metadata seeding/LLM auto-extract (non-overwriting manual entries) and multi-voice Piper pre-warming', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'story-bible-warmup-v1031-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+  const origFetch = globalThis.fetch;
+  const origProvider = env.translationLlmProvider;
+  const origKey = env.translationLlmApiKey;
+  const origBase = env.translationLlmBaseUrl;
+  const origModel = env.translationLlmModel;
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  clearSubtitleCaches();
+  clearAiDubCaches();
+
+  try {
+    // 1. Metadata seeding preserves manual user entries without overwriting
+    const slug = 'story-seed-drama';
+    await saveStoryBibleGlossary({
+      titleSlug: slug,
+      entries: [{ source: 'Tiêu Viêm', target: 'Tiêu Viêm (Manual)', note: 'Người dùng chỉnh tay' }],
+      userId: 'user-manual',
+    });
+
+    const extracted = extractSeedTermsFromMetadata({
+      title: 'Đấu Phá Thương Khung',
+      originalTitle: '斗破苍穹',
+      directors: ['Triệu Bính Nhạc'],
+      actors: ['Ngô Lỗi (Tiêu Viêm)', 'Lâm Duẫn (Tiêu Huân Nhi)'],
+      synopsis: 'Câu chuyện về công chúa Vân Vận và sư phụ Dược Lão.',
+    });
+    assert.ok(extracted.some((e) => e.source === '斗破苍穹'));
+    assert.ok(extracted.some((e) => e.source === 'Tiêu Huân Nhi'));
+
+    const seeded = await seedStoryBibleFromMetadata({
+      titleSlug: slug,
+      metadata: {
+        title: 'Đấu Phá Thương Khung',
+        originalTitle: '斗破苍穹',
+        directors: ['Triệu Bính Nhạc'],
+        actors: ['Ngô Lỗi (Tiêu Viêm)', 'Lâm Duẫn (Tiêu Huân Nhi)'],
+      },
+    });
+    assert.ok(seeded.addedCount >= 2);
+    const manualKept = seeded.entries.find((e) => e.source === 'Tiêu Viêm');
+    assert.equal(manualKept?.target, 'Tiêu Viêm (Manual)');
+    assert.equal(manualKept?.note, 'Người dùng chỉnh tay');
+
+    // 2. LLM-extracted glossary persists per titleSlug without overwriting manual entries
+    env.translationLlmProvider = 'openai';
+    env.translationLlmApiKey = 'test-llm-key';
+    env.translationLlmBaseUrl = 'https://llm.local.test/v1';
+    env.translationLlmModel = 'gpt-4o-mini';
+
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/chat/completions')) {
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  lines: ['Tiêu Viêm và Cổ Huân Nhi lên đường tới Già Nam Học Viện.'],
+                  glossary: {
+                    'Tiêu Viêm': 'LLM Should Not Overwrite',
+                    '迦南学院': 'Già Nam Học Viện',
+                  },
+                }),
+              },
+            },
+          ],
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    await translateTextsWithMeta(['萧炎和古薰儿前往迦南学院。'], {
+      titleSlug: slug,
+      title: 'Đấu Phá Thương Khung',
+      originalTitle: '斗破苍穹',
+    });
+    const afterLlm = await getStoryBibleGlossary(slug);
+    assert.equal(
+      afterLlm.entries.find((e) => e.source === 'Tiêu Viêm')?.target,
+      'Tiêu Viêm (Manual)'
+    );
+    assert.equal(
+      afterLlm.entries.find((e) => e.source === '迦南学院')?.target,
+      'Già Nam Học Viện'
+    );
+
+    // 3. loadAiDubCues dispatches non-blocking background Piper warmup for assigned multi-speaker voices
+    const receivedControls = [];
+    _setNeuralWorkerSpawnerForTests(() => {
+      const proc = new EventEmitter();
+      proc.stdin = new PassThrough();
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.killed = false;
+      proc.kill = () => {
+        proc.killed = true;
+      };
+      proc.stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          try {
+            receivedControls.push(JSON.parse(line));
+          } catch {}
+        }
+      });
+      return proc;
+    });
+
+    const multiVtt = [
+      'WEBVTT',
+      '',
+      '00:00:01.000 --> 00:00:03.000',
+      '<v spk_1|male|deep>Đứng lại ngay!</v>',
+      '',
+      '00:00:04.000 --> 00:00:06.000',
+      '<v spk_2|male|mid>Ta sẽ kể lại câu chuyện này.</v>',
+      '',
+      '00:00:07.000 --> 00:00:09.000',
+      '<v spk_3|male|high>Đi mau thôi!</v>',
+      '',
+      '00:00:10.000 --> 00:00:12.000',
+      '<v spk_4|male|mid>Xông lên nào!</v>',
+    ].join('\n');
+
+    await loadAiDubCues({ vttText: multiVtt });
+    await new Promise((resolve) => setImmediate(resolve));
+    const warmupMsgs = receivedControls.filter((m) => m.type === 'warmup');
+    const warmedKeys = new Set(
+      warmupMsgs.flatMap((m) => [
+        ...(m.modelKey ? [m.modelKey] : []),
+        ...(Array.isArray(m.modelKeys) ? m.modelKeys : []),
+      ])
+    );
+    assert.ok(warmedKeys.has('diemdam'), `Expected diemdam warmed, got ${[...warmedKeys]}`);
+    assert.ok(warmedKeys.has('tramvang'), `Expected tramvang warmed, got ${[...warmedKeys]}`);
+    assert.ok(warmedKeys.has('thanhnien'), `Expected thanhnien warmed, got ${[...warmedKeys]}`);
+  } finally {
+    shutdownNeuralTtsWorker();
+    _setNeuralWorkerSpawnerForTests(null);
+    clearSubtitleCaches();
+    clearAiDubCaches();
+    globalThis.fetch = origFetch;
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    env.translationLlmProvider = origProvider;
+    env.translationLlmApiKey = origKey;
+    env.translationLlmBaseUrl = origBase;
+    env.translationLlmModel = origModel;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.31 Python splits: EpisodeSpeakerClusterer centroid persistence + VAD, asr_hls prefix strip, and neural_tts_worker SHA-256 + PID tmp + warmup', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptDir = path.resolve(testDir, '../../../scripts');
+  const pythonBin = env.asrPythonBin || 'python';
+  const pyCode = [
+    'import hashlib, io, json, os, sys, tempfile',
+    `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+    'import asr_acoustics',
+    'import asr_hls',
+    'import asr_transcribe',
+    'import neural_tts_worker',
+    '',
+    '# 1. Re-export parity from asr_transcribe facade',
+    'assert asr_transcribe.EpisodeSpeakerClusterer is asr_acoustics.EpisodeSpeakerClusterer',
+    'assert asr_transcribe.strip_disguised_image_prefix is asr_hls.strip_disguised_image_prefix',
+    'assert asr_transcribe.detect_speech_intervals_vad is asr_acoustics.detect_speech_intervals_vad',
+    '',
+    '# 2. EpisodeSpeakerClusterer to_state()/from_state() preserves speaker IDs across seeks/retargets',
+    'c1 = asr_acoustics.EpisodeSpeakerClusterer()',
+    'male_a = c1.assign({"f0": 115.0, "centroid": 980.0})',
+    'female_a = c1.assign({"f0": 235.0, "centroid": 1950.0})',
+    'assert male_a["speaker"] == "spk_1" and female_a["speaker"] == "spk_2"',
+    'saved_state = c1.to_state()',
+    'restored = asr_acoustics.EpisodeSpeakerClusterer.from_state(saved_state)',
+    'female_after_seek = restored.assign({"f0": 232.0, "centroid": 1920.0})',
+    'male_after_seek = restored.assign({"f0": 118.0, "centroid": 1000.0})',
+    'assert female_after_seek["speaker"] == "spk_2", f"Expected spk_2, got {female_after_seek}"',
+    'assert male_after_seek["speaker"] == "spk_1", f"Expected spk_1, got {male_after_seek}"',
+    '',
+    '# 3. asr_hls strips disguised PNG prefix cleanly',
+    'ts = bytearray(188 * 3)',
+    'ts[0] = 0x47; ts[188] = 0x47; ts[376] = 0x47',
+    'png_prefixed = b"\\x89PNG\\r\\n\\x1a\\n" + b"junk" + bytes(ts)',
+    'assert asr_hls.strip_disguised_image_prefix(png_prefixed) == bytes(ts)',
+    '',
+    '# 4. VAD detects speech bursts in synthetic 16kHz numpy signal',
+    'if asr_acoustics.np is not None:',
+    '    np = asr_acoustics.np',
+    '    sr = 16000',
+    '    sig = np.zeros(sr * 6, dtype=np.float32)',
+    '    t1 = np.arange(int(sr * 1.2), dtype=np.float32) / sr',
+    '    sig[sr * 1 : sr * 1 + t1.size] = 0.25 * np.sin(2.0 * np.pi * 220.0 * t1)',
+    '    sig[sr * 3 : sr * 3 + t1.size] = 0.25 * np.sin(2.0 * np.pi * 300.0 * t1)',
+    '    intervals = asr_acoustics.detect_speech_intervals_vad(sig, sample_rate=sr)',
+    '    assert len(intervals) == 2, f"Expected 2 VAD intervals, got {intervals}"',
+    '    assert 0.8 <= intervals[0][0] <= 1.25',
+    '    assert 2.8 <= intervals[1][0] <= 3.25',
+    '',
+    '# 5. neural_tts_worker._download_file verifies SHA-256 and uses PID-unique temp file',
+    'payload = b"piper-onnx-binary-content-12345"',
+    'good_sha = hashlib.sha256(payload).hexdigest()',
+    'class FakeResp:',
+    '    def __init__(self, data): self._bio = io.BytesIO(data)',
+    '    def read(self, n=-1): return self._bio.read(n)',
+    '    def __enter__(self): return self',
+    '    def __exit__(self, *a): return False',
+    'orig_urlopen = neural_tts_worker.urllib.request.urlopen',
+    'neural_tts_worker.urllib.request.urlopen = lambda req, **kwargs: FakeResp(payload)',
+    'tmp_dir = tempfile.mkdtemp(prefix="tts_sha_test_")',
+    'try:',
+    '    dest_ok = os.path.join(tmp_dir, "ok.onnx")',
+    '    neural_tts_worker._download_file("https://example.test/ok.onnx", dest_ok, expected_sha256=good_sha)',
+    '    assert open(dest_ok, "rb").read() == payload',
+    '    assert not os.path.exists(f"{dest_ok}.{os.getpid()}.tmp")',
+    '    dest_bad = os.path.join(tmp_dir, "bad.onnx")',
+    '    failed_sha = False',
+    '    try:',
+    '        neural_tts_worker._download_file("https://example.test/bad.onnx", dest_bad, expected_sha256="0" * 64)',
+    '    except ValueError as exc:',
+    '        failed_sha = "checksum mismatch" in str(exc)',
+    '    assert failed_sha, "Expected SHA-256 mismatch ValueError"',
+    '    assert not os.path.exists(dest_bad)',
+    '    assert not os.path.exists(f"{dest_bad}.{os.getpid()}.tmp")',
+    'finally:',
+    '    neural_tts_worker.urllib.request.urlopen = orig_urlopen',
+    '    for f in os.listdir(tmp_dir): os.remove(os.path.join(tmp_dir, f))',
+    '    os.rmdir(tmp_dir)',
+    'print(json.dumps({"ok": True}))',
+  ].join('\n');
+
+  const rawOut = execFileSync(pythonBin, ['-c', pyCode], {
+    encoding: 'utf8',
+    timeout: 30000,
+    windowsHide: true,
+  });
+  assert.deepEqual(JSON.parse(rawOut.trim()), { ok: true });
 });

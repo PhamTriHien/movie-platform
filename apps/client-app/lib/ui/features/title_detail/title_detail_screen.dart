@@ -14,12 +14,15 @@ import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/review_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
+import '../../../data/services/platform_window_service.dart';
 import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/review_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../../domain/ports/window_control_port.dart';
 import '../../app_router.dart';
 import '../../core/app_motion.dart';
+import '../../core/app_shell.dart';
 import '../../core/app_theme.dart';
 import '../../core/fade_in_network_image.dart';
 import '../../core/payos_checkout_dialog.dart';
@@ -52,6 +55,7 @@ class TitleDetailScreen extends StatefulWidget {
     this.coinRepository,
     this.userSyncRepository,
     this.activityBus,
+    this.windowControl,
   });
 
   final String slug;
@@ -66,6 +70,7 @@ class TitleDetailScreen extends StatefulWidget {
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
   final UserActivityBus? activityBus;
+  final WindowControlPort? windowControl;
 
   @override
   State<TitleDetailScreen> createState() => _TitleDetailScreenState();
@@ -78,6 +83,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
   final TextEditingController _episodeFilterController =
       TextEditingController();
   double _expandedHeroHeight = 220.0;
+  double _topPadding = 0.0;
   String _episodeFilter = '';
   int _selectedEpisodeRangeIndex = 0;
   bool _showAllFilteredEpisodes = false;
@@ -95,8 +101,11 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
     super.didChangeDependencies();
     final nextHeroHeight =
         MediaQuery.sizeOf(context).width >= 840 ? 320.0 : 220.0;
-    if (_expandedHeroHeight != nextHeroHeight) {
+    final nextTopPadding = MediaQuery.paddingOf(context).top;
+    if (_expandedHeroHeight != nextHeroHeight ||
+        _topPadding != nextTopPadding) {
       _expandedHeroHeight = nextHeroHeight;
+      _topPadding = nextTopPadding;
       _syncCollapsedTitle();
     }
   }
@@ -107,11 +116,22 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
 
   void _syncCollapsedTitle() {
     if (!mounted || !_scrollController.hasClients) return;
-    final threshold = _expandedHeroHeight - kToolbarHeight - 24.0;
+    final threshold =
+        (_expandedHeroHeight + _topPadding - kToolbarHeight - 24.0)
+            .clamp(0.0, double.infinity);
     final shouldShow = _scrollController.offset >= threshold;
     if (_showCollapsedTitle.value != shouldShow) {
       _showCollapsedTitle.value = shouldShow;
     }
+  }
+
+  String _formatViDateTime(DateTime dt) {
+    final local = dt.toLocal();
+    final hh = local.hour.toString().padLeft(2, '0');
+    final mm = local.minute.toString().padLeft(2, '0');
+    final dd = local.day.toString().padLeft(2, '0');
+    final mo = local.month.toString().padLeft(2, '0');
+    return '$hh:$mm · $dd/$mo/${local.year}';
   }
 
   TitleDetailViewModel _createViewModel() {
@@ -401,7 +421,7 @@ class _TitleDetailScreenState extends State<TitleDetailScreen> {
                     ),
                     child: Text(
                       _viewModel.rentalStatus!.expiresAt != null
-                          ? 'Đã thuê phim · Còn hạn đến ${_viewModel.rentalStatus!.expiresAt!.toLocal().toString().split('.').first}'
+                          ? 'Đã thuê phim · Còn hạn đến ${_formatViDateTime(_viewModel.rentalStatus!.expiresAt!)}'
                           : 'Đã thuê phim (Đang hiệu lực)',
                       style: TextStyle(
                         color: colorScheme.primary,

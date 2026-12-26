@@ -22,16 +22,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -40,6 +40,9 @@ jobs:
 
       - name: Syntax checks
         run: npm run check
+
+      - name: Run Python worker tests
+        run: python3 -m unittest discover -s apps/api/scripts -p "test_*.py" -v
 
       - name: Run API tests
         run: npm --prefix apps/api test
@@ -65,7 +68,7 @@ jobs:
         working-directory: apps/client-app
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Flutter 3.47.2
         uses: subosito/flutter-action@v2

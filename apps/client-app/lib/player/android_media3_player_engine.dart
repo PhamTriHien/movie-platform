@@ -36,6 +36,8 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   double? _pendingVolume;
   double? _pendingSpeed;
   String? _pendingAudioEnhancementMode;
+  bool? _pendingVideoTrackDisabled;
+  List<double>? _pendingEqGainsDb;
   bool _hasPendingSelectSubtitle = false;
   SubtitleTrack? _pendingSelectSubtitle;
   bool _pendingSelectSubtitleResetDelay = false;
@@ -58,6 +60,8 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   int? _lastSubtitleDelayMs;
   SubtitleStyleConfig? _lastSubtitleStyle;
   String? _lastAudioEnhancement;
+  bool? _lastVideoTrackDisabled;
+  List<double>? _lastEqGainsDb;
   String? _lastAspectRatioPreset;
   VideoFitMode? _lastFitMode;
   bool _aspectPresetAppliedLast = false;
@@ -73,6 +77,8 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       _pendingVolume != null ||
       _pendingSpeed != null ||
       _pendingAudioEnhancementMode != null ||
+      _pendingVideoTrackDisabled != null ||
+      _pendingEqGainsDb != null ||
       _hasPendingSelectSubtitle ||
       _pendingExternalSubtitle != null ||
       _pendingSubtitleStyle != null ||
@@ -171,6 +177,8 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     final pendingSetPrimary = _pendingSetPrimary;
     final pendingSubtitleStyle = _pendingSubtitleStyle;
     final pendingAudioEnhancementMode = _pendingAudioEnhancementMode;
+    final pendingVideoTrackDisabled = _pendingVideoTrackDisabled;
+    final pendingEqGainsDb = _pendingEqGainsDb;
     final pendingAspectRatioPreset = _pendingAspectRatioPreset;
     final pendingFitMode = _pendingFitMode;
     final pendingVolume = _pendingVolume;
@@ -205,6 +213,14 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     if (pendingAudioEnhancementMode != null) {
       if (stale()) return;
       await _invokeAudioEnhancement(channel, pendingAudioEnhancementMode);
+    }
+    if (pendingVideoTrackDisabled != null) {
+      if (stale()) return;
+      await _invokeVideoTrackDisabled(channel, pendingVideoTrackDisabled);
+    }
+    if (pendingEqGainsDb != null) {
+      if (stale()) return;
+      await _invokeEqualizerBands(channel, pendingEqGainsDb);
     }
     if (pendingAspectRatioPreset != null) {
       if (stale()) return;
@@ -294,6 +310,14 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       if (stale()) return;
       await _invokeAudioEnhancement(channel, _lastAudioEnhancement!);
     }
+    if (_lastVideoTrackDisabled != null) {
+      if (stale()) return;
+      await _invokeVideoTrackDisabled(channel, _lastVideoTrackDisabled!);
+    }
+    if (_lastEqGainsDb != null) {
+      if (stale()) return;
+      await _invokeEqualizerBands(channel, _lastEqGainsDb!);
+    }
     if (_aspectPresetAppliedLast) {
       if (_lastFitMode != null) {
         if (stale()) return;
@@ -381,6 +405,8 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     _pendingVolume = null;
     _pendingSpeed = null;
     _pendingAudioEnhancementMode = null;
+    _pendingVideoTrackDisabled = null;
+    _pendingEqGainsDb = null;
     _hasPendingSelectSubtitle = false;
     _pendingSelectSubtitle = null;
     _pendingSelectSubtitleResetDelay = false;
@@ -429,6 +455,33 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     });
   }
 
+  Future<void> _invokeVideoTrackDisabled(
+    MethodChannel channel,
+    bool disabled,
+  ) async {
+    await channel.invokeMethod<bool>('setVideoTrackDisabled', {
+      'disabled': disabled,
+    });
+  }
+
+  List<double> _normalizeEqGains(List<double> gainsDb) {
+    if (gainsDb.isEmpty) return const <double>[];
+    return List<double>.unmodifiable(
+      gainsDb.map(
+        (v) => v.isFinite ? v.clamp(-12.0, 12.0).toDouble() : 0.0,
+      ),
+    );
+  }
+
+  Future<void> _invokeEqualizerBands(
+    MethodChannel channel,
+    List<double> gainsDb,
+  ) async {
+    await channel.invokeMethod<bool>('setEqualizerBands', {
+      'gainsDb': gainsDb,
+    });
+  }
+
   Future<void> _invokeSelectSubtitle(
     MethodChannel channel,
     SubtitleTrack? track, {
@@ -463,12 +516,33 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     MethodChannel channel,
     SubtitleStyleConfig style,
   ) async {
+    final alpha = (style.backgroundOpacity.clamp(0.0, 1.0) * 255.0)
+        .round()
+        .clamp(0, 255);
+    final rgb = style.backgroundColorHex & 0x00FFFFFF;
+    final combinedArgb = alpha == 0 ? 0 : ((alpha << 24) | rgb);
+    final normalizedEdge = style.edgeStyle.trim().toLowerCase();
+    final effectiveEdgeType =
+        (!style.outlineEnabled && normalizedEdge == 'outline')
+            ? 'none'
+            : switch (normalizedEdge) {
+                'none' || 'shadow' || 'outline' || 'raised' => normalizedEdge,
+                _ => style.outlineEnabled ? 'outline' : 'none',
+              };
+    final normalizedFont = style.fontFamily.trim().toLowerCase();
+    final effectiveFontFamily = switch (normalizedFont) {
+      'sans' || 'serif' || 'rounded' || 'mono' => normalizedFont,
+      _ => 'sans',
+    };
     await channel.invokeMethod<void>('setSubtitleStyle', {
       'fontSize': style.fontSize,
       'colorHex': style.colorHex,
       'backgroundOpacity': style.backgroundOpacity,
       'outlineEnabled': style.outlineEnabled,
       'bottomOffset': style.bottomOffset,
+      'fontFamily': effectiveFontFamily,
+      'edgeType': effectiveEdgeType,
+      'backgroundColor': combinedArgb,
     });
   }
 
@@ -637,6 +711,43 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       return;
     }
     await _invokeAudioEnhancement(channel, safeMode);
+  }
+
+  @override
+  Future<void> setVideoTrackDisabled(bool disabled) async {
+    if (!_disposed) _lastVideoTrackDisabled = disabled;
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingVideoTrackDisabled = disabled;
+      return;
+    }
+    await _invokeVideoTrackDisabled(channel, disabled);
+  }
+
+  @override
+  Future<void> setEqualizerBands(List<double> gainsDb) async {
+    final normalized = _normalizeEqGains(gainsDb);
+    if (!_disposed) _lastEqGainsDb = normalized;
+    final channel = await _readyChannel();
+    if (channel == null) {
+      if (!_disposed) _pendingEqGainsDb = normalized;
+      return;
+    }
+    await _invokeEqualizerBands(channel, normalized);
+  }
+
+  @override
+  Future<Uint8List?> captureFrame() async {
+    if (_disposed) return null;
+    final channel = await _readyChannel();
+    if (channel == null) return null;
+    try {
+      final bytes = await channel.invokeMethod<Uint8List>('captureFrame');
+      if (bytes == null || bytes.isEmpty) return null;
+      return bytes;
+    } catch (_) {
+      return null;
+    }
   }
 
   @override
@@ -835,6 +946,8 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     _lastLoadedSource = null;
     _lastSubtitleTrack = null;
     _hasLastSubtitleSelection = false;
+    _lastVideoTrackDisabled = null;
+    _lastEqGainsDb = null;
     await _eventSubscription?.cancel();
     _eventSubscription = null;
     final channel = _methodChannel;

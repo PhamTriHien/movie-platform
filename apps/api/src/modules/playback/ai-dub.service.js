@@ -1292,6 +1292,70 @@ export function assignMultiSpeakerVoices(cues, options = {}) {
   });
 }
 
+export function warmupVoices(voiceIds = []) {
+  if (!Array.isArray(voiceIds) || voiceIds.length === 0) {
+    return [];
+  }
+  if (!env.ttsNeuralEnabled || customNeuralSynthesizer !== null) {
+    return [];
+  }
+  const isTestRunner =
+    process.env.NODE_ENV === 'test' ||
+    process.execArgv.includes('--test') ||
+    Boolean(process.env.NODE_TEST_CONTEXT);
+  if (isTestRunner && customNeuralWorkerSpawner === null && !neuralWorkerProc) {
+    return [];
+  }
+
+  const modelKeys = [];
+  const seen = new Set();
+  for (const voiceId of voiceIds) {
+    const profile = resolveAiDubVoice(voiceId);
+    const key = profile?.modelKey;
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      modelKeys.push(key);
+    }
+  }
+  if (modelKeys.length === 0) {
+    return [];
+  }
+
+  try {
+    const proc = ensureNeuralTtsWorker();
+    for (const modelKey of modelKeys) {
+      if (modelKey === 'cake_v3') continue;
+      sendWorkerControl(proc, { type: 'warmup', modelKey });
+    }
+  } catch {
+    return [];
+  }
+  return modelKeys;
+}
+
+function scheduleMultiSpeakerVoiceWarmup(routedCues) {
+  if (!Array.isArray(routedCues) || routedCues.length === 0) {
+    return;
+  }
+  const assignedVoices = new Set();
+  for (const cue of routedCues) {
+    if (typeof cue?.suggestedVoice === 'string' && cue.suggestedVoice.trim()) {
+      assignedVoices.add(cue.suggestedVoice.trim());
+    }
+  }
+  if (assignedVoices.size === 0) {
+    return;
+  }
+  const voiceList = Array.from(assignedVoices);
+  setImmediate(() => {
+    try {
+      warmupVoices(voiceList);
+    } catch {
+      // Non-fatal background voice pre-warming
+    }
+  });
+}
+
 export async function loadAiDubCues({
   vttUrl,
   vttText,
@@ -1332,6 +1396,7 @@ export async function loadAiDubCues({
 
   if (!translateToVi || alreadyTranslated) {
     const routed = assignMultiSpeakerVoices(cues, { storyBibleEntries });
+    scheduleMultiSpeakerVoiceWarmup(routed);
     return { cues: routed, totalCues: routed.length };
   }
 
@@ -1344,6 +1409,7 @@ export async function loadAiDubCues({
       ownerKey,
     });
     const routed = assignMultiSpeakerVoices(res.cues, { storyBibleEntries });
+    scheduleMultiSpeakerVoiceWarmup(routed);
     return {
       cues: routed,
       totalCues: res.cueCount,
@@ -1362,6 +1428,7 @@ export async function loadAiDubCues({
     text: translated[idx] || cue.text,
   }));
   const routed = assignMultiSpeakerVoices(out, { storyBibleEntries });
+  scheduleMultiSpeakerVoiceWarmup(routed);
   return { cues: routed, totalCues: routed.length };
 }
 

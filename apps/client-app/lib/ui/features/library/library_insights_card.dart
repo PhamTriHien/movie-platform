@@ -147,7 +147,8 @@ class _LibraryInsightsCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppThemeColors.of(context);
-    final primary = Theme.of(context).colorScheme.primary;
+    final scheme = Theme.of(context).colorScheme;
+    final primary = scheme.primary;
     final maxDaily = insights.dailyCountsLast7.fold<int>(
       1,
       (best, entry) => entry.count > best ? entry.count : best,
@@ -211,7 +212,7 @@ class _LibraryInsightsCard extends StatelessWidget {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: AppTheme.tabularFigures.copyWith(
-                                  color: AppTheme.textSecondary,
+                                  color: scheme.onSurfaceVariant,
                                   fontSize: 12,
                                 ),
                               ),
@@ -222,7 +223,7 @@ class _LibraryInsightsCard extends StatelessWidget {
                           expanded
                               ? Icons.keyboard_arrow_up_rounded
                               : Icons.keyboard_arrow_down_rounded,
-                          color: AppTheme.textSecondary,
+                          color: scheme.onSurfaceVariant,
                         ),
                       ],
                     ),
@@ -282,7 +283,7 @@ class _LibraryInsightsCard extends StatelessWidget {
                           decoration: BoxDecoration(
                             color: colors.surfaceElevated,
                             borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: AppTheme.borderSubtle),
+                            border: Border.all(color: scheme.outlineVariant),
                           ),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -292,12 +293,12 @@ class _LibraryInsightsCard extends StatelessWidget {
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.w600,
-                                  color: AppTheme.textSecondary,
+                                  color: scheme.onSurfaceVariant,
                                 ),
                               ),
                               const SizedBox(height: 10),
                               SizedBox(
-                                height: 52,
+                                height: 72,
                                 child: Row(
                                   crossAxisAlignment: CrossAxisAlignment.end,
                                   children: [
@@ -307,46 +308,73 @@ class _LibraryInsightsCard extends StatelessWidget {
                                           padding: const EdgeInsets.symmetric(
                                             horizontal: 4,
                                           ),
-                                          child: Column(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.end,
-                                            children: [
-                                              Container(
-                                                height: day.count == 0
-                                                    ? 4
-                                                    : (6 +
-                                                            (day.count /
-                                                                    maxDaily) *
-                                                                24)
-                                                        .clamp(6.0, 30.0),
-                                                decoration: BoxDecoration(
-                                                  color: day.count > 0
-                                                      ? primary.withValues(
-                                                          alpha: day.isToday
-                                                              ? 1.0
-                                                              : 0.7,
-                                                        )
-                                                      : Colors.white.withValues(
-                                                          alpha: 0.12,
-                                                        ),
-                                                  borderRadius:
-                                                      BorderRadius.circular(4),
+                                          child: Tooltip(
+                                            message: day.isToday
+                                                ? 'Hôm nay (${day.label}): ${day.count} lượt xem'
+                                                : '${day.label}: ${day.count} lượt xem',
+                                            child: Column(
+                                              mainAxisAlignment:
+                                                  MainAxisAlignment.end,
+                                              children: [
+                                                if (day.count > 0) ...[
+                                                  Text(
+                                                    '${day.count}',
+                                                    maxLines: 1,
+                                                    style: AppTheme
+                                                        .tabularFigures
+                                                        .copyWith(
+                                                      fontSize: 10,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                      color: day.isToday
+                                                          ? primary
+                                                          : scheme
+                                                              .onSurfaceVariant,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 2),
+                                                ],
+                                                Container(
+                                                  height: day.count == 0
+                                                      ? 4
+                                                      : (6 +
+                                                              (day.count /
+                                                                      maxDaily) *
+                                                                  24)
+                                                          .clamp(6.0, 30.0),
+                                                  decoration: BoxDecoration(
+                                                    color: day.count > 0
+                                                        ? primary.withValues(
+                                                            alpha: day.isToday
+                                                                ? 1.0
+                                                                : 0.7,
+                                                          )
+                                                        : scheme.outlineVariant
+                                                            .withValues(
+                                                            alpha: 0.45,
+                                                          ),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                      4,
+                                                    ),
+                                                  ),
                                                 ),
-                                              ),
-                                              const SizedBox(height: 6),
-                                              Text(
-                                                day.label,
-                                                style: TextStyle(
-                                                  fontSize: 11,
-                                                  fontWeight: day.isToday
-                                                      ? FontWeight.w700
-                                                      : FontWeight.w500,
-                                                  color: day.isToday
-                                                      ? primary
-                                                      : AppTheme.textSecondary,
+                                                const SizedBox(height: 6),
+                                                Text(
+                                                  day.label,
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    fontWeight: day.isToday
+                                                        ? FontWeight.w700
+                                                        : FontWeight.w500,
+                                                    color: day.isToday
+                                                        ? primary
+                                                        : scheme
+                                                            .onSurfaceVariant,
+                                                  ),
                                                 ),
-                                              ),
-                                            ],
+                                              ],
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -384,13 +412,14 @@ class _InsightStatTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Container(
       constraints: const BoxConstraints(minWidth: 180),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
         color: surface,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: AppTheme.borderSubtle),
+        border: Border.all(color: scheme.outlineVariant),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -398,9 +427,9 @@ class _InsightStatTile extends StatelessWidget {
         children: [
           Text(
             label,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 11.5,
-              color: AppTheme.textSecondary,
+              color: scheme.onSurfaceVariant,
             ),
           ),
           const SizedBox(height: 4),

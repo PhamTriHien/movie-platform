@@ -1,4 +1,5 @@
 import '../../domain/models/offline_models.dart';
+import '../../domain/models/playback_models.dart';
 import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
 import '../../domain/models/user_collection.dart';
@@ -213,6 +214,24 @@ abstract class LocalOfflineStore {
   Future<Map<String, dynamic>> exportBackupPayload();
 
   Future<int> importBackupPayload(Map<String, dynamic> payload);
+
+  Future<List<TimestampMoment>> listTimestampMoments({
+    String? episodeId,
+    String? titleSlug,
+    int limit = 100,
+  });
+
+  Future<void> upsertTimestampMoment(TimestampMoment moment);
+
+  Future<void> deleteTimestampMoment(String id);
+
+  Future<List<ShortWatchHistoryEntry>> listShortWatchHistory({
+    int limit = 60,
+  });
+
+  Future<void> upsertShortWatchHistory(ShortWatchHistoryEntry entry);
+
+  Future<void> clearShortWatchHistory();
 
   Future<void> close();
 }

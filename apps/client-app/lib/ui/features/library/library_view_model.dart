@@ -9,6 +9,7 @@ import '../../../data/repositories/playback_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/offline_models.dart';
+import '../../../domain/models/playback_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/user_collection.dart';
 import '../../../domain/models/viewer_profile.dart';
@@ -62,6 +63,7 @@ class LibraryViewModel extends ChangeNotifier {
     final watchlistChanged = bus.watchlistVersion != _lastWatchlistVersion;
     _lastProgressVersion = bus.watchProgressVersion;
     _lastWatchlistVersion = bus.watchlistVersion;
+    if (_suppressBusReload) return;
     if (progressChanged || watchlistChanged) {
       load();
     }
@@ -111,11 +113,15 @@ class LibraryViewModel extends ChangeNotifier {
   Map<String, WatchlistEpisodeUpdate> updatesBySlug = const {};
   List<LocalOfflineRecord> downloads = const [];
   List<PendingDownloadQueueEntry> pendingDownloadQueue = const [];
+  List<TimestampMoment> savedMoments = const [];
   int totalStorageBytes = 0;
   String historySearchQuery = '';
   bool isWatchHistoryPaused = false;
   bool isPurgingExpired = false;
   bool isResumingPendingQueue = false;
+  bool isSelectionMode = false;
+  final Set<String> _selectedIds = <String>{};
+  bool _suppressBusReload = false;
   final Set<String> _retryingDownloadIds = <String>{};
   final Set<String> _cancellingDownloadIds = <String>{};
   final Map<String, ContinueWatchingItem> _pendingDismissContinue =
@@ -127,6 +133,60 @@ class LibraryViewModel extends ChangeNotifier {
 
   ValueListenable<Map<String, ActiveDownloadTask>> get activeDownloads =>
       _offlineRepository.activeDownloads;
+
+  Set<String> get selectedIds => Set<String>.unmodifiable(_selectedIds);
+
+  bool isSelected(String id) => _selectedIds.contains(id);
+
+  void enterSelectionMode([String? initialId]) {
+    var changed = !isSelectionMode;
+    isSelectionMode = true;
+    if (initialId != null && initialId.isNotEmpty) {
+      if (_selectedIds.add(initialId)) {
+        changed = true;
+      }
+    }
+    if (changed && !_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void toggleSelection(String id) {
+    if (id.isEmpty) return;
+    if (!isSelectionMode) {
+      isSelectionMode = true;
+      _selectedIds.add(id);
+    } else if (!_selectedIds.remove(id)) {
+      _selectedIds.add(id);
+    }
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void selectAll(Iterable<String> ids) {
+    final clean = ids.where((id) => id.isNotEmpty).toSet();
+    if (clean.isEmpty) return;
+    final changed = !isSelectionMode ||
+        _selectedIds.length != clean.length ||
+        !_selectedIds.containsAll(clean);
+    isSelectionMode = true;
+    _selectedIds
+      ..clear()
+      ..addAll(clean);
+    if (changed && !_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void clearSelection() {
+    if (!isSelectionMode && _selectedIds.isEmpty) return;
+    isSelectionMode = false;
+    _selectedIds.clear();
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
 
   bool isRetryingDownload(String recordId) =>
       _retryingDownloadIds.contains(recordId);
@@ -196,6 +256,7 @@ class LibraryViewModel extends ChangeNotifier {
         _catalogRepository.listCollections(),
         _catalogRepository.isWatchHistoryPaused(),
         _offlineRepository.listPendingDownloadQueue(),
+        _loadSavedMomentsQuietly(),
       ]);
       if (_disposed || epoch != _loadEpoch) return;
 
@@ -204,6 +265,7 @@ class LibraryViewModel extends ChangeNotifier {
       final rawWatchlist = results[2] as List<TitleSummary>;
       final rawDownloads = results[3] as List<LocalOfflineRecord>;
       final rawPending = results[7] as List<PendingDownloadQueueEntry>;
+      final rawMoments = results[8] as List<TimestampMoment>;
 
       final pendingHidden = _pendingDismissContinue.keys.toSet();
       if (isKidsMode) {
@@ -225,6 +287,9 @@ class LibraryViewModel extends ChangeNotifier {
         downloads = rawDownloads
             .where((item) => !unsafeSlugs.contains(item.titleSlug))
             .toList(growable: false);
+        savedMoments = rawMoments
+            .where((moment) => !unsafeSlugs.contains(moment.titleSlug))
+            .toList(growable: false);
       } else {
         continueWatching = pendingHidden.isEmpty
             ? rawContinue
@@ -234,6 +299,7 @@ class LibraryViewModel extends ChangeNotifier {
         watchHistory = rawHistory;
         watchlist = rawWatchlist;
         downloads = rawDownloads;
+        savedMoments = rawMoments;
       }
       totalStorageBytes = results[4] as int;
       collections = results[5] as List<UserCollection>;
@@ -264,6 +330,28 @@ class LibraryViewModel extends ChangeNotifier {
         isLoading = false;
         notifyListeners();
       }
+    }
+  }
+
+  Future<List<TimestampMoment>> _loadSavedMomentsQuietly() async {
+    final playback = playbackRepository;
+    if (playback == null) return const <TimestampMoment>[];
+    try {
+      return await playback.listTimestampMoments();
+    } catch (_) {
+      return const <TimestampMoment>[];
+    }
+  }
+
+  Future<void> deleteTimestampMoment(String id) async {
+    final cleanId = id.trim();
+    if (cleanId.isEmpty) return;
+    await playbackRepository?.deleteTimestampMoment(cleanId);
+    savedMoments = savedMoments
+        .where((moment) => moment.id != cleanId)
+        .toList(growable: false);
+    if (!_disposed) {
+      notifyListeners();
     }
   }
 
@@ -687,6 +775,129 @@ class LibraryViewModel extends ChangeNotifier {
     if (!_disposed) {
       notifyListeners();
     }
+  }
+
+  Future<int> deleteSelectedWatchHistory() async {
+    final targets = watchHistory
+        .where((item) => _selectedIds.contains(item.episodeId))
+        .map((item) => item.episodeId)
+        .toList(growable: false);
+    if (targets.isEmpty) {
+      clearSelection();
+      return 0;
+    }
+    final targetSet = targets.toSet();
+    _suppressBusReload = true;
+    try {
+      for (final episodeId in targets) {
+        _pendingDismissContinue.remove(episodeId);
+        await _catalogRepository.removeLocalContinueWatching(episodeId);
+      }
+    } finally {
+      _suppressBusReload = false;
+    }
+    continueWatching = continueWatching
+        .where((item) => !targetSet.contains(item.episodeId))
+        .toList(growable: false);
+    watchHistory = watchHistory
+        .where((item) => !targetSet.contains(item.episodeId))
+        .toList(growable: false);
+    isSelectionMode = false;
+    _selectedIds.clear();
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return targets.length;
+  }
+
+  Future<int> removeSelectedFromWatchlist() async {
+    final targets = watchlist
+        .where(
+          (item) =>
+              _selectedIds.contains(item.id) ||
+              _selectedIds.contains(item.slug),
+        )
+        .toList(growable: false);
+    if (targets.isEmpty) {
+      clearSelection();
+      return 0;
+    }
+    final targetIds = targets.map((item) => item.id).toSet();
+    _suppressBusReload = true;
+    try {
+      for (final item in targets) {
+        await _catalogRepository.removeFromWatchlist(
+          item.id,
+          syncRemote: _authSession.isSignedIn,
+        );
+      }
+    } finally {
+      _suppressBusReload = false;
+    }
+    watchlist = watchlist
+        .where((item) => !targetIds.contains(item.id))
+        .toList(growable: false);
+    isSelectionMode = false;
+    _selectedIds.clear();
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return targets.length;
+  }
+
+  Future<int> addSelectedWatchlistToCollection(String collectionId) async {
+    final existing =
+        collections.where((c) => c.id == collectionId).firstOrNull;
+    if (existing == null) return 0;
+    final existingSlugs = existing.titleSlugs.toSet();
+    final addedSlugs = <String>[];
+    for (final item in watchlist) {
+      if (!_selectedIds.contains(item.id) &&
+          !_selectedIds.contains(item.slug)) {
+        continue;
+      }
+      final slug = item.slug.trim();
+      if (slug.isNotEmpty && existingSlugs.add(slug)) {
+        addedSlugs.add(slug);
+      }
+    }
+    if (addedSlugs.isNotEmpty) {
+      final updated = existing.copyWith(
+        titleSlugs: [...existing.titleSlugs, ...addedSlugs],
+        updatedAt: DateTime.now().toUtc(),
+      );
+      final saved = await _catalogRepository.upsertCollection(updated);
+      _syncCollectionUpsert(saved);
+      if (_disposed) return addedSlugs.length;
+      collections = collections
+          .map((c) => c.id == saved.id ? saved : c)
+          .toList(growable: false);
+    }
+    isSelectionMode = false;
+    _selectedIds.clear();
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return addedSlugs.length;
+  }
+
+  Future<int> deleteSelectedDownloads() async {
+    final targets = downloads
+        .where((record) => _selectedIds.contains(record.id))
+        .toList(growable: false);
+    if (targets.isEmpty) {
+      clearSelection();
+      return 0;
+    }
+    for (final record in targets) {
+      await _offlineRepository.removeDownload(record);
+    }
+    isSelectionMode = false;
+    _selectedIds.clear();
+    if (!_disposed) {
+      await refreshDownloads();
+    }
+    return targets.length;
   }
 
   Future<void> removeDownload(LocalOfflineRecord record) async {

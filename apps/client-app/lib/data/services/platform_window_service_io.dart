@@ -7,8 +7,13 @@ import 'package:flutter/services.dart';
 import '../../domain/ports/window_control_port.dart';
 
 class PlatformWindowService implements WindowControlPort {
-  PlatformWindowService({MethodChannel? channel})
-      : _channel = channel ?? _defaultChannel {
+  PlatformWindowService({
+    MethodChannel? channel,
+    @visibleForTesting bool? isWindowsOverride,
+    @visibleForTesting bool? isAndroidOverride,
+  })  : _channel = channel ?? _defaultChannel,
+        _isWindows = isWindowsOverride ?? Platform.isWindows,
+        _isAndroid = isAndroidOverride ?? Platform.isAndroid {
     _ensureHandlerRegistered();
   }
 
@@ -17,6 +22,8 @@ class PlatformWindowService implements WindowControlPort {
   );
 
   final MethodChannel _channel;
+  final bool _isWindows;
+  final bool _isAndroid;
   final ValueNotifier<bool> _isInPictureInPicture = ValueNotifier<bool>(false);
   final StreamController<String> _mediaCommandsController =
       StreamController<String>.broadcast();
@@ -286,7 +293,29 @@ class PlatformWindowService implements WindowControlPort {
     required double durationSeconds,
     required double positionSeconds,
     double playbackRate = 1.0,
-  }) async {}
+  }) async {
+    if (!_isWindows) return;
+    _ensureHandlerRegistered();
+    final safeDuration = (durationSeconds.isFinite && durationSeconds > 0)
+        ? durationSeconds
+        : 0.0;
+    final safePosition = safeDuration > 0 && positionSeconds.isFinite
+        ? positionSeconds.clamp(0.0, safeDuration).toDouble()
+        : 0.0;
+    final safeRate =
+        (playbackRate.isFinite && playbackRate >= 0) ? playbackRate : 1.0;
+    try {
+      await _channel.invokeMethod<void>('updateMediaPositionState', {
+        'durationSeconds': safeDuration,
+        'positionSeconds': safePosition,
+        'playbackRate': safeRate,
+      });
+    } on MissingPluginException {
+      // Ignore if native handler is unavailable.
+    } on PlatformException {
+      // Ignore native timeline update failures.
+    }
+  }
 
   @override
   Future<void> syncThemeColor(String hex) async {}
@@ -318,6 +347,139 @@ class PlatformWindowService implements WindowControlPort {
       // Ignore if native handler is unavailable.
     } on PlatformException {
       // Ignore native keep-awake failures.
+    }
+  }
+
+  @override
+  Future<bool> setMinimizeToTray(bool enabled) async {
+    if (!_isWindows) return false;
+    _ensureHandlerRegistered();
+    try {
+      final applied = await _channel.invokeMethod<bool>('setMinimizeToTray', {
+        'enabled': enabled,
+      });
+      return applied ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> syncWatchNextProgram({
+    required String internalProviderId,
+    required String title,
+    required String intentUri,
+    String? description,
+    String? posterArtUri,
+    int lastPlaybackPositionMillis = 0,
+    int durationMillis = 0,
+    String watchNextType = 'continue',
+    String contentType = 'movie',
+    String? episodeTitle,
+    int? seasonNumber,
+    int? episodeNumber,
+  }) async {
+    if (!_isAndroid) return false;
+    final cleanProviderId = internalProviderId.trim();
+    final cleanTitle = title.trim();
+    final cleanIntentUri = intentUri.trim();
+    if (cleanProviderId.isEmpty ||
+        cleanTitle.isEmpty ||
+        cleanIntentUri.isEmpty) {
+      return false;
+    }
+    _ensureHandlerRegistered();
+    final args = <String, Object?>{
+      'internalProviderId': cleanProviderId,
+      'title': cleanTitle,
+      'intentUri': cleanIntentUri,
+      'lastPlaybackPositionMillis':
+          lastPlaybackPositionMillis < 0 ? 0 : lastPlaybackPositionMillis,
+      'durationMillis': durationMillis < 0 ? 0 : durationMillis,
+      'watchNextType': watchNextType,
+      'contentType': contentType,
+      'description': ?description,
+      'posterArtUri': ?posterArtUri,
+      'episodeTitle': ?episodeTitle,
+      'seasonNumber': ?seasonNumber,
+      'episodeNumber': ?episodeNumber,
+    };
+    try {
+      final synced = await _channel.invokeMethod<bool>(
+        'syncWatchNextProgram',
+        args,
+      );
+      return synced ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> removeWatchNextProgram(String internalProviderId) async {
+    if (!_isAndroid) return false;
+    final cleanProviderId = internalProviderId.trim();
+    if (cleanProviderId.isEmpty) return false;
+    _ensureHandlerRegistered();
+    try {
+      final removed = await _channel.invokeMethod<bool>(
+        'removeWatchNextProgram',
+        {'internalProviderId': cleanProviderId},
+      );
+      return removed ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> shareText({
+    required String text,
+    String? subject,
+  }) async {
+    if (!_isAndroid) return false;
+    final cleanText = text.trim();
+    if (cleanText.isEmpty) return false;
+    _ensureHandlerRegistered();
+    final cleanSubject = subject?.trim();
+    final args = <String, Object?>{
+      'text': cleanText,
+      if (cleanSubject != null && cleanSubject.isNotEmpty)
+        'subject': cleanSubject,
+    };
+    try {
+      final shared = await _channel.invokeMethod<bool>('shareText', args);
+      return shared ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> saveJsonDocument({
+    required String fileName,
+    required String content,
+  }) async {
+    if (!_isAndroid) return false;
+    _ensureHandlerRegistered();
+    try {
+      final saved = await _channel.invokeMethod<bool>('saveJsonDocument', {
+        'fileName': fileName.trim(),
+        'content': content,
+      });
+      return saved ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
     }
   }
 

@@ -3,12 +3,14 @@ import { HttpError } from '../../common/errors.js';
 import { optionalAuth, requireAuth } from '../auth/supabase-auth.middleware.js';
 import {
   broadcastAdminNotification,
+  deletePushSubscription,
   deleteTitleReminder,
   listNotifications,
   listTitleReminders,
   markAllNotificationsRead,
   markNotificationRead,
   syncTitleReminderAlerts,
+  upsertPushSubscription,
   upsertTitleReminder,
 } from './notifications.service.js';
 
@@ -57,6 +59,34 @@ notificationsRouter.delete('/reminders/:slug', optionalAuth, async (req, res) =>
     userId: req.user?.id ?? null,
     deviceFingerprint: extractDeviceFingerprint(req),
     titleSlug: req.params.slug,
+    accessToken: req.accessToken ?? null,
+  });
+  res.json(result);
+});
+
+notificationsRouter.post('/push-subscription', requireAuth, async (req, res) => {
+  const body = req.body || {};
+  const saved = await upsertPushSubscription({
+    userId: req.user.id,
+    endpoint: body.endpoint,
+    keys: body.keys,
+    deviceLabel: body.deviceLabel ?? null,
+    userAgent: req.get('user-agent') ?? null,
+    accessToken: req.accessToken ?? null,
+  });
+  res.json(saved);
+});
+
+notificationsRouter.delete('/push-subscription', requireAuth, async (req, res) => {
+  const endpoint =
+    typeof req.body?.endpoint === 'string'
+      ? req.body.endpoint
+      : typeof req.query?.endpoint === 'string'
+        ? req.query.endpoint
+        : '';
+  const result = await deletePushSubscription({
+    userId: req.user.id,
+    endpoint,
     accessToken: req.accessToken ?? null,
   });
   res.json(result);

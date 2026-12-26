@@ -1,23 +1,18 @@
 import concurrent.futures
 import ctypes
 import gc
-import http.client
-import io
-import ipaddress
 import json
 import math
 import os
 import queue
 import re
 import site
-import socket
-import ssl
 import sys
 import threading
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
 _DLL_DIR_HANDLES = []
 
@@ -161,33 +156,48 @@ try:
 except Exception:
     BatchedInferencePipeline = None
 
+from asr_acoustics import (
+    EpisodeSpeakerClusterer,
+    _MAX_F0_HZ,
+    _MIN_F0_HZ,
+    _SAMPLE_RATE,
+    classify_acoustic_profile,
+    detect_speech_intervals_vad,
+    extract_segment_acoustics,
+)
+from asr_hls import (
+    ATTR_RE,
+    BLOCKED_HOSTNAMES,
+    DEFAULT_USER_AGENT,
+    FORBIDDEN_HEADERS,
+    SAFE_HOST_CACHE_TTL_SEC,
+    _find_covering_range,
+    _has_uncovered_in_range,
+    _select_audio_rendition_uri,
+    assert_safe_url,
+    build_hls_windows,
+    decode_segment_bytes,
+    decrypt_aes128,
+    is_segment_covered,
+    is_window_covered,
+    make_window_time_map,
+    normalize_skip_ranges,
+    parse_attributes,
+    parse_byterange,
+    parse_hls_segments,
+    parse_iv,
+    safe_fetch_bytes,
+    safe_fetch_text,
+    sanitize_headers,
+    strip_disguised_image_prefix,
+)
+
 try:
     sys.stdout.reconfigure(encoding='utf-8')
     sys.stderr.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
-DEFAULT_USER_AGENT = (
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-    'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-)
-FORBIDDEN_HEADERS = {
-    'host',
-    'connection',
-    'content-length',
-    'transfer-encoding',
-    'cookie',
-    'authorization',
-}
-BLOCKED_HOSTNAMES = {
-    'localhost',
-    'localhost.localdomain',
-    'ip6-localhost',
-    'ip6-loopback',
-    'metadata.google.internal',
-    'metadata.goog',
-}
-ATTR_RE = re.compile(r'([A-Z0-9-]+)=("([^"]*)"|[^,\s]*)')
 PUNCT_ONLY_RE = re.compile(r'^[\s\W_]+$', re.UNICODE)
 SILENCE_BOILERPLATE_RE = re.compile(
     r'^(?:'
@@ -205,9 +215,6 @@ SILENCE_BOILERPLATE_RE = re.compile(
     r')$',
     re.IGNORECASE | re.UNICODE,
 )
-SAFE_HOST_CACHE_TTL_SEC = 60.0
-_SAFE_HOST_CACHE = {}
-_SAFE_HOST_CACHE_LOCK = threading.Lock()
 _EMIT_LOCK = threading.Lock()
 
 
@@ -234,546 +241,6 @@ def _make_job_emitter(job_id=None, run_id=None):
         emit(tagged)
 
     return _emit_tagged
-
-
-def sanitize_headers(raw_headers):
-    clean = {'User-Agent': DEFAULT_USER_AGENT}
-    if not isinstance(raw_headers, dict):
-        return clean
-    for k, v in raw_headers.items():
-        if not isinstance(k, str) or not isinstance(v, str):
-            continue
-        if k.lower() in FORBIDDEN_HEADERS:
-            continue
-        clean[k] = v
-    return clean
-
-
-def assert_safe_url(raw_url):
-    if not isinstance(raw_url, str) or not raw_url.strip():
-        raise ValueError('Empty URL')
-    parsed = urllib.parse.urlparse(raw_url.strip())
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
-        raise ValueError(f'Unsafe URL scheme or missing host: {raw_url}')
-    if parsed.username or parsed.password:
-        raise ValueError('URL credentials are not allowed')
-
-    hostname = parsed.hostname.lower()
-    if (
-        hostname in BLOCKED_HOSTNAMES
-        or hostname.endswith('.localhost')
-        or hostname.endswith('.local')
-        or hostname.endswith('.internal')
-    ):
-        raise ValueError(f'Blocked hostname: {hostname}')
-
-    port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-    cache_key = (hostname, port)
-    now = time.monotonic()
-    with _SAFE_HOST_CACHE_LOCK:
-        expires_at = _SAFE_HOST_CACHE.get(cache_key)
-        if expires_at is not None and expires_at > now:
-            return parsed.geturl()
-
-    try:
-        ip_literal = ipaddress.ip_address(hostname)
-    except ValueError:
-        ip_literal = None
-
-    if ip_literal is not None:
-        if not ip_literal.is_global:
-            raise ValueError(f'Blocked non-public address {hostname}')
-        with _SAFE_HOST_CACHE_LOCK:
-            _SAFE_HOST_CACHE[cache_key] = now + SAFE_HOST_CACHE_TTL_SEC
-        return parsed.geturl()
-
-    try:
-        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ValueError(f'DNS resolution failed for {hostname}: {exc}') from exc
-
-    if not addr_infos:
-        raise ValueError(f'No addresses resolved for {hostname}')
-
-    for _, _, _, _, sockaddr in addr_infos:
-        ip_str = sockaddr[0].split('%', 1)[0]
-        ip_obj = ipaddress.ip_address(ip_str)
-        if not ip_obj.is_global:
-            raise ValueError(f'Blocked non-public address {ip_str} for {hostname}')
-
-    with _SAFE_HOST_CACHE_LOCK:
-        if len(_SAFE_HOST_CACHE) > 500:
-            _SAFE_HOST_CACHE.clear()
-        _SAFE_HOST_CACHE[cache_key] = now + SAFE_HOST_CACHE_TTL_SEC
-
-    return parsed.geturl()
-
-
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    max_repeats = 4
-    max_redirections = 4
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        abs_url = urllib.parse.urljoin(req.full_url, newurl)
-        assert_safe_url(abs_url)
-        return super().redirect_request(req, fp, code, msg, headers, abs_url)
-
-
-if certifi is not None:
-    _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
-    os.environ.setdefault('SSL_CERT_FILE', certifi.where())
-else:
-    _SSL_CTX = ssl.create_default_context()
-
-_OPENER = urllib.request.build_opener(
-    _SafeRedirectHandler(),
-    urllib.request.HTTPSHandler(context=_SSL_CTX),
-)
-
-_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
-if urllib3 is not None:
-    _pool_kwargs = {
-        'maxsize': 8,
-        'cert_reqs': 'CERT_REQUIRED',
-        'retries': False,
-    }
-    if certifi is not None:
-        _pool_kwargs['ca_certs'] = certifi.where()
-    _HTTP_POOL = urllib3.PoolManager(**_pool_kwargs)
-    _FETCH_RETRY_ERRORS = (
-        urllib3.exceptions.HTTPError,
-        http.client.HTTPException,
-        urllib.error.URLError,
-        TimeoutError,
-        ConnectionError,
-        OSError,
-    )
-else:
-    _HTTP_POOL = None
-    _FETCH_RETRY_ERRORS = (
-        http.client.HTTPException,
-        urllib.error.URLError,
-        TimeoutError,
-        ConnectionError,
-        OSError,
-    )
-
-
-def safe_fetch_bytes(raw_url, headers, timeout_sec=15.0, retries=3, byterange=None):
-    validated = assert_safe_url(raw_url)
-    req_headers = dict(headers)
-    if byterange is not None:
-        start_b, end_b = byterange
-        req_headers['Range'] = f'bytes={start_b}-{end_b}'
-
-    last_exc = None
-    for attempt in range(retries):
-        try:
-            if _HTTP_POOL is not None:
-                current_url = validated
-                for hop in range(5):
-                    resp = _HTTP_POOL.request(
-                        'GET',
-                        current_url,
-                        headers=req_headers,
-                        redirect=False,
-                        timeout=timeout_sec,
-                    )
-                    if resp.status in _REDIRECT_STATUSES:
-                        location = resp.headers.get('Location')
-                        if not location:
-                            break
-                        if hop >= 4:
-                            raise urllib.error.HTTPError(
-                                current_url,
-                                resp.status,
-                                'Too many redirects',
-                                resp.headers,
-                                None,
-                            )
-                        abs_url = urllib.parse.urljoin(current_url, location)
-                        current_url = assert_safe_url(abs_url)
-                        continue
-                    if resp.status >= 400:
-                        raise urllib.error.HTTPError(
-                            current_url,
-                            resp.status,
-                            resp.reason or 'HTTP Error',
-                            resp.headers,
-                            None,
-                        )
-                    return resp.data, current_url
-                raise urllib.error.HTTPError(
-                    current_url,
-                    resp.status,
-                    resp.reason or 'Invalid redirect',
-                    resp.headers,
-                    None,
-                )
-
-            req = urllib.request.Request(validated, headers=req_headers)
-            with _OPENER.open(req, timeout=timeout_sec) as resp:
-                return resp.read(), resp.geturl()
-        except _FETCH_RETRY_ERRORS as exc:
-            last_exc = exc
-            if attempt < retries - 1:
-                time.sleep(0.35 * (attempt + 1))
-    raise last_exc
-
-
-def safe_fetch_text(raw_url, headers, timeout_sec=15.0):
-    data, final_url = safe_fetch_bytes(raw_url, headers, timeout_sec=timeout_sec)
-    return data.decode('utf-8', 'ignore'), final_url
-
-
-def parse_attributes(attr_text):
-    attrs = {}
-    for match in ATTR_RE.finditer(attr_text):
-        key = match.group(1)
-        val = match.group(3) if match.group(3) is not None else match.group(2)
-        attrs[key] = val
-    return attrs
-
-
-def parse_byterange(raw_range, prev_end=0):
-    if not raw_range:
-        return None, prev_end
-    cleaned = str(raw_range).strip().strip('"')
-    if '@' in cleaned:
-        len_s, off_s = cleaned.split('@', 1)
-        length = max(0, int(len_s))
-        offset = max(0, int(off_s))
-    else:
-        length = max(0, int(cleaned))
-        offset = max(0, int(prev_end))
-    if length <= 0:
-        return None, offset
-    next_end = offset + length
-    return (offset, next_end - 1), next_end
-
-
-def parse_iv(raw_iv, media_seq):
-    if raw_iv:
-        hex_str = raw_iv.strip()
-        if hex_str.lower().startswith('0x'):
-            hex_str = hex_str[2:]
-        if hex_str:
-            val = int(hex_str, 16)
-            return val.to_bytes(16, 'big')[-16:]
-    return int(media_seq).to_bytes(16, 'big')
-
-
-def decrypt_aes128(raw_bytes, key_bytes, iv_bytes):
-    if len(raw_bytes) < 16 or len(raw_bytes) % 16 != 0:
-        return raw_bytes
-    cipher = Cipher(algorithms.AES(key_bytes), modes.CBC(iv_bytes))
-    decryptor = cipher.decryptor()
-    padded = decryptor.update(raw_bytes) + decryptor.finalize()
-    try:
-        unpadder = crypto_padding.PKCS7(128).unpadder()
-        return unpadder.update(padded) + unpadder.finalize()
-    except Exception:
-        return padded
-
-
-def _select_audio_rendition_uri(audio_groups, group_id):
-    entries = audio_groups.get(group_id) or []
-    if not entries:
-        return None
-    for entry in entries:
-        if entry['default'] and entry['uri']:
-            return entry['uri']
-    for entry in entries:
-        if entry['autoselect'] and entry['uri']:
-            return entry['uri']
-    for entry in entries:
-        if entry['uri']:
-            return entry['uri']
-    return None
-
-
-def parse_hls_segments(stream_url, headers):
-    text, final_url = safe_fetch_text(stream_url, headers)
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-
-    if any(line.startswith('#EXT-X-STREAM-INF') for line in lines):
-        audio_groups = {}
-        variants = []
-        pending_bw = None
-        pending_audio_group = None
-
-        for line in lines:
-            if line.startswith('#EXT-X-MEDIA:'):
-                attrs = parse_attributes(line.split(':', 1)[1])
-                if attrs.get('TYPE', '').upper() == 'AUDIO' and attrs.get('GROUP-ID') and attrs.get('URI'):
-                    group_id = attrs['GROUP-ID']
-                    audio_groups.setdefault(group_id, []).append({
-                        'uri': urllib.parse.urljoin(final_url, attrs['URI']),
-                        'default': attrs.get('DEFAULT', '').upper() == 'YES',
-                        'autoselect': attrs.get('AUTOSELECT', '').upper() == 'YES',
-                    })
-            elif line.startswith('#EXT-X-STREAM-INF'):
-                attrs = parse_attributes(line.split(':', 1)[1] if ':' in line else '')
-                try:
-                    pending_bw = int(attrs.get('BANDWIDTH', '0'))
-                except ValueError:
-                    pending_bw = 99999999
-                pending_audio_group = attrs.get('AUDIO')
-            elif not line.startswith('#'):
-                variants.append((
-                    pending_bw if pending_bw is not None else 99999999,
-                    line,
-                    pending_audio_group,
-                ))
-                pending_bw = None
-                pending_audio_group = None
-
-        if variants:
-            variants.sort(key=lambda item: item[0])
-            _, chosen_uri, chosen_audio_group = variants[0]
-            audio_uri = (
-                _select_audio_rendition_uri(audio_groups, chosen_audio_group)
-                if chosen_audio_group
-                else None
-            )
-            target_url = audio_uri or urllib.parse.urljoin(final_url, chosen_uri)
-            text, final_url = safe_fetch_text(target_url, headers)
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
-
-    media_seq = 0
-    cur_dur = 0.0
-    cur_time = 0.0
-    active_key = None
-    active_init = None
-    pending_byterange = None
-    prev_byterange_end = 0
-    segments = []
-    idx = 0
-
-    for line in lines:
-        if line.startswith('#EXT-X-MEDIA-SEQUENCE:'):
-            try:
-                media_seq = int(line.split(':', 1)[1].strip())
-            except ValueError:
-                pass
-        elif line.startswith('#EXT-X-KEY:'):
-            attrs = parse_attributes(line.split(':', 1)[1])
-            method = attrs.get('METHOD', 'NONE').upper()
-            if method == 'NONE':
-                active_key = None
-            elif method == 'AES-128' and attrs.get('URI'):
-                key_url = urllib.parse.urljoin(final_url, attrs['URI'])
-                active_key = {
-                    'method': 'AES-128',
-                    'uri': key_url,
-                    'iv': attrs.get('IV'),
-                }
-            else:
-                raise ValueError(f'Unsupported HLS encryption method: {method}')
-        elif line.startswith('#EXT-X-MAP:'):
-            attrs = parse_attributes(line.split(':', 1)[1])
-            if attrs.get('URI'):
-                init_url = urllib.parse.urljoin(final_url, attrs['URI'])
-                init_range = None
-                if attrs.get('BYTERANGE'):
-                    try:
-                        init_range, _ = parse_byterange(attrs['BYTERANGE'], 0)
-                    except ValueError:
-                        init_range = None
-                active_init = {
-                    'url': init_url,
-                    'byterange': init_range,
-                    'key': dict(active_key) if active_key else None,
-                }
-        elif line.startswith('#EXT-X-BYTERANGE:'):
-            try:
-                pending_byterange, prev_byterange_end = parse_byterange(
-                    line.split(':', 1)[1], prev_byterange_end
-                )
-            except ValueError:
-                pending_byterange = None
-        elif line.startswith('#EXTINF:'):
-            try:
-                cur_dur = max(0.0, float(line.split(':', 1)[1].split(',', 1)[0]))
-            except ValueError:
-                cur_dur = 4.0
-        elif not line.startswith('#'):
-            seg_url = urllib.parse.urljoin(final_url, line)
-            seg_end = cur_time + cur_dur
-            segments.append({
-                'seq': media_seq + idx,
-                'url': seg_url,
-                'start': cur_time,
-                'end': seg_end,
-                'dur': cur_dur,
-                'key': dict(active_key) if active_key else None,
-                'init': dict(active_init) if active_init else None,
-                'byterange': pending_byterange,
-            })
-            pending_byterange = None
-            cur_time = seg_end
-            cur_dur = 0.0
-            idx += 1
-
-    return segments, cur_time
-
-
-def is_window_covered(win_start, win_end, skip_ranges):
-    for rs, re_end in skip_ranges:
-        if rs <= win_start + 0.5 and re_end >= win_end - 0.5:
-            return True
-    return False
-
-
-def is_segment_covered(seg_start, seg_end, skip_ranges):
-    mid = (float(seg_start) + float(seg_end)) * 0.5
-    for rs, re_end in skip_ranges:
-        if rs - 0.2 <= mid <= re_end + 0.2:
-            return True
-    return False
-
-
-def normalize_skip_ranges(skip_ranges):
-    parsed = []
-    if isinstance(skip_ranges, list):
-        for pair in skip_ranges:
-            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
-                try:
-                    rs = float(pair[0])
-                    re_end = float(pair[1])
-                except (TypeError, ValueError):
-                    continue
-                if re_end > rs:
-                    parsed.append((max(0.0, rs), re_end))
-    if not parsed:
-        return []
-    parsed.sort(key=lambda item: item[0])
-    merged = [parsed[0]]
-    for rs, re_end in parsed[1:]:
-        prev_s, prev_e = merged[-1]
-        if rs <= prev_e + 1.0:
-            merged[-1] = (prev_s, max(prev_e, re_end))
-        else:
-            merged.append((rs, re_end))
-    return merged
-
-
-def _find_covering_range(ts, skip_ranges):
-    for rs, re_end in skip_ranges:
-        if rs - 0.2 <= ts <= re_end + 0.2:
-            return (rs, re_end)
-    return None
-
-
-def build_hls_windows(segments, start_sec, first_win_sec, win_sec, max_dur_sec, skip_ranges=None):
-    if not segments:
-        return []
-
-    clean_skip = normalize_skip_ranges(skip_ranges)
-
-    start_idx = 0
-    for i, seg in enumerate(segments):
-        if seg['end'] > start_sec:
-            start_idx = i
-            break
-    else:
-        start_idx = max(0, len(segments) - 1)
-
-    def group_range(begin_i, end_i):
-        windows = []
-        cursor = begin_i
-        target_dur = first_win_sec
-        while cursor < end_i:
-            if clean_skip and is_segment_covered(segments[cursor]['start'], segments[cursor]['end'], clean_skip):
-                cursor += 1
-                continue
-            group = []
-            acc = 0.0
-            while cursor < end_i and (acc < target_dur or not group):
-                seg = segments[cursor]
-                if clean_skip and is_segment_covered(seg['start'], seg['end'], clean_skip):
-                    break
-                group.append(seg)
-                acc += seg['dur']
-                cursor += 1
-            if group:
-                windows.append(group)
-                target_dur = win_sec
-        return windows
-
-    ordered = group_range(start_idx, len(segments))
-    if start_idx > 0:
-        ordered.extend(group_range(0, start_idx))
-
-    if clean_skip:
-        ordered = [
-            group
-            for group in ordered
-            if not is_window_covered(float(group[0]['start']), float(group[-1]['end']), clean_skip)
-        ]
-
-    budget_limit = float(max_dur_sec or 0.0)
-    if not ordered or budget_limit <= 0.0:
-        return ordered
-
-    budgeted = []
-    budget_acc = 0.0
-    for group in ordered:
-        if budgeted and budget_acc >= budget_limit:
-            break
-        budgeted.append(group)
-        window_dur = sum(float(s.get('dur', 0.0)) for s in group)
-        if window_dur <= 0.0:
-            window_dur = max(0.0, float(group[-1]['end']) - float(group[0]['start']))
-        budget_acc += window_dur
-    return budgeted
-
-
-def decode_segment_bytes(raw_bytes):
-    resampler = av.AudioResampler(format='fltp', layout='mono', rate=16000)
-    parts = []
-    with av.open(io.BytesIO(raw_bytes)) as container:
-        if not container.streams.audio:
-            return np.zeros(0, dtype=np.float32)
-        stream = container.streams.audio[0]
-        for frame in container.decode(stream):
-            for resampled in resampler.resample(frame):
-                arr = resampled.to_ndarray()
-                if arr.size > 0:
-                    parts.append(arr[0].astype(np.float32, copy=False))
-        for resampled in resampler.resample(None):
-            arr = resampled.to_ndarray()
-            if arr.size > 0:
-                parts.append(arr[0].astype(np.float32, copy=False))
-    return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
-
-
-def make_window_time_map(win_start, seg_map):
-    if not seg_map:
-        return lambda t: win_start + float(t)
-
-    def map_time(t):
-        tf = float(t)
-        if tf <= seg_map[0][0]:
-            return seg_map[0][2]
-        if tf >= seg_map[-1][1]:
-            return seg_map[-1][3]
-        for i, (buf_start, buf_end, seg_start, seg_end) in enumerate(seg_map):
-            if buf_start <= tf <= buf_end:
-                span = buf_end - buf_start
-                if span <= 0.0:
-                    return seg_start
-                ratio = (tf - buf_start) / span
-                return seg_start + ratio * (seg_end - seg_start)
-            if i + 1 < len(seg_map):
-                next_buf_start, _, next_seg_start, _ = seg_map[i + 1]
-                if buf_end < tf < next_buf_start:
-                    gap = next_buf_start - buf_end
-                    ratio = (tf - buf_end) / gap if gap > 0.0 else 0.0
-                    return seg_end + ratio * (next_seg_start - seg_end)
-        return seg_map[-1][3]
-
-    return map_time
 
 
 CJK_CHAR_RE = re.compile(r'[\u4e00-\u9fff]')
@@ -946,9 +413,6 @@ def split_long_segment(start_ts, end_ts, text, max_dur=7.5, max_chars=90):
 
 _SENTENCE_END_CHARS = set('。！？；.!?;')
 _CLAUSE_END_CHARS = set('，,、：:')
-_SAMPLE_RATE = 16000
-_MIN_F0_HZ = 65.0
-_MAX_F0_HZ = 380.0
 _DEFAULT_CUDA_BATCH_SIZE = 8
 _MIN_SMALL_VRAM_BYTES = int(2.2 * 1024 * 1024 * 1024)
 _CUDA_RUNTIME_ERROR_RE = re.compile(
@@ -1031,185 +495,6 @@ def _build_initial_prompt(locked_lang, title_hint='', source_lang_hint='', gloss
     else:
         prompt = f'Movie subtitles: {clean_hint[:80]}.'
     return prompt[:160]
-
-
-def extract_segment_acoustics(audio, local_start, local_end, sample_rate=_SAMPLE_RATE):
-    if np is None or audio is None or getattr(audio, 'size', 0) < 800:
-        return None
-    try:
-        s_idx = max(0, int(round(float(local_start) * sample_rate)))
-        e_idx = min(int(audio.size), int(round(float(local_end) * sample_rate)))
-    except (TypeError, ValueError):
-        return None
-    if e_idx - s_idx < 800:
-        return None
-
-    clip = audio[s_idx:e_idx]
-    max_samples = int(4.0 * sample_rate)
-    if clip.size > max_samples:
-        offset = (clip.size - max_samples) // 2
-        clip = clip[offset:offset + max_samples]
-
-    frame_len = 512
-    hop = 256
-    if clip.size < frame_len:
-        return None
-
-    n_frames = 1 + (clip.size - frame_len) // hop
-    if n_frames <= 0:
-        return None
-    max_frames = 36
-    if n_frames > max_frames:
-        indices = np.linspace(0, n_frames - 1, max_frames, dtype=np.int32)
-    else:
-        indices = np.arange(n_frames, dtype=np.int32)
-
-    offsets = indices * hop
-    frames = np.stack([clip[off:off + frame_len] for off in offsets], axis=0).astype(np.float32, copy=False)
-    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
-    max_rms = float(np.max(rms)) if rms.size else 0.0
-    if max_rms < 0.01:
-        return None
-
-    active_mask = rms >= max(0.012, max_rms * 0.25)
-    active_frames = frames[active_mask]
-    active_rms = rms[active_mask]
-    if active_frames.shape[0] == 0:
-        return None
-
-    window = np.hanning(frame_len).astype(np.float32)
-    centered = (active_frames - np.mean(active_frames, axis=1, keepdims=True)) * window[None, :]
-    n_fft = 1024
-    spec = np.fft.rfft(centered, n=n_fft, axis=1)
-    power = (spec.real * spec.real) + (spec.imag * spec.imag)
-    acf = np.fft.irfft(power, n=n_fft, axis=1)[:, :frame_len]
-
-    min_lag = max(2, int(sample_rate / _MAX_F0_HZ))
-    max_lag = min(frame_len - 2, int(sample_rate / _MIN_F0_HZ))
-    if max_lag <= min_lag:
-        return None
-
-    mag = np.sqrt(power + 1e-12)
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate).astype(np.float32)
-
-    f0_vals = []
-    centroid_vals = []
-    for i in range(acf.shape[0]):
-        zero_lag = float(acf[i, 0])
-        if zero_lag <= 1e-9:
-            continue
-        region = acf[i, min_lag:max_lag + 1]
-        rel_peak = int(np.argmax(region))
-        peak_lag = min_lag + rel_peak
-        peak_val = float(acf[i, peak_lag]) / zero_lag
-        if peak_val < 0.35:
-            continue
-        refined_lag = float(peak_lag)
-        if 1 <= peak_lag < frame_len - 1:
-            y0 = float(acf[i, peak_lag - 1])
-            y1 = float(acf[i, peak_lag])
-            y2 = float(acf[i, peak_lag + 1])
-            denom = (y0 - 2.0 * y1 + y2)
-            if abs(denom) > 1e-9:
-                delta = 0.5 * (y0 - y2) / denom
-                if -0.5 <= delta <= 0.5:
-                    refined_lag += delta
-        f0 = float(sample_rate) / refined_lag
-        if _MIN_F0_HZ <= f0 <= _MAX_F0_HZ:
-            f0_vals.append(f0)
-            mag_sum = float(np.sum(mag[i]))
-            if mag_sum > 1e-9:
-                centroid_vals.append(float(np.sum(freqs * mag[i]) / mag_sum))
-
-    if len(f0_vals) < 2:
-        return None
-
-    return {
-        'f0': float(np.median(f0_vals)),
-        'centroid': float(np.median(centroid_vals)) if centroid_vals else 1600.0,
-        'energy': float(np.mean(active_rms)),
-    }
-
-
-def classify_acoustic_profile(f0, centroid=1600.0):
-    if f0 < 155.0:
-        gender = 'male'
-    elif f0 >= 175.0:
-        gender = 'female'
-    elif centroid >= 1950.0:
-        gender = 'female'
-    elif centroid <= 1550.0:
-        gender = 'male'
-    else:
-        gender = 'unknown'
-
-    if f0 < 125.0:
-        pitch_band = 'deep'
-    elif f0 < 205.0:
-        pitch_band = 'mid'
-    else:
-        pitch_band = 'high'
-    return gender, pitch_band
-
-
-class EpisodeSpeakerClusterer:
-    def __init__(self, max_speakers=6, merge_threshold=2.8):
-        self.max_speakers = max(1, int(max_speakers))
-        self.merge_threshold = float(merge_threshold)
-        self.clusters = []
-
-    def assign(self, acoustics):
-        if not acoustics:
-            return None
-        f0 = float(acoustics['f0'])
-        centroid = float(acoustics.get('centroid', 1600.0))
-        energy = float(acoustics.get('energy', 0.05))
-        log_f0 = math.log2(max(_MIN_F0_HZ, f0))
-
-        best_idx = -1
-        best_dist = float('inf')
-        for idx, cluster in enumerate(self.clusters):
-            pitch_semitones = abs(12.0 * (log_f0 - cluster['log_f0']))
-            centroid_diff = abs(centroid - cluster['centroid']) / 900.0
-            dist = pitch_semitones + 1.2 * centroid_diff
-            if dist < best_dist:
-                best_dist = dist
-                best_idx = idx
-
-        if best_idx >= 0 and best_dist <= self.merge_threshold:
-            cluster = self.clusters[best_idx]
-            n = cluster['count'] + 1
-            alpha = min(0.35, 1.0 / n)
-            cluster['log_f0'] = (1.0 - alpha) * cluster['log_f0'] + alpha * log_f0
-            cluster['centroid'] = (1.0 - alpha) * cluster['centroid'] + alpha * centroid
-            cluster['energy'] = (1.0 - alpha) * cluster['energy'] + alpha * energy
-            cluster['count'] = n
-            chosen = cluster
-        elif len(self.clusters) < self.max_speakers:
-            chosen = {
-                'id': f'spk_{len(self.clusters) + 1}',
-                'log_f0': log_f0,
-                'centroid': centroid,
-                'energy': energy,
-                'count': 1,
-            }
-            self.clusters.append(chosen)
-        else:
-            chosen = self.clusters[best_idx]
-            if best_dist <= 4.5:
-                n = chosen['count'] + 1
-                alpha = min(0.2, 1.0 / n)
-                chosen['log_f0'] = (1.0 - alpha) * chosen['log_f0'] + alpha * log_f0
-                chosen['centroid'] = (1.0 - alpha) * chosen['centroid'] + alpha * centroid
-                chosen['count'] = n
-
-        center_f0 = 2.0 ** chosen['log_f0']
-        gender, pitch_band = classify_acoustic_profile(center_f0, chosen['centroid'])
-        return {
-            'speaker': chosen['id'],
-            'gender': gender,
-            'pitchBand': pitch_band,
-        }
 
 
 def _extract_valid_words(words):
@@ -1580,6 +865,15 @@ def _transcribe_with_fallback(
         )
 
 
+def _create_speaker_clusterer(cfg):
+    if np is None:
+        return None
+    raw_state = cfg.get('speakerClusterState') if isinstance(cfg, dict) else None
+    if isinstance(raw_state, dict):
+        return EpisodeSpeakerClusterer.from_state(raw_state)
+    return EpisodeSpeakerClusterer()
+
+
 def run_hls_pipeline(
     cfg,
     state,
@@ -1632,10 +926,14 @@ def run_hls_pipeline(
     init_cache = {}
     locked_lang = str(cfg.get('lockedLanguage') or '').strip() or None
     consecutive_mid_lang = {'lang': None, 'count': 0}
-    speaker_clusterer = EpisodeSpeakerClusterer() if np is not None else None
+    speaker_clusterer = _create_speaker_clusterer(cfg)
     processed_sec = 0.0
     consecutive_failed_windows = 0
     emitted_transcribing = False
+
+    def save_speaker_state():
+        if speaker_clusterer is not None and isinstance(cfg, dict):
+            cfg['speakerClusterState'] = speaker_clusterer.to_state()
 
     def get_key_bytes(key_info):
         key_uri = key_info['uri']
@@ -1695,95 +993,99 @@ def run_hls_pipeline(
             pad_samples = int(max(0.0, float(seg.get('dur', 0.0))) * 16000)
             return np.zeros(pad_samples, dtype=np.float32), False
 
-    if windows:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as seg_pool, \
-                concurrent.futures.ThreadPoolExecutor(max_workers=1) as prefetch_pool:
-            def load_window(group):
-                if is_cancelled():
-                    return np.zeros(0, dtype=np.float32), True, []
-                decoded_results = list(seg_pool.map(fetch_and_decode, group))
-                ok_count = sum(1 for _, ok in decoded_results if ok)
-                all_failed = len(decoded_results) > 0 and ok_count == 0
-                non_empty = []
-                seg_map = []
-                buf_cursor = 0.0
-                for seg, (arr, _) in zip(group, decoded_results):
-                    if arr.size > 0:
-                        dur_actual = arr.size / 16000.0
-                        seg_map.append((
-                            buf_cursor,
-                            buf_cursor + dur_actual,
-                            float(seg['start']),
-                            float(seg['end']),
-                        ))
-                        buf_cursor += dur_actual
-                        non_empty.append(arr)
-                audio = np.concatenate(non_empty) if non_empty else np.zeros(0, dtype=np.float32)
-                return audio, all_failed, seg_map
+    try:
+        if windows:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as seg_pool, \
+                    concurrent.futures.ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+                def load_window(group):
+                    if is_cancelled():
+                        return np.zeros(0, dtype=np.float32), True, []
+                    decoded_results = list(seg_pool.map(fetch_and_decode, group))
+                    ok_count = sum(1 for _, ok in decoded_results if ok)
+                    all_failed = len(decoded_results) > 0 and ok_count == 0
+                    non_empty = []
+                    seg_map = []
+                    buf_cursor = 0.0
+                    for seg, (arr, _) in zip(group, decoded_results):
+                        if arr.size > 0:
+                            dur_actual = arr.size / 16000.0
+                            seg_map.append((
+                                buf_cursor,
+                                buf_cursor + dur_actual,
+                                float(seg['start']),
+                                float(seg['end']),
+                            ))
+                            buf_cursor += dur_actual
+                            non_empty.append(arr)
+                    audio = np.concatenate(non_empty) if non_empty else np.zeros(0, dtype=np.float32)
+                    return audio, all_failed, seg_map
 
-            next_future = prefetch_pool.submit(load_window, windows[0])
-            for idx, group in enumerate(windows):
-                if is_cancelled():
-                    next_future.cancel()
-                    return
-                audio, all_failed, seg_map = next_future.result()
-                if is_cancelled():
-                    return
-                if idx + 1 < len(windows):
-                    next_future = prefetch_pool.submit(load_window, windows[idx + 1])
+                next_future = prefetch_pool.submit(load_window, windows[0])
+                for idx, group in enumerate(windows):
+                    if is_cancelled():
+                        next_future.cancel()
+                        return
+                    audio, all_failed, seg_map = next_future.result()
+                    if is_cancelled():
+                        return
+                    if idx + 1 < len(windows):
+                        next_future = prefetch_pool.submit(load_window, windows[idx + 1])
 
-                win_start = float(group[0]['start'])
-                win_end = float(group[-1]['end'])
-                win_dur = max(0.0, win_end - win_start)
+                    win_start = float(group[0]['start'])
+                    win_end = float(group[-1]['end'])
+                    win_dur = max(0.0, win_end - win_start)
 
-                if all_failed:
-                    consecutive_failed_windows += 1
+                    if all_failed:
+                        consecutive_failed_windows += 1
+                        emit_fn({
+                            'type': 'batch',
+                            'language': locked_lang or 'und',
+                            'windowStart': round(win_start, 3),
+                            'windowEnd': round(win_end, 3),
+                            'duration': round(total_duration, 3),
+                            'processedSeconds': round(processed_sec, 3),
+                            'failedWindow': True,
+                            'segments': [],
+                        })
+                        if consecutive_failed_windows >= 3:
+                            raise ValueError('Failed to fetch/decode HLS segments for 3 consecutive windows')
+                        continue
+
+                    consecutive_failed_windows = 0
+                    if not emitted_transcribing:
+                        emitted_transcribing = True
+                        emit_fn({'type': 'status', 'stage': 'transcribing'})
+                    time_map_fn = make_window_time_map(win_start, seg_map)
+                    cues, locked_lang, batch_lang = _transcribe_with_fallback(
+                        state,
+                        audio,
+                        win_start,
+                        locked_lang,
+                        title_hint,
+                        beam_size=beam_size,
+                        consecutive_mid_lang=consecutive_mid_lang,
+                        source_lang_hint=source_lang_hint,
+                        glossary_terms=glossary_terms,
+                        time_map_fn=time_map_fn,
+                        emit_fn=emit_fn,
+                        speaker_clusterer=speaker_clusterer,
+                    )
+                    save_speaker_state()
+                    if is_cancelled():
+                        return
+                    processed_sec = min(effective_total, processed_sec + win_dur)
+
                     emit_fn({
                         'type': 'batch',
-                        'language': locked_lang or 'und',
+                        'language': batch_lang,
                         'windowStart': round(win_start, 3),
                         'windowEnd': round(win_end, 3),
                         'duration': round(total_duration, 3),
                         'processedSeconds': round(processed_sec, 3),
-                        'failedWindow': True,
-                        'segments': [],
+                        'segments': cues,
                     })
-                    if consecutive_failed_windows >= 3:
-                        raise ValueError('Failed to fetch/decode HLS segments for 3 consecutive windows')
-                    continue
-
-                consecutive_failed_windows = 0
-                if not emitted_transcribing:
-                    emitted_transcribing = True
-                    emit_fn({'type': 'status', 'stage': 'transcribing'})
-                time_map_fn = make_window_time_map(win_start, seg_map)
-                cues, locked_lang, batch_lang = _transcribe_with_fallback(
-                    state,
-                    audio,
-                    win_start,
-                    locked_lang,
-                    title_hint,
-                    beam_size=beam_size,
-                    consecutive_mid_lang=consecutive_mid_lang,
-                    source_lang_hint=source_lang_hint,
-                    glossary_terms=glossary_terms,
-                    time_map_fn=time_map_fn,
-                    emit_fn=emit_fn,
-                    speaker_clusterer=speaker_clusterer,
-                )
-                if is_cancelled():
-                    return
-                processed_sec = min(effective_total, processed_sec + win_dur)
-
-                emit_fn({
-                    'type': 'batch',
-                    'language': batch_lang,
-                    'windowStart': round(win_start, 3),
-                    'windowEnd': round(win_end, 3),
-                    'duration': round(total_duration, 3),
-                    'processedSeconds': round(processed_sec, 3),
-                    'segments': cues,
-                })
+    finally:
+        save_speaker_state()
 
     if is_cancelled():
         return
@@ -1793,24 +1095,6 @@ def run_hls_pipeline(
         'duration': round(total_duration, 3),
         'processedSeconds': round(processed_sec, 3),
     })
-
-
-def _has_uncovered_in_range(range_start, range_end, skip_ranges):
-    cur = max(0.0, float(range_start))
-    limit = float(range_end)
-    if limit - cur < 0.5:
-        return False
-    if not skip_ranges:
-        return True
-    for rs, re_end in skip_ranges:
-        if re_end <= cur:
-            continue
-        if rs > cur + 0.5:
-            return True
-        cur = max(cur, re_end)
-        if cur >= limit - 0.5:
-            return False
-    return cur < limit - 0.5
 
 
 def run_direct_media_pipeline(
@@ -1848,11 +1132,15 @@ def run_direct_media_pipeline(
 
     locked_lang = str(cfg.get('lockedLanguage') or '').strip() or None
     consecutive_mid_lang = {'lang': None, 'count': 0}
-    speaker_clusterer = EpisodeSpeakerClusterer() if np is not None else None
+    speaker_clusterer = _create_speaker_clusterer(cfg)
     processed_sec = 0.0
     chunk_queue = queue.Queue(maxsize=2)
     stop_event = threading.Event()
     meta = {'duration': 0.0, 'error': None}
+
+    def save_speaker_state():
+        if speaker_clusterer is not None and isinstance(cfg, dict):
+            cfg['speakerClusterState'] = speaker_clusterer.to_state()
 
     def should_stop():
         return stop_event.is_set() or is_cancelled()
@@ -2065,6 +1353,7 @@ def run_direct_media_pipeline(
                 emit_fn=emit_fn,
                 speaker_clusterer=speaker_clusterer,
             )
+            save_speaker_state()
             if is_cancelled():
                 stop_event.set()
                 break
@@ -2083,6 +1372,7 @@ def run_direct_media_pipeline(
                 stop_event.set()
                 break
     finally:
+        save_speaker_state()
         stop_event.set()
         decoder_thread.join(timeout=2.0)
 
@@ -2097,6 +1387,106 @@ def run_direct_media_pipeline(
         'duration': round(max(meta['duration'], processed_sec), 3),
         'processedSeconds': round(processed_sec, 3),
     })
+
+
+def run_vad_only(cfg, emit_fn=emit):
+    if av is None or np is None:
+        raise RuntimeError('Missing av or numpy for VAD audio analysis')
+
+    stream_url = str(cfg.get('streamUrl') or '').strip()
+    if not stream_url:
+        raise ValueError('streamUrl is required')
+    stream_type = str(cfg.get('streamType') or '').strip().lower()
+    is_hls = stream_type == 'hls' or stream_url.split('?', 1)[0].lower().endswith('.m3u8')
+    headers = sanitize_headers(cfg.get('headers'))
+    max_sec = max(5.0, min(120.0, float(cfg.get('maxDurationSeconds', 60.0) or 60.0)))
+    max_samples = int(max_sec * _SAMPLE_RATE)
+
+    if is_hls:
+        segments, _ = parse_hls_segments(stream_url, headers)
+        if not segments:
+            raise ValueError('No playable segments found in HLS playlist')
+        selected = []
+        acc = 0.0
+        for seg in segments:
+            selected.append(seg)
+            acc += float(seg.get('dur', 0.0))
+            if acc >= max_sec:
+                break
+        key_cache = {}
+        init_cache = {}
+        parts = []
+        total_samples = 0
+        for seg in selected:
+            raw_bytes, _ = safe_fetch_bytes(
+                seg['url'],
+                headers,
+                timeout_sec=10.0,
+                retries=2,
+                byterange=seg.get('byterange'),
+            )
+            key_info = seg.get('key')
+            if key_info and key_info.get('method') == 'AES-128':
+                key_uri = key_info['uri']
+                if key_uri not in key_cache:
+                    key_cache[key_uri] = safe_fetch_bytes(key_uri, headers, timeout_sec=10.0, retries=2)[0]
+                iv_bytes = parse_iv(key_info.get('iv'), seg['seq'])
+                raw_bytes = decrypt_aes128(raw_bytes, key_cache[key_uri], iv_bytes)
+            if seg.get('init'):
+                init_info = seg['init']
+                init_key = (init_info['url'], init_info.get('byterange'))
+                if init_key not in init_cache:
+                    init_bytes, _ = safe_fetch_bytes(
+                        init_info['url'],
+                        headers,
+                        timeout_sec=10.0,
+                        retries=2,
+                        byterange=init_info.get('byterange'),
+                    )
+                    if init_info.get('key') and init_info['key'].get('method') == 'AES-128':
+                        k_uri = init_info['key']['uri']
+                        if k_uri not in key_cache:
+                            key_cache[k_uri] = safe_fetch_bytes(k_uri, headers, timeout_sec=10.0, retries=2)[0]
+                        init_bytes = decrypt_aes128(init_bytes, key_cache[k_uri], parse_iv(init_info['key'].get('iv'), 0))
+                    init_cache[init_key] = init_bytes
+                raw_bytes = init_cache[init_key] + raw_bytes
+            arr = decode_segment_bytes(raw_bytes)
+            if arr.size > 0:
+                parts.append(arr)
+                total_samples += arr.size
+                if total_samples >= max_samples:
+                    break
+        audio = np.concatenate(parts)[:max_samples] if parts else np.zeros(0, dtype=np.float32)
+    else:
+        validated_url = assert_safe_url(stream_url)
+        header_blob = ''.join(f'{k}: {v}\r\n' for k, v in headers.items())
+        open_opts = {'rw_timeout': '12000000', 'headers': header_blob}
+        resampler = av.AudioResampler(format='fltp', layout='mono', rate=_SAMPLE_RATE)
+        parts = []
+        total_samples = 0
+        with av.open(validated_url, options=open_opts) as container:
+            if not container.streams.audio:
+                raise ValueError('No audio stream found in media')
+            stream = container.streams.audio[0]
+            for frame in container.decode(stream):
+                for resampled in resampler.resample(frame):
+                    arr = resampled.to_ndarray()
+                    if arr.size > 0:
+                        samples = arr[0].astype(np.float32, copy=False)
+                        parts.append(samples)
+                        total_samples += samples.shape[0]
+                if total_samples >= max_samples:
+                    break
+        audio = np.concatenate(parts)[:max_samples] if parts else np.zeros(0, dtype=np.float32)
+
+    intervals = detect_speech_intervals_vad(audio, sample_rate=_SAMPLE_RATE)
+    duration_sec = round(audio.size / float(_SAMPLE_RATE), 3) if audio.size else 0.0
+    emit_fn({
+        'type': 'vad',
+        'intervals': intervals,
+        'duration': duration_sec,
+    })
+    return intervals
 
 
 def _probe_cuda_dlls():
@@ -2491,6 +1881,7 @@ def run_persistent_worker():
     pending_job = {'entry': None}
     active_job = {'job_id': None, 'cancel_event': None}
     job_configs = {}
+    job_speaker_states = {}
     model_state = {'model': None}
 
     def worker_loop():
@@ -2515,19 +1906,34 @@ def run_persistent_worker():
                 pending_job['entry'] = None
                 active_job['job_id'] = entry['jobId']
                 active_job['cancel_event'] = entry['cancelEvent']
+                saved_speaker_state = job_speaker_states.get(entry['jobId'])
 
             job_id = entry['jobId']
             run_id = entry.get('runId')
-            cfg = entry['config']
+            cfg = dict(entry['config'])
+            if saved_speaker_state and 'speakerClusterState' not in cfg:
+                cfg['speakerClusterState'] = saved_speaker_state
             cancel_ev = entry['cancelEvent']
             job_emit = _make_job_emitter(job_id=job_id, run_id=run_id)
             try:
-                _execute_asr_job(cfg, model_state, cancel_event=cancel_ev, emit_fn=job_emit)
+                _execute_asr_job(
+                    cfg,
+                    model_state,
+                    cancel_event=cancel_ev,
+                    emit_fn=job_emit,
+                )
             except Exception as exc:
                 if not cancel_ev.is_set():
                     job_emit({'type': 'error', 'message': str(exc)})
             finally:
                 with cond:
+                    updated_speaker_state = cfg.get('speakerClusterState')
+                    if isinstance(updated_speaker_state, dict) and updated_speaker_state.get('clusters'):
+                        job_speaker_states[job_id] = updated_speaker_state
+                        if len(job_speaker_states) > 64:
+                            oldest_s_key = next(iter(job_speaker_states))
+                            if oldest_s_key != job_id:
+                                job_speaker_states.pop(oldest_s_key, None)
                     if active_job['cancel_event'] is cancel_ev:
                         active_job['job_id'] = None
                         active_job['cancel_event'] = None
@@ -2573,6 +1979,7 @@ def run_persistent_worker():
                         oldest_key = next(iter(job_configs))
                         if oldest_key != job_id:
                             job_configs.pop(oldest_key, None)
+                            job_speaker_states.pop(oldest_key, None)
                     if active_job['cancel_event'] is not None:
                         active_job['cancel_event'].set()
                     if pending_job['entry'] is not None:
@@ -2645,6 +2052,23 @@ def run_persistent_worker():
 
 
 def main():
+    args = sys.argv[1:]
+    if '--vad-only' in args:
+        vad_missing = [dep for dep in ('av', 'numpy', 'certifi', 'cryptography') if dep in _MISSING_DEPS]
+        if vad_missing:
+            emit({
+                'type': 'error',
+                'message': f"Missing Python VAD dependencies: {', '.join(vad_missing)}",
+            })
+            sys.exit(1)
+        raw_input = sys.stdin.read().strip()
+        if not raw_input:
+            emit({'type': 'error', 'message': 'Missing VAD configuration on stdin'})
+            sys.exit(1)
+        cfg = json.loads(raw_input)
+        run_vad_only(cfg)
+        return
+
     if _MISSING_DEPS:
         emit({
             'type': 'error',
@@ -2652,7 +2076,7 @@ def main():
         })
         sys.exit(1)
 
-    if '--worker' in sys.argv[1:]:
+    if '--worker' in args:
         run_persistent_worker()
         return
 

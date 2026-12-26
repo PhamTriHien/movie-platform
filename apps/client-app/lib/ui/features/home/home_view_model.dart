@@ -8,6 +8,7 @@ import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/playback_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
+import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/viewer_profile.dart';
@@ -20,6 +21,7 @@ class HomeViewModel extends ChangeNotifier {
     required this._authSession,
     this.playbackRepository,
     this.profileRepository,
+    this._settingsRepository,
     this.commercialRepository,
     this.coinRepository,
     this.userSyncRepository,
@@ -34,11 +36,15 @@ class HomeViewModel extends ChangeNotifier {
     _lastWatchlistVersion = activityBus?.watchlistVersion ?? 0;
     _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
     _lastNotificationsVersion = activityBus?.notificationsVersion ?? 0;
+    _lastTasteGenres = _settingsRepository?.current.tasteGenres ?? const [];
+    _lastTastePickerDismissed =
+        _settingsRepository?.current.tastePickerDismissed ?? false;
     if (_lastIsKids) {
       selectedLatestCategory = 'animation';
     }
     _authSession.addListener(_onAuthChanged);
     profileRepository?.addListener(_onProfileChanged);
+    _settingsRepository?.addListener(_onSettingsChanged);
     coinRepository?.addListener(_onCoinChanged);
     userSyncRepository?.addListener(_onSyncChanged);
     activityBus?.addListener(_onActivityBusChanged);
@@ -49,6 +55,7 @@ class HomeViewModel extends ChangeNotifier {
   final AuthSessionPort _authSession;
   final PlaybackRepository? playbackRepository;
   final ProfileRepository? profileRepository;
+  SettingsRepository? _settingsRepository;
   final CommercialRepository? commercialRepository;
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
@@ -64,6 +71,50 @@ class HomeViewModel extends ChangeNotifier {
   int _lastWatchlistVersion = 0;
   int _lastEntitlementVersion = 0;
   int _lastNotificationsVersion = 0;
+  List<String> _lastTasteGenres = const [];
+  bool _lastTastePickerDismissed = false;
+  bool _hasLoadedInitialActivity = false;
+
+  void attachSettingsRepository(SettingsRepository? repo) {
+    if (_disposed || identical(_settingsRepository, repo)) return;
+    _settingsRepository?.removeListener(_onSettingsChanged);
+    _settingsRepository = repo;
+    _lastTasteGenres = repo?.current.tasteGenres ?? const [];
+    _lastTastePickerDismissed = repo?.current.tastePickerDismissed ?? false;
+    _settingsRepository?.addListener(_onSettingsChanged);
+    if (_lastTasteGenres.isNotEmpty &&
+        recommendedTitles.isEmpty &&
+        catalog != null) {
+      unawaited(_reloadRecommendationsAndNotify());
+    } else {
+      notifyListeners();
+    }
+  }
+
+  void _onSettingsChanged() {
+    if (_disposed) return;
+    final repo = _settingsRepository;
+    if (repo == null) return;
+    final nextGenres = repo.current.tasteGenres;
+    final nextDismissed = repo.current.tastePickerDismissed;
+    final genresChanged = !listEquals(nextGenres, _lastTasteGenres);
+    final dismissedChanged = nextDismissed != _lastTastePickerDismissed;
+    if (!genresChanged && !dismissedChanged) return;
+    _lastTasteGenres = nextGenres;
+    _lastTastePickerDismissed = nextDismissed;
+    if (genresChanged) {
+      unawaited(_reloadRecommendationsAndNotify());
+    } else {
+      notifyListeners();
+    }
+  }
+
+  Future<void> _reloadRecommendationsAndNotify() async {
+    await _loadRecommendations();
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
 
   final Map<String, Timer> _pendingDismissTimers = {};
   final Map<String, ({ContinueWatchingItem item, int index})>
@@ -252,14 +303,25 @@ class HomeViewModel extends ChangeNotifier {
     (key: 'archive', label: 'Kinh điển'),
   ];
 
+  static const List<({String key, String label})> moodFilterOptions = [
+    (key: 'all', label: 'Tất cả'),
+    (key: 'light', label: 'Giải trí nhẹ'),
+    (key: 'intense', label: 'Kịch tính'),
+    (key: 'family', label: 'Gia đình'),
+    (key: 'weekend', label: 'Cày cuối tuần'),
+    (key: 'animation', label: 'Hoạt hình'),
+  ];
+
   bool isLoading = false;
   bool isRefreshing = false;
   bool isLoadingLatest = false;
+  bool isSavingTasteGenres = false;
   String? errorMessage;
   String? latestErrorMessage;
   HomeCatalogResponse? catalog;
   List<TitleSummary> _cachedHeroItems = const [];
   List<HomeRail> _cachedExtraRails = const [];
+  List<HomeRail> _cachedVisibleExtraRails = const [];
   List<ContinueWatchingItem> continueWatching = const [];
   List<ContinueWatchingItem> watchHistory = const [];
   List<TitleSummary> watchlist = const [];
@@ -267,6 +329,7 @@ class HomeViewModel extends ChangeNotifier {
   List<TitleSummary> recommendedTitles = const [];
   List<String> recommendationReasonGenres = const [];
   String selectedLatestCategory = 'latest';
+  String selectedMoodFilter = 'all';
   List<TitleSummary> latestTitles = const [];
   int unreadNotificationsCount = 0;
   int? coinBalance;
@@ -278,12 +341,70 @@ class HomeViewModel extends ChangeNotifier {
 
   List<TitleSummary> get heroItems => _cachedHeroItems;
   List<HomeRail> get extraRails => _cachedExtraRails;
+  List<HomeRail> get visibleExtraRails => _cachedVisibleExtraRails;
+
+  bool get shouldShowTastePicker {
+    final repo = _settingsRepository;
+    if (repo == null || !_hasLoadedInitialActivity) return false;
+    final settings = repo.current;
+    return watchHistory.isEmpty &&
+        continueWatching.isEmpty &&
+        settings.tasteGenres.isEmpty &&
+        !settings.tastePickerDismissed;
+  }
+
+  void selectMoodFilter(String moodKey) {
+    if (selectedMoodFilter == moodKey) return;
+    selectedMoodFilter = moodKey;
+    _rebuildVisibleRails();
+    notifyListeners();
+  }
+
+  Future<void> saveTasteGenres(List<String> genres) async {
+    final repo = _settingsRepository;
+    if (repo == null || _disposed) return;
+    final cleaned = genres
+        .map((g) => g.trim().toLowerCase())
+        .where((g) => g.isNotEmpty)
+        .take(3)
+        .toList(growable: false);
+    if (cleaned.isEmpty) return;
+
+    isSavingTasteGenres = true;
+    notifyListeners();
+    try {
+      _lastTasteGenres = cleaned;
+      await repo.update(
+        repo.current.copyWith(tasteGenres: cleaned),
+      );
+      if (_disposed) return;
+      await _loadRecommendations();
+    } finally {
+      if (!_disposed) {
+        isSavingTasteGenres = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> dismissTastePicker() async {
+    final repo = _settingsRepository;
+    if (repo == null || _disposed) return;
+    _lastTastePickerDismissed = true;
+    await repo.update(
+      repo.current.copyWith(tastePickerDismissed: true),
+    );
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
 
   void _rebuildDerivedCatalog() {
     final home = catalog;
     if (home == null) {
       _cachedHeroItems = const [];
       _cachedExtraRails = const [];
+      _cachedVisibleExtraRails = const [];
       return;
     }
 
@@ -328,6 +449,128 @@ class HomeViewModel extends ChangeNotifier {
           )
           .where((rail) => rail.items.isNotEmpty),
     );
+    _rebuildVisibleRails();
+  }
+
+  void _rebuildVisibleRails() {
+    if (selectedMoodFilter == 'all') {
+      _cachedVisibleExtraRails = _cachedExtraRails;
+      return;
+    }
+    final filtered = <HomeRail>[];
+    for (final rail in _cachedExtraRails) {
+      final matchedItems = rail.items
+          .where((item) => _matchesMood(item, rail.key, selectedMoodFilter))
+          .toList(growable: false);
+      if (matchedItems.isNotEmpty) {
+        filtered.add(
+          HomeRail(
+            key: rail.key,
+            title: rail.title,
+            cardAspect: rail.cardAspect,
+            items: matchedItems,
+          ),
+        );
+      }
+    }
+    _cachedVisibleExtraRails = List<HomeRail>.unmodifiable(filtered);
+  }
+
+  static const Set<String> _lightMoodGenres = {
+    'hai-huoc',
+    'comedy',
+    'tinh-cam',
+    'lang-man',
+    'romance',
+    'am-nhac',
+    'music',
+    'hoc-duong',
+    'doi-thuong',
+    'gia-dinh',
+    'family',
+    'tv-shows',
+  };
+
+  static const Set<String> _intenseMoodGenres = {
+    'hanh-dong',
+    'action',
+    'hinh-su',
+    'crime',
+    'giat-gan',
+    'thriller',
+    'kinh-di',
+    'horror',
+    'bi-an',
+    'mystery',
+    'chien-tranh',
+    'war',
+    'vo-thuat',
+    'vien-tuong',
+    'sci-fi',
+    'khoa-hoc',
+    'tam-ly',
+    'phieu-luu',
+    'adventure',
+  };
+
+  static const Set<String> _familyMoodGenres = {
+    'gia-dinh',
+    'family',
+    'hoat-hinh',
+    'animation',
+    'anime',
+    'tre-em',
+    'kids',
+    'hai-huoc',
+    'comedy',
+    'phieu-luu',
+    'adventure',
+    'am-nhac',
+    'tai-lieu',
+    'co-tich',
+  };
+
+  static const Set<String> _animationMoodGenres = {
+    'hoat-hinh',
+    'animation',
+    'anime',
+  };
+
+  static bool _matchesMood(TitleSummary item, String railKey, String moodKey) {
+    final slugs = item.genres
+        .map((g) => g.slug.trim().toLowerCase())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    final key = railKey.trim().toLowerCase();
+
+    switch (moodKey) {
+      case 'light':
+        return slugs.any(_lightMoodGenres.contains) ||
+            key == 'tv-shows' ||
+            key == 'indie';
+      case 'intense':
+        return slugs.any(_intenseMoodGenres.contains) ||
+            key == 'theaters' ||
+            key == 'ultra-hd';
+      case 'family':
+        final age = item.ageRating?.trim().toLowerCase() ?? '';
+        if (slugs.contains('kinh-di') ||
+            slugs.contains('horror') ||
+            age.contains('18')) {
+          return false;
+        }
+        return slugs.any(_familyMoodGenres.contains) || key == 'animation';
+      case 'weekend':
+        return item.type == TitleType.series ||
+            (item.rating != null && item.rating! >= 7.5) ||
+            key == 'series' ||
+            key == 'china' ||
+            key == 'asia';
+      case 'animation':
+        return slugs.any(_animationMoodGenres.contains) || key == 'animation';
+      default:
+        return true;
+    }
   }
 
   bool isInWatchlist(String titleId) => watchlistIds.contains(titleId);
@@ -757,7 +1000,12 @@ class HomeViewModel extends ChangeNotifier {
       watchlistIds = watchlist.map((t) => t.id).toSet();
       final history = results[2] as List<ContinueWatchingItem>;
       watchHistory = history.isNotEmpty ? history : continueWatching;
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (!_disposed && epoch == _activityEpoch) {
+        _hasLoadedInitialActivity = true;
+      }
+    }
   }
 
   Future<void> _loadRecommendations() async {
@@ -822,6 +1070,18 @@ class HomeViewModel extends ChangeNotifier {
       }
     }
 
+    final tasteGenres =
+        _settingsRepository?.current.tasteGenres ?? const <String>[];
+    for (final rawSlug in tasteGenres) {
+      final slug = rawSlug.trim().toLowerCase();
+      if (slug.isEmpty) continue;
+      if (isKidsMode &&
+          !isKidsSafeGenre(Genre(id: slug, slug: slug, name: slug))) {
+        continue;
+      }
+      genreCounts[slug] = (genreCounts[slug] ?? 0) + 2;
+    }
+
     if (genreCounts.isEmpty &&
         countryCounts.isEmpty &&
         excludeSlugs.isEmpty &&
@@ -848,7 +1108,9 @@ class HomeViewModel extends ChangeNotifier {
       recommendedTitles = isKidsMode
           ? response.items.where(isKidsSafeTitle).toList(growable: false)
           : response.items;
-      recommendationReasonGenres = response.reasonGenres;
+      recommendationReasonGenres = response.reasonGenres.isNotEmpty
+          ? response.reasonGenres
+          : tasteGenres.take(2).toList(growable: false);
     } catch (_) {}
   }
 
@@ -870,6 +1132,7 @@ class HomeViewModel extends ChangeNotifier {
     }
     _authSession.removeListener(_onAuthChanged);
     profileRepository?.removeListener(_onProfileChanged);
+    _settingsRepository?.removeListener(_onSettingsChanged);
     coinRepository?.removeListener(_onCoinChanged);
     userSyncRepository?.removeListener(_onSyncChanged);
     activityBus?.removeListener(_onActivityBusChanged);

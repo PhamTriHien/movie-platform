@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../../domain/models/offline_models.dart';
+import '../../domain/models/playback_models.dart';
 import '../../domain/models/sync_models.dart';
 import '../../domain/models/title_models.dart';
 import '../../domain/models/user_collection.dart';
@@ -24,6 +25,8 @@ class LocalOfflineDb implements LocalOfflineStore {
   static const _settingsTable = 'app_settings';
   static const _profilesTable = 'viewer_profiles';
   static const _collectionsTable = 'user_collections';
+  static const _timestampMomentsTable = 'timestamp_moments';
+  static const _shortsWatchHistoryTable = 'shorts_watch_history';
   static const _dbFileName = 'movie_offline_vault.db';
 
   final DatabaseFactory? _databaseFactory;
@@ -82,7 +85,7 @@ class LocalOfflineDb implements LocalOfflineStore {
     return factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 9,
+        version: 10,
         singleInstance: !isInMemory,
         onConfigure: isInMemory
             ? null
@@ -122,6 +125,7 @@ class LocalOfflineDb implements LocalOfflineStore {
           await _createV5ProfilesTable(db);
           await _createV6TombstonesTable(db);
           await _createV7CollectionsTable(db);
+          await _migrateToV10(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) {
@@ -149,6 +153,9 @@ class LocalOfflineDb implements LocalOfflineStore {
           }
           if (oldVersion < 9) {
             await _migrateToV9(db);
+          }
+          if (oldVersion < 10) {
+            await _migrateToV10(db);
           }
         },
       ),
@@ -461,6 +468,40 @@ class LocalOfflineDb implements LocalOfflineStore {
         'ALTER TABLE $_tableName ADD COLUMN subtitle_label TEXT',
       );
     }
+  }
+
+  Future<void> _migrateToV10(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $_timestampMomentsTable (
+        id TEXT PRIMARY KEY,
+        episode_id TEXT NOT NULL,
+        title_slug TEXT NOT NULL,
+        title_name TEXT NOT NULL,
+        episode_title TEXT,
+        position_seconds INTEGER NOT NULL,
+        note TEXT,
+        thumbnail_path TEXT,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_timestamp_moments_episode_id '
+      'ON $_timestampMomentsTable(episode_id)',
+    );
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $_shortsWatchHistoryTable (
+        short_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        poster_url TEXT,
+        position_seconds INTEGER NOT NULL DEFAULT 0,
+        duration_seconds INTEGER NOT NULL DEFAULT 0,
+        watched_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_shorts_watch_history_watched_at '
+      'ON $_shortsWatchHistoryTable(watched_at DESC)',
+    );
   }
 
   Future<Set<String>> _getTableColumns(Database db, String tableName) async {
@@ -2817,6 +2858,93 @@ class LocalOfflineDb implements LocalOfflineStore {
     });
 
     return importedCount;
+  }
+
+  @override
+  Future<List<TimestampMoment>> listTimestampMoments({
+    String? episodeId,
+    String? titleSlug,
+    int limit = 100,
+  }) async {
+    if (limit <= 0) return const [];
+    final db = await _getDb();
+    final cleanEpisodeId = episodeId?.trim();
+    final cleanTitleSlug = titleSlug?.trim();
+    final whereParts = <String>[];
+    final whereArgs = <Object?>[];
+    if (cleanEpisodeId != null && cleanEpisodeId.isNotEmpty) {
+      whereParts.add('episode_id = ?');
+      whereArgs.add(cleanEpisodeId);
+    }
+    if (cleanTitleSlug != null && cleanTitleSlug.isNotEmpty) {
+      whereParts.add('title_slug = ?');
+      whereArgs.add(cleanTitleSlug);
+    }
+    final orderBy = (cleanEpisodeId != null && cleanEpisodeId.isNotEmpty)
+        ? 'position_seconds ASC, created_at DESC'
+        : 'created_at DESC';
+    final rows = await db.query(
+      _timestampMomentsTable,
+      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+      whereArgs: whereArgs.isEmpty ? null : whereArgs,
+      orderBy: orderBy,
+      limit: limit,
+    );
+    return rows.map(TimestampMoment.fromMap).toList(growable: false);
+  }
+
+  @override
+  Future<void> upsertTimestampMoment(TimestampMoment moment) async {
+    if (moment.id.trim().isEmpty || moment.episodeId.trim().isEmpty) return;
+    final db = await _getDb();
+    await db.insert(
+      _timestampMomentsTable,
+      moment.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  @override
+  Future<void> deleteTimestampMoment(String id) async {
+    final cleanId = id.trim();
+    if (cleanId.isEmpty) return;
+    final db = await _getDb();
+    await db.delete(
+      _timestampMomentsTable,
+      where: 'id = ?',
+      whereArgs: [cleanId],
+    );
+  }
+
+  @override
+  Future<List<ShortWatchHistoryEntry>> listShortWatchHistory({
+    int limit = 60,
+  }) async {
+    if (limit <= 0) return const [];
+    final db = await _getDb();
+    final rows = await db.query(
+      _shortsWatchHistoryTable,
+      orderBy: 'watched_at DESC',
+      limit: limit,
+    );
+    return rows.map(ShortWatchHistoryEntry.fromMap).toList(growable: false);
+  }
+
+  @override
+  Future<void> upsertShortWatchHistory(ShortWatchHistoryEntry entry) async {
+    if (entry.shortId.trim().isEmpty) return;
+    final db = await _getDb();
+    await db.insert(
+      _shortsWatchHistoryTable,
+      entry.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  @override
+  Future<void> clearShortWatchHistory() async {
+    final db = await _getDb();
+    await db.delete(_shortsWatchHistoryTable);
   }
 
   @override

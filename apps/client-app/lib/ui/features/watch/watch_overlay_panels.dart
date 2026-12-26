@@ -232,10 +232,150 @@ extension _WatchOverlayPanels on _WatchScreenState {
                   ),
                 ),
               ],
+              if (_viewModel.capabilities.supportsNativeControls) ...[
+                const Divider(height: 28, color: Colors.white12),
+                _buildMomentsSection(),
+              ],
             ],
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildMomentsSection() {
+    final colors = AppThemeColors.of(context);
+    return ListenableBuilder(
+      listenable: _viewModel.momentsController,
+      builder: (context, _) {
+        final moments = _viewModel.momentsController.moments;
+        final isSaving = _viewModel.momentsController.isSaving;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    moments.isNotEmpty
+                        ? 'Khoảnh khắc đã ghim (${moments.length})'
+                        : 'Khoảnh khắc đã ghim',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.4,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: isSaving ? null : _showSaveMomentDialog,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  icon: const Icon(Icons.bookmark_add_rounded, size: 16),
+                  label: const Text('Ghim'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            if (moments.isEmpty)
+              const Text(
+                'Chưa có khoảnh khắc nào trong tập này.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: AppTheme.textSecondary,
+                ),
+              )
+            else
+              Column(
+                children: [
+                  for (var i = 0; i < moments.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 6),
+                    _buildMomentRow(colors, moments[i]),
+                  ],
+                ],
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildMomentRow(AppThemeColors colors, TimestampMoment moment) {
+    final thumb = buildMomentThumbnailWidget(moment.thumbnailPath);
+    return Material(
+      color: colors.surfaceElevated,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () {
+          _viewModel.jumpToMoment(moment);
+          _closePanel();
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: AppTheme.borderSubtle),
+          ),
+          child: Row(
+            children: [
+              if (thumb != null) ...[
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: thumb,
+                ),
+                const SizedBox(width: 10),
+              ] else ...[
+                Icon(
+                  Icons.bookmark_rounded,
+                  size: 18,
+                  color: colors.primary,
+                ),
+                const SizedBox(width: 8),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      formatDurationShort(moment.positionSeconds),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: colors.primary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    if (moment.note != null && moment.note!.isNotEmpty)
+                      Text(
+                        moment.note!,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Xóa khoảnh khắc',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _viewModel.deleteMoment(moment.id),
+                icon: const Icon(
+                  Icons.delete_outline_rounded,
+                  size: 18,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -674,6 +814,182 @@ extension _WatchOverlayPanels on _WatchScreenState {
     );
   }
 
+  (String, List<String>) _resolvePreviewFontFamily(String family) {
+    return switch (family.trim().toLowerCase()) {
+      'serif' => ('Georgia', const <String>['Times New Roman', 'serif']),
+      'rounded' => (
+          'BeVietnamPro',
+          const <String>['ui-rounded', 'Segoe UI', 'sans-serif'],
+        ),
+      'mono' => ('Consolas', const <String>['Courier New', 'monospace']),
+      _ => ('BeVietnamPro', const <String>['sans-serif']),
+    };
+  }
+
+  Widget _buildStyledPreviewLine({
+    required String text,
+    required double fontSize,
+    required int colorHex,
+    required String fontFamilyKey,
+    required String edgeStyle,
+    required FontWeight fontWeight,
+  }) {
+    final (fontFamily, fontFallback) = _resolvePreviewFontFamily(fontFamilyKey);
+    final baseStyle = TextStyle(
+      height: 1.32,
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFallback,
+    );
+    final textColor = Color(colorHex);
+    return switch (edgeStyle) {
+      'none' => Text(
+          text,
+          textAlign: TextAlign.center,
+          style: baseStyle.copyWith(color: textColor),
+        ),
+      'shadow' => Text(
+          text,
+          textAlign: TextAlign.center,
+          style: baseStyle.copyWith(
+            color: textColor,
+            shadows: const [
+              Shadow(
+                color: Color(0xE6000000),
+                offset: Offset(1.5, 2.0),
+                blurRadius: 4.0,
+              ),
+            ],
+          ),
+        ),
+      'raised' => Text(
+          text,
+          textAlign: TextAlign.center,
+          style: baseStyle.copyWith(
+            color: textColor,
+            shadows: const [
+              Shadow(
+                color: Color(0x73FFFFFF),
+                offset: Offset(-0.8, -0.8),
+                blurRadius: 1.0,
+              ),
+              Shadow(
+                color: Color(0xF0000000),
+                offset: Offset(1.5, 2.0),
+                blurRadius: 2.5,
+              ),
+            ],
+          ),
+        ),
+      _ => Stack(
+          alignment: Alignment.center,
+          children: [
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: baseStyle.copyWith(
+                foreground: Paint()
+                  ..style = PaintingStyle.stroke
+                  ..strokeWidth = 2.6
+                  ..color = const Color(0xE6000000),
+              ),
+            ),
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: baseStyle.copyWith(color: textColor),
+            ),
+          ],
+        ),
+    };
+  }
+
+  Widget _buildSubtitleLivePreviewBox(SubtitleStyleConfig style) {
+    final bgColor =
+        Color(0xFF000000 | (style.backgroundColorHex & 0x00FFFFFF));
+    final bgOpacity = style.backgroundOpacity.clamp(0.0, 1.0);
+    final previewPrimarySize = (style.fontSize * 0.72).clamp(11.0, 24.0);
+    final previewSecondarySize =
+        (previewPrimarySize * _viewModel.secondarySubtitleScale.clamp(0.5, 1.5))
+            .clamp(9.5, 22.0);
+    final showSecondary = _viewModel.secondarySubtitle != null;
+    final normalizedEdge = style.edgeStyle.trim().toLowerCase();
+    final effectiveEdge =
+        (!style.outlineEnabled && normalizedEdge == 'outline')
+            ? 'none'
+            : normalizedEdge;
+
+    return Container(
+      height: showSecondary ? 104 : 78,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppTheme.borderSubtle),
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            Color(0xFF1A2233),
+            Color(0xFF0E131D),
+            Color(0xFF1B1926),
+          ],
+        ),
+      ),
+      child: Align(
+        alignment: Alignment.bottomCenter,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (showSecondary) ...[
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: bgColor.withValues(alpha: bgOpacity * 0.9),
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  child: _buildStyledPreviewLine(
+                    text: 'The cinema lights slowly dimmed.',
+                    fontSize: previewSecondarySize,
+                    colorHex: _viewModel.secondarySubtitleColorHex,
+                    fontFamilyKey: style.fontFamily,
+                    edgeStyle: effectiveEdge,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 5),
+            ],
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: bgColor.withValues(alpha: bgOpacity),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                child: _buildStyledPreviewLine(
+                  text: 'Ánh đèn rạp phim vừa vụt tắt.',
+                  fontSize: previewPrimarySize,
+                  colorHex: style.colorHex,
+                  fontFamilyKey: style.fontFamily,
+                  edgeStyle: effectiveEdge,
+                  fontWeight: style.fontWeight,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildSubtitlesPanelContent() {
     final subtitles = _viewModel.allSubtitles;
     final style = _viewModel.subtitleStyle;
@@ -683,10 +999,17 @@ extension _WatchOverlayPanels on _WatchScreenState {
       children: [
         _buildPanelHeader(title: 'Phụ đề & Kiểu chữ'),
         const Divider(height: 1, color: Colors.white12),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+          child: _buildSubtitleLivePreviewBox(style),
+        ),
+        const Divider(height: 1, color: Colors.white12),
         Expanded(
-          child: ListView(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.all(16),
-            children: [
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -959,7 +1282,100 @@ extension _WatchOverlayPanels on _WatchScreenState {
                   ],
                 ],
               ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.tonalIcon(
+                    onPressed: (_viewModel.selectedSubtitle == null ||
+                            _viewModel.isAutoSyncingSubtitles)
+                        ? null
+                        : _viewModel.autoSyncCurrentSubtitle,
+                    icon: _viewModel.isAutoSyncingSubtitles
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.auto_fix_high_rounded, size: 16),
+                    label: Text(
+                      _viewModel.isAutoSyncingSubtitles
+                          ? 'Đang căn lệch...'
+                          : 'Tự căn lệch tự động',
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _viewModel.selectedSubtitle == null
+                        ? null
+                        : _viewModel.calibrateSubtitleDelayToCurrentLine,
+                    icon: const Icon(Icons.hearing_rounded, size: 16),
+                    label: const Text('Đang nghe câu này'),
+                  ),
+                ],
+              ),
+              if (_viewModel.subtitleAutoSyncMessage != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _viewModel.subtitleAutoSyncMessage!,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
+              ],
               const Divider(height: 28, color: Colors.white12),
+              const _PanelSectionLabel('Phông chữ'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final font in const [
+                    (id: 'sans', label: 'Mặc định'),
+                    (id: 'serif', label: 'Có chân'),
+                    (id: 'rounded', label: 'Bo tròn'),
+                    (id: 'mono', label: 'Đơn cách'),
+                  ])
+                    ChoiceChip(
+                      label: Text(font.label),
+                      selected: style.fontFamily == font.id,
+                      onSelected: (_) {
+                        _viewModel.updateSubtitleStyle(
+                          style.copyWith(fontFamily: font.id),
+                        );
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              const _PanelSectionLabel('Kiểu viền'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final edge in const [
+                    (id: 'none', label: 'Không'),
+                    (id: 'shadow', label: 'Bóng đổ'),
+                    (id: 'outline', label: 'Viền đậm'),
+                    (id: 'raised', label: 'Nổi'),
+                  ])
+                    ChoiceChip(
+                      label: Text(edge.label),
+                      selected: style.edgeStyle == edge.id,
+                      onSelected: (_) {
+                        _viewModel.updateSubtitleStyle(
+                          style.copyWith(
+                            edgeStyle: edge.id,
+                            outlineEnabled: edge.id != 'none',
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
               Text(
                 'Cỡ chữ: ${style.fontSize.round()}',
                 style: const TextStyle(
@@ -1002,16 +1418,6 @@ extension _WatchOverlayPanels on _WatchScreenState {
                   },
                 ),
               ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Viền chữ phụ đề'),
-                value: style.outlineEnabled,
-                onChanged: (value) {
-                  _viewModel.updateSubtitleStyle(
-                    style.copyWith(outlineEnabled: value),
-                  );
-                },
-              ),
               Text(
                 'Vị trí phụ đề: ${style.bottomOffset.round()} px',
                 style: const TextStyle(
@@ -1033,14 +1439,18 @@ extension _WatchOverlayPanels on _WatchScreenState {
                   },
                 ),
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 8),
+              const _PanelSectionLabel('Màu chữ phụ đề'),
+              const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
+                runSpacing: 8,
                 children: [
                   for (final swatch in const [
                     (hex: 0xFFFFFFFF, label: 'Trắng'),
                     (hex: 0xFFEAB308, label: 'Vàng'),
-                    (hex: 0xFF38BDF8, label: 'Xanh'),
+                    (hex: 0xFF38BDF8, label: 'Xanh dương'),
+                    (hex: 0xFF4ADE80, label: 'Xanh lá'),
                   ])
                     ChoiceChip(
                       label: Text(swatch.label),
@@ -1053,7 +1463,77 @@ extension _WatchOverlayPanels on _WatchScreenState {
                     ),
                 ],
               ),
-            ],
+              const SizedBox(height: 14),
+              const _PanelSectionLabel('Màu nền phụ đề'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final bg in const [
+                    (hex: 0x000000, label: 'Đen'),
+                    (hex: 0x1E293B, label: 'Xám đậm'),
+                    (hex: 0x0F172A, label: 'Xanh đêm'),
+                    (hex: 0x271C19, label: 'Nâu tối'),
+                  ])
+                    ChoiceChip(
+                      label: Text(bg.label),
+                      selected:
+                          (style.backgroundColorHex & 0x00FFFFFF) == bg.hex,
+                      onSelected: (_) {
+                        _viewModel.updateSubtitleStyle(
+                          style.copyWith(backgroundColorHex: bg.hex),
+                        );
+                      },
+                    ),
+                ],
+              ),
+              const Divider(height: 28, color: Colors.white12),
+              const _PanelSectionLabel('Cỡ & màu phụ đề phụ'),
+              const SizedBox(height: 8),
+              Text(
+                'Tỷ lệ cỡ chữ phụ: ${(_viewModel.secondarySubtitleScale * 100).round()}%',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+              TvFriendlySlider(
+                builder: (context, focusNode) => Slider(
+                  focusNode: focusNode,
+                  value: _viewModel.secondarySubtitleScale.clamp(0.5, 1.5),
+                  min: 0.5,
+                  max: 1.5,
+                  divisions: 10,
+                  onChanged: (value) {
+                    _viewModel.updateSecondarySubtitleStyle(scale: value);
+                  },
+                ),
+              ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final swatch in const [
+                    (hex: 0xFFE2E8F0, label: 'Trắng bạc'),
+                    (hex: 0xFFFDE047, label: 'Vàng nhạt'),
+                    (hex: 0xFF7DD3FC, label: 'Xanh nhạt'),
+                    (hex: 0xFFFFFFFF, label: 'Trắng'),
+                  ])
+                    ChoiceChip(
+                      label: Text(swatch.label),
+                      selected:
+                          _viewModel.secondarySubtitleColorHex == swatch.hex,
+                      onSelected: (_) {
+                        _viewModel.updateSecondarySubtitleStyle(
+                          colorHex: swatch.hex,
+                        );
+                      },
+                    ),
+                ],
+              ),
+              ],
+            ),
           ),
         ),
       ],
@@ -1619,6 +2099,16 @@ extension _WatchOverlayPanels on _WatchScreenState {
                 ],
               ),
               const SizedBox(height: 18),
+              ValueListenableBuilder<bool>(
+                valueListenable: _viewModel.audioEqController.audioOnlyNotifier,
+                builder: (context, isAudioOnly, _) => SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Chế độ chỉ nghe âm thanh'),
+                  value: isAudioOnly,
+                  onChanged: _viewModel.setAudioOnlyMode,
+                ),
+              ),
+              const SizedBox(height: 10),
               const _PanelSectionLabel('Cải thiện âm thanh'),
               const SizedBox(height: 8),
               Wrap(
@@ -1638,6 +2128,97 @@ extension _WatchOverlayPanels on _WatchScreenState {
                           _viewModel.setAudioEnhancementMode(mode.id),
                     ),
                 ],
+              ),
+              const SizedBox(height: 18),
+              ListenableBuilder(
+                listenable: _viewModel.audioEqController,
+                builder: (context, _) {
+                  final eq = _viewModel.audioEqController;
+                  final gains = eq.eqGainsDb;
+                  final activePresetId = eq.activePresetId;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          const Expanded(
+                            child: _PanelSectionLabel(
+                              'Bộ cân bằng âm thanh 5 băng tần',
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: eq.isFlat ? null : _viewModel.resetAudioEq,
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                            ),
+                            child: const Text('Đặt lại'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final preset in WatchAudioEqController.presets)
+                            ChoiceChip(
+                              label: Text(preset.label),
+                              selected: activePresetId == preset.id,
+                              onSelected: (_) =>
+                                  _viewModel.applyAudioEqPreset(preset),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      for (var i = 0;
+                          i < WatchAudioEqController.bandLabels.length;
+                          i++)
+                        Row(
+                          children: [
+                            SizedBox(
+                              width: 48,
+                              child: Text(
+                                WatchAudioEqController.bandLabels[i],
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppTheme.textSecondary,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ),
+                            Expanded(
+                              child: TvFriendlySlider(
+                                builder: (context, focusNode) => Slider(
+                                  focusNode: focusNode,
+                                  value: gains[i].clamp(-12.0, 12.0),
+                                  min: -12.0,
+                                  max: 12.0,
+                                  divisions: 48,
+                                  onChanged: (value) =>
+                                      _viewModel.setAudioEqBandGain(i, value),
+                                ),
+                              ),
+                            ),
+                            SizedBox(
+                              width: 44,
+                              child: Text(
+                                '${gains[i] > 0.05 ? '+' : ''}${gains[i].toStringAsFixed(1)}',
+                                textAlign: TextAlign.right,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppTheme.textPrimary,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                    ],
+                  );
+                },
               ),
               const SizedBox(height: 18),
               const _PanelSectionLabel('Hẹn giờ tắt'),
@@ -1667,6 +2248,12 @@ extension _WatchOverlayPanels on _WatchScreenState {
                 value: _viewModel.autoSkipIntro,
                 onChanged: _viewModel.setAutoSkipIntro,
               ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Tự động bỏ qua cuối phim (Outro)'),
+                value: _viewModel.autoSkipOutro,
+                onChanged: _viewModel.setAutoSkipOutro,
+              ),
               if (_viewModel.hasNextEpisode) ...[
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -1674,6 +2261,23 @@ extension _WatchOverlayPanels on _WatchScreenState {
                   value: _viewModel.autoNextEnabled,
                   onChanged: _viewModel.setAutoNextEnabled,
                 ),
+                const SizedBox(height: 6),
+                const _PanelSectionLabel('Đếm ngược chuyển tập'),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final sec in AppSettings.allowedBingeCountdownSeconds)
+                      ChoiceChip(
+                        label: Text(sec == 0 ? 'Ngay lập tức' : '${sec}s'),
+                        selected: _viewModel.bingeCountdownSeconds == sec,
+                        onSelected: (_) =>
+                            _viewModel.setBingeCountdownSeconds(sec),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
               ],
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
@@ -1681,6 +2285,8 @@ extension _WatchOverlayPanels on _WatchScreenState {
                 value: _viewModel.statsOverlayVisible,
                 onChanged: _viewModel.setStatsOverlayVisible,
               ),
+              const Divider(height: 28, color: Colors.white12),
+              _buildMomentsSection(),
               const Divider(height: 28, color: Colors.white12),
               if (_viewModel.offlineRecord == null)
                 ListTile(

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Movie Platform API
-  version: 1.0.30
+  version: 1.0.31
   description: Cross-platform streaming backend supporting SEO catalog, Widevine DRM proxy, PayOS billing, realtime presence/handoff, trickplay previews, and offline downloads.
 servers:
   - url: http://localhost:4000
@@ -983,6 +983,240 @@ components:
         connectionCount:
           type: integer
           minimum: 0
+        playbackState:
+          oneOf:
+            - $ref: "#/components/schemas/DevicePlaybackState"
+            - type: "null"
+    DevicePlaybackState:
+      type: object
+      required: [positionSeconds, isPlaying, updatedAt]
+      properties:
+        titleSlug:
+          type: [string, "null"]
+        titleName:
+          type: [string, "null"]
+        episodeId:
+          type: [string, "null"]
+        episodeLabel:
+          type: [string, "null"]
+        positionSeconds:
+          type: number
+          minimum: 0
+        durationSeconds:
+          type: [number, "null"]
+          minimum: 0
+        isPlaying:
+          type: boolean
+        volume:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 100
+        updatedAt:
+          type: string
+          format: date-time
+    DevicePlaybackStateRequest:
+      type: object
+      properties:
+        titleSlug:
+          type: [string, "null"]
+        titleName:
+          type: [string, "null"]
+        episodeId:
+          type: [string, "null"]
+        episodeLabel:
+          type: [string, "null"]
+        positionSeconds:
+          type: number
+          minimum: 0
+          default: 0
+        durationSeconds:
+          type: [number, "null"]
+          minimum: 0
+        isPlaying:
+          type: boolean
+          default: false
+        volume:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 100
+    DevicePlaybackStateResponse:
+      type: object
+      required: [deviceId, playbackState, delivered]
+      properties:
+        deviceId:
+          type: string
+        playbackState:
+          $ref: "#/components/schemas/DevicePlaybackState"
+        delivered:
+          type: integer
+          minimum: 0
+    DeviceHandoffRecord:
+      type: object
+      required: [handoffId, targetDeviceId, titleSlug, positionSeconds, isPlaying, playbackSpeed, createdAt, expiresAt, expiresInSeconds]
+      properties:
+        handoffId:
+          type: string
+          format: uuid
+        targetDeviceId:
+          type: string
+        titleSlug:
+          type: string
+        titleName:
+          type: [string, "null"]
+        episodeId:
+          type: [string, "null"]
+        episodeLabel:
+          type: [string, "null"]
+        sourceId:
+          type: [string, "null"]
+        positionSeconds:
+          type: number
+          minimum: 0
+        durationSeconds:
+          type: [number, "null"]
+          minimum: 0
+        isPlaying:
+          type: boolean
+        playbackSpeed:
+          type: number
+          minimum: 0.25
+          maximum: 4.0
+        subtitleLanguage:
+          type: [string, "null"]
+        aiDubVoice:
+          type: [string, "null"]
+        senderDeviceId:
+          type: [string, "null"]
+        senderDeviceName:
+          type: [string, "null"]
+        createdAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        expiresInSeconds:
+          type: integer
+    DeviceHandoffClaimResponse:
+      allOf:
+        - $ref: "#/components/schemas/DeviceHandoffRecord"
+        - type: object
+          required: [claimed, claimedAt]
+          properties:
+            claimed:
+              type: boolean
+            claimedAt:
+              type: string
+              format: date-time
+    DeviceRemoteAckRequest:
+      type: object
+      required: [command, ok]
+      properties:
+        targetDeviceId:
+          type: [string, "null"]
+        controllerDeviceId:
+          type: [string, "null"]
+        responderDeviceId:
+          type: [string, "null"]
+        commandId:
+          type: [string, "null"]
+        command:
+          type: string
+          enum: [play, pause, toggle_play, seek, seek_delta, volume, next_episode, prev_episode, stop]
+        ok:
+          type: boolean
+        positionSeconds:
+          type: [number, "null"]
+          minimum: 0
+        isPlaying:
+          type: [boolean, "null"]
+        volume:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 100
+        error:
+          type: [string, "null"]
+    DeviceRemoteAckResponse:
+      type: object
+      required: [deviceId, command, ok, delivered]
+      properties:
+        deviceId:
+          type: string
+        responderDeviceId:
+          type: [string, "null"]
+        command:
+          type: string
+          enum: [play, pause, toggle_play, seek, seek_delta, volume, next_episode, prev_episode, stop]
+        ok:
+          type: boolean
+        delivered:
+          type: integer
+          minimum: 0
+    PushSubscriptionKeys:
+      type: object
+      required: [p256dh, auth]
+      properties:
+        p256dh:
+          type: string
+        auth:
+          type: string
+    PushSubscriptionRequest:
+      type: object
+      required: [endpoint, keys]
+      properties:
+        endpoint:
+          type: string
+          format: uri
+        keys:
+          $ref: "#/components/schemas/PushSubscriptionKeys"
+        deviceLabel:
+          type: [string, "null"]
+    PushDeliveryStatus:
+      type: object
+      required: [configured, provider, hasPrivateKey]
+      properties:
+        configured:
+          type: boolean
+        provider:
+          type: string
+          enum: [web-push-vapid, unconfigured]
+        publicKey:
+          type: [string, "null"]
+        hasPrivateKey:
+          type: boolean
+        subject:
+          type: [string, "null"]
+    PushSubscriptionResponse:
+      type: object
+      required: [id, userId, endpoint, keys, delivery]
+      properties:
+        id:
+          type: string
+          format: uuid
+        userId:
+          type: string
+        endpoint:
+          type: string
+          format: uri
+        keys:
+          $ref: "#/components/schemas/PushSubscriptionKeys"
+        deviceLabel:
+          type: [string, "null"]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        delivery:
+          $ref: "#/components/schemas/PushDeliveryStatus"
+    DeletePushSubscriptionRequest:
+      type: object
+      required: [endpoint]
+      properties:
+        endpoint:
+          type: string
+          format: uri
     OnlineDevicesResponse:
       type: object
       required: [items]
@@ -1849,6 +2083,106 @@ paths:
           description: Invalid handoff payload
         "403":
           description: Target device has been revoked
+  /v1/devices/handoff/{handoffId}:
+    get:
+      summary: Fetch an active playback handoff payload owned by the authenticated user
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: handoffId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Playback handoff payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceHandoffRecord"
+        "404":
+          description: Handoff not found or expired
+  /v1/devices/handoff/{handoffId}/claim:
+    post:
+      summary: Atomically claim and consume a one-time playback handoff payload
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: handoffId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Claimed playback handoff payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceHandoffClaimResponse"
+        "404":
+          description: Handoff not found, expired, or already claimed
+  /v1/devices/{deviceId}/playback-state:
+    post:
+      summary: Report live playback telemetry for a device and broadcast to other online devices via SSE
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DevicePlaybackStateRequest"
+      responses:
+        "200":
+          description: Updated playback telemetry and SSE delivery count
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DevicePlaybackStateResponse"
+        "400":
+          description: Invalid playback state payload
+        "403":
+          description: Device has been revoked
+  /v1/devices/{deviceId}/remote-ack:
+    post:
+      summary: Forward a remote command acknowledgement back to the controlling device via SSE
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceRemoteAckRequest"
+      responses:
+        "200":
+          description: Remote command acknowledgement delivery result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceRemoteAckResponse"
+        "400":
+          description: Invalid remote ack payload
+        "403":
+          description: Device has been revoked
   /v1/devices/{deviceId}/remote-command:
     post:
       summary: Send an owner-only remote playback transport command to a connected device via SSE
@@ -3901,6 +4235,60 @@ paths:
                 properties:
                   deleted:
                     type: boolean
+  /v1/notifications/push-subscription:
+    post:
+      summary: Register or update a Web Push subscription for the authenticated user
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PushSubscriptionRequest"
+      responses:
+        "200":
+          description: Saved push subscription and VAPID delivery status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PushSubscriptionResponse"
+        "400":
+          description: Invalid push subscription payload
+        "401":
+          description: Authentication required
+        "403":
+          description: Endpoint host or IP address is not permitted
+    delete:
+      summary: Remove a Web Push subscription for the authenticated user
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeletePushSubscriptionRequest"
+      responses:
+        "200":
+          description: Push subscription removal outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, removedCount]
+                properties:
+                  deleted:
+                    type: boolean
+                  removedCount:
+                    type: integer
+                    minimum: 0
+        "400":
+          description: Missing endpoint
+        "401":
+          description: Authentication required
   /v1/notifications/sync-alerts:
     post:
       summary: Trigger due title release reminder alerts into notifications
@@ -4475,6 +4863,70 @@ paths:
       responses:
         "200":
           description: Created Vietsub track or progressive translation job
+  /v1/playback/subtitles/auto-sync:
+    post:
+      summary: Estimate subtitle time offset against episode speech activity via VAD alignment
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [episodeId]
+              properties:
+                episodeId:
+                  type: string
+                sourceId:
+                  type: [string, "null"]
+                subtitleUrl:
+                  type: [string, "null"]
+                  format: uri
+                cacheId:
+                  type: [string, "null"]
+                  format: uuid
+                content:
+                  type: [string, "null"]
+                cues:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      start:
+                        type: number
+                      end:
+                        type: number
+                      text:
+                        type: string
+                maxShiftSeconds:
+                  type: number
+                  default: 15
+      responses:
+        "200":
+          description: Estimated subtitle timing offset and confidence score
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offsetSeconds, confidence]
+                properties:
+                  offsetSeconds:
+                    type: number
+                  confidence:
+                    type: number
+                    minimum: 0
+                    maximum: 1
+                  matchedCues:
+                    type: integer
+                    minimum: 0
+                  speechIntervals:
+                    type: integer
+                    minimum: 0
+        "400":
+          description: Missing episodeId or subtitle input
   /v1/playback/subtitles/auto-generate:
     post:
       summary: Start or reuse a progressive ASR Vietnamese subtitle generation job

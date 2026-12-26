@@ -5,6 +5,7 @@ import 'package:movie_client_app/data/repositories/profile_repository.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
 import 'package:movie_client_app/data/services/secure_key_value_store.dart';
 import 'package:movie_client_app/domain/models/offline_models.dart';
+import 'package:movie_client_app/domain/models/playback_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/domain/models/user_collection.dart';
 import 'package:movie_client_app/domain/models/viewer_profile.dart';
@@ -744,6 +745,271 @@ void main() {
         expect(restoredHistory, hasLength(1));
         expect(restoredHistory.first.positionSeconds, 900);
         expect(restoredHistory.first.durationSeconds, 3600);
+      },
+    );
+
+    test(
+      'migrates v9 database to v10 with timestamp_moments and shorts_watch_history and supports CRUD',
+      () async {
+        final v9Db = await databaseFactoryFfi.openDatabase(
+          dbPath,
+          options: OpenDatabaseOptions(
+            version: 9,
+            onCreate: (db, version) async {
+              await db.execute('''
+                CREATE TABLE offline_downloads (
+                  id TEXT PRIMARY KEY,
+                  episode_id TEXT NOT NULL,
+                  title_slug TEXT NOT NULL,
+                  title_name TEXT NOT NULL,
+                  episode_title TEXT NOT NULL,
+                  poster_url TEXT,
+                  local_manifest_path TEXT NOT NULL,
+                  drm_mode TEXT NOT NULL,
+                  license_expires_at TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  progress_percent INTEGER NOT NULL DEFAULT 0,
+                  stream_type TEXT NOT NULL DEFAULT 'hls',
+                  drm_license_url TEXT,
+                  drm_token TEXT,
+                  offline_key_set_id TEXT,
+                  local_subtitle_path TEXT,
+                  subtitle_language TEXT,
+                  subtitle_label TEXT,
+                  created_at TEXT NOT NULL
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)
+              ''');
+              await db.execute('''
+                CREATE TABLE viewer_profiles (
+                  id TEXT PRIMARY KEY,
+                  name TEXT NOT NULL,
+                  avatar_color_hex INTEGER NOT NULL,
+                  is_kids INTEGER NOT NULL DEFAULT 0,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT,
+                  pin_hash TEXT,
+                  max_maturity TEXT NOT NULL DEFAULT 'adult'
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE local_watch_progress (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  episode_id TEXT NOT NULL,
+                  title_id TEXT NOT NULL,
+                  title_slug TEXT NOT NULL,
+                  episode_slug TEXT NOT NULL,
+                  title_name TEXT NOT NULL,
+                  episode_title TEXT NOT NULL,
+                  poster_url TEXT,
+                  backdrop_url TEXT,
+                  poster_aspect TEXT,
+                  position_seconds INTEGER NOT NULL,
+                  duration_seconds INTEGER NOT NULL,
+                  completed INTEGER NOT NULL DEFAULT 0,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, episode_id)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE local_watchlist (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  title_id TEXT NOT NULL,
+                  slug TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  saved_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, title_id)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE local_search_history (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  query TEXT NOT NULL,
+                  searched_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, query)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE sync_tombstones (
+                  entity_type TEXT NOT NULL,
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  entity_id TEXT NOT NULL,
+                  deleted_at TEXT NOT NULL,
+                  PRIMARY KEY (entity_type, profile_id, entity_id)
+                )
+              ''');
+              await db.execute('''
+                CREATE TABLE user_collections (
+                  profile_id TEXT NOT NULL DEFAULT 'default',
+                  id TEXT NOT NULL,
+                  name TEXT NOT NULL,
+                  title_slugs_json TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (profile_id, id)
+                )
+              ''');
+            },
+          ),
+        );
+        await v9Db.insert('app_settings', {
+          'key': 'pre_v10_marker',
+          'value': 'preserved',
+        });
+        await v9Db.close();
+
+        final LocalOfflineStore store = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: dbPath,
+        );
+        addTearDown(store.close);
+
+        expect(await store.getSetting('pre_v10_marker'), 'preserved');
+
+        final mLate = TimestampMoment(
+          id: 'mom-2',
+          episodeId: 'ep-100',
+          titleSlug: 'one-piece',
+          titleName: 'One Piece',
+          episodeLabel: 'Tập 100',
+          positionSeconds: 920,
+          note: 'Đoạn cao trào',
+          thumbnailPath: '/cache/thumbs/mom-2.jpg',
+          createdAt: DateTime.utc(2026, 12, 26, 10, 5),
+        );
+        final mEarly = TimestampMoment(
+          id: 'mom-1',
+          episodeId: 'ep-100',
+          titleSlug: 'one-piece',
+          titleName: 'One Piece',
+          episodeLabel: 'Tập 100',
+          positionSeconds: 180,
+          note: 'Mở màn',
+          createdAt: DateTime.utc(2026, 12, 26, 10, 1),
+        );
+        final mOther = TimestampMoment(
+          id: 'mom-3',
+          episodeId: 'ep-200',
+          titleSlug: 'naruto',
+          titleName: 'Naruto',
+          episodeLabel: 'Tập 1',
+          positionSeconds: 45,
+          createdAt: DateTime.utc(2026, 12, 26, 10, 10),
+        );
+
+        await store.upsertTimestampMoment(mLate);
+        await store.upsertTimestampMoment(mEarly);
+        await store.upsertTimestampMoment(mOther);
+
+        final epMoments = await store.listTimestampMoments(episodeId: 'ep-100');
+        expect(epMoments.map((m) => m.id), ['mom-1', 'mom-2']);
+        expect(epMoments.last.thumbnailPath, '/cache/thumbs/mom-2.jpg');
+
+        final titleMoments =
+            await store.listTimestampMoments(titleSlug: 'one-piece');
+        expect(titleMoments.map((m) => m.id), ['mom-2', 'mom-1']);
+
+        final allMoments = await store.listTimestampMoments();
+        expect(allMoments.map((m) => m.id), ['mom-3', 'mom-2', 'mom-1']);
+
+        await store.upsertTimestampMoment(
+          mEarly.copyWith(note: 'Mở màn cập nhật', positionSeconds: 200),
+        );
+        final updatedEpMoments =
+            await store.listTimestampMoments(episodeId: 'ep-100');
+        expect(updatedEpMoments.first.note, 'Mở màn cập nhật');
+        expect(updatedEpMoments.first.positionSeconds, 200);
+
+        await store.deleteTimestampMoment('mom-1');
+        expect(
+          (await store.listTimestampMoments(episodeId: 'ep-100'))
+              .map((m) => m.id),
+          ['mom-2'],
+        );
+
+        final short1 = ShortWatchHistoryEntry(
+          shortId: 'sh-1',
+          title: 'Trailer 1',
+          posterUrl: 'https://cdn.example/sh1.jpg',
+          watchedAt: DateTime.utc(2026, 12, 26, 9, 0),
+          positionSeconds: 15,
+          durationSeconds: 45,
+        );
+        final short2 = ShortWatchHistoryEntry(
+          shortId: 'sh-2',
+          title: 'Trailer 2',
+          watchedAt: DateTime.utc(2026, 12, 26, 9, 5),
+          positionSeconds: 30,
+          durationSeconds: 30,
+        );
+        await store.upsertShortWatchHistory(short1);
+        await store.upsertShortWatchHistory(short2);
+
+        final shorts = await store.listShortWatchHistory();
+        expect(shorts.map((s) => s.shortId), ['sh-2', 'sh-1']);
+        expect(shorts.last.posterUrl, 'https://cdn.example/sh1.jpg');
+
+        await store.upsertShortWatchHistory(
+          ShortWatchHistoryEntry(
+            shortId: 'sh-1',
+            title: 'Trailer 1',
+            posterUrl: 'https://cdn.example/sh1.jpg',
+            watchedAt: DateTime.utc(2026, 12, 26, 9, 10),
+            positionSeconds: 40,
+            durationSeconds: 45,
+          ),
+        );
+        final refreshedShorts = await store.listShortWatchHistory(limit: 1);
+        expect(refreshedShorts, hasLength(1));
+        expect(refreshedShorts.single.shortId, 'sh-1');
+        expect(refreshedShorts.single.positionSeconds, 40);
+
+        await store.clearShortWatchHistory();
+        expect(await store.listShortWatchHistory(), isEmpty);
+
+        await store.close();
+        final rawDb = await databaseFactoryFfi.openDatabase(dbPath);
+        addTearDown(rawDb.close);
+        final idxRows = await rawDb.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_timestamp_moments_episode_id'",
+        );
+        expect(idxRows, hasLength(1));
+      },
+    );
+
+    test(
+      'in-memory v10 LocalOfflineDb works cleanly for moments and shorts history',
+      () async {
+        final memDb = LocalOfflineDb(
+          databaseFactoryOverride: databaseFactoryFfi,
+          databasePathOverride: inMemoryDatabasePath,
+        );
+        addTearDown(memDb.close);
+
+        await memDb.upsertTimestampMoment(
+          TimestampMoment(
+            id: 'mem-m-1',
+            episodeId: 'ep-mem',
+            titleSlug: 'mem-title',
+            titleName: 'Memory Title',
+            positionSeconds: 42,
+            createdAt: DateTime.utc(2026, 12, 26, 12, 0),
+          ),
+        );
+        await memDb.upsertShortWatchHistory(
+          ShortWatchHistoryEntry(
+            shortId: 'mem-sh-1',
+            title: 'Short Mem',
+            watchedAt: DateTime.utc(2026, 12, 26, 12, 1),
+            positionSeconds: 12,
+            durationSeconds: 60,
+          ),
+        );
+
+        expect(await memDb.listTimestampMoments(episodeId: 'ep-mem'), hasLength(1));
+        expect(await memDb.listShortWatchHistory(), hasLength(1));
       },
     );
   });

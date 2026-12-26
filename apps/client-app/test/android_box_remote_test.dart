@@ -115,6 +115,15 @@ class _RemoteTestPlayerEngine implements AppPlayerEngine {
   Future<void> setPrimary(bool isPrimary) async {}
 
   @override
+  Future<void> setVideoTrackDisabled(bool disabled) async {}
+
+  @override
+  Future<void> setEqualizerBands(List<double> gainsDb) async {}
+
+  @override
+  Future<Uint8List?> captureFrame() async => null;
+
+  @override
   Future<void> setSubtitleDelay(double delaySeconds) async {}
 
   @override
@@ -197,6 +206,40 @@ class _RemoteTestWindowControl implements WindowControlPort {
 
   @override
   Future<void> syncThemeColor(String hex) async {}
+
+  @override
+  Future<bool> setMinimizeToTray(bool enabled) async => false;
+
+  @override
+  Future<bool> syncWatchNextProgram({
+    required String internalProviderId,
+    required String title,
+    required String intentUri,
+    String? description,
+    String? posterArtUri,
+    int lastPlaybackPositionMillis = 0,
+    int durationMillis = 0,
+    String watchNextType = 'continue',
+    String contentType = 'movie',
+    String? episodeTitle,
+    int? seasonNumber,
+    int? episodeNumber,
+  }) async =>
+      false;
+
+  @override
+  Future<bool> removeWatchNextProgram(String internalProviderId) async => false;
+
+  @override
+  Future<bool> shareText({required String text, String? subject}) async =>
+      false;
+
+  @override
+  Future<bool> saveJsonDocument({
+    required String fileName,
+    required String content,
+  }) async =>
+      false;
 
   @override
   Future<void> setAlwaysOnTop(bool enabled) async {}

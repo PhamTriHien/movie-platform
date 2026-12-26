@@ -36,6 +36,13 @@ import '../../../player/app_player_engine.dart';
 import '../../core/user_error_formatter.dart';
 import '../../core/vi_text_matcher.dart';
 import 'trickplay_preview_card.dart';
+import 'watch_audio_eq_controller.dart';
+import 'watch_handoff_remote_controller.dart';
+import 'watch_moments_controller.dart';
+
+export 'watch_audio_eq_controller.dart' show AudioEqPreset, WatchAudioEqController;
+export 'watch_handoff_remote_controller.dart' show WatchHandoffRemoteController;
+export 'watch_moments_controller.dart' show WatchMomentsController;
 
 part 'watch_view_model_subtitles_dub.dart';
 part 'watch_view_model_community.dart';
@@ -114,6 +121,25 @@ class WatchViewModel extends ChangeNotifier {
   })  : _aiDubbingEngine = aiDubbingEngine ?? createAiDubbingEngine(),
         _realtimeEventsService =
             realtimeEventsService ?? RealtimeEventsService.global {
+    momentsController = WatchMomentsController(
+      playbackRepository: _playbackRepository,
+      playerEngine: _playerEngine,
+    );
+    audioEqController = WatchAudioEqController(
+      playerEngine: _playerEngine,
+      onPersistEqGains: (gains, {required immediate}) {
+        if (immediate) {
+          _saveSettingsImmediate((s) => s.copyWith(audioEqGainsDb: gains));
+        } else {
+          _scheduleSettingsSave((s) => s.copyWith(audioEqGainsDb: gains));
+        }
+      },
+    );
+    handoffRemoteController = WatchHandoffRemoteController(
+      playbackRepository: _playbackRepository,
+      authSession: _authSession,
+      realtimeEventsService: _realtimeEventsService,
+    );
     _lastEntitlementVersion = activityBus?.entitlementVersion ?? 0;
     coinRepository?.addListener(_onCoinRepositoryChanged);
     activityBus?.addListener(_onActivityBusChanged);
@@ -176,6 +202,9 @@ class WatchViewModel extends ChangeNotifier {
   int _lastEntitlementVersion = 0;
 
   AppPlayerEngine get playerEngine => _playerEngine;
+  late final WatchMomentsController momentsController;
+  late final WatchAudioEqController audioEqController;
+  late final WatchHandoffRemoteController handoffRemoteController;
 
   bool isLoading = true;
   bool isFullscreen = PlatformInfo.isAndroidTv;
@@ -187,6 +216,8 @@ class WatchViewModel extends ChangeNotifier {
   bool autoNextEnabled = true;
   bool autoSkipIntro = false;
   bool autoSkipRecap = false;
+  bool autoSkipOutro = false;
+  int bingeCountdownSeconds = 5;
   bool multiSpeakerDubbing = true;
   bool ambientCinemaGlow = true;
   bool isOledSurface = false;
@@ -271,8 +302,12 @@ class WatchViewModel extends ChangeNotifier {
   List<SubtitleTrack> _discoveredSubtitles = [];
   List<SubtitleTrack> externalSubtitles = [];
   double subtitleDelaySeconds = 0.0;
+  double secondarySubtitleScale = 0.85;
+  int secondarySubtitleColorHex = 0xFFE2E8F0;
   bool isSearchingSubtitles = false;
   bool isTranslatingSubtitle = false;
+  bool isAutoSyncingSubtitles = false;
+  String? subtitleAutoSyncMessage;
   bool isGeneratingAiSubtitles = false;
   String? aiSubtitleStatusMessage;
   double? aiSubtitleProgress;
@@ -413,6 +448,7 @@ class WatchViewModel extends ChangeNotifier {
   String? _requestedTrickplayEpisodeId;
   Timer? _trickplayPollTimer;
   StreamSubscription<RemoteControlCommand>? _remoteCommandSub;
+  StreamSubscription<String>? _mediaCommandSub;
   final ValueNotifier<bool> remoteStopRequestedNotifier =
       ValueNotifier<bool>(false);
   final ValueNotifier<List<WatchPartyReaction>> watchPartyReactionsNotifier =
@@ -467,6 +503,7 @@ class WatchViewModel extends ChangeNotifier {
   Timer? _playerNoticeTimer;
   String? _autoSkippedIntroEpisodeId;
   String? _autoSkippedRecapEpisodeId;
+  String? _autoSkippedOutroEpisodeId;
   double? _speedBeforeTemporaryBoost;
   bool? _lastPipIsPlaying;
   bool? _lastPipAutoEnter;
@@ -771,6 +808,9 @@ class WatchViewModel extends ChangeNotifier {
       backgroundOpacity: s.subtitleBgOpacity,
       outlineEnabled: s.subtitleOutlineEnabled,
       bottomOffset: s.subtitleBottomOffset,
+      fontFamily: s.subtitleFontFamily,
+      edgeStyle: s.subtitleEdgeStyle,
+      backgroundColorHex: s.subtitleBackgroundColorHex,
     );
   }
 
@@ -1011,14 +1051,18 @@ class WatchViewModel extends ChangeNotifier {
     if (settings == null || _disposed) return;
     var changed = false;
     final nextStyle = _styleFromSettings(settings);
-    final styleChanged = nextStyle.fontSize != _subtitleStyle.fontSize ||
-        nextStyle.colorHex != _subtitleStyle.colorHex ||
-        nextStyle.backgroundOpacity != _subtitleStyle.backgroundOpacity ||
-        nextStyle.outlineEnabled != _subtitleStyle.outlineEnabled ||
-        (nextStyle.bottomOffset - _subtitleStyle.bottomOffset).abs() > 0.01;
-    if (styleChanged) {
+    if (nextStyle != _subtitleStyle) {
       _subtitleStyle = nextStyle;
       _playerEngine.setSubtitleStyle(_subtitleStyle);
+      changed = true;
+    }
+    if ((settings.secondarySubtitleScale - secondarySubtitleScale).abs() >
+        0.005) {
+      secondarySubtitleScale = settings.secondarySubtitleScale;
+      changed = true;
+    }
+    if (settings.secondarySubtitleColorHex != secondarySubtitleColorHex) {
+      secondarySubtitleColorHex = settings.secondarySubtitleColorHex;
       changed = true;
     }
     if (settings.autoSkipIntro != autoSkipIntro) {
@@ -1027,6 +1071,14 @@ class WatchViewModel extends ChangeNotifier {
     }
     if (settings.autoSkipRecap != autoSkipRecap) {
       autoSkipRecap = settings.autoSkipRecap;
+      changed = true;
+    }
+    if (settings.autoSkipOutro != autoSkipOutro) {
+      autoSkipOutro = settings.autoSkipOutro;
+      changed = true;
+    }
+    if (settings.bingeCountdownSeconds != bingeCountdownSeconds) {
+      bingeCountdownSeconds = settings.bingeCountdownSeconds;
       changed = true;
     }
     if (settings.multiSpeakerDubbing != multiSpeakerDubbing) {
@@ -1047,6 +1099,7 @@ class WatchViewModel extends ChangeNotifier {
       unawaited(_playerEngine.setAudioEnhancement(audioEnhancementMode));
       changed = true;
     }
+    audioEqController.syncFromSettings(settings.audioEqGainsDb);
     if (changed) {
       notifyListeners();
     }
@@ -1068,6 +1121,10 @@ class WatchViewModel extends ChangeNotifier {
         autoNextEnabled = settings.autoPlayNext;
         autoSkipIntro = settings.autoSkipIntro;
         autoSkipRecap = settings.autoSkipRecap;
+        autoSkipOutro = settings.autoSkipOutro;
+        bingeCountdownSeconds = settings.bingeCountdownSeconds;
+        secondarySubtitleScale = settings.secondarySubtitleScale;
+        secondarySubtitleColorHex = settings.secondarySubtitleColorHex;
         multiSpeakerDubbing = settings.multiSpeakerDubbing;
         ambientCinemaGlow = settings.ambientCinemaGlow;
         isOledSurface = settings.themeSurfaceMode == 'oled';
@@ -1093,6 +1150,8 @@ class WatchViewModel extends ChangeNotifier {
       await _playerEngine.setAudioEnhancement(audioEnhancementMode);
       if (_disposed || epoch != _playbackEpoch) return;
       if (settings != null) {
+        await audioEqController.initializeFromSettings(settings.audioEqGainsDb);
+        if (_disposed || epoch != _playbackEpoch) return;
         if (fitMode != VideoFitMode.contain) {
           await _playerEngine.setFitMode(fitMode);
           if (_disposed || epoch != _playbackEpoch) return;
@@ -1113,6 +1172,7 @@ class WatchViewModel extends ChangeNotifier {
       _snapshotSub ??= _playerEngine.snapshotStream.listen(_onPlayerSnapshot);
       _remoteCommandSub ??=
           _realtimeEventsService?.remoteCommands.listen(_handleRemoteControlCommand);
+      _mediaCommandSub ??= _windowControl.mediaCommands.listen(_onMediaCommand);
     } else {
       notifyListeners();
     }
@@ -1253,6 +1313,11 @@ class WatchViewModel extends ChangeNotifier {
       force: prev.isPlaying != snapshot.isPlaying ||
           prev.playbackSpeed != snapshot.playbackSpeed,
     );
+    final playbackStateChanged = prev.isPlaying != snapshot.isPlaying ||
+        (prevVolume - snapshot.volume).abs() > 0.01;
+    if (playbackStateChanged || snapshot.isPlaying) {
+      _broadcastSelfPlaybackState(force: playbackStateChanged);
+    }
 
     final epForIntro = currentEpisode;
     if (autoSkipRecap &&
@@ -1271,6 +1336,21 @@ class WatchViewModel extends ChangeNotifier {
       _autoSkippedIntroEpisodeId = epForIntro.id;
       unawaited(skipIntro());
       _showPlayerNotice('Đã tự động bỏ qua giới thiệu');
+    } else if (autoSkipOutro &&
+        epForIntro != null &&
+        _autoSkippedOutroEpisodeId != epForIntro.id &&
+        snapshot.isPlaying &&
+        isInOutroWindow &&
+        sleepTimerPreset != SleepTimerPreset.endOfEpisode) {
+      _autoSkippedOutroEpisodeId = epForIntro.id;
+      if (bingeCountdownSeconds <= 0) {
+        _showPlayerNotice('Đang chuyển tập tiếp theo...');
+      } else {
+        _showPlayerNotice(
+          'Sắp kết thúc tập · chuyển tập sau ${bingeCountdownSeconds}s',
+        );
+      }
+      _startAutoNextCountdown();
     }
 
     final currentEp = currentEpisode;
@@ -1417,6 +1497,8 @@ class WatchViewModel extends ChangeNotifier {
     _loadedMediaEpisodeId = null;
     _autoSkippedIntroEpisodeId = null;
     _autoSkippedRecapEpisodeId = null;
+    _autoSkippedOutroEpisodeId = null;
+    subtitleAutoSyncMessage = null;
     _appliedPreferredAudioForEpisode = false;
     _clearTrickplayState();
     concurrentLimitReached = false;
@@ -1539,7 +1621,14 @@ class WatchViewModel extends ChangeNotifier {
       unawaited(_loadPrimarySubtitleCues(offlineSub));
     }
     _loadedMediaEpisodeId = record.episodeId;
+    unawaited(
+      momentsController.loadForEpisode(
+        episodeId: record.episodeId,
+        titleSlug: record.titleSlug,
+      ),
+    );
     _syncWindowMediaAndPipState(forceMetadata: true);
+    _broadcastSelfPlaybackState(force: true);
   }
 
   Future<void> _loadOnline({int? expectedEpoch}) async {
@@ -1616,6 +1705,8 @@ class WatchViewModel extends ChangeNotifier {
     _prewarmedNextForEpisodeId = null;
     _autoSkippedIntroEpisodeId = null;
     _autoSkippedRecapEpisodeId = null;
+    _autoSkippedOutroEpisodeId = null;
+    subtitleAutoSyncMessage = null;
     _appliedPreferredAudioForEpisode = false;
     _speedBeforeTemporaryBoost = null;
     speakerVoiceOverrides.clear();
@@ -1663,6 +1754,12 @@ class WatchViewModel extends ChangeNotifier {
     _wasBuffering = false;
     _stopAdPlayback(clearSlot: true);
     notifyListeners();
+    unawaited(
+      momentsController.loadForEpisode(
+        episodeId: episode.id,
+        titleSlug: detail?.slug ?? slug,
+      ),
+    );
     unawaited(_onEpisodeChangedForCommunity(episode));
 
     try {
@@ -1772,6 +1869,7 @@ class WatchViewModel extends ChangeNotifier {
         _stopHeartbeat();
       }
       _syncWindowMediaAndPipState(forceMetadata: true);
+      _broadcastSelfPlaybackState(force: true);
     } on DomainApiException catch (e) {
       if (_disposed || epoch != _playbackEpoch) return;
       final effectiveCode =
@@ -2005,6 +2103,7 @@ class WatchViewModel extends ChangeNotifier {
         _stopHeartbeat();
       }
       _syncWindowMediaAndPipState(forceMetadata: true);
+      _broadcastSelfPlaybackState(force: true);
     } on DomainApiException catch (e) {
       if (_disposed || epoch != _playbackEpoch) return;
       final effectiveCode =
@@ -2472,6 +2571,96 @@ class WatchViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setAutoSkipOutro(bool enabled) {
+    if (autoSkipOutro == enabled) return;
+    autoSkipOutro = enabled;
+    onUserInteraction();
+    _saveSettingsImmediate((s) => s.copyWith(autoSkipOutro: enabled));
+    notifyListeners();
+  }
+
+  void setBingeCountdownSeconds(int seconds) {
+    final normalized = AppSettings.allowedBingeCountdownSeconds.contains(seconds)
+        ? seconds
+        : 5;
+    if (bingeCountdownSeconds == normalized) return;
+    bingeCountdownSeconds = normalized;
+    onUserInteraction();
+    _saveSettingsImmediate(
+      (s) => s.copyWith(bingeCountdownSeconds: normalized),
+    );
+    notifyListeners();
+  }
+
+  bool get isAudioOnlyMode => audioEqController.isAudioOnlyMode;
+  List<double> get audioEqGainsDb => audioEqController.eqGainsDb;
+
+  Future<void> setAudioOnlyMode(bool enabled) async {
+    onUserInteraction();
+    await audioEqController.setAudioOnlyMode(enabled);
+    if (!_disposed) {
+      _showPlayerNotice(
+        enabled ? 'Đã bật chế độ chỉ nghe âm thanh' : 'Đã bật lại hình ảnh',
+      );
+      notifyListeners();
+    }
+  }
+
+  Future<void> toggleAudioOnlyMode() => setAudioOnlyMode(!isAudioOnlyMode);
+
+  Future<void> setAudioEqBandGain(int bandIndex, double gainDb) async {
+    onUserInteraction();
+    await audioEqController.setBandGain(bandIndex, gainDb);
+  }
+
+  Future<void> applyAudioEqPreset(AudioEqPreset preset) async {
+    onUserInteraction();
+    await audioEqController.applyPreset(preset);
+    if (!_disposed) {
+      _showPlayerNotice('Âm thanh: ${preset.label}');
+    }
+  }
+
+  Future<void> resetAudioEq() async {
+    onUserInteraction();
+    await audioEqController.resetEq();
+    if (!_disposed) {
+      _showPlayerNotice('Đã đặt lại bộ cân bằng âm thanh');
+    }
+  }
+
+  Future<TimestampMoment?> captureAndSaveMoment({String? note}) async {
+    final epId = currentEpisode?.id ?? offlineRecord?.episodeId;
+    final targetSlug = (detail?.slug ?? offlineRecord?.titleSlug ?? slug).trim();
+    if (epId == null || epId.isEmpty || targetSlug.isEmpty) return null;
+    onUserInteraction();
+    final posSec = playerSnapshot.position.inSeconds;
+    final saved = await momentsController.captureAndSaveMoment(
+      episodeId: epId,
+      titleSlug: targetSlug,
+      titleName: handoffPreviewTitle,
+      episodeLabel: _currentMediaSubtitle(),
+      positionSeconds: posSec,
+      note: note,
+    );
+    if (saved != null && !_disposed) {
+      _showPlayerNotice(
+        'Đã ghim khoảnh khắc tại ${_formatClockSeconds(saved.positionSeconds)}',
+      );
+    }
+    return saved;
+  }
+
+  Future<void> deleteMoment(String id) async {
+    onUserInteraction();
+    await momentsController.deleteMoment(id);
+  }
+
+  Future<void> jumpToMoment(TimestampMoment moment) async {
+    onUserInteraction();
+    await seekTo(Duration(seconds: moment.positionSeconds));
+  }
+
   void _clearTrickplayState() {
     _trickplayEpoch += 1;
     _trickplayPollTimer?.cancel();
@@ -2672,17 +2861,104 @@ class WatchViewModel extends ChangeNotifier {
     }
   }
 
-  Future<List<OnlineDevice>> listHandoffTargetDevices() async {
-    final selfId = (await _authSession.getOrCreateDeviceFingerprint()).trim();
-    final all = await _playbackRepository.listOnlineDevices();
-    final filtered = all
-        .where((d) => d.deviceId.isNotEmpty && d.deviceId != selfId)
-        .toList(growable: true);
-    filtered.sort((a, b) {
-      if (a.isOnline != b.isOnline) return a.isOnline ? -1 : 1;
-      return a.deviceName.toLowerCase().compareTo(b.deviceName.toLowerCase());
-    });
-    return List<OnlineDevice>.unmodifiable(filtered);
+  DevicePlaybackState _buildSelfPlaybackState({
+    bool? isPlayingOverride,
+    double? positionSecondsOverride,
+    double? volumeOverride,
+  }) {
+    final targetSlug = (detail?.slug ?? offlineRecord?.titleSlug ?? slug).trim();
+    final posSec = positionSecondsOverride ??
+        (playerSnapshot.position.inMilliseconds / 1000.0);
+    final durSec = playerSnapshot.duration.inSeconds > 0
+        ? playerSnapshot.duration.inMilliseconds / 1000.0
+        : null;
+    final volPct = ((volumeOverride ?? volume) * 100.0)
+        .roundToDouble()
+        .clamp(0.0, 100.0)
+        .toDouble();
+    return DevicePlaybackState(
+      titleSlug: targetSlug.isNotEmpty ? targetSlug : null,
+      titleName: handoffPreviewTitle.isNotEmpty ? handoffPreviewTitle : null,
+      episodeId: currentEpisode?.id ?? offlineRecord?.episodeId,
+      episodeLabel: _currentMediaSubtitle(),
+      positionSeconds: posSec >= 0 ? posSec : 0.0,
+      durationSeconds: durSec,
+      isPlaying: isPlayingOverride ?? playerSnapshot.isPlaying,
+      volume: volPct,
+      updatedAt: DateTime.now().toUtc(),
+    );
+  }
+
+  void _broadcastSelfPlaybackState({
+    bool force = false,
+    bool? isPlayingOverride,
+    double? positionSecondsOverride,
+    double? volumeOverride,
+  }) {
+    if (_disposed || !_authSession.isSignedIn) return;
+    handoffRemoteController.broadcastSelfPlaybackState(
+      state: _buildSelfPlaybackState(
+        isPlayingOverride: isPlayingOverride,
+        positionSecondsOverride: positionSecondsOverride,
+        volumeOverride: volumeOverride,
+      ),
+      force: force,
+    );
+  }
+
+  void _onMediaCommand(String command) {
+    if (_disposed) return;
+    final trimmed = command.trim();
+    if (trimmed.isEmpty) return;
+    final canControlPlayback = capabilities.supportsNativeControls &&
+        activeAdSlot == null &&
+        lockedEpisodeDetails == null;
+    if (trimmed.startsWith('seek:')) {
+      if (!canControlPlayback) return;
+      final rawSec = double.tryParse(trimmed.substring(5).trim());
+      if (rawSec == null || !rawSec.isFinite || rawSec < 0) return;
+      final maxMs = playerSnapshot.duration.inMilliseconds;
+      var targetMs = (rawSec * 1000).round();
+      if (maxMs > 0 && targetMs > maxMs) {
+        targetMs = maxMs;
+      }
+      unawaited(seekTo(Duration(milliseconds: targetMs)));
+      return;
+    }
+    switch (trimmed) {
+      case 'play':
+        if (canControlPlayback && !playerSnapshot.isPlaying) {
+          unawaited(togglePlayPause());
+        }
+      case 'pause':
+        if (canControlPlayback && playerSnapshot.isPlaying) {
+          unawaited(togglePlayPause());
+        }
+      case 'togglePlayPause':
+        if (canControlPlayback) {
+          unawaited(togglePlayPause());
+        }
+      case 'seekBackward':
+        if (canControlPlayback) {
+          unawaited(seekBySeconds(-10));
+        }
+      case 'seekForward':
+        if (canControlPlayback) {
+          unawaited(seekBySeconds(10));
+        }
+      case 'next':
+        if (hasNextEpisode) {
+          unawaited(playNextEpisode());
+        }
+      case 'previous':
+        if (hasPreviousEpisode) {
+          unawaited(playPreviousEpisode());
+        }
+    }
+  }
+
+  Future<List<OnlineDevice>> listHandoffTargetDevices() {
+    return handoffRemoteController.loadDevices();
   }
 
   Future<HandoffDispatchResult> handoffPlaybackToDevice(
@@ -2693,6 +2969,7 @@ class WatchViewModel extends ChangeNotifier {
     final durSec = playerSnapshot.duration.inSeconds > 0
         ? playerSnapshot.duration.inMilliseconds / 1000.0
         : null;
+    final wasPlaying = playerSnapshot.isPlaying;
     final response = await _playbackRepository.sendPlaybackHandoff(
       targetDeviceId: targetDevice.deviceId,
       titleSlug: targetSlug,
@@ -2702,7 +2979,7 @@ class WatchViewModel extends ChangeNotifier {
       sourceId: selectedSourceId,
       positionSeconds: posSec,
       durationSeconds: durSec,
-      isPlaying: playerSnapshot.isPlaying,
+      isPlaying: wasPlaying,
       playbackSpeed: playerSnapshot.playbackSpeed,
       subtitleLanguage: selectedSubtitle?.languageCode,
       aiDubVoice: isAiDubbingEnabled ? aiDubVoice.id : null,
@@ -2712,6 +2989,21 @@ class WatchViewModel extends ChangeNotifier {
       if (playerSnapshot.isPlaying) {
         await _playerEngine.pause();
       }
+      handoffRemoteController.selectRemoteTarget(
+        targetDevice,
+        seedState: DevicePlaybackState(
+          titleSlug: targetSlug.isNotEmpty ? targetSlug : null,
+          titleName: handoffPreviewTitle,
+          episodeId: currentEpisode?.id,
+          episodeLabel: _currentMediaSubtitle(),
+          positionSeconds: posSec,
+          durationSeconds: durSec,
+          isPlaying: wasPlaying,
+          volume: (volume * 100.0).roundToDouble().clamp(0.0, 100.0),
+          updatedAt: DateTime.now().toUtc(),
+        ),
+        feedbackMessage: 'Đã chuyển phát sang ${targetDevice.deviceName}.',
+      );
       _showPlayerNotice('Đã chuyển phát sang ${targetDevice.deviceName}');
     }
     return HandoffDispatchResult(
@@ -2722,62 +3014,168 @@ class WatchViewModel extends ChangeNotifier {
   }
 
   void _handleRemoteControlCommand(RemoteControlCommand cmd) {
-    if (_disposed || activeAdSlot != null || lockedEpisodeDetails != null) {
+    if (_disposed) return;
+    unawaited(_executeRemoteControlCommand(cmd));
+  }
+
+  Future<void> _executeRemoteControlCommand(RemoteControlCommand cmd) async {
+    final cleanCmd = cmd.command.trim().toLowerCase();
+    if (cleanCmd.isEmpty || _disposed) return;
+
+    Future<void> dispatchAck({
+      required bool ok,
+      String? error,
+      double? posOverride,
+      bool? isPlayingOverride,
+      double? volumeOverride,
+    }) async {
+      if (!_authSession.isSignedIn || _disposed) return;
+      final senderId = cmd.senderDeviceId?.trim();
+      final targetDevice = (senderId != null && senderId.isNotEmpty)
+          ? senderId
+          : (await _authSession.getOrCreateDeviceFingerprint()).trim();
+      if (targetDevice.isEmpty || _disposed) return;
+      final effectivePos = posOverride ??
+          (playerSnapshot.position.inMilliseconds / 1000.0);
+      final effectivePlaying = isPlayingOverride ?? playerSnapshot.isPlaying;
+      final effectiveVolPct = ((volumeOverride ?? volume) * 100.0)
+          .roundToDouble()
+          .clamp(0.0, 100.0)
+          .toDouble();
+      await _playbackRepository.sendRemoteCommandAck(
+        deviceId: targetDevice,
+        command: cleanCmd,
+        ok: ok,
+        positionSeconds: effectivePos >= 0 ? effectivePos : 0.0,
+        isPlaying: effectivePlaying,
+        volume: effectiveVolPct,
+        error: error,
+      );
+    }
+
+    if (activeAdSlot != null || lockedEpisodeDetails != null) {
+      await dispatchAck(
+        ok: false,
+        error: 'Trình phát hiện chưa sẵn sàng nhận lệnh.',
+      );
       return;
     }
+
     final canControl = capabilities.supportsNativeControls;
     final sender = cmd.senderDeviceName?.trim();
     final fromSuffix =
         (sender != null && sender.isNotEmpty) ? ' ($sender)' : '';
-    switch (cmd.command.trim().toLowerCase()) {
+    var ok = true;
+    String? errorMsg;
+    double? posOverride;
+    bool? playingOverride;
+    double? volumeOverride;
+
+    switch (cleanCmd) {
       case 'play':
-        if (canControl && !playerSnapshot.isPlaying) {
-          unawaited(_playerEngine.play());
-          _showPlayerNotice('Đang phát$fromSuffix');
+        if (!canControl) {
+          ok = false;
+          errorMsg = 'Nguồn phát này không hỗ trợ điều khiển từ xa.';
+        } else {
+          playingOverride = true;
+          if (!playerSnapshot.isPlaying) {
+            await _playerEngine.play();
+            _showPlayerNotice('Đang phát$fromSuffix');
+          }
         }
       case 'pause':
-        if (canControl && playerSnapshot.isPlaying) {
-          unawaited(_playerEngine.pause());
-          _showPlayerNotice('Đã tạm dừng$fromSuffix');
+        if (!canControl) {
+          ok = false;
+          errorMsg = 'Nguồn phát này không hỗ trợ điều khiển từ xa.';
+        } else {
+          playingOverride = false;
+          if (playerSnapshot.isPlaying) {
+            await _playerEngine.pause();
+            _showPlayerNotice('Đã tạm dừng$fromSuffix');
+          }
         }
       case 'toggle_play':
-        if (canControl) {
-          unawaited(togglePlayPause());
+        if (!canControl) {
+          ok = false;
+          errorMsg = 'Nguồn phát này không hỗ trợ điều khiển từ xa.';
+        } else {
+          playingOverride = !playerSnapshot.isPlaying;
+          await togglePlayPause();
         }
       case 'seek':
         final rawSec = cmd.value?.toDouble();
-        if (canControl && rawSec != null && rawSec.isFinite) {
+        if (!canControl || rawSec == null || !rawSec.isFinite) {
+          ok = false;
+          errorMsg = 'Không thể tua tới vị trí này.';
+        } else {
           final maxSec = playerSnapshot.duration.inMilliseconds / 1000.0;
           final clamped = maxSec > 0
               ? rawSec.clamp(0.0, maxSec).toDouble()
               : math.max(0.0, rawSec);
-          unawaited(
-            seekTo(Duration(milliseconds: (clamped * 1000).round())),
-          );
+          posOverride = clamped;
+          await seekTo(Duration(milliseconds: (clamped * 1000).round()));
         }
       case 'seek_delta':
         final delta = cmd.value?.round();
-        if (canControl && delta != null && delta != 0) {
-          unawaited(seekBySeconds(delta));
+        if (!canControl || delta == null || delta == 0) {
+          ok = false;
+          errorMsg = 'Giá trị tua không hợp lệ.';
+        } else {
+          final maxSec = playerSnapshot.duration.inMilliseconds / 1000.0;
+          final nextSec = (playerSnapshot.position.inMilliseconds / 1000.0) + delta;
+          posOverride = maxSec > 0
+              ? nextSec.clamp(0.0, maxSec).toDouble()
+              : math.max(0.0, nextSec);
+          await seekBySeconds(delta);
         }
       case 'volume':
         final rawVol = cmd.value?.toDouble();
-        if (canControl && rawVol != null && rawVol.isFinite) {
+        if (!canControl || rawVol == null || !rawVol.isFinite) {
+          ok = false;
+          errorMsg = 'Giá trị âm lượng không hợp lệ.';
+        } else {
           final normalized =
               (rawVol > 1.0 ? rawVol / 100.0 : rawVol).clamp(0.0, 1.0);
-          unawaited(setVolume(normalized.toDouble()));
+          volumeOverride = normalized.toDouble();
+          await setVolume(normalized.toDouble());
         }
       case 'next_episode':
-        if (hasNextEpisode) {
+        if (!hasNextEpisode) {
+          ok = false;
+          errorMsg = 'Đã ở tập cuối cùng.';
+        } else {
           unawaited(playNextEpisode());
         }
       case 'prev_episode':
-        if (hasPreviousEpisode) {
+        if (!hasPreviousEpisode) {
+          ok = false;
+          errorMsg = 'Đang ở tập đầu tiên.';
+        } else {
           unawaited(playPreviousEpisode());
         }
       case 'stop':
-        unawaited(_playerEngine.pause());
+        playingOverride = false;
+        await _playerEngine.pause();
         remoteStopRequestedNotifier.value = true;
+      default:
+        ok = false;
+        errorMsg = 'Lệnh điều khiển không được hỗ trợ.';
+    }
+
+    await dispatchAck(
+      ok: ok,
+      error: errorMsg,
+      posOverride: posOverride,
+      isPlayingOverride: playingOverride,
+      volumeOverride: volumeOverride,
+    );
+    if (ok && !_disposed && cleanCmd != 'stop') {
+      _broadcastSelfPlaybackState(
+        force: true,
+        isPlayingOverride: playingOverride,
+        positionSecondsOverride: posOverride,
+        volumeOverride: volumeOverride,
+      );
     }
   }
 
@@ -3007,6 +3405,7 @@ class WatchViewModel extends ChangeNotifier {
       await _playerEngine.pause();
     }
     _broadcastWatchPartySyncIfHost(overridePlaying: targetPlaying);
+    _broadcastSelfPlaybackState(force: true, isPlayingOverride: targetPlaying);
   }
 
   Future<void> seekTo(Duration position) async {
@@ -3017,6 +3416,10 @@ class WatchViewModel extends ChangeNotifier {
     }
     await _playerEngine.seekTo(position);
     _syncWindowMediaPositionState(force: true);
+    _broadcastSelfPlaybackState(
+      force: true,
+      positionSecondsOverride: position.inMilliseconds / 1000.0,
+    );
     if (isAiDubbingEnabled && _aiDubCues.isNotEmpty) {
       _prefetchUpcomingAiDubCues(
         overridePositionSeconds: position.inMilliseconds / 1000.0,
@@ -3068,6 +3471,7 @@ class WatchViewModel extends ChangeNotifier {
     _scheduleSettingsSave(
       (s) => s.copyWith(volume: clamped, isMuted: clamped <= 0.001),
     );
+    _broadcastSelfPlaybackState(force: true, volumeOverride: clamped);
     if (_isOriginalAudioDucked && !_disposed) {
       notifyListeners();
     }
@@ -3097,6 +3501,10 @@ class WatchViewModel extends ChangeNotifier {
     }
     _saveSettingsImmediate(
       (s) => s.copyWith(isMuted: nextMuted, volume: savedVolume),
+    );
+    _broadcastSelfPlaybackState(
+      force: true,
+      volumeOverride: nextMuted ? 0.0 : savedVolume,
     );
     if (!_disposed) {
       notifyListeners();
@@ -3158,6 +3566,7 @@ class WatchViewModel extends ChangeNotifier {
     if (!capabilities.supportsSubtitles) return;
     selectedSubtitle = track;
     subtitlesEnabled = track != null;
+    subtitleAutoSyncMessage = null;
     onUserInteraction();
     await _playerEngine.selectSubtitle(track);
     if (track != null) {
@@ -3249,6 +3658,8 @@ class WatchViewModel extends ChangeNotifier {
                   manifestUrl: tokens.streamUrl!,
                   directManifestUrl: src.directManifestUrl,
                   isDefault: src.isDefault,
+                  healthScore: src.healthScore,
+                  latencyMs: src.latencyMs,
                 );
               }
               return src;
@@ -3272,6 +3683,8 @@ class WatchViewModel extends ChangeNotifier {
                   manifestUrl: tokens.embedUrl!,
                   directManifestUrl: src.directManifestUrl,
                   isDefault: src.isDefault,
+                  healthScore: src.healthScore,
+                  latencyMs: src.latencyMs,
                 );
               }
               return src;
@@ -3371,6 +3784,39 @@ class WatchViewModel extends ChangeNotifier {
         );
       } catch (_) {}
 
+      final watchNextProviderId = 'title:${titleDetail.slug}';
+      if (completed) {
+        unawaited(
+          _windowControl
+              .removeWatchNextProgram(watchNextProviderId)
+              .catchError((_) => false),
+        );
+      } else if (posSec >= 1) {
+        final encodedSlug = Uri.encodeComponent(titleDetail.slug);
+        final encodedEp = Uri.encodeComponent(episode.id);
+        unawaited(
+          _windowControl
+              .syncWatchNextProgram(
+                internalProviderId: watchNextProviderId,
+                title: titleDetail.title,
+                intentUri:
+                    'movieplatform://watch/$encodedSlug?episodeId=$encodedEp&resume=$posSec',
+                description: titleDetail.synopsis,
+                posterArtUri: _currentMediaArtworkUrl(),
+                lastPlaybackPositionMillis: posSec * 1000,
+                durationMillis: durSec > 0 ? durSec * 1000 : 0,
+                watchNextType: 'continue',
+                contentType: titleDetail.type == TitleType.series
+                    ? 'episode'
+                    : 'movie',
+                episodeTitle: _currentMediaSubtitle() ?? episode.title,
+                seasonNumber: episode.seasonNumber,
+                episodeNumber: episode.episodeNumber,
+              )
+              .catchError((_) => false),
+        );
+      }
+
       if (syncRemote && _authSession.isSignedIn && (posSec > 0 || completed)) {
         try {
           await _playbackRepository.saveWatchProgress(
@@ -3416,6 +3862,33 @@ class WatchViewModel extends ChangeNotifier {
           ),
         );
       } catch (_) {}
+      final watchNextProviderId = 'title:${offline.titleSlug}';
+      if (completed) {
+        unawaited(
+          _windowControl
+              .removeWatchNextProgram(watchNextProviderId)
+              .catchError((_) => false),
+        );
+      } else if (posSec >= 1) {
+        final encodedSlug = Uri.encodeComponent(offline.titleSlug);
+        final encodedEp = Uri.encodeComponent(offline.episodeId);
+        unawaited(
+          _windowControl
+              .syncWatchNextProgram(
+                internalProviderId: watchNextProviderId,
+                title: offline.titleName,
+                intentUri:
+                    'movieplatform://watch/$encodedSlug?episodeId=$encodedEp&resume=$posSec',
+                posterArtUri: _currentMediaArtworkUrl(),
+                lastPlaybackPositionMillis: posSec * 1000,
+                durationMillis: durSec > 0 ? durSec * 1000 : 0,
+                watchNextType: 'continue',
+                contentType: 'movie',
+                episodeTitle: offline.episodeTitle,
+              )
+              .catchError((_) => false),
+        );
+      }
     }
   }
 
@@ -3522,6 +3995,11 @@ class WatchViewModel extends ChangeNotifier {
     _snapshotSub?.cancel();
     _remoteCommandSub?.cancel();
     _remoteCommandSub = null;
+    _mediaCommandSub?.cancel();
+    _mediaCommandSub = null;
+    momentsController.dispose();
+    audioEqController.dispose();
+    handoffRemoteController.dispose();
     _releaseActiveResources();
     _aiDubbingEngine.dispose();
     _playerEngine.dispose();

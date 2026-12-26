@@ -964,4 +964,180 @@ class PlaybackRepository {
       delivered: delivered,
     );
   }
+
+  Future<bool> sendDevicePlaybackState({
+    required String deviceId,
+    required DevicePlaybackState state,
+  }) async {
+    final cleanDeviceId = deviceId.trim();
+    if (cleanDeviceId.isEmpty) return false;
+    final cleanSlug = state.titleSlug?.trim();
+    final cleanName = state.titleName?.trim();
+    final cleanEpisodeId = state.episodeId?.trim();
+    final cleanEpisodeLabel = state.episodeLabel?.trim();
+    try {
+      await _apiClient.postJson(
+        '/v1/devices/${Uri.encodeComponent(cleanDeviceId)}/playback-state',
+        body: {
+          if (cleanSlug != null && cleanSlug.isNotEmpty) 'titleSlug': cleanSlug,
+          if (cleanName != null && cleanName.isNotEmpty) 'titleName': cleanName,
+          if (cleanEpisodeId != null && cleanEpisodeId.isNotEmpty)
+            'episodeId': cleanEpisodeId,
+          if (cleanEpisodeLabel != null && cleanEpisodeLabel.isNotEmpty)
+            'episodeLabel': cleanEpisodeLabel,
+          'positionSeconds': state.positionSeconds.isFinite &&
+                  state.positionSeconds >= 0
+              ? state.positionSeconds
+              : 0.0,
+          if (state.durationSeconds != null &&
+              state.durationSeconds!.isFinite &&
+              state.durationSeconds! >= 0)
+            'durationSeconds': state.durationSeconds,
+          'isPlaying': state.isPlaying,
+          if (state.volume != null && state.volume!.isFinite)
+            'volume': state.volume!.clamp(0.0, 100.0).toDouble(),
+        },
+        timeout: const Duration(seconds: 8),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> sendRemoteCommandAck({
+    required String deviceId,
+    required String command,
+    required bool ok,
+    double? positionSeconds,
+    bool? isPlaying,
+    double? volume,
+    String? error,
+    String? targetDeviceId,
+    String? responderDeviceId,
+    String? commandId,
+  }) async {
+    final cleanDeviceId = deviceId.trim();
+    final cleanCommand = command.trim().toLowerCase();
+    if (cleanDeviceId.isEmpty || cleanCommand.isEmpty) return false;
+    final cleanTarget = targetDeviceId?.trim();
+    final cleanCommandId = commandId?.trim();
+    final cleanError = error?.trim();
+    var resolvedResponder = responderDeviceId?.trim();
+    if ((cleanTarget == null || cleanTarget.isEmpty) &&
+        (resolvedResponder == null || resolvedResponder.isEmpty)) {
+      final selfId = await _resolveSenderDeviceId(null);
+      if (selfId != null && selfId != cleanDeviceId) {
+        resolvedResponder = selfId;
+      }
+    }
+    try {
+      await _apiClient.postJson(
+        '/v1/devices/${Uri.encodeComponent(cleanDeviceId)}/remote-ack',
+        body: {
+          if (cleanTarget != null && cleanTarget.isNotEmpty)
+            'targetDeviceId': cleanTarget,
+          if (resolvedResponder != null && resolvedResponder.isNotEmpty)
+            'responderDeviceId': resolvedResponder,
+          if (cleanCommandId != null && cleanCommandId.isNotEmpty)
+            'commandId': cleanCommandId,
+          'command': cleanCommand,
+          'ok': ok,
+          if (positionSeconds != null &&
+              positionSeconds.isFinite &&
+              positionSeconds >= 0)
+            'positionSeconds': positionSeconds,
+          'isPlaying': ?isPlaying,
+          if (volume != null && volume.isFinite)
+            'volume': volume.clamp(0.0, 100.0).toDouble(),
+          if (cleanError != null && cleanError.isNotEmpty) 'error': cleanError,
+        },
+        timeout: const Duration(seconds: 8),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<PlaybackHandoffEvent?> claimHandoff(String handoffId) async {
+    final cleanId = handoffId.trim();
+    if (cleanId.isEmpty) return null;
+    try {
+      final json = await _apiClient.postJson(
+        '/v1/devices/handoff/${Uri.encodeComponent(cleanId)}/claim',
+        body: const <String, dynamic>{},
+        timeout: const Duration(seconds: 10),
+      );
+      final map = json is Map<String, dynamic>
+          ? json
+          : (json is Map ? Map<String, dynamic>.from(json) : null);
+      if (map == null || map.isEmpty) return null;
+      final parsed = PlaybackHandoffEvent.fromJson(map);
+      return parsed.titleSlug.isNotEmpty ? parsed : null;
+    } on ApiException catch (e) {
+      if (e.statusCode == 404 || e.statusCode == 410) {
+        return null;
+      }
+      rethrow;
+    }
+  }
+
+  Future<SubtitleAutoSyncResult> autoSyncSubtitles({
+    String? streamUrl,
+    String? episodeId,
+    String? vttText,
+    String? vttUrl,
+    String? sourceId,
+    String? titleSlug,
+    Map<String, String>? headers,
+  }) async {
+    final cleanStreamUrl = streamUrl?.trim();
+    final cleanEpisodeId = episodeId?.trim();
+    final cleanVttUrl = vttUrl?.trim();
+    final cleanSourceId = sourceId?.trim();
+    final cleanTitleSlug = titleSlug?.trim();
+    final json = await _apiClient.postJson(
+      '/v1/playback/subtitles/auto-sync',
+      body: {
+        if (cleanStreamUrl != null && cleanStreamUrl.isNotEmpty)
+          'streamUrl': cleanStreamUrl,
+        if (cleanEpisodeId != null && cleanEpisodeId.isNotEmpty)
+          'episodeId': cleanEpisodeId,
+        if (vttText != null && vttText.trim().isNotEmpty) 'vttText': vttText,
+        if (cleanVttUrl != null && cleanVttUrl.isNotEmpty)
+          'vttUrl': cleanVttUrl,
+        if (cleanSourceId != null && cleanSourceId.isNotEmpty)
+          'sourceId': cleanSourceId,
+        if (cleanTitleSlug != null && cleanTitleSlug.isNotEmpty)
+          'titleSlug': cleanTitleSlug,
+        if (headers != null && headers.isNotEmpty) 'headers': headers,
+      },
+      timeout: const Duration(seconds: 45),
+    );
+    final map = json is Map<String, dynamic>
+        ? json
+        : Map<String, dynamic>.from(json as Map);
+    return SubtitleAutoSyncResult.fromJson(map);
+  }
+
+  Future<List<TimestampMoment>> listTimestampMoments({
+    String? episodeId,
+    String? titleSlug,
+  }) async {
+    final db = _localDb;
+    if (db == null) return const <TimestampMoment>[];
+    return db.listTimestampMoments(
+      episodeId: episodeId,
+      titleSlug: titleSlug,
+    );
+  }
+
+  Future<void> saveTimestampMoment(TimestampMoment moment) async {
+    await _localDb?.upsertTimestampMoment(moment);
+  }
+
+  Future<void> deleteTimestampMoment(String id) async {
+    await _localDb?.deleteTimestampMoment(id);
+  }
 }

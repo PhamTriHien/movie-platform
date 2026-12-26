@@ -406,6 +406,140 @@ export function applyUserGlossaryToStoryBible(storyBible, userGlossary) {
   return storyBible;
 }
 
+const NON_LATIN_SCRIPT_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\u0e00-\u0e7f]/;
+const SYNOPSIS_ROLE_NAME_RE =
+  /(?:nhân vật|tướng quân|hoàng tử|công chúa|sư phụ|thám tử|bác sĩ|giáo sư|đội trưởng|đặc vụ|vua|hoàng hậu|chưởng môn)\s+([\p{Lu}][\p{L}'-]+(?:\s+[\p{Lu}][\p{L}'-]+){0,2})/gu;
+
+export function extractSeedTermsFromMetadata(metadata = {}) {
+  if (!metadata || typeof metadata !== 'object') {
+    return [];
+  }
+  const candidates = [];
+  const seen = new Set();
+  const pushCandidate = (rawSource, rawTarget, rawNote) => {
+    const source = sanitizeField(rawSource, MAX_TERM_LENGTH);
+    const target = sanitizeField(rawTarget, MAX_TERM_LENGTH);
+    const note = sanitizeField(rawNote, MAX_NOTE_LENGTH);
+    if (!source || !target || FORBIDDEN_KEYS.has(source)) return;
+    if (source.length < 2 || target.length < 2) return;
+    const key = source.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ source, target, note });
+  };
+
+  const title = sanitizeField(metadata.title, MAX_TERM_LENGTH);
+  const originalTitle = sanitizeField(metadata.originalTitle, MAX_TERM_LENGTH);
+  if (
+    title &&
+    originalTitle &&
+    title.toLowerCase() !== originalTitle.toLowerCase() &&
+    NON_LATIN_SCRIPT_RE.test(originalTitle) &&
+    originalTitle.length <= 60
+  ) {
+    pushCandidate(originalTitle, title, 'Tên phim');
+  }
+
+  const addPeople = (list, roleNote, limit) => {
+    if (!Array.isArray(list)) return;
+    let added = 0;
+    for (const rawName of list) {
+      if (added >= limit) break;
+      const clean = sanitizeField(rawName, MAX_TERM_LENGTH);
+      if (!clean || clean.length < 2 || /^\d+$/.test(clean)) continue;
+      const parenMatch = clean.match(/^(.+?)\s*\(([^()]{2,50})\)$/);
+      if (parenMatch) {
+        const actorName = sanitizeField(parenMatch[1], MAX_TERM_LENGTH);
+        const charName = sanitizeField(parenMatch[2], MAX_TERM_LENGTH);
+        if (charName) {
+          pushCandidate(charName, charName, `Nhân vật (${actorName || roleNote})`);
+          added += 1;
+          continue;
+        }
+      }
+      pushCandidate(clean, clean, roleNote);
+      added += 1;
+    }
+  };
+
+  addPeople(metadata.directors, 'Đạo diễn', 4);
+  addPeople(metadata.actors, 'Diễn viên', 10);
+
+  if (typeof metadata.synopsis === 'string' && metadata.synopsis.trim()) {
+    const synopsis = metadata.synopsis.slice(0, 1200);
+    let match;
+    let extracted = 0;
+    SYNOPSIS_ROLE_NAME_RE.lastIndex = 0;
+    while ((match = SYNOPSIS_ROLE_NAME_RE.exec(synopsis)) !== null && extracted < 8) {
+      const charName = sanitizeField(match[1], MAX_TERM_LENGTH);
+      if (charName && charName.length >= 2) {
+        pushCandidate(charName, charName, 'Nhân vật');
+        extracted += 1;
+      }
+    }
+  }
+
+  return candidates.slice(0, 24);
+}
+
+export async function mergeAutoExtractedStoryBibleEntries({
+  titleSlug,
+  candidates = [],
+} = {}) {
+  if (typeof titleSlug !== 'string' || !titleSlug.trim()) {
+    return { titleSlug: '', addedCount: 0, entries: [] };
+  }
+  const normalizedSlug = normalizeStoryBibleSlug(titleSlug);
+  const cleanCandidates = sanitizeEntries(candidates, { strict: false });
+  if (cleanCandidates.length === 0) {
+    const existing = await getStoryBibleGlossary(normalizedSlug);
+    return { titleSlug: normalizedSlug, addedCount: 0, entries: existing.entries };
+  }
+
+  const existing = await getStoryBibleGlossary(normalizedSlug);
+  const existingEntries = Array.isArray(existing?.entries) ? existing.entries : [];
+  const existingKeys = new Set(
+    existingEntries.map((entry) => String(entry?.source || '').trim().toLowerCase()).filter(Boolean)
+  );
+
+  const additions = [];
+  for (const candidate of cleanCandidates) {
+    const key = candidate.source.toLowerCase();
+    if (existingKeys.has(key)) {
+      continue;
+    }
+    if (existingEntries.length + additions.length >= MAX_STORY_BIBLE_ENTRIES) {
+      break;
+    }
+    existingKeys.add(key);
+    additions.push(candidate);
+  }
+
+  if (additions.length === 0) {
+    return { titleSlug: normalizedSlug, addedCount: 0, entries: existingEntries };
+  }
+
+  const mergedEntries = [...existingEntries, ...additions].slice(0, MAX_STORY_BIBLE_ENTRIES);
+  const saved = await saveStoryBibleGlossary({
+    titleSlug: normalizedSlug,
+    entries: mergedEntries,
+    userId: null,
+  });
+  return {
+    titleSlug: normalizedSlug,
+    addedCount: additions.length,
+    entries: saved.entries,
+  };
+}
+
+export async function seedStoryBibleFromMetadata({ titleSlug, metadata = {} } = {}) {
+  const candidates = extractSeedTermsFromMetadata(metadata);
+  if (candidates.length === 0) {
+    return { titleSlug: String(titleSlug || '').trim().toLowerCase(), addedCount: 0, entries: [] };
+  }
+  return mergeAutoExtractedStoryBibleEntries({ titleSlug, candidates });
+}
+
 export function _setStoryBibleDbQueryForTests(fn) {
   dbQueryFn = typeof fn === 'function' ? fn : query;
 }

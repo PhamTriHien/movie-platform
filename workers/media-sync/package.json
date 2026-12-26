@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "check": "node scripts/check-syntax.js",
-    "test": "node --test src/jobs/expire-entitlements.job.test.js src/jobs/flush-watch-progress.job.test.js src/providers/media-source-registry.test.js src/providers/nguonc.adapter.test.js src/providers/phimapi.adapter.test.js",
+    "test": "node --test src/jobs/check-episode-drops.job.test.js src/jobs/expire-entitlements.job.test.js src/jobs/flush-watch-progress.job.test.js src/providers/media-source-registry.test.js src/providers/nguonc.adapter.test.js src/providers/phimapi.adapter.test.js",
     "start:worker": "node src/main.js worker",
     "sync:once": "node src/main.js sync",
     "maintain:once": "node src/main.js maintain"

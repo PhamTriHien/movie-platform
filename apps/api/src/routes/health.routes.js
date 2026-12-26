@@ -88,6 +88,9 @@ async function collectDiagnostics() {
     if (typeof playbackMod.getPlaybackHealthDiagnostics === 'function') {
       diagnostics.playback = playbackMod.getPlaybackHealthDiagnostics();
     }
+    if (typeof playbackMod.getCdnHealthSummary === 'function') {
+      diagnostics.cdn = playbackMod.getCdnHealthSummary();
+    }
   } catch {
     // Diagnostics are non-fatal
   }

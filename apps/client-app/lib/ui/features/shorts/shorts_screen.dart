@@ -10,11 +10,14 @@ import 'package:flutter/services.dart';
 import '../../../core/platform/platform_info.dart';
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
+import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/playback_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/review_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/shorts_repository.dart';
+import '../../../data/services/local_offline_store.dart';
+import '../../../domain/models/playback_models.dart';
 import '../../../domain/models/short_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../../player/app_player_engine.dart';
@@ -42,6 +45,8 @@ class ShortsScreen extends StatefulWidget {
     this.profileRepository,
     this.isTabActiveListenable,
     this.activityBus,
+    this.localDb,
+    this.commercialRepository,
     this.viewModelOverride,
   });
 
@@ -55,6 +60,8 @@ class ShortsScreen extends StatefulWidget {
   final ProfileRepository? profileRepository;
   final ValueListenable<bool>? isTabActiveListenable;
   final UserActivityBus? activityBus;
+  final LocalOfflineStore? localDb;
+  final CommercialRepository? commercialRepository;
   final ShortsViewModel? viewModelOverride;
 
   @override
@@ -111,6 +118,8 @@ class _ShortsScreenState extends State<ShortsScreen>
         settingsRepository: widget.settingsRepository,
         profileRepository: widget.profileRepository,
         activityBus: widget.activityBus,
+        localDb: widget.localDb,
+        commercialRepository: widget.commercialRepository,
       );
       _ownsViewModel = true;
     }
@@ -547,6 +556,54 @@ class _ShortsScreenState extends State<ShortsScreen>
     }
   }
 
+  Future<void> _handleOpenWatchHistory() async {
+    if (_sheetOpen) return;
+    _sheetOpen = true;
+    ShortWatchHistoryEntry? selectedEntry;
+    try {
+      await showShortsWatchHistorySheet(
+        context: context,
+        viewModel: _viewModel,
+        onSelectEntry: (entry) => selectedEntry = entry,
+      );
+    } finally {
+      _sheetOpen = false;
+      if (mounted && (widget.isTabActiveListenable?.value ?? true)) {
+        _stageFocusNode.requestFocus();
+      }
+    }
+    final target = selectedEntry;
+    if (target != null && mounted) {
+      await _handleSelectHistoryEntry(target);
+    }
+  }
+
+  Future<void> _handleSelectHistoryEntry(ShortWatchHistoryEntry entry) async {
+    final targetIndex = await _viewModel.openHistoryEntry(entry);
+    if (!mounted) return;
+    if (targetIndex == null) {
+      _showToast('Không thể mở lại video này lúc này.');
+      return;
+    }
+    if (targetIndex == _viewModel.currentIndex) {
+      if (_viewModel.activeLoadedIndex != targetIndex) {
+        await _viewModel.retryCurrentItem();
+      }
+      return;
+    }
+    if (_pageController.hasClients) {
+      final currentPage =
+          _pageController.page?.round() ?? _viewModel.currentIndex;
+      if (currentPage == targetIndex) {
+        _viewModel.onPageChanged(targetIndex);
+      } else {
+        _goToPage(targetIndex);
+      }
+    } else {
+      _viewModel.onPageChanged(targetIndex);
+    }
+  }
+
   void _handleDoubleTap(TapDownDetails details) {
     final burst = _HeartBurst(
       id: ++_nextHeartId,
@@ -729,6 +786,8 @@ class _ShortsScreenState extends State<ShortsScreen>
                                 isLoading: vm.isLoading,
                                 onSelectTab: _handleSwitchTab,
                                 onRefresh: () => unawaited(vm.refreshFeed()),
+                                onOpenHistory: () =>
+                                    unawaited(_handleOpenWatchHistory()),
                               ),
                             ),
                           ),
@@ -1677,12 +1736,14 @@ class _TopShortsBar extends StatelessWidget {
     required this.isLoading,
     required this.onSelectTab,
     required this.onRefresh,
+    required this.onOpenHistory,
   });
 
   final String activeTab;
   final bool isLoading;
   final ValueChanged<String> onSelectTab;
   final VoidCallback onRefresh;
+  final VoidCallback onOpenHistory;
 
   @override
   Widget build(BuildContext context) {
@@ -1690,55 +1751,59 @@ class _TopShortsBar extends StatelessWidget {
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        Container(
-          width: 224,
-          height: 38,
-          padding: const EdgeInsets.all(4),
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: 0.56),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
-          ),
-          child: Stack(
-            children: [
-              Positioned.fill(
-                child: AnimatedAlign(
-                  duration: AppMotion.duration(context, AppMotion.medium),
-                  curve: AppMotion.easeOut,
-                  alignment: activeTab == 'drama'
-                      ? Alignment.centerLeft
-                      : Alignment.centerRight,
-                  child: FractionallySizedBox(
-                    widthFactor: 0.5,
-                    heightFactor: 1.0,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: primary,
-                        borderRadius: BorderRadius.circular(999),
+        Flexible(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 224),
+            child: Container(
+              height: 38,
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.56),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+              ),
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: AnimatedAlign(
+                      duration: AppMotion.duration(context, AppMotion.medium),
+                      curve: AppMotion.easeOut,
+                      alignment: activeTab == 'drama'
+                          ? Alignment.centerLeft
+                          : Alignment.centerRight,
+                      child: FractionallySizedBox(
+                        widthFactor: 0.5,
+                        heightFactor: 1.0,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: primary,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ),
-              Row(
-                children: [
-                  Expanded(
-                    child: _TabPill(
-                      label: 'Phim ngắn',
-                      selected: activeTab == 'drama',
-                      onTap: () => onSelectTab('drama'),
-                    ),
-                  ),
-                  Expanded(
-                    child: _TabPill(
-                      label: 'Clip & Phim',
-                      selected: activeTab == 'clips',
-                      onTap: () => onSelectTab('clips'),
-                    ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _TabPill(
+                          label: 'Phim ngắn',
+                          selected: activeTab == 'drama',
+                          onTap: () => onSelectTab('drama'),
+                        ),
+                      ),
+                      Expanded(
+                        child: _TabPill(
+                          label: 'Clip & Phim',
+                          selected: activeTab == 'clips',
+                          onTap: () => onSelectTab('clips'),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
-            ],
+            ),
           ),
         ),
         const SizedBox(width: 8),
@@ -1759,6 +1824,33 @@ class _TopShortsBar extends StatelessWidget {
             ),
             alignment: Alignment.center,
             child: _SpinningRefreshIcon(spinning: isLoading),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Tooltip(
+          message: 'Đã xem gần đây',
+          child: TvFocusable(
+            borderRadius: BorderRadius.circular(999),
+            ensureVisible: false,
+            semanticLabel: 'Đã xem gần đây',
+            onTap: onOpenHistory,
+            builder: (_, _, isHovered) => AnimatedContainer(
+              duration: AppMotion.duration(context, AppMotion.fast),
+              curve: AppMotion.easeOut,
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.black.withValues(alpha: isHovered ? 0.72 : 0.52),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+              ),
+              alignment: Alignment.center,
+              child: const Icon(
+                Icons.history_rounded,
+                size: 18,
+                color: Colors.white,
+              ),
+            ),
           ),
         ),
       ],
@@ -1954,39 +2046,49 @@ class _HeartBurstItemState extends State<_HeartBurstItem>
     super.dispose();
   }
 
+  static const Widget _heartIcon = Icon(
+    Icons.favorite_rounded,
+    size: 88,
+    color: Color(0xFFEF4444),
+  );
+
   @override
   Widget build(BuildContext context) {
     final reduced = AppMotion.isReduced(context);
-    return AnimatedBuilder(
-      animation: _controller,
-      builder: (context, _) {
-        final t = _controller.value;
-        final scale = reduced
-            ? 1.0
-            : (t < 0.28
-                ? 0.55 + (t / 0.28) * 0.72
-                : 1.27 - ((t - 0.28) / 0.72) * 0.17);
-        final alpha = t < 0.65 ? 1.0 : (1.0 - (t - 0.65) / 0.35);
-        final dy = reduced ? 0.0 : -72.0 * Curves.easeOut.transform(t);
-        final dx = reduced ? 0.0 : widget.heart.driftX * t;
-        return Positioned(
-          left: widget.heart.position.dx - 44 + dx,
-          top: widget.heart.position.dy - 44 + dy,
-          child: Transform.rotate(
-            angle: widget.heart.tilt,
-            child: Transform.scale(
-              scale: scale,
-              child: Icon(
-                Icons.favorite_rounded,
-                size: 88,
-                color: const Color(0xFFEF4444).withValues(
-                  alpha: alpha.clamp(0.0, 1.0),
+    return Positioned(
+      left: widget.heart.position.dx - 44,
+      top: widget.heart.position.dy - 44,
+      child: RepaintBoundary(
+        child: AnimatedBuilder(
+          animation: _controller,
+          child: _heartIcon,
+          builder: (context, child) {
+            final t = _controller.value;
+            final scale = reduced
+                ? 1.0
+                : (t < 0.28
+                    ? 0.55 + (t / 0.28) * 0.72
+                    : 1.27 - ((t - 0.28) / 0.72) * 0.17);
+            final alpha = (t < 0.65 ? 1.0 : (1.0 - (t - 0.65) / 0.35))
+                .clamp(0.0, 1.0);
+            final dy = reduced ? 0.0 : -72.0 * Curves.easeOut.transform(t);
+            final dx = reduced ? 0.0 : widget.heart.driftX * t;
+            return Transform.translate(
+              offset: Offset(dx, dy),
+              child: Transform.rotate(
+                angle: widget.heart.tilt,
+                child: Transform.scale(
+                  scale: scale,
+                  child: Opacity(
+                    opacity: alpha,
+                    child: child,
+                  ),
                 ),
               ),
-            ),
-          ),
-        );
-      },
+            );
+          },
+        ),
+      ),
     );
   }
 }

@@ -18,6 +18,8 @@ class RealtimeEvent {
     this.eventId,
     this.handoffEvent,
     this.remoteCommand,
+    this.devicePlaybackState,
+    this.remoteCommandAck,
   });
 
   final String type;
@@ -26,6 +28,8 @@ class RealtimeEvent {
   final String? eventId;
   final PlaybackHandoffEvent? handoffEvent;
   final RemoteControlCommand? remoteCommand;
+  final ({String deviceId, DevicePlaybackState state})? devicePlaybackState;
+  final RemoteCommandAck? remoteCommandAck;
 }
 
 class RealtimeEventsService {
@@ -86,6 +90,13 @@ class RealtimeEventsService {
   Stream<RemoteControlCommand> get remoteCommands => _eventsController.stream
       .where((event) => event.remoteCommand != null)
       .map((event) => event.remoteCommand!);
+  Stream<({String deviceId, DevicePlaybackState state})>
+      get devicePlaybackStates => _eventsController.stream
+          .where((event) => event.devicePlaybackState != null)
+          .map((event) => event.devicePlaybackState!);
+  Stream<RemoteCommandAck> get remoteCommandAcks => _eventsController.stream
+      .where((event) => event.remoteCommandAck != null)
+      .map((event) => event.remoteCommandAck!);
   String? get lastEventId => _lastEventId;
   bool get isStarted => _started;
   bool get isConnected => _connected;
@@ -367,6 +378,8 @@ class RealtimeEventsService {
 
     PlaybackHandoffEvent? handoffEvent;
     RemoteControlCommand? remoteCommand;
+    ({String deviceId, DevicePlaybackState state})? devicePlaybackState;
+    RemoteCommandAck? remoteCommandAck;
     if (cleanType == 'playback_handoff' && payload.isNotEmpty) {
       final parsed = PlaybackHandoffEvent.fromJson(payload);
       if (parsed.titleSlug.isNotEmpty) {
@@ -376,6 +389,23 @@ class RealtimeEventsService {
       final parsed = RemoteControlCommand.fromJson(payload);
       if (parsed.command.isNotEmpty) {
         remoteCommand = parsed;
+      }
+    } else if (cleanType == 'device_playback_state' && payload.isNotEmpty) {
+      final deviceId = payload['deviceId']?.toString().trim() ?? '';
+      if (deviceId.isNotEmpty) {
+        final rawState = payload['playbackState'];
+        final stateMap = rawState is Map
+            ? Map<String, dynamic>.from(rawState)
+            : payload;
+        devicePlaybackState = (
+          deviceId: deviceId,
+          state: DevicePlaybackState.fromJson(stateMap),
+        );
+      }
+    } else if (cleanType == 'remote_command_ack' && payload.isNotEmpty) {
+      final parsed = RemoteCommandAck.fromJson(payload);
+      if (parsed.deviceId.isNotEmpty && parsed.command.isNotEmpty) {
+        remoteCommandAck = parsed;
       }
     }
 
@@ -388,6 +418,8 @@ class RealtimeEventsService {
           : null,
       handoffEvent: handoffEvent,
       remoteCommand: remoteCommand,
+      devicePlaybackState: devicePlaybackState,
+      remoteCommandAck: remoteCommandAck,
     );
     if (!_eventsController.isClosed) {
       _eventsController.add(event);

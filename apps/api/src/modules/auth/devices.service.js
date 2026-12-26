@@ -4,8 +4,11 @@ import * as redis from '../../cache/redis.js';
 import { HttpError } from '../../common/errors.js';
 import {
   disconnectUserDeviceStreams,
-  listOnlineDevices,
+  getDevicePlaybackState,
+  listOnlineDevicesAsync,
   publishDeviceEvent,
+  publishUserEvent,
+  updateDevicePlaybackState,
 } from '../../common/events.bus.js';
 import { createJsonStore } from '../../common/json-store.js';
 import { env } from '../../config/env.js';
@@ -504,7 +507,7 @@ async function resolveAlternateDeviceKey(userId, targetDeviceId, accessToken) {
 export async function listOnlineUserDevices(userId, { accessToken = null } = {}) {
   const [registeredDevices, liveDevices] = await Promise.all([
     listUserDevices(userId, { accessToken }),
-    Promise.resolve(listOnlineDevices(userId)),
+    listOnlineDevicesAsync(userId),
   ]);
 
   const liveById = new Map();
@@ -528,6 +531,13 @@ export async function listOnlineUserDevices(userId, { accessToken = null } = {})
     if (live) {
       consumedLiveIds.add(live.deviceId);
     }
+    const playbackState = live
+      ? live.playbackState ??
+        getDevicePlaybackState(userId, live.deviceId) ??
+        getDevicePlaybackState(userId, device.deviceFingerprint) ??
+        getDevicePlaybackState(userId, device.id) ??
+        null
+      : null;
     items.push({
       deviceId: live ? live.deviceId : device.deviceFingerprint || device.id,
       registeredDeviceId: device.id,
@@ -538,6 +548,7 @@ export async function listOnlineUserDevices(userId, { accessToken = null } = {})
       connectedAt: live?.connectedAt ?? null,
       lastSeenAt: live?.lastSeenAt ?? device.lastActiveAt ?? null,
       connectionCount: live?.connectionCount ?? 0,
+      playbackState,
     });
   }
 
@@ -555,6 +566,7 @@ export async function listOnlineUserDevices(userId, { accessToken = null } = {})
       connectedAt: live.connectedAt ?? null,
       lastSeenAt: live.lastSeenAt ?? live.connectedAt ?? null,
       connectionCount: live.connectionCount ?? 1,
+      playbackState: live.playbackState ?? getDevicePlaybackState(userId, live.deviceId) ?? null,
     });
   }
 
@@ -669,6 +681,11 @@ export async function createDevicePlaybackHandoff({
     payload,
     expiresAtMs,
   });
+  if (redis.isConfigured()) {
+    await redis
+      .setJson(getHandoffRedisKey(userId, handoffId), payload, HANDOFF_TTL_SECONDS)
+      .catch(() => {});
+  }
 
   let result = publishDeviceEvent(userId, cleanTargetDeviceId, 'playback_handoff', payload);
   if (result.delivered === 0) {
@@ -687,6 +704,18 @@ export async function createDevicePlaybackHandoff({
   };
 }
 
+function getHandoffRedisKey(userId, handoffId) {
+  return `handoff:${userId}:${handoffId}`;
+}
+
+function cleanHandoffId(rawHandoffId) {
+  const clean = typeof rawHandoffId === 'string' ? rawHandoffId.trim() : '';
+  if (!clean || clean.length > 128 || /[\u0000-\u001f\u007f\s]/.test(clean)) {
+    throw new HttpError(400, 'Invalid handoffId');
+  }
+  return clean;
+}
+
 export function getDeviceHandoffRecord(userId, handoffId) {
   const entry = handoffStore.get(handoffId);
   if (!entry) {
@@ -700,6 +729,261 @@ export function getDeviceHandoffRecord(userId, handoffId) {
     return null;
   }
   return entry.payload;
+}
+
+export async function getDeviceHandoff(userId, handoffId) {
+  const cleanId = cleanHandoffId(handoffId);
+  if (redis.isConfigured()) {
+    const key = getHandoffRedisKey(userId, cleanId);
+    const remote = await redis.getJson(key).catch(() => null);
+    if (remote && typeof remote === 'object') {
+      if (remote.expiresAt && Date.parse(remote.expiresAt) <= Date.now()) {
+        await redis.del(key).catch(() => {});
+        handoffStore.delete(cleanId);
+        throw new HttpError(404, 'Playback handoff not found or expired');
+      }
+      return remote;
+    }
+  }
+  const local = getDeviceHandoffRecord(userId, cleanId);
+  if (!local) {
+    throw new HttpError(404, 'Playback handoff not found or expired');
+  }
+  return local;
+}
+
+export async function claimDeviceHandoff(userId, handoffId) {
+  const cleanId = cleanHandoffId(handoffId);
+  if (redis.isConfigured()) {
+    const key = getHandoffRedisKey(userId, cleanId);
+    const remote = await redis.getJson(key).catch(() => null);
+    if (remote && typeof remote === 'object') {
+      const deleted = await redis.del(key);
+      handoffStore.delete(cleanId);
+      if (Number(deleted) < 1) {
+        throw new HttpError(404, 'Playback handoff not found or already claimed');
+      }
+      if (remote.expiresAt && Date.parse(remote.expiresAt) <= Date.now()) {
+        throw new HttpError(404, 'Playback handoff not found or expired');
+      }
+      return {
+        ...remote,
+        claimed: true,
+        claimedAt: new Date().toISOString(),
+      };
+    }
+  }
+
+  const entry = handoffStore.get(cleanId);
+  if (!entry || entry.userId !== userId) {
+    throw new HttpError(404, 'Playback handoff not found or expired');
+  }
+  handoffStore.delete(cleanId);
+  if (entry.expiresAtMs <= Date.now()) {
+    throw new HttpError(404, 'Playback handoff not found or expired');
+  }
+  return {
+    ...entry.payload,
+    claimed: true,
+    claimedAt: new Date().toISOString(),
+  };
+}
+
+function parseOptionalFiniteNumber(value, fieldName, { min = -Infinity, max = Infinity } = {}) {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  const isNumericInput =
+    typeof value === 'number' || (typeof value === 'string' && value.trim() !== '');
+  const parsed = isNumericInput ? Number(value) : Number.NaN;
+  if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+    if (min === 0 && max === Infinity) {
+      throw new HttpError(400, `${fieldName} must be a non-negative number`);
+    }
+    throw new HttpError(400, `${fieldName} must be a number between ${min} and ${max}`);
+  }
+  return Math.round(parsed * 1000) / 1000;
+}
+
+export async function reportDevicePlaybackState({
+  userId,
+  accessToken = null,
+  deviceId,
+  titleSlug = null,
+  titleName = null,
+  episodeId = null,
+  episodeLabel = null,
+  positionSeconds = 0,
+  durationSeconds = null,
+  isPlaying = false,
+  volume = null,
+}) {
+  const cleanDeviceId = cleanDeviceIdentifier(deviceId, 'deviceId');
+
+  let cleanTitleSlug = null;
+  if (titleSlug !== undefined && titleSlug !== null && titleSlug !== '') {
+    if (typeof titleSlug !== 'string') {
+      throw new HttpError(400, 'titleSlug must be a string');
+    }
+    const trimmed = titleSlug.trim();
+    if (trimmed.length > 200 || /[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+      throw new HttpError(400, 'Invalid titleSlug');
+    }
+    cleanTitleSlug = trimmed || null;
+  }
+
+  const safePositionSeconds =
+    parseOptionalFiniteNumber(positionSeconds, 'positionSeconds', { min: 0 }) ?? 0;
+  const safeDurationSeconds = parseOptionalFiniteNumber(durationSeconds, 'durationSeconds', {
+    min: 0,
+  });
+
+  if (isPlaying !== undefined && isPlaying !== null && typeof isPlaying !== 'boolean') {
+    throw new HttpError(400, 'isPlaying must be a boolean');
+  }
+  const safeIsPlaying = Boolean(isPlaying);
+
+  const safeVolume = parseOptionalFiniteNumber(volume, 'volume', { min: 0, max: 100 });
+
+  const revoked = await isDeviceRevoked({
+    userId,
+    deviceFingerprint: cleanDeviceId,
+    accessToken,
+  });
+  if (revoked) {
+    throw new HttpError(403, 'Device has been revoked', 'Forbidden');
+  }
+
+  const state = {
+    titleSlug: cleanTitleSlug,
+    titleName: cleanOptionalText(titleName, 200),
+    episodeId: cleanOptionalText(episodeId, 128),
+    episodeLabel: cleanOptionalText(episodeLabel, 120),
+    positionSeconds: safePositionSeconds,
+    durationSeconds: safeDurationSeconds,
+    isPlaying: safeIsPlaying,
+    volume: safeVolume,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const altKey = await resolveAlternateDeviceKey(userId, cleanDeviceId, accessToken);
+  const saved = updateDevicePlaybackState(userId, cleanDeviceId, state);
+  if (altKey) {
+    updateDevicePlaybackState(userId, altKey, saved);
+  }
+
+  const excludeDeviceIds = altKey ? [cleanDeviceId, altKey] : [cleanDeviceId];
+  const delivered = publishUserEvent(
+    userId,
+    'device_playback_state',
+    {
+      deviceId: cleanDeviceId,
+      ...saved,
+    },
+    { excludeDeviceIds }
+  );
+
+  return {
+    deviceId: cleanDeviceId,
+    playbackState: saved,
+    delivered,
+  };
+}
+
+export async function sendDeviceRemoteAck({
+  userId,
+  accessToken = null,
+  deviceId,
+  targetDeviceId = null,
+  controllerDeviceId = null,
+  responderDeviceId = null,
+  sourceDeviceId = null,
+  senderDeviceId = null,
+  commandId = null,
+  command,
+  ok,
+  positionSeconds = null,
+  isPlaying = null,
+  volume = null,
+  error = null,
+}) {
+  const cleanDeviceId = cleanDeviceIdentifier(deviceId, 'deviceId');
+  const cleanCommand = typeof command === 'string' ? command.trim().toLowerCase() : '';
+  if (!VALID_REMOTE_COMMANDS.has(cleanCommand)) {
+    throw new HttpError(400, 'Invalid remote command');
+  }
+  if (typeof ok !== 'boolean') {
+    throw new HttpError(400, 'ok must be a boolean');
+  }
+
+  const safePositionSeconds = parseOptionalFiniteNumber(positionSeconds, 'positionSeconds', {
+    min: 0,
+  });
+
+  let safeIsPlaying = null;
+  if (isPlaying !== undefined && isPlaying !== null) {
+    if (typeof isPlaying !== 'boolean') {
+      throw new HttpError(400, 'isPlaying must be a boolean');
+    }
+    safeIsPlaying = isPlaying;
+  }
+
+  const safeVolume = parseOptionalFiniteNumber(volume, 'volume', { min: 0, max: 100 });
+
+  const cleanError = cleanOptionalText(error, 240);
+  const explicitTarget = cleanOptionalText(targetDeviceId ?? controllerDeviceId, 128);
+  const recipientDeviceId = explicitTarget || cleanDeviceId;
+  const fromDeviceId = explicitTarget
+    ? cleanDeviceId
+    : cleanOptionalText(responderDeviceId ?? sourceDeviceId ?? senderDeviceId, 128);
+
+  const revokedPrimary = await isDeviceRevoked({
+    userId,
+    deviceFingerprint: cleanDeviceId,
+    accessToken,
+  });
+  if (revokedPrimary) {
+    throw new HttpError(403, 'Device has been revoked', 'Forbidden');
+  }
+  if (explicitTarget && explicitTarget !== cleanDeviceId) {
+    const revokedTarget = await isDeviceRevoked({
+      userId,
+      deviceFingerprint: explicitTarget,
+      accessToken,
+    });
+    if (revokedTarget) {
+      throw new HttpError(403, 'Target device has been revoked', 'Forbidden');
+    }
+  }
+
+  const payload = {
+    commandId: cleanOptionalText(commandId, 128),
+    deviceId: fromDeviceId || cleanDeviceId,
+    targetDeviceId: recipientDeviceId,
+    command: cleanCommand,
+    ok,
+    ...(safePositionSeconds !== null ? { positionSeconds: safePositionSeconds } : {}),
+    ...(safeIsPlaying !== null ? { isPlaying: safeIsPlaying } : {}),
+    ...(safeVolume !== null ? { volume: safeVolume } : {}),
+    ...(cleanError !== null ? { error: cleanError } : {}),
+    ackedAt: new Date().toISOString(),
+  };
+
+  let result = publishDeviceEvent(userId, recipientDeviceId, 'remote_command_ack', payload);
+  if (result.delivered === 0) {
+    const altKey = await resolveAlternateDeviceKey(userId, recipientDeviceId, accessToken);
+    if (altKey) {
+      result = publishDeviceEvent(userId, altKey, 'remote_command_ack', payload);
+    }
+  }
+
+  return {
+    deviceId: recipientDeviceId,
+    responderDeviceId: fromDeviceId,
+    command: cleanCommand,
+    ok,
+    delivered: result.delivered,
+  };
 }
 
 export async function sendDeviceRemoteCommand({

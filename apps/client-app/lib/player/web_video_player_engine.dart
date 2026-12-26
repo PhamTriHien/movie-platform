@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
+import 'dart:typed_data';
 import 'dart:ui_web' as ui_web;
 
 import 'package:flutter/widgets.dart';
@@ -84,13 +86,26 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   double _subtitleDelaySeconds = 0.0;
   double _subtitleBottomOffset = 0.0;
   final Map<String, List<(double, double)>> _originalCueTimesByTrackUrl = {};
+  static const List<double> _eqFrequenciesHz = [
+    60.0,
+    230.0,
+    910.0,
+    3600.0,
+    14000.0,
+  ];
+  bool _videoTrackDisabled = false;
   String _audioEnhancementMode = 'normal';
+  List<double> _equalizerGainsDb = const [0.0, 0.0, 0.0, 0.0, 0.0];
   web.AudioContext? _audioContext;
   web.HTMLVideoElement? _audioGraphVideo;
   web.MediaElementAudioSourceNode? _mediaSourceNode;
+  List<web.BiquadFilterNode> _eqFilterNodes = const [];
   web.DynamicsCompressorNode? _compressorNode;
   web.GainNode? _gainNode;
   bool _audioGraphFailed = false;
+
+  bool get _hasActiveEqualizer =>
+      _equalizerGainsDb.any((gain) => gain.abs() >= 0.05);
 
   void _emit(PlayerSnapshot next) {
     _snapshot = next;
@@ -204,6 +219,11 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     try {
       _mediaSourceNode?.disconnect();
     } catch (_) {}
+    for (final filter in _eqFilterNodes) {
+      try {
+        filter.disconnect();
+      } catch (_) {}
+    }
     try {
       _compressorNode?.disconnect();
     } catch (_) {}
@@ -212,6 +232,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     } catch (_) {}
     final ctx = _audioContext;
     _mediaSourceNode = null;
+    _eqFilterNodes = const [];
     _compressorNode = null;
     _gainNode = null;
     _audioGraphVideo = null;
@@ -226,7 +247,9 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
   void _applyWebAudioEnhancement() {
     final video = _videoElement;
     if (video == null || _disposed || _audioGraphFailed) return;
-    if (_audioEnhancementMode == 'normal' && _audioContext == null) {
+    if (_audioEnhancementMode == 'normal' &&
+        !_hasActiveEqualizer &&
+        _audioContext == null) {
       return;
     }
     try {
@@ -234,14 +257,27 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
         _teardownAudioGraph();
         final ctx = web.AudioContext();
         final source = ctx.createMediaElementSource(video);
+        final filters = <web.BiquadFilterNode>[];
+        web.AudioNode prev = source;
+        for (var i = 0; i < _eqFrequenciesHz.length; i += 1) {
+          final filter = ctx.createBiquadFilter()
+            ..type = 'peaking';
+          filter.frequency.value = _eqFrequenciesHz[i];
+          filter.Q.value = 1.2;
+          filter.gain.value = 0.0;
+          prev.connect(filter);
+          prev = filter;
+          filters.add(filter);
+        }
         final compressor = ctx.createDynamicsCompressor();
         final gain = ctx.createGain();
-        source.connect(compressor);
+        prev.connect(compressor);
         compressor.connect(gain);
         gain.connect(ctx.destination);
         _audioContext = ctx;
         _audioGraphVideo = video;
         _mediaSourceNode = source;
+        _eqFilterNodes = filters;
         _compressorNode = compressor;
         _gainNode = gain;
       }
@@ -249,6 +285,11 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
       final compressor = _compressorNode!;
       final gain = _gainNode!;
       final now = ctx.currentTime;
+      for (var i = 0; i < _eqFilterNodes.length; i += 1) {
+        final targetGain =
+            i < _equalizerGainsDb.length ? _equalizerGainsDb[i] : 0.0;
+        _eqFilterNodes[i].gain.setValueAtTime(targetGain, now);
+      }
       switch (_audioEnhancementMode) {
         case 'loudness':
           compressor.threshold.setValueAtTime(-24.0, now);
@@ -520,7 +561,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
 
     on('playing', (_) {
       if (_disposed) return;
-      if (_audioEnhancementMode != 'normal') {
+      if (_audioEnhancementMode != 'normal' || _hasActiveEqualizer) {
         _applyWebAudioEnhancement();
       } else if (_audioContext != null && _audioContext!.state == 'suspended') {
         try {
@@ -697,6 +738,7 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     }
 
     _videoElement = video;
+    _applyVideoTrackDisabled();
     _applyWebAspectRatioPreset();
     _attachVideoDomListeners(video);
     container.appendChild(video);
@@ -955,6 +997,71 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
     _applyWebAudioEnhancement();
   }
 
+  void _applyVideoTrackDisabled() {
+    final video = _videoElement;
+    if (video == null) return;
+    if (_videoTrackDisabled) {
+      video.style.visibility = 'hidden';
+      video.style.opacity = '0';
+    } else {
+      video.style.visibility = 'visible';
+      video.style.opacity = '1';
+    }
+  }
+
+  @override
+  Future<void> setVideoTrackDisabled(bool disabled) async {
+    _videoTrackDisabled = disabled;
+    _applyVideoTrackDisabled();
+  }
+
+  @override
+  Future<void> setEqualizerBands(List<double> gainsDb) async {
+    _equalizerGainsDb = List<double>.generate(
+      _eqFrequenciesHz.length,
+      (i) {
+        if (i >= gainsDb.length) return 0.0;
+        final v = gainsDb[i];
+        return v.isFinite ? v.clamp(-12.0, 12.0).toDouble() : 0.0;
+      },
+      growable: false,
+    );
+    _applyWebAudioEnhancement();
+  }
+
+  @override
+  Future<Uint8List?> captureFrame() async {
+    final video = _videoElement;
+    if (video == null || _disposed) return null;
+    try {
+      final rawW = video.videoWidth;
+      final rawH = video.videoHeight;
+      if (rawW <= 0 || rawH <= 0) return null;
+      const maxDimension = 1920;
+      var targetW = rawW;
+      var targetH = rawH;
+      if (targetW > maxDimension || targetH > maxDimension) {
+        final scale = maxDimension / (targetW > targetH ? targetW : targetH);
+        targetW = (targetW * scale).round().clamp(1, maxDimension);
+        targetH = (targetH * scale).round().clamp(1, maxDimension);
+      }
+      final canvas = web.document.createElement('canvas') as web.HTMLCanvasElement
+        ..width = targetW
+        ..height = targetH;
+      final rawCtx = canvas.getContext('2d');
+      if (rawCtx == null) return null;
+      final ctx = rawCtx as web.CanvasRenderingContext2D;
+      ctx.drawImage(video, 0, 0, targetW, targetH);
+      final dataUrl = canvas.toDataURL('image/png');
+      final commaIdx = dataUrl.indexOf(',');
+      if (commaIdx < 0 || commaIdx + 1 >= dataUrl.length) return null;
+      final bytes = base64Decode(dataUrl.substring(commaIdx + 1));
+      return bytes.isEmpty ? null : bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
   web.HTMLTrackElement _createTrackElement(
     web.HTMLVideoElement video,
     SubtitleTrack sub, {
@@ -1148,18 +1255,46 @@ class WebVideoPlayerEngine implements AppPlayerEngine {
         .toRadixString(16)
         .padLeft(6, '0')
         .toUpperCase();
+    final bgRgb = style.backgroundColorHex & 0x00FFFFFF;
+    final bgR = (bgRgb >> 16) & 0xFF;
+    final bgG = (bgRgb >> 8) & 0xFF;
+    final bgB = bgRgb & 0xFF;
     final opacity = style.backgroundOpacity.clamp(0.0, 1.0).toStringAsFixed(2);
     final weight = style.fontWeight.value;
-    final textShadow = style.outlineEnabled
-        ? '-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000, 0 2px 4px rgba(0, 0, 0, 0.85)'
-        : 'none';
+    final fontFamilyCss = switch (style.fontFamily.trim().toLowerCase()) {
+      'serif' => 'Georgia, serif',
+      'rounded' => 'ui-rounded, sans-serif',
+      'mono' => 'monospace',
+      _ => 'BeVietnamPro, sans-serif',
+    };
+    final normalizedEdge = style.edgeStyle.trim().toLowerCase();
+    final effectiveEdge = (!style.outlineEnabled && normalizedEdge == 'outline')
+        ? 'none'
+        : switch (normalizedEdge) {
+            'none' || 'shadow' || 'outline' || 'raised' => normalizedEdge,
+            _ => style.outlineEnabled ? 'outline' : 'none',
+          };
+    final (textShadow, webkitStroke) = switch (effectiveEdge) {
+      'none' => ('none', '0 transparent'),
+      'shadow' => ('2px 2px 4px rgba(0, 0, 0, 0.9)', '0 transparent'),
+      'raised' => (
+        '-1px -1px 0 rgba(255, 255, 255, 0.45), 1px 2px 3px rgba(0, 0, 0, 0.9)',
+        '0 transparent',
+      ),
+      _ => (
+        '-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000, 0 2px 4px rgba(0, 0, 0, 0.85)',
+        '0.6px #000',
+      ),
+    };
     final css = '''
 video::cue {
+  font-family: $fontFamilyCss;
   font-size: ${fontSizePx}px;
   font-weight: $weight;
   color: #$rgbHex;
-  background-color: rgba(0, 0, 0, $opacity);
+  background-color: rgba($bgR, $bgG, $bgB, $opacity);
   text-shadow: $textShadow;
+  -webkit-text-stroke: $webkitStroke;
 }
 ''';
     try {

@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, listEquals;
 import 'package:flutter/material.dart';
 
 import '../../../domain/models/playback_models.dart';
@@ -81,6 +81,7 @@ class CinemaScrubberPainter extends CustomPainter {
     this.skipMarkers,
     this.abLoopStart,
     this.abLoopEnd,
+    this.moments = const <TimestampMoment>[],
     required this.primaryColor,
     this.bufferedColor = const Color(0x61FFFFFF),
     this.trackColor = const Color(0x33FFFFFF),
@@ -88,6 +89,7 @@ class CinemaScrubberPainter extends CustomPainter {
     this.introMarkerColor = const Color(0xCCFBBF24),
     this.outroMarkerColor = const Color(0xCCA78BFA),
     this.abLoopColor = const Color(0xFF22C55E),
+    this.momentPinColor = const Color(0xFFFBBF24),
   })  : _trackPaint = Paint()..color = trackColor,
         _bufferedPaint = Paint()..color = bufferedColor,
         _playedPaint = Paint()..color = primaryColor,
@@ -96,6 +98,11 @@ class CinemaScrubberPainter extends CustomPainter {
         _outroPaint = Paint()..color = outroMarkerColor,
         _abSpanPaint = Paint()..color = abLoopColor.withValues(alpha: 0.45),
         _abPinPaint = Paint()..color = abLoopColor,
+        _momentPinPaint = Paint()..color = momentPinColor,
+        _momentPinStrokePaint = Paint()
+          ..color = const Color(0xCC000000)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.1,
         _hoverTickPaint = Paint()
           ..color = const Color(0xB8FFFFFF)
           ..strokeWidth = 1.6,
@@ -118,6 +125,7 @@ class CinemaScrubberPainter extends CustomPainter {
   final SkipMarkers? skipMarkers;
   final Duration? abLoopStart;
   final Duration? abLoopEnd;
+  final List<TimestampMoment> moments;
   final Color primaryColor;
   final Color bufferedColor;
   final Color trackColor;
@@ -125,6 +133,7 @@ class CinemaScrubberPainter extends CustomPainter {
   final Color introMarkerColor;
   final Color outroMarkerColor;
   final Color abLoopColor;
+  final Color momentPinColor;
 
   final Paint _trackPaint;
   final Paint _bufferedPaint;
@@ -134,6 +143,8 @@ class CinemaScrubberPainter extends CustomPainter {
   final Paint _outroPaint;
   final Paint _abSpanPaint;
   final Paint _abPinPaint;
+  final Paint _momentPinPaint;
+  final Paint _momentPinStrokePaint;
   final Paint _hoverTickPaint;
   final Paint _focusBorderPaint;
   final Paint _thumbShadowPaint;
@@ -170,6 +181,23 @@ class CinemaScrubberPainter extends CustomPainter {
       const Radius.circular(1.5),
     );
     canvas.drawRRect(rect, _abPinPaint);
+  }
+
+  void _paintMomentPin(
+    Canvas canvas, {
+    required double x,
+    required double centerY,
+    required bool expanded,
+  }) {
+    final r = expanded ? 5.0 : 3.6;
+    final diamond = Path()
+      ..moveTo(x, centerY - r)
+      ..lineTo(x + r, centerY)
+      ..lineTo(x, centerY + r)
+      ..lineTo(x - r, centerY)
+      ..close();
+    canvas.drawPath(diamond, _momentPinPaint);
+    canvas.drawPath(diamond, _momentPinStrokePaint);
   }
 
   @override
@@ -311,6 +339,18 @@ class CinemaScrubberPainter extends CustomPainter {
           trackHeight: trackHeight,
         );
       }
+      if (moments.isNotEmpty) {
+        for (final moment in moments) {
+          final frac = ((moment.positionSeconds * 1000) / totalMs).clamp(0.0, 1.0);
+          final pinX = (frac * width).clamp(4.0, math.max(4.0, width - 4.0));
+          _paintMomentPin(
+            canvas,
+            x: pinX.toDouble(),
+            centerY: centerY,
+            expanded: isExpanded,
+          );
+        }
+      }
     }
 
     if (interaction.isHovering &&
@@ -346,6 +386,8 @@ class CinemaScrubberPainter extends CustomPainter {
         oldDelegate.skipMarkers != skipMarkers ||
         oldDelegate.abLoopStart != abLoopStart ||
         oldDelegate.abLoopEnd != abLoopEnd ||
+        !listEquals(oldDelegate.moments, moments) ||
+        oldDelegate.momentPinColor != momentPinColor ||
         oldDelegate.primaryColor != primaryColor ||
         oldDelegate.bufferedColor != bufferedColor ||
         oldDelegate.trackColor != trackColor;

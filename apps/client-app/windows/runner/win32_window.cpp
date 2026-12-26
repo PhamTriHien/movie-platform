@@ -142,11 +142,17 @@ bool Win32Window::Create(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  ::ShowWindow(window_handle_, SW_RESTORE);
-  bool shown = ::ShowWindow(window_handle_, SW_SHOWNORMAL) != FALSE;
+  if (!window_handle_) {
+    return false;
+  }
+  if (::IsIconic(window_handle_)) {
+    ::ShowWindow(window_handle_, SW_RESTORE);
+  } else if (!::IsWindowVisible(window_handle_)) {
+    ::ShowWindow(window_handle_, SW_SHOW);
+  }
   ::BringWindowToTop(window_handle_);
   ::SetForegroundWindow(window_handle_);
-  return shown;
+  return ::IsWindowVisible(window_handle_) != FALSE;
 }
 
 // static

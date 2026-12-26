@@ -15,10 +15,12 @@ import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../data/services/app_update_service.dart';
+import '../../../data/services/platform_window_service.dart';
 import '../../../data/services/pwa_install_service.dart';
 import '../../../domain/models/app_settings.dart';
 import '../../../domain/models/viewer_profile.dart';
 import '../../../domain/ports/auth_session_port.dart';
+import '../../../domain/ports/window_control_port.dart';
 import '../../core/app_brand_logo.dart';
 import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
@@ -47,6 +49,7 @@ class AccountScreen extends StatefulWidget {
     this.consumePendingAuthError,
     this.appUpdateService,
     this.pwaInstallService,
+    this.windowControl,
   });
 
   final AuthSessionPort authSession;
@@ -59,6 +62,7 @@ class AccountScreen extends StatefulWidget {
   final String? Function()? consumePendingAuthError;
   final AppUpdateService? appUpdateService;
   final PwaInstallService? pwaInstallService;
+  final WindowControlPort? windowControl;
 
   @override
   State<AccountScreen> createState() => _AccountScreenState();
@@ -90,6 +94,7 @@ class _AccountScreenState extends State<AccountScreen> {
       coinRepository: widget.coinRepository,
       userSyncRepository: widget.userSyncRepository,
       activityBus: widget.activityBus,
+      windowControl: widget.windowControl,
       loadAppVersion: updateService.getCurrentVersion,
       checkAppUpdate: () async {
         final info = await updateService.checkForUpdate();

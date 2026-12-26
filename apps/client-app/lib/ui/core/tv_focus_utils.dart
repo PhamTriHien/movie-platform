@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/platform/platform_info.dart';
 import 'app_motion.dart';
+import 'app_theme.dart';
 
 typedef TvFocusableBuilder = Widget Function(
   BuildContext context,
@@ -503,4 +505,35 @@ bool _moveFocusInDirection(BuildContext context, TraversalDirection direction) {
     return result is bool ? result : true;
   }
   return FocusScope.of(context).focusInDirection(direction);
+}
+
+class TvOverscanGuard extends StatelessWidget {
+  const TvOverscanGuard({
+    super.key,
+    required this.child,
+    this.padding = defaultPadding,
+    this.enabled,
+    this.backgroundColor,
+  });
+
+  static const EdgeInsets defaultPadding =
+      EdgeInsets.symmetric(horizontal: 40, vertical: 24);
+
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+  final bool? enabled;
+  final Color? backgroundColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = enabled ?? PlatformInfo.isAndroidTv;
+    if (!active) return child;
+    return ColoredBox(
+      color: backgroundColor ?? AppThemeColors.of(context).background,
+      child: Padding(
+        padding: padding,
+        child: child,
+      ),
+    );
+  }
 }

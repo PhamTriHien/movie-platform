@@ -1,5 +1,5 @@
-#ifndef AppVersion
-  #define AppVersion "1.0.30"
+﻿#ifndef AppVersion
+  #define AppVersion "1.0.31"
 #endif
 
 #define AppName "Rạp Phim Trực Tuyến"
@@ -31,8 +31,13 @@ RestartApplications=no
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+AdditionalShortcuts=Biểu tượng bổ sung:
+CreateDesktopShortcut=Tạo biểu tượng trên Màn hình nền (Desktop)
+LaunchApp=Khởi chạy %1 sau khi cài đặt
+
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopShortcut}"; GroupDescription: "{cm:AdditionalShortcuts}"; Flags: unchecked
 
 [Files]
 Source: "{#BuildDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -48,4 +53,4 @@ Root: HKCU; Subkey: "Software\Classes\movieplatform\DefaultIcon"; ValueType: str
 Root: HKCU; Subkey: "Software\Classes\movieplatform\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

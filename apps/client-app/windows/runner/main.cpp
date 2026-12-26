@@ -15,6 +15,10 @@ constexpr wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 constexpr wchar_t kSingleInstanceMutex[] =
     L"Local\\MoviePlatformClientSingleInstanceMutex";
 constexpr ULONG_PTR kDeepLinkCopyDataId = 0x4D50444C;
+constexpr ULONG_PTR kActivateCopyDataId = 0x4D504143;
+constexpr DWORD kCopyDataTimeoutMs = 3000;
+constexpr int kFindWindowMaxAttempts = 5;
+constexpr DWORD kFindWindowRetryDelayMs = 100;
 constexpr size_t kMaxExecutablePathChars = 32768;
 
 std::wstring GetCurrentExecutablePath() {
@@ -36,6 +40,29 @@ std::wstring GetCurrentExecutablePath() {
   }
 }
 
+bool ReadRegistryStringValue(HKEY root, const wchar_t* subkey,
+                             const wchar_t* name, std::wstring* out_value) {
+  DWORD cb_data = 0;
+  LSTATUS status = ::RegGetValueW(root, subkey, name, RRF_RT_REG_SZ, nullptr,
+                                  nullptr, &cb_data);
+  if (status != ERROR_SUCCESS || cb_data < sizeof(wchar_t)) {
+    return false;
+  }
+  std::wstring buffer((cb_data + sizeof(wchar_t) - 1) / sizeof(wchar_t), L'\0');
+  status = ::RegGetValueW(root, subkey, name, RRF_RT_REG_SZ, nullptr,
+                          buffer.data(), &cb_data);
+  if (status != ERROR_SUCCESS) {
+    return false;
+  }
+  while (!buffer.empty() && buffer.back() == L'\0') {
+    buffer.pop_back();
+  }
+  if (out_value != nullptr) {
+    *out_value = std::move(buffer);
+  }
+  return true;
+}
+
 void SetRegistryStringValue(HKEY key, const wchar_t* name,
                             const std::wstring& value) {
   ::RegSetValueExW(
@@ -46,24 +73,68 @@ void SetRegistryStringValue(HKEY key, const wchar_t* name,
 void RegisterCustomUrlProtocol(const std::wstring& exe_path) {
   if (exe_path.empty()) return;
 
-  HKEY proto_key = nullptr;
-  if (::RegCreateKeyExW(HKEY_CURRENT_USER,
-                        L"Software\\Classes\\movieplatform", 0, nullptr, 0,
-                        KEY_SET_VALUE, nullptr, &proto_key,
-                        nullptr) == ERROR_SUCCESS) {
-    SetRegistryStringValue(proto_key, nullptr, L"URL:Movie Platform Protocol");
-    SetRegistryStringValue(proto_key, L"URL Protocol", L"");
-    ::RegCloseKey(proto_key);
+  constexpr wchar_t kProtoSubkey[] = L"Software\\Classes\\movieplatform";
+  constexpr wchar_t kIconSubkey[] =
+      L"Software\\Classes\\movieplatform\\DefaultIcon";
+  constexpr wchar_t kCommandSubkey[] =
+      L"Software\\Classes\\movieplatform\\shell\\open\\command";
+  const std::wstring expected_desc = L"URL:Movie Platform Protocol";
+  const std::wstring expected_icon = L"\"" + exe_path + L"\",0";
+  const std::wstring expected_command = L"\"" + exe_path + L"\" \"%1\"";
+
+  std::wstring current_desc;
+  std::wstring current_url_proto;
+  std::wstring current_icon;
+  std::wstring current_command;
+  const bool proto_ok =
+      ReadRegistryStringValue(HKEY_CURRENT_USER, kProtoSubkey, nullptr,
+                              &current_desc) &&
+      current_desc == expected_desc &&
+      ReadRegistryStringValue(HKEY_CURRENT_USER, kProtoSubkey,
+                              L"URL Protocol", &current_url_proto) &&
+      current_url_proto.empty();
+  const bool icon_ok =
+      ReadRegistryStringValue(HKEY_CURRENT_USER, kIconSubkey, nullptr,
+                              &current_icon) &&
+      current_icon == expected_icon;
+  const bool command_ok =
+      ReadRegistryStringValue(HKEY_CURRENT_USER, kCommandSubkey, nullptr,
+                              &current_command) &&
+      current_command == expected_command;
+
+  if (proto_ok && icon_ok && command_ok) {
+    return;
   }
 
-  HKEY command_key = nullptr;
-  if (::RegCreateKeyExW(
-          HKEY_CURRENT_USER,
-          L"Software\\Classes\\movieplatform\\shell\\open\\command", 0, nullptr,
-          0, KEY_SET_VALUE, nullptr, &command_key, nullptr) == ERROR_SUCCESS) {
-    std::wstring command = L"\"" + exe_path + L"\" \"%1\"";
-    SetRegistryStringValue(command_key, nullptr, command);
-    ::RegCloseKey(command_key);
+  if (!proto_ok) {
+    HKEY proto_key = nullptr;
+    if (::RegCreateKeyExW(HKEY_CURRENT_USER, kProtoSubkey, 0, nullptr, 0,
+                          KEY_SET_VALUE, nullptr, &proto_key,
+                          nullptr) == ERROR_SUCCESS) {
+      SetRegistryStringValue(proto_key, nullptr, expected_desc);
+      SetRegistryStringValue(proto_key, L"URL Protocol", L"");
+      ::RegCloseKey(proto_key);
+    }
+  }
+
+  if (!icon_ok) {
+    HKEY icon_key = nullptr;
+    if (::RegCreateKeyExW(HKEY_CURRENT_USER, kIconSubkey, 0, nullptr, 0,
+                          KEY_SET_VALUE, nullptr, &icon_key,
+                          nullptr) == ERROR_SUCCESS) {
+      SetRegistryStringValue(icon_key, nullptr, expected_icon);
+      ::RegCloseKey(icon_key);
+    }
+  }
+
+  if (!command_ok) {
+    HKEY command_key = nullptr;
+    if (::RegCreateKeyExW(HKEY_CURRENT_USER, kCommandSubkey, 0, nullptr, 0,
+                          KEY_SET_VALUE, nullptr, &command_key,
+                          nullptr) == ERROR_SUCCESS) {
+      SetRegistryStringValue(command_key, nullptr, expected_command);
+      ::RegCloseKey(command_key);
+    }
   }
 }
 
@@ -98,20 +169,46 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   HANDLE instance_mutex = ::CreateMutexW(nullptr, FALSE, kSingleInstanceMutex);
   if (instance_mutex != nullptr &&
       ::GetLastError() == ERROR_ALREADY_EXISTS) {
-    HWND existing = ::FindWindowW(kWindowClassName, kWindowTitle);
+    HWND existing = nullptr;
+    for (int attempt = 0; attempt < kFindWindowMaxAttempts; ++attempt) {
+      existing = ::FindWindowW(kWindowClassName, kWindowTitle);
+      if (existing != nullptr) {
+        break;
+      }
+      if (attempt + 1 < kFindWindowMaxAttempts) {
+        ::Sleep(kFindWindowRetryDelayMs);
+      }
+    }
     if (existing != nullptr) {
+      DWORD existing_pid = 0;
+      ::GetWindowThreadProcessId(existing, &existing_pid);
+      if (existing_pid != 0) {
+        ::AllowSetForegroundWindow(existing_pid);
+      }
+
+      COPYDATASTRUCT cds{};
       if (!initial_deep_link.empty()) {
-        COPYDATASTRUCT cds{};
         cds.dwData = kDeepLinkCopyDataId;
         cds.cbData = static_cast<DWORD>(initial_deep_link.size());
         cds.lpData = initial_deep_link.data();
-        ::SendMessageW(existing, WM_COPYDATA, 0,
-                       reinterpret_cast<LPARAM>(&cds));
+      } else {
+        cds.dwData = kActivateCopyDataId;
+        cds.cbData = 0;
+        cds.lpData = nullptr;
       }
-      if (::IsIconic(existing)) {
-        ::ShowWindow(existing, SW_RESTORE);
+
+      DWORD_PTR send_result = 0;
+      const LRESULT sent = ::SendMessageTimeoutW(
+          existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+          SMTO_ABORTIFHUNG, kCopyDataTimeoutMs, &send_result);
+      if (sent == 0) {
+        if (::IsIconic(existing)) {
+          ::ShowWindowAsync(existing, SW_RESTORE);
+        } else if (!::IsWindowVisible(existing)) {
+          ::ShowWindowAsync(existing, SW_SHOW);
+        }
+        ::SetForegroundWindow(existing);
       }
-      ::SetForegroundWindow(existing);
     }
     ::CloseHandle(instance_mutex);
     return EXIT_SUCCESS;

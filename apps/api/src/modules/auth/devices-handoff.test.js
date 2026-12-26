@@ -6,10 +6,13 @@ import path from 'node:path';
 import test from 'node:test';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../../app.js';
+import { setRedisClientForTests } from '../../cache/redis.js';
 import {
   _setRedisPubSubForTests,
   closeAllSseConnections,
+  getDevicePlaybackState,
   listOnlineDevices,
+  listOnlineDevicesAsync,
   subscribeUserEvents,
 } from '../../common/events.bus.js';
 import { resetRateLimitersForTests } from '../../common/security.middleware.js';
@@ -449,6 +452,216 @@ test('Device Handoff & Remote Cast control plane supports expanded platforms, on
     assert.equal(tvSse.writableEnded, false);
     assert.equal(tvUuidSse.writableEnded, false);
 
+    // 5. GET /v1/devices/handoff/:handoffId & one-time POST /v1/devices/handoff/:handoffId/claim
+    const getHandoffOtherUser = await originalFetch(
+      `${baseUrl}/v1/devices/handoff/${encodeURIComponent(handoffBody.handoffId)}`,
+      { headers: { Authorization: `Bearer ${tokenB}` } }
+    );
+    assert.equal(getHandoffOtherUser.status, 404);
+
+    const getHandoffRes = await originalFetch(
+      `${baseUrl}/v1/devices/handoff/${encodeURIComponent(handoffBody.handoffId)}`,
+      { headers: { Authorization: `Bearer ${tokenA}` } }
+    );
+    assert.equal(getHandoffRes.status, 200);
+    const fetchedHandoff = await getHandoffRes.json();
+    assert.equal(fetchedHandoff.handoffId, handoffBody.handoffId);
+    assert.equal(fetchedHandoff.titleSlug, 'inception-2010');
+    assert.equal(fetchedHandoff.positionSeconds, 1842.5);
+
+    const claimFirstRes = await originalFetch(
+      `${baseUrl}/v1/devices/handoff/${encodeURIComponent(handoffBody.handoffId)}/claim`,
+      { method: 'POST', headers: { Authorization: `Bearer ${tokenA}` } }
+    );
+    assert.equal(claimFirstRes.status, 200);
+    const claimedBody = await claimFirstRes.json();
+    assert.equal(claimedBody.claimed, true);
+    assert.ok(claimedBody.claimedAt);
+    assert.equal(claimedBody.titleSlug, 'inception-2010');
+
+    const claimSecondRes = await originalFetch(
+      `${baseUrl}/v1/devices/handoff/${encodeURIComponent(handoffBody.handoffId)}/claim`,
+      { method: 'POST', headers: { Authorization: `Bearer ${tokenA}` } }
+    );
+    assert.equal(claimSecondRes.status, 404);
+
+    const getAfterClaimRes = await originalFetch(
+      `${baseUrl}/v1/devices/handoff/${encodeURIComponent(handoffBody.handoffId)}`,
+      { headers: { Authorization: `Bearer ${tokenA}` } }
+    );
+    assert.equal(getAfterClaimRes.status, 404);
+
+    // 6. POST /v1/devices/:deviceId/playback-state updates online playbackState and broadcasts to OTHER devices only
+    const phoneSse = createMockSseRes();
+    subscribeUserEvents('handoff-user-a', phoneSse, {
+      deviceId: 'fp-iphone-16',
+      deviceName: 'iPhone 16 Pro',
+      platform: 'ios',
+    });
+
+    const badStateRes = await originalFetch(
+      `${baseUrl}/v1/devices/fp-living-room-tv/playback-state`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ positionSeconds: -10, isPlaying: true }),
+      }
+    );
+    assert.equal(badStateRes.status, 400);
+
+    const badVolumeStateRes = await originalFetch(
+      `${baseUrl}/v1/devices/fp-living-room-tv/playback-state`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ positionSeconds: 10, isPlaying: true, volume: '' }),
+      }
+    );
+    assert.equal(badVolumeStateRes.status, 400);
+
+    const tvWritesBeforeState = tvSse.writes.length;
+    const tvUuidWritesBeforeState = tvUuidSse.writes.length;
+    const phoneWritesBeforeState = phoneSse.writes.length;
+    const webWritesBeforeState = webTabSse.writes.length;
+    const userBWritesBeforeState = userBSse.writes.length;
+
+    const playbackStateRes = await originalFetch(
+      `${baseUrl}/v1/devices/fp-living-room-tv/playback-state`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          titleSlug: 'inception-2010',
+          titleName: 'Inception',
+          episodeId: 'ep-full',
+          episodeLabel: 'Full HD',
+          positionSeconds: 1920.25,
+          durationSeconds: 8880,
+          isPlaying: true,
+          volume: 75,
+        }),
+      }
+    );
+    assert.equal(playbackStateRes.status, 200);
+    const playbackStateBody = await playbackStateRes.json();
+    assert.equal(playbackStateBody.deviceId, 'fp-living-room-tv');
+    assert.equal(playbackStateBody.delivered, 2);
+    assert.equal(playbackStateBody.playbackState.titleSlug, 'inception-2010');
+    assert.equal(playbackStateBody.playbackState.positionSeconds, 1920.25);
+    assert.equal(playbackStateBody.playbackState.isPlaying, true);
+    assert.equal(playbackStateBody.playbackState.volume, 75);
+    assert.ok(playbackStateBody.playbackState.updatedAt);
+
+    // Neither TV stream nor User B receives TV's own telemetry; Phone and Web tab DO receive it
+    assert.equal(tvSse.writes.length, tvWritesBeforeState);
+    assert.equal(tvUuidSse.writes.length, tvUuidWritesBeforeState);
+    assert.equal(userBSse.writes.length, userBWritesBeforeState);
+    assert.equal(phoneSse.writes.length, phoneWritesBeforeState + 1);
+    assert.equal(webTabSse.writes.length, webWritesBeforeState + 1);
+    const phoneStateEvt = parseLastEvent(phoneSse);
+    assert.equal(phoneStateEvt.event, 'device_playback_state');
+    assert.equal(phoneStateEvt.data.deviceId, 'fp-living-room-tv');
+    assert.equal(phoneStateEvt.data.positionSeconds, 1920.25);
+    assert.equal(phoneStateEvt.data.volume, 75);
+
+    const storedPb = getDevicePlaybackState('handoff-user-a', 'fp-living-room-tv');
+    assert.equal(storedPb.titleSlug, 'inception-2010');
+    assert.equal(storedPb.positionSeconds, 1920.25);
+
+    // GET /v1/devices/online returns live playbackState on TV and null on offline workstation
+    const onlineWithPbRes = await originalFetch(`${baseUrl}/v1/devices/online`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(onlineWithPbRes.status, 200);
+    const onlineWithPbBody = await onlineWithPbRes.json();
+    const tvWithPb = onlineWithPbBody.items.find((d) => d.deviceId === 'fp-living-room-tv');
+    const desktopWithPb = onlineWithPbBody.items.find((d) => d.deviceId === 'fp-workstation');
+    assert.equal(tvWithPb.playbackState.titleSlug, 'inception-2010');
+    assert.equal(tvWithPb.playbackState.positionSeconds, 1920.25);
+    assert.equal(tvWithPb.playbackState.isPlaying, true);
+    assert.equal(tvWithPb.playbackState.volume, 75);
+    assert.equal(desktopWithPb.playbackState, null);
+
+    // 7. POST /v1/devices/:deviceId/remote-ack forwards remote_command_ack back to controlling device
+    const badAckRes = await originalFetch(
+      `${baseUrl}/v1/devices/fp-living-room-tv/remote-ack`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ command: 'pause', ok: 'yes' }),
+      }
+    );
+    assert.equal(badAckRes.status, 400);
+
+    const ackViaTargetRes = await originalFetch(
+      `${baseUrl}/v1/devices/fp-living-room-tv/remote-ack`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          targetDeviceId: 'fp-iphone-16',
+          commandId: 'cmd-123',
+          command: 'seek_delta',
+          ok: true,
+          positionSeconds: 1935.5,
+          isPlaying: true,
+          volume: 75,
+        }),
+      }
+    );
+    assert.equal(ackViaTargetRes.status, 200);
+    const ackViaTargetBody = await ackViaTargetRes.json();
+    assert.equal(ackViaTargetBody.deviceId, 'fp-iphone-16');
+    assert.equal(ackViaTargetBody.responderDeviceId, 'fp-living-room-tv');
+    assert.equal(ackViaTargetBody.command, 'seek_delta');
+    assert.equal(ackViaTargetBody.ok, true);
+    assert.equal(ackViaTargetBody.delivered, 1);
+    const phoneAckEvt = parseLastEvent(phoneSse);
+    assert.equal(phoneAckEvt.event, 'remote_command_ack');
+    assert.equal(phoneAckEvt.data.commandId, 'cmd-123');
+    assert.equal(phoneAckEvt.data.command, 'seek_delta');
+    assert.equal(phoneAckEvt.data.ok, true);
+    assert.equal(phoneAckEvt.data.positionSeconds, 1935.5);
+    assert.equal(phoneAckEvt.data.isPlaying, true);
+    assert.equal(phoneAckEvt.data.volume, 75);
+
+    const ackErrorDirectRes = await originalFetch(
+      `${baseUrl}/v1/devices/fp-iphone-16/remote-ack`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          responderDeviceId: 'fp-living-room-tv',
+          command: 'next_episode',
+          ok: false,
+          error: 'No next episode available',
+        }),
+      }
+    );
+    assert.equal(ackErrorDirectRes.status, 200);
+    const phoneErrAckEvt = parseLastEvent(phoneSse);
+    assert.equal(phoneErrAckEvt.event, 'remote_command_ack');
+    assert.equal(phoneErrAckEvt.data.ok, false);
+    assert.equal(phoneErrAckEvt.data.error, 'No next episode available');
+
     const revokeRes = await originalFetch(`${baseUrl}/v1/devices/${tvDevice.id}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${tokenA}` },
@@ -464,6 +677,132 @@ test('Device Handoff & Remote Cast control plane supports expanded platforms, on
       ),
       false
     );
+
+    // 8. Multi-instance Redis presence hash (sse:presence:<userId>) & Redis-backed handoff atomic claim
+    const fakeRedisKv = new Map();
+    const fakeRedisHashes = new Map();
+    const fakeRedis = {
+      async get(key) {
+        return fakeRedisKv.has(key) ? fakeRedisKv.get(key) : null;
+      },
+      async set(key, val) {
+        fakeRedisKv.set(key, val);
+        return 'OK';
+      },
+      async del(...keys) {
+        let removed = 0;
+        for (const k of keys) {
+          if (fakeRedisKv.delete(k)) removed += 1;
+        }
+        return removed;
+      },
+      async hset(key, field, val) {
+        if (!fakeRedisHashes.has(key)) fakeRedisHashes.set(key, new Map());
+        fakeRedisHashes.get(key).set(field, val);
+        return 1;
+      },
+      async hgetall(key) {
+        const m = fakeRedisHashes.get(key);
+        if (!m) return {};
+        return Object.fromEntries(m.entries());
+      },
+      async hdel(key, ...fields) {
+        const m = fakeRedisHashes.get(key);
+        if (!m) return 0;
+        let removed = 0;
+        for (const f of fields) {
+          if (m.delete(f)) removed += 1;
+        }
+        return removed;
+      },
+      async expire() {
+        return 1;
+      },
+      async publish() {
+        return 1;
+      },
+    };
+
+    setRedisClientForTests(fakeRedis);
+    _setRedisPubSubForTests({ pub: fakeRedis, sub: { on() {}, subscribe: async () => {}, unsubscribe: async () => {} } });
+
+    // Seed a remote API instance presence entry into sse:presence:handoff-user-a
+    await fakeRedis.hset(
+      'sse:presence:handoff-user-a',
+      'conn:remote-api-2:fp-remote-apple-tv',
+      JSON.stringify({
+        kind: 'connection',
+        instanceId: 'remote-api-2',
+        deviceId: 'fp-remote-apple-tv',
+        deviceName: 'Bedroom Apple TV',
+        platform: 'tv',
+        connectedAt: '2026-12-26T16:00:00.000Z',
+        lastSeenAt: '2026-12-26T16:05:00.000Z',
+        connectionCount: 1,
+        playbackState: {
+          titleSlug: 'dune-part-two',
+          titleName: 'Dune: Part Two',
+          episodeId: 'ep-1',
+          episodeLabel: 'Full',
+          positionSeconds: 420,
+          durationSeconds: 9960,
+          isPlaying: true,
+          volume: 80,
+          updatedAt: '2026-12-26T16:05:00.000Z',
+        },
+        expiresAtMs: Date.now() + 60_000,
+      })
+    );
+
+    const multiInstanceDevices = await listOnlineDevicesAsync('handoff-user-a');
+    const remoteTv = multiInstanceDevices.find((d) => d.deviceId === 'fp-remote-apple-tv');
+    assert.ok(remoteTv);
+    assert.equal(remoteTv.deviceName, 'Bedroom Apple TV');
+    assert.equal(remoteTv.playbackState.titleSlug, 'dune-part-two');
+    assert.equal(remoteTv.playbackState.positionSeconds, 420);
+
+    // Redis-backed handoff claim works even after local handoffStore is cleared (simulating replica failover)
+    const redisHandoffRes = await originalFetch(`${baseUrl}/v1/devices/handoff`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        targetDeviceId: 'fp-remote-apple-tv',
+        titleSlug: 'dune-part-two',
+        positionSeconds: 512,
+      }),
+    });
+    assert.equal(redisHandoffRes.status, 200);
+    const redisHandoffBody = await redisHandoffRes.json();
+    assert.ok(fakeRedisKv.has(`handoff:handoff-user-a:${redisHandoffBody.handoffId}`));
+
+    // Clear local in-memory handoff map so GET and CLAIM must serve from Redis
+    clearDeviceHandoffsForTests();
+    const redisGetRes = await originalFetch(
+      `${baseUrl}/v1/devices/handoff/${encodeURIComponent(redisHandoffBody.handoffId)}`,
+      { headers: { Authorization: `Bearer ${tokenA}` } }
+    );
+    assert.equal(redisGetRes.status, 200);
+    assert.equal((await redisGetRes.json()).positionSeconds, 512);
+
+    const [claimRace1, claimRace2] = await Promise.all([
+      originalFetch(
+        `${baseUrl}/v1/devices/handoff/${encodeURIComponent(redisHandoffBody.handoffId)}/claim`,
+        { method: 'POST', headers: { Authorization: `Bearer ${tokenA}` } }
+      ),
+      originalFetch(
+        `${baseUrl}/v1/devices/handoff/${encodeURIComponent(redisHandoffBody.handoffId)}/claim`,
+        { method: 'POST', headers: { Authorization: `Bearer ${tokenA}` } }
+      ),
+    ]);
+    const raceStatuses = [claimRace1.status, claimRace2.status].sort((a, b) => a - b);
+    assert.deepEqual(raceStatuses, [200, 404]);
+    assert.equal(fakeRedisKv.has(`handoff:handoff-user-a:${redisHandoffBody.handoffId}`), false);
+
+    setRedisClientForTests(null);
+    _setRedisPubSubForTests(null);
 
     // Async closeAllSseConnections awaits Redis pub/sub client shutdown
     let pubQuitResolved = false;
@@ -491,6 +830,7 @@ test('Device Handoff & Remote Cast control plane supports expanded platforms, on
     assert.equal(subQuitResolved, true);
     _setRedisPubSubForTests(null);
   } finally {
+    setRedisClientForTests(null);
     _setRedisPubSubForTests(null);
     await closeAllSseConnections();
     clearDeviceHandoffsForTests();

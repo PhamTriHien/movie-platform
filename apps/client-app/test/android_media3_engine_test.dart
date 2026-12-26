@@ -393,4 +393,179 @@ void main() {
       'https://cdn.example.com/subs/ai_vi.vtt',
     );
   });
+
+  test('SubtitleStyleConfig supports new fields, copyWith, == and hashCode', () {
+    const base = SubtitleStyleConfig();
+    expect(base.fontFamily, 'sans');
+    expect(base.edgeStyle, 'outline');
+    expect(base.backgroundColorHex, 0x000000);
+
+    final updated = base.copyWith(
+      fontFamily: 'serif',
+      edgeStyle: 'shadow',
+      backgroundColorHex: 0x1A237E,
+    );
+    const expected = SubtitleStyleConfig(
+      fontFamily: 'serif',
+      edgeStyle: 'shadow',
+      backgroundColorHex: 0x1A237E,
+    );
+    expect(updated, expected);
+    expect(updated.hashCode, expected.hashCode);
+    expect(updated == base, isFalse);
+  });
+
+  test('setVideoTrackDisabled sends disabled payload and queues pre-mount', () async {
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+
+    await engine.setVideoTrackDisabled(true);
+    expect(recordedByView[1], isEmpty);
+
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    await engine.setVideoTrackDisabled(false);
+
+    final calls = recordedByView[1]!
+        .where((c) => c.method == 'setVideoTrackDisabled')
+        .map((c) => Map<String, dynamic>.from(c.arguments as Map))
+        .toList(growable: false);
+    expect(calls, [
+      {'disabled': true},
+      {'disabled': false},
+    ]);
+  });
+
+  test('setEqualizerBands clamps 5-band gains and handles empty reset', () async {
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    await engine.setEqualizerBands([18.0, -15.5, 3.0, double.nan, 4.5]);
+    await engine.setEqualizerBands(const []);
+
+    final calls = recordedByView[1]!
+        .where((c) => c.method == 'setEqualizerBands')
+        .map((c) => Map<String, dynamic>.from(c.arguments as Map))
+        .toList(growable: false);
+    expect(calls, [
+      {
+        'gainsDb': [12.0, -12.0, 3.0, 0.0, 4.5],
+      },
+      {
+        'gainsDb': <double>[],
+      },
+    ]);
+  });
+
+  test('captureFrame returns PNG bytes and safely returns null on empty or error', () async {
+    final pngBytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    var mode = 'bytes';
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(scopedMethodChannel(1), (MethodCall call) async {
+      recordedByView[1]!.add(call);
+      if (call.method == 'captureFrame') {
+        if (mode == 'bytes') return pngBytes;
+        if (mode == 'null') return null;
+        throw PlatformException(code: 'DRM_BLOCKED');
+      }
+      return null;
+    });
+
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    expect(await engine.captureFrame(), isNull);
+
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    expect(await engine.captureFrame(), pngBytes);
+    mode = 'null';
+    expect(await engine.captureFrame(), isNull);
+    mode = 'error';
+    expect(await engine.captureFrame(), isNull);
+  });
+
+  test('setSubtitleStyle forwards fontFamily, edgeType, and ARGB backgroundColor', () async {
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    await engine.setSubtitleStyle(
+      const SubtitleStyleConfig(
+        fontSize: 28.0,
+        colorHex: 0xFFFFFFFF,
+        backgroundOpacity: 0.5,
+        outlineEnabled: true,
+        bottomOffset: 20.0,
+        fontFamily: 'serif',
+        edgeStyle: 'shadow',
+        backgroundColorHex: 0x1A237E,
+      ),
+    );
+    await engine.setSubtitleStyle(
+      const SubtitleStyleConfig(
+        backgroundOpacity: 0.0,
+        fontFamily: 'mono',
+        edgeStyle: 'raised',
+        backgroundColorHex: 0xFF112233,
+      ),
+    );
+
+    final calls = recordedByView[1]!
+        .where((c) => c.method == 'setSubtitleStyle')
+        .map((c) => Map<String, dynamic>.from(c.arguments as Map))
+        .toList(growable: false);
+    expect(calls[0]['fontFamily'], 'serif');
+    expect(calls[0]['edgeType'], 'shadow');
+    expect(calls[0]['backgroundColor'], 0x801A237E);
+    expect(calls[1]['fontFamily'], 'mono');
+    expect(calls[1]['edgeType'], 'raised');
+    expect(calls[1]['backgroundColor'], 0);
+  });
+
+  test('re-hydration replays cached videoTrackDisabled and equalizerBands before load', () async {
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    await engine.load(
+      const PlayerMediaSource(
+        uri: 'https://cdn.example.com/hls/audio_eq/master.m3u8',
+        streamType: 'hls',
+        autoPlay: true,
+      ),
+    );
+    await engine.setVideoTrackDisabled(true);
+    await engine.setEqualizerBands(const [4.0, 2.0, 0.0, -1.5, 3.0]);
+
+    engine.onPlatformViewCreated(2);
+    await engine.flushForTesting();
+
+    final calls2 = recordedByView[2]!;
+    final methods2 = calls2.map((c) => c.method).toList();
+    expect(methods2, contains('setVideoTrackDisabled'));
+    expect(methods2, contains('setEqualizerBands'));
+    expect(methods2, contains('load'));
+
+    final loadIdx = methods2.indexOf('load');
+    expect(methods2.indexOf('setVideoTrackDisabled'), lessThan(loadIdx));
+    expect(methods2.indexOf('setEqualizerBands'), lessThan(loadIdx));
+
+    final videoDisabledArgs = Map<String, dynamic>.from(
+      calls2.singleWhere((c) => c.method == 'setVideoTrackDisabled').arguments as Map,
+    );
+    expect(videoDisabledArgs, {'disabled': true});
+
+    final eqArgs = Map<String, dynamic>.from(
+      calls2.singleWhere((c) => c.method == 'setEqualizerBands').arguments as Map,
+    );
+    expect(eqArgs, {
+      'gainsDb': [4.0, 2.0, 0.0, -1.5, 3.0],
+    });
+  });
 }

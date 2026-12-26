@@ -1,10 +1,184 @@
 part of 'library_screen.dart';
 
 extension _LibraryHistoryTab on _LibraryScreenState {
+  Widget _buildSavedMomentsStrip() {
+    final moments = _viewModel.savedMoments;
+    if (moments.isEmpty) return const SizedBox.shrink();
+    final scheme = Theme.of(context).colorScheme;
+    final primary = scheme.primary;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.push_pin_outlined, size: 16, color: primary),
+              const SizedBox(width: 6),
+              Text(
+                'Khoảnh khắc đã ghim',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '(${moments.length})',
+                style: AppTheme.tabularFigures.copyWith(
+                  fontSize: 12,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 108,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: moments.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 10),
+              itemBuilder: (context, index) {
+                final moment = moments[index];
+                return _buildSavedMomentCard(moment);
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSavedMomentCard(TimestampMoment moment) {
+    final scheme = Theme.of(context).colorScheme;
+    final primary = scheme.primary;
+    final displayTitle = moment.titleName.trim().isNotEmpty
+        ? moment.titleName.trim()
+        : moment.titleSlug;
+    final timestampText = formatDurationShort(moment.positionSeconds);
+    final episodeLabel = moment.episodeLabel?.trim();
+    final note = moment.note?.trim();
+
+    return SizedBox(
+      width: 248,
+      child: Card(
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () async {
+            await context.push(
+              buildWatchRoute(
+                moment.titleSlug,
+                episodeId: moment.episodeId,
+                resumeSeconds: moment.positionSeconds,
+              ),
+            );
+            if (mounted) _viewModel.load();
+          },
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        displayTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 13.5,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Xóa khoảnh khắc',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 28,
+                        minHeight: 28,
+                      ),
+                      iconSize: 17,
+                      onPressed: () =>
+                          _viewModel.deleteTimestampMoment(moment.id),
+                      icon: Icon(
+                        Icons.delete_outline,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: primary.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        timestampText,
+                        style: AppTheme.tabularFigures.copyWith(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: primary,
+                        ),
+                      ),
+                    ),
+                    if (episodeLabel != null && episodeLabel.isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          episodeLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (note != null && note.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Expanded(
+                    child: Text(
+                      note,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: scheme.onSurfaceVariant,
+                        height: 1.25,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildWatchHistoryTab() {
     final allItems = _viewModel.watchHistory;
     final items = _viewModel.filteredWatchHistory;
-    final primary = Theme.of(context).colorScheme.primary;
+    final scheme = Theme.of(context).colorScheme;
+    final colors = AppThemeColors.of(context);
+    final primary = scheme.primary;
+    final selectionMode = _viewModel.isSelectionMode;
 
     return Center(
       child: ConstrainedBox(
@@ -86,6 +260,7 @@ extension _LibraryHistoryTab on _LibraryScreenState {
                 ],
               ),
             ),
+            _buildSavedMomentsStrip(),
             Expanded(
               child: allItems.isEmpty
                   ? _LibraryEmptyState(
@@ -108,39 +283,83 @@ extension _LibraryHistoryTab on _LibraryScreenState {
                                 const SizedBox(height: 12),
                             itemBuilder: (context, index) {
                               final item = items[index];
+                              final selected =
+                                  _viewModel.isSelected(item.episodeId);
                               return FocusTraversalGroup(
-                                child: Card(
-                                  clipBehavior: Clip.antiAlias,
-                                  child: Stack(
-                                    children: [
-                                      TvFocusable(
-                                        borderRadius: BorderRadius.circular(12),
-                                        focusBorderColor: primary,
-                                        ensureVisibleAlignment: 0.35,
-                                        semanticLabel: item.displayTitle,
-                                        onTap: () async {
-                                          await context.push(
-                                            buildWatchRoute(
-                                              item.titleSlug,
-                                              episodeId: item.episodeId,
+                                child: GestureDetector(
+                                  onLongPress: () => _enterSelectionOnLongPress(
+                                    item.episodeId,
+                                  ),
+                                  child: Card(
+                                    clipBehavior: Clip.antiAlias,
+                                    color: selectionMode && selected
+                                        ? Color.alphaBlend(
+                                            primary.withValues(alpha: 0.1),
+                                            colors.surface,
+                                          )
+                                        : null,
+                                    shape: selectionMode
+                                        ? RoundedRectangleBorder(
+                                            borderRadius:
+                                                BorderRadius.circular(12),
+                                            side: BorderSide(
+                                              color: selected
+                                                  ? primary
+                                                  : scheme.outlineVariant,
+                                              width: selected ? 2 : 1,
                                             ),
-                                          );
-                                          if (mounted) _viewModel.load();
-                                        },
-                                        builder: (_, _, _) => Column(
-                                          children: [
-                                            Padding(
-                                              padding:
-                                                  const EdgeInsets.fromLTRB(
-                                                12,
-                                                12,
-                                                164,
-                                                12,
+                                          )
+                                        : null,
+                                    child: Stack(
+                                      children: [
+                                        TvFocusable(
+                                          borderRadius:
+                                              BorderRadius.circular(12),
+                                          focusBorderColor: primary,
+                                          ensureVisibleAlignment: 0.35,
+                                          semanticLabel: item.displayTitle,
+                                          onTap: () async {
+                                            if (selectionMode) {
+                                              _viewModel.toggleSelection(
+                                                item.episodeId,
+                                              );
+                                              return;
+                                            }
+                                            await context.push(
+                                              buildWatchRoute(
+                                                item.titleSlug,
+                                                episodeId: item.episodeId,
                                               ),
-                                              child: Row(
-                                                children: [
-                                                  _buildProgressThumbnail(item),
-                                                  const SizedBox(width: 14),
+                                            );
+                                            if (mounted) _viewModel.load();
+                                          },
+                                          builder: (_, _, _) => Column(
+                                            children: [
+                                              Padding(
+                                                padding:
+                                                    EdgeInsets.fromLTRB(
+                                                  12,
+                                                  12,
+                                                  selectionMode ? 12 : 164,
+                                                  12,
+                                                ),
+                                                child: Row(
+                                                  children: [
+                                                    if (selectionMode) ...[
+                                                      Checkbox(
+                                                        value: selected,
+                                                        onChanged: (_) =>
+                                                            _viewModel
+                                                                .toggleSelection(
+                                                          item.episodeId,
+                                                        ),
+                                                      ),
+                                                      const SizedBox(width: 4),
+                                                    ],
+                                                    _buildProgressThumbnail(
+                                                      item,
+                                                    ),
+                                                    const SizedBox(width: 14),
                                                   Expanded(
                                                     child: Column(
                                                       crossAxisAlignment:
@@ -243,50 +462,53 @@ extension _LibraryHistoryTab on _LibraryScreenState {
                                           ],
                                         ),
                                       ),
-                                      Positioned(
-                                        right: 8,
-                                        top: 0,
-                                        bottom: item.completed ? 0 : 3,
-                                        child: Center(
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              FilledButton.tonal(
-                                                onPressed: () async {
-                                                  await context.push(
-                                                    buildWatchRoute(
-                                                      item.titleSlug,
-                                                      episodeId: item.episodeId,
-                                                    ),
-                                                  );
-                                                  if (mounted) {
-                                                    _viewModel.load();
-                                                  }
-                                                },
-                                                child: Text(
-                                                  item.completed
-                                                      ? 'Xem lại'
-                                                      : 'Tiếp tục',
+                                      if (!selectionMode)
+                                        Positioned(
+                                          right: 8,
+                                          top: 0,
+                                          bottom: item.completed ? 0 : 3,
+                                          child: Center(
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                FilledButton.tonal(
+                                                  onPressed: () async {
+                                                    await context.push(
+                                                      buildWatchRoute(
+                                                        item.titleSlug,
+                                                        episodeId:
+                                                            item.episodeId,
+                                                      ),
+                                                    );
+                                                    if (mounted) {
+                                                      _viewModel.load();
+                                                    }
+                                                  },
+                                                  child: Text(
+                                                    item.completed
+                                                        ? 'Xem lại'
+                                                        : 'Tiếp tục',
+                                                  ),
                                                 ),
-                                              ),
-                                              IconButton(
-                                                tooltip: 'Xóa khỏi lịch sử',
-                                                onPressed: () => _viewModel
-                                                    .removeFromWatchHistory(
-                                                  item.episodeId,
+                                                IconButton(
+                                                  tooltip: 'Xóa khỏi lịch sử',
+                                                  onPressed: () => _viewModel
+                                                      .removeFromWatchHistory(
+                                                    item.episodeId,
+                                                  ),
+                                                  icon: const Icon(
+                                                    Icons.delete_outline,
+                                                  ),
                                                 ),
-                                                icon: const Icon(
-                                                  Icons.delete_outline,
-                                                ),
-                                              ),
-                                            ],
+                                              ],
+                                            ),
                                           ),
                                         ),
-                                      ),
                                     ],
                                   ),
                                 ),
-                              );
+                              ),
+                            );
                             },
                           ),
                         ),

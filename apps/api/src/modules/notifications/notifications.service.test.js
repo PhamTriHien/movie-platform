@@ -2,22 +2,32 @@ import assert from 'node:assert/strict';
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { createApp } from '../../app.js';
 import { closeAllSseConnections, subscribeUserEvents } from '../../common/events.bus.js';
+import { resetRateLimitersForTests } from '../../common/security.middleware.js';
+import { clearSsrfDnsCache } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
 import {
   clearAggregatorCache,
   flushEpisodeSlugIndex,
 } from '../../integrations/video-provider/multi-source.aggregator.js';
 import { clearPhimApiCache } from '../../integrations/video-provider/phimapi.live.js';
+import { invalidateUserProfileCache } from '../auth/supabase-auth.middleware.js';
 import {
   clearReminderTitleCacheForTests,
   createNotification,
+  deletePushSubscription,
+  getPushDeliveryStatus,
   listNotifications,
   listTitleReminders,
+  listUserPushSubscriptions,
   syncTitleReminderAlerts,
+  upsertPushSubscription,
   upsertTitleReminder,
 } from './notifications.service.js';
 
@@ -376,6 +386,226 @@ test('syncTitleReminderAlerts bounds title lookup concurrency to 4 and reuses sh
     clearPhimApiCache();
     clearAggregatorCache();
     clearReminderTitleCacheForTests();
+    await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Web Push subscriptions validate endpoints via SSRF guard, persist in push-subscriptions.json, and report honest VAPID delivery status', async () => {
+  const original = {
+    dataDir: env.dataDir,
+    hasDatabaseUrl: env.hasDatabaseUrl,
+    supabaseRestEnabled: env.supabaseRestEnabled,
+    supabaseUrl: env.supabaseUrl,
+    supabaseJwtAud: env.supabaseJwtAud,
+    fetch: globalThis.fetch,
+    lookup: dns.lookup,
+    vapidPublic: process.env.VAPID_PUBLIC_KEY,
+    vapidPrivate: process.env.VAPID_PRIVATE_KEY,
+    vapidSubject: process.env.VAPID_SUBJECT,
+  };
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'notifications-push-test-'));
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  delete process.env.VAPID_PUBLIC_KEY;
+  delete process.env.VAPID_PRIVATE_KEY;
+  delete process.env.VAPID_SUBJECT;
+  clearSsrfDnsCache();
+  resetRateLimitersForTests();
+  invalidateUserProfileCache();
+
+  dns.lookup = async (hostname) => {
+    if (hostname === 'fcm.googleapis.com' || hostname === 'push.example.org') {
+      return [{ address: '142.250.190.78', family: 4 }];
+    }
+    return [{ address: '127.0.0.1', family: 4 }];
+  };
+
+  const { publicKey, privateKey } = await generateKeyPair('ES256');
+  const jwk = await exportJWK(publicKey);
+  jwk.kid = 'push-test-key';
+  jwk.alg = 'ES256';
+  jwk.use = 'sig';
+
+  const testSupabaseUrl = 'https://push-test.supabase.test';
+  env.supabaseUrl = testSupabaseUrl;
+  env.supabaseJwtAud = 'authenticated';
+
+  const tokenUserA = await new SignJWT({
+    email: 'push-a@example.com',
+    app_metadata: { role: 'viewer' },
+  })
+    .setProtectedHeader({ alg: 'ES256', kid: 'push-test-key' })
+    .setSubject('push-user-a')
+    .setIssuer(`${testSupabaseUrl}/auth/v1`)
+    .setAudience('authenticated')
+    .setExpirationTime('10m')
+    .sign(privateKey);
+
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(String(url));
+    if (parsed.origin === testSupabaseUrl && parsed.pathname === '/auth/v1/.well-known/jwks.json') {
+      return jsonResponse({ keys: [jwk] });
+    }
+    return original.fetch(url, init);
+  };
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    assert.deepEqual(getPushDeliveryStatus(), {
+      configured: false,
+      provider: 'unconfigured',
+      publicKey: null,
+      hasPrivateKey: false,
+      subject: null,
+    });
+
+    const unauthRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
+        keys: {
+          p256dh: 'BOr7_9p256dhKeyExample1234567890abcdef',
+          auth: 'AuthSecretKey123456',
+        },
+      }),
+    });
+    assert.equal(unauthRes.status, 401);
+
+    // SSRF guard blocks loopback/private endpoints
+    const ssrfRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenUserA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        endpoint: 'https://127.0.0.1/fcm/send/private',
+        keys: {
+          p256dh: 'BOr7_9p256dhKeyExample1234567890abcdef',
+          auth: 'AuthSecretKey123456',
+        },
+      }),
+    });
+    assert.equal(ssrfRes.status, 403);
+
+    // Invalid keys rejected with 400
+    const badKeysRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenUserA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
+        keys: { p256dh: 'short', auth: '' },
+      }),
+    });
+    assert.equal(badKeysRes.status, 400);
+
+    // Valid subscription persists to push-subscriptions.json
+    const saveRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenUserA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
+        keys: {
+          p256dh: 'BOr7_9p256dhKeyExample1234567890abcdef',
+          auth: 'AuthSecretKey123456',
+        },
+        deviceLabel: 'Chrome on Windows',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const savedBody = await saveRes.json();
+    assert.equal(savedBody.endpoint, 'https://fcm.googleapis.com/fcm/send/sub-1');
+    assert.equal(savedBody.deviceLabel, 'Chrome on Windows');
+    assert.equal(savedBody.delivery.configured, false);
+
+    // Verify file on disk and listUserPushSubscriptions
+    const rawDisk = await fs.readFile(path.join(tempDir, 'push-subscriptions.json'), 'utf8');
+    assert.match(rawDisk, /fcm\.googleapis\.com\/fcm\/send\/sub-1/);
+
+    const subs = await listUserPushSubscriptions('push-user-a');
+    assert.equal(subs.length, 1);
+    assert.equal(subs[0].keys.p256dh, 'BOr7_9p256dhKeyExample1234567890abcdef');
+
+    // Configured VAPID status reports honestly without leaking private key
+    process.env.VAPID_PUBLIC_KEY = 'BPublicVapidKeyExample1234567890';
+    process.env.VAPID_PRIVATE_KEY = 'SecretPrivateVapidKeyNeverExposed';
+    process.env.VAPID_SUBJECT = 'mailto:ops@example.com';
+    const status = getPushDeliveryStatus();
+    assert.deepEqual(status, {
+      configured: true,
+      provider: 'web-push-vapid',
+      publicKey: 'BPublicVapidKeyExample1234567890',
+      hasPrivateKey: true,
+      subject: 'mailto:ops@example.com',
+    });
+
+    // Upsert same endpoint updates keys without duplicating
+    const updated = await upsertPushSubscription({
+      userId: 'push-user-a',
+      endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
+      keys: {
+        p256dh: 'BUpdatedP256dhKeyExample1234567890abcd',
+        auth: 'UpdatedAuthSecret99',
+      },
+      deviceLabel: 'Edge Desktop',
+    });
+    assert.equal(updated.delivery.configured, true);
+    const afterUpsert = await listUserPushSubscriptions('push-user-a');
+    assert.equal(afterUpsert.length, 1);
+    assert.equal(afterUpsert[0].deviceLabel, 'Edge Desktop');
+    assert.equal(afterUpsert[0].keys.auth, 'UpdatedAuthSecret99');
+
+    // DELETE removes the subscription
+    const delRes = await original.fetch(`${baseUrl}/v1/notifications/push-subscription`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${tokenUserA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1' }),
+    });
+    assert.equal(delRes.status, 200);
+    const delBody = await delRes.json();
+    assert.deepEqual(delBody, { deleted: true, removedCount: 1 });
+    assert.equal((await listUserPushSubscriptions('push-user-a')).length, 0);
+
+    // Direct delete on non-existent endpoint succeeds idempotently with removedCount 0
+    const delAgain = await deletePushSubscription({
+      userId: 'push-user-a',
+      endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
+    });
+    assert.deepEqual(delAgain, { deleted: true, removedCount: 0 });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    globalThis.fetch = original.fetch;
+    dns.lookup = original.lookup;
+    env.dataDir = original.dataDir;
+    env.hasDatabaseUrl = original.hasDatabaseUrl;
+    env.supabaseRestEnabled = original.supabaseRestEnabled;
+    env.supabaseUrl = original.supabaseUrl;
+    env.supabaseJwtAud = original.supabaseJwtAud;
+    if (original.vapidPublic === undefined) delete process.env.VAPID_PUBLIC_KEY;
+    else process.env.VAPID_PUBLIC_KEY = original.vapidPublic;
+    if (original.vapidPrivate === undefined) delete process.env.VAPID_PRIVATE_KEY;
+    else process.env.VAPID_PRIVATE_KEY = original.vapidPrivate;
+    if (original.vapidSubject === undefined) delete process.env.VAPID_SUBJECT;
+    else process.env.VAPID_SUBJECT = original.vapidSubject;
+    clearSsrfDnsCache();
+    invalidateUserProfileCache();
     await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createApp } from '../../app.js';
 import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
+import { closePool } from '../../database/db.js';
 import {
   clearAggregatorCache,
   indexTitleDetail,
@@ -503,5 +505,218 @@ test('isKidsSafeTitle and catalog endpoints enforce fail-closed Kids mode, rando
     clearPhimApiCache();
     clearAggregatorCache();
     clearCatalogCreditsCache();
+  }
+});
+
+function buildCatalogPgMsg(typeChar, payloadBuf) {
+  const len = 4 + payloadBuf.length;
+  const buf = Buffer.alloc(1 + len);
+  buf[0] = typeChar.charCodeAt(0);
+  buf.writeInt32BE(len, 1);
+  payloadBuf.copy(buf, 5);
+  return buf;
+}
+
+function buildCatalogRowDesc(columns) {
+  const parts = [Buffer.alloc(2)];
+  parts[0].writeInt16BE(columns.length, 0);
+  for (const col of columns) {
+    const nameBuf = Buffer.from(`${col}\0`, 'utf8');
+    const meta = Buffer.alloc(18);
+    meta.writeInt32BE(0, 0);
+    meta.writeInt16BE(0, 4);
+    meta.writeInt32BE(col === 'total' ? 23 : 25, 6);
+    meta.writeInt16BE(-1, 10);
+    meta.writeInt32BE(-1, 12);
+    meta.writeInt16BE(0, 16);
+    parts.push(nameBuf, meta);
+  }
+  return buildCatalogPgMsg('T', Buffer.concat(parts));
+}
+
+function buildCatalogDataRow(values) {
+  const parts = [Buffer.alloc(2)];
+  parts[0].writeInt16BE(values.length, 0);
+  for (const val of values) {
+    if (val === null || val === undefined) {
+      const lenBuf = Buffer.alloc(4);
+      lenBuf.writeInt32BE(-1, 0);
+      parts.push(lenBuf);
+    } else {
+      const raw = Buffer.from(String(val), 'utf8');
+      const lenBuf = Buffer.alloc(4);
+      lenBuf.writeInt32BE(raw.length, 0);
+      parts.push(lenBuf, raw);
+    }
+  }
+  return buildCatalogPgMsg('D', Buffer.concat(parts));
+}
+
+function startMockCatalogPgServer(onQuery) {
+  const server = net.createServer((socket) => {
+    let startupDone = false;
+    let buffer = Buffer.alloc(0);
+    let pendingSql = '';
+
+    socket.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length > 0) {
+        if (!startupDone) {
+          if (buffer.length < 4) return;
+          const len = buffer.readInt32BE(0);
+          if (buffer.length < len) return;
+          const code = len >= 8 ? buffer.readInt32BE(4) : 0;
+          buffer = buffer.subarray(len);
+          if (code === 80877103) {
+            socket.write(Buffer.from('N', 'ascii'));
+            continue;
+          }
+          startupDone = true;
+          const authOk = Buffer.alloc(4);
+          authOk.writeInt32BE(0, 0);
+          socket.write(
+            Buffer.concat([
+              buildCatalogPgMsg('R', authOk),
+              buildCatalogPgMsg('Z', Buffer.from('I', 'ascii')),
+            ])
+          );
+          continue;
+        }
+
+        if (buffer.length < 5) return;
+        const msgType = String.fromCharCode(buffer[0]);
+        const msgLen = buffer.readInt32BE(1);
+        if (buffer.length < 1 + msgLen) return;
+        const body = buffer.subarray(5, 1 + msgLen);
+        buffer = buffer.subarray(1 + msgLen);
+
+        if (msgType === 'Q') {
+          const sql = body.toString('utf8').replace(/\0+$/, '');
+          Promise.resolve(onQuery(sql)).then((res) => {
+            const safeRes = res || { tag: 'OK' };
+            const frames = [];
+            if (safeRes.columns?.length) {
+              frames.push(buildCatalogRowDesc(safeRes.columns));
+              for (const row of safeRes.rows || []) frames.push(buildCatalogDataRow(row));
+            }
+            frames.push(
+              buildCatalogPgMsg('C', Buffer.from(`${safeRes.tag || 'OK'}\0`, 'utf8')),
+              buildCatalogPgMsg('Z', Buffer.from('I', 'ascii'))
+            );
+            socket.write(Buffer.concat(frames));
+          });
+        } else if (msgType === 'P') {
+          const firstNull = body.indexOf(0);
+          const secondNull = body.indexOf(0, firstNull + 1);
+          pendingSql = body.subarray(firstNull + 1, secondNull).toString('utf8');
+          socket.write(buildCatalogPgMsg('1', Buffer.alloc(0)));
+        } else if (msgType === 'B') {
+          socket.write(buildCatalogPgMsg('2', Buffer.alloc(0)));
+        } else if (msgType === 'D') {
+          // Defer response until Execute so async delay works cleanly
+        } else if (msgType === 'E') {
+          const sqlSnapshot = pendingSql;
+          Promise.resolve(onQuery(sqlSnapshot)).then((res) => {
+            const safeRes = res || { tag: 'SELECT 0' };
+            const frames = [];
+            if (safeRes.columns?.length) {
+              frames.push(buildCatalogRowDesc(safeRes.columns));
+              for (const row of safeRes.rows || []) frames.push(buildCatalogDataRow(row));
+            } else {
+              frames.push(buildCatalogPgMsg('n', Buffer.alloc(0)));
+            }
+            frames.push(
+              buildCatalogPgMsg('C', Buffer.from(`${safeRes.tag || 'SELECT 0'}\0`, 'utf8')),
+              buildCatalogPgMsg('Z', Buffer.from('I', 'ascii'))
+            );
+            socket.write(Buffer.concat(frames));
+          });
+        } else if (msgType === 'S') {
+          // Z frame emitted after E completes
+        } else if (msgType === 'X') {
+          socket.end();
+        }
+      }
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  });
+}
+
+test('v1.0.31 Catalog Postgres split runs listTitles count+items in parallel and short-circuits Kids-blocked getTitleBySlug early', async () => {
+  const origHasDb = env.hasDatabaseUrl;
+  const origDbUrl = env.databaseUrl;
+
+  let inFlightCount = 0;
+  let maxConcurrentListQueries = 0;
+  const seenSql = [];
+
+  const { server, port } = await startMockCatalogPgServer(async (sql) => {
+    const cleanSql = sql.trim();
+    if (!cleanSql.toUpperCase().startsWith('SET ')) {
+      seenSql.push(cleanSql);
+    }
+    if (cleanSql.toLowerCase().includes('count(*)::int as total') || cleanSql.includes('ORDER BY t.release_year DESC')) {
+      inFlightCount += 1;
+      maxConcurrentListQueries = Math.max(maxConcurrentListQueries, inFlightCount);
+      await new Promise((r) => setTimeout(r, 40));
+      inFlightCount -= 1;
+      if (cleanSql.toLowerCase().includes('count(*)::int as total')) {
+        return { columns: ['total'], rows: [['1']], tag: 'SELECT 1' };
+      }
+      return {
+        columns: [
+          'id', 'slug', 'type', 'title', 'original_title', 'synopsis', 'release_year',
+          'country_code', 'age_rating', 'poster_url', 'backdrop_url', 'seo_meta',
+          'drm_protected', 'genres',
+        ],
+        rows: [[
+          '00000000-0000-4000-8000-000000000001', 'parallel-pg-movie', 'movie', 'Parallel PG Movie',
+          null, 'Synopsis', '2025', 'vn', 'PG', null, null, null, 'false', '[]',
+        ]],
+        tag: 'SELECT 1',
+      };
+    }
+    if (cleanSql.includes('FROM movie.titles') && cleanSql.includes('t.slug = $1')) {
+      return {
+        columns: [
+          'id', 'slug', 'type', 'title', 'original_title', 'synopsis', 'release_year',
+          'country_code', 'age_rating', 'poster_url', 'backdrop_url', 'seo_meta',
+          'drm_protected', 'genres',
+        ],
+        rows: [[
+          '00000000-0000-4000-8000-000000000099', 'adult-pg-film', 'movie', 'Adult PG Film',
+          null, 'Restricted', '2025', 'us', '18+', null, null, null, 'false', '[]',
+        ]],
+        tag: 'SELECT 1',
+      };
+    }
+    return { columns: [], rows: [], tag: 'SELECT 0' };
+  });
+
+  try {
+    await closePool();
+    env.databaseUrl = `postgres://test:test@127.0.0.1:${port}/test?sslmode=disable`;
+    env.hasDatabaseUrl = true;
+
+    const listRes = await listTitles({ page: 1, limit: 20 });
+    assert.equal(listRes.total, 1);
+    assert.equal(listRes.items.length, 1);
+    assert.equal(maxConcurrentListQueries, 2, 'Expected countResult and itemsResult to run in parallel via Promise.all');
+
+    seenSql.length = 0;
+    await assert.rejects(
+      () => getTitleBySlug('adult-pg-film', { kids: true }),
+      (err) => err instanceof HttpError && err.statusCode === 403
+    );
+    assert.equal(seenSql.length, 1, `Expected early Kids short-circuit with 1 query, got ${seenSql.length}`);
+    assert.ok(!seenSql.some((s) => s.includes('movie.title_credits') || s.includes('FROM movie.seasons')));
+  } finally {
+    await closePool();
+    await new Promise((resolve) => server.close(resolve));
+    env.hasDatabaseUrl = origHasDb;
+    env.databaseUrl = origDbUrl;
   }
 });

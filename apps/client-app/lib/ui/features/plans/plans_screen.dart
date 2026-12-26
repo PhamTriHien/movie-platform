@@ -519,6 +519,15 @@ class _PlansScreenState extends State<PlansScreen> {
   }
 }
 
+String _formatViDateTime(DateTime dt) {
+  final local = dt.toLocal();
+  final hh = local.hour.toString().padLeft(2, '0');
+  final mm = local.minute.toString().padLeft(2, '0');
+  final dd = local.day.toString().padLeft(2, '0');
+  final mo = local.month.toString().padLeft(2, '0');
+  return '$hh:$mm · $dd/$mo/${local.year}';
+}
+
 class _CurrentSubscriptionCard extends StatelessWidget {
   const _CurrentSubscriptionCard({
     required this.status,
@@ -532,6 +541,8 @@ class _CurrentSubscriptionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
     final canCancel = status.active &&
         status.plan.priceVnd > 0 &&
         status.status != 'canceled' &&
@@ -539,12 +550,12 @@ class _CurrentSubscriptionCard extends StatelessWidget {
 
     return Container(
       decoration: BoxDecoration(
-        color: AppTheme.surfaceElevated,
+        color: colors.surfaceElevated,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
           color: status.active
-              ? AppTheme.primary.withValues(alpha: 0.55)
-              : AppTheme.borderSubtle,
+              ? colorScheme.primary.withValues(alpha: 0.55)
+              : colorScheme.outline,
         ),
       ),
       padding: const EdgeInsets.all(16),
@@ -554,12 +565,12 @@ class _CurrentSubscriptionCard extends StatelessWidget {
             width: 44,
             height: 44,
             decoration: BoxDecoration(
-              color: AppTheme.navIndicator,
+              color: colorScheme.primary.withValues(alpha: 0.16),
               borderRadius: BorderRadius.circular(10),
             ),
-            child: const Icon(
+            child: Icon(
               Icons.workspace_premium,
-              color: AppTheme.primary,
+              color: colorScheme.primary,
             ),
           ),
           const SizedBox(width: 14),
@@ -584,7 +595,7 @@ class _CurrentSubscriptionCard extends StatelessWidget {
                 ),
                 if (status.currentPeriodEnd != null)
                   Text(
-                    'Hết hạn: ${status.currentPeriodEnd!.toLocal().toString().split(' ').first}',
+                    'Hết hạn: ${_formatViDateTime(status.currentPeriodEnd!)}',
                     style: const TextStyle(color: AppTheme.textSecondary),
                   ),
               ],
@@ -735,6 +746,7 @@ class _ReferralCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -743,7 +755,7 @@ class _ReferralCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                const Icon(Icons.card_giftcard, color: AppTheme.primary),
+                Icon(Icons.card_giftcard, color: colorScheme.primary),
                 const SizedBox(width: 8),
                 Text(
                   'Giới thiệu bạn bè',
@@ -762,9 +774,9 @@ class _ReferralCard extends StatelessWidget {
                 children: [
                   Text(
                     'Mã của bạn: ${summary!.code}',
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontWeight: FontWeight.w800,
-                      color: AppTheme.primary,
+                      color: colorScheme.primary,
                       fontSize: 15,
                     ),
                   ),
@@ -875,7 +887,7 @@ class _MyRentalsSection extends StatelessWidget {
               ),
               subtitle: Text(
                 r.expiresAt != null
-                    ? 'Hiệu lực đến ${r.expiresAt!.toLocal().toString().split('.').first}'
+                    ? 'Hiệu lực đến ${_formatViDateTime(r.expiresAt!)}'
                     : 'Thời hạn ${r.rentalHours} giờ',
                 style: const TextStyle(
                   color: AppTheme.textSecondary,
@@ -930,15 +942,17 @@ class _PlanCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
     return Container(
       margin: fillHeight ? EdgeInsets.zero : const EdgeInsets.only(bottom: 14),
       decoration: BoxDecoration(
-        color: AppTheme.surface,
+        color: colors.surface,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
           color: isActivePlan
-              ? AppTheme.primary.withValues(alpha: 0.65)
-              : AppTheme.borderSubtle,
+              ? colorScheme.primary.withValues(alpha: 0.65)
+              : colorScheme.outline,
           width: isActivePlan ? 1.5 : 1.0,
         ),
       ),
@@ -964,7 +978,7 @@ class _PlanCard extends StatelessWidget {
                       ? 'Miễn phí'
                       : '${formatCurrencyVnd(plan.priceVnd)} / ${plan.billingCycleDays} ngày',
                   style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        color: AppTheme.primary,
+                        color: colorScheme.primary,
                         fontWeight: FontWeight.w800,
                       ),
                 ),
@@ -1053,19 +1067,20 @@ class _PlanFeatureRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
     return Row(
       children: [
         Icon(
           enabled ? Icons.check_circle_outline : Icons.remove_circle_outline,
           size: 16,
-          color: enabled ? AppTheme.primary : AppTheme.textSecondary,
+          color: enabled ? colorScheme.primary : AppTheme.textSecondary,
         ),
         const SizedBox(width: 8),
         Expanded(
           child: Text(
             text,
             style: TextStyle(
-              color: enabled ? AppTheme.textPrimary : AppTheme.textSecondary,
+              color: enabled ? colorScheme.onSurface : AppTheme.textSecondary,
             ),
           ),
         ),
@@ -1081,21 +1096,23 @@ class _CoinRewardsShortcutBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
     return Container(
       decoration: BoxDecoration(
-        color: AppTheme.surfaceElevated,
+        color: colors.surfaceElevated,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AppTheme.primary.withValues(alpha: 0.45)),
+        border: Border.all(color: colorScheme.primary.withValues(alpha: 0.45)),
       ),
       padding: const EdgeInsets.all(14),
       child: LayoutBuilder(
         builder: (context, constraints) {
           final isWide = constraints.maxWidth >= 600;
-          const info = Row(
+          final info = Row(
             children: [
-              Icon(Icons.monetization_on_rounded, color: AppTheme.primary),
-              SizedBox(width: 10),
-              Expanded(
+              Icon(Icons.monetization_on_rounded, color: colorScheme.primary),
+              const SizedBox(width: 10),
+              const Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -1124,7 +1141,7 @@ class _CoinRewardsShortcutBanner extends StatelessWidget {
           if (isWide) {
             return Row(
               children: [
-                const Expanded(child: info),
+                Expanded(child: info),
                 const SizedBox(width: 12),
                 button,
               ],
@@ -1183,6 +1200,8 @@ class _PlanComparisonTable extends StatelessWidget {
       ),
     ];
 
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -1208,30 +1227,30 @@ class _PlanComparisonTable extends StatelessWidget {
                     3: FlexColumnWidth(1.3),
                   },
                   border: TableBorder(
-                    horizontalInside: BorderSide(color: AppTheme.borderSubtle),
+                    horizontalInside: BorderSide(color: colorScheme.outline),
                   ),
                   children: [
                     TableRow(
                       decoration: BoxDecoration(
-                        color: AppTheme.surfaceElevated,
+                        color: colors.surfaceElevated,
                         borderRadius: BorderRadius.circular(8),
                       ),
-                      children: const [
-                        Padding(
+                      children: [
+                        const Padding(
                           padding: EdgeInsets.all(10),
                           child: Text(
                             'Quyền lợi',
                             style: TextStyle(fontWeight: FontWeight.w700),
                           ),
                         ),
-                        Padding(
+                        const Padding(
                           padding: EdgeInsets.all(10),
                           child: Text(
                             'Miễn phí',
                             style: TextStyle(fontWeight: FontWeight.w700),
                           ),
                         ),
-                        Padding(
+                        const Padding(
                           padding: EdgeInsets.all(10),
                           child: Text(
                             'Tiêu chuẩn',
@@ -1239,12 +1258,12 @@ class _PlanComparisonTable extends StatelessWidget {
                           ),
                         ),
                         Padding(
-                          padding: EdgeInsets.all(10),
+                          padding: const EdgeInsets.all(10),
                           child: Text(
                             'Premium Tháng/Năm',
                             style: TextStyle(
                               fontWeight: FontWeight.w800,
-                              color: AppTheme.primary,
+                              color: colorScheme.primary,
                             ),
                           ),
                         ),
@@ -1281,10 +1300,10 @@ class _PlanComparisonTable extends StatelessWidget {
                             padding: const EdgeInsets.all(10),
                             child: Text(
                               row.premium,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w700,
-                                color: AppTheme.primary,
+                                color: colorScheme.primary,
                               ),
                             ),
                           ),
@@ -1321,21 +1340,22 @@ class _TransactionHistorySection extends StatelessWidget {
     }
   }
 
-  Color _statusColor(String status) {
+  Color _statusColor(String status, ColorScheme colorScheme) {
     switch (status.toLowerCase()) {
       case 'paid':
-        return Colors.greenAccent;
+        return AppTheme.success;
       case 'failed':
       case 'cancelled':
       case 'expired':
-        return Colors.redAccent;
+        return colorScheme.error;
       default:
-        return AppTheme.primary;
+        return colorScheme.primary;
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1359,7 +1379,7 @@ class _TransactionHistorySection extends StatelessWidget {
                 style: const TextStyle(fontWeight: FontWeight.w600),
               ),
               subtitle: Text(
-                '${tx.createdAt.toLocal().toString().split('.').first}'
+                '${_formatViDateTime(tx.createdAt)}'
                 '${tx.orderCode != null ? ' · Mã ${tx.orderCode}' : ''}',
                 style: const TextStyle(
                   color: AppTheme.textSecondary,
@@ -1379,7 +1399,7 @@ class _TransactionHistorySection extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
-                      color: _statusColor(tx.status),
+                      color: _statusColor(tx.status, colorScheme),
                     ),
                   ),
                 ],

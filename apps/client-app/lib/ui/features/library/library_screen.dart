@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/platform/platform_info.dart';
@@ -12,6 +13,7 @@ import '../../../data/repositories/playback_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/offline_models.dart';
+import '../../../domain/models/playback_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/user_collection.dart';
 import '../../../domain/ports/auth_session_port.dart';
@@ -66,20 +68,54 @@ class _LibraryScreenState extends State<LibraryScreen>
       TextEditingController();
   String? _selectedCollectionId;
   int _lastActiveCount = 0;
+  int _activeTabIndex = 0;
   bool _insightsExpanded = false;
 
   bool get _showDownloadsTab => !PlatformInfo.isWeb;
 
   int get _tabCount => _showDownloadsTab ? 5 : 4;
 
+  bool get _isHistoryTab => _activeTabIndex == 1;
+  bool get _isWatchlistTab => _activeTabIndex == 2;
+  bool get _isDownloadsTab => _showDownloadsTab && _activeTabIndex == 3;
+  bool get _currentTabSupportsSelection =>
+      _isHistoryTab || _isWatchlistTab || _isDownloadsTab;
+
+  List<String> get _currentTabSelectableIds {
+    if (_isHistoryTab) {
+      return _viewModel.filteredWatchHistory
+          .map((item) => item.episodeId)
+          .toList(growable: false);
+    }
+    if (_isWatchlistTab) {
+      return _viewModel.watchlist
+          .map((item) => item.id)
+          .toList(growable: false);
+    }
+    if (_isDownloadsTab) {
+      final activeMap = widget.offlineRepository.activeDownloads.value;
+      return _viewModel.downloads
+          .where(
+            (record) =>
+                record.status != OfflineDownloadStatus.downloading &&
+                !activeMap.containsKey(record.episodeId),
+          )
+          .map((record) => record.id)
+          .toList(growable: false);
+    }
+    return const <String>[];
+  }
+
   @override
   void initState() {
     super.initState();
+    _activeTabIndex = widget.initialTab.clamp(0, _tabCount - 1);
     _tabController = TabController(
       length: _tabCount,
       vsync: this,
-      initialIndex: widget.initialTab.clamp(0, _tabCount - 1),
+      initialIndex: _activeTabIndex,
     );
+    _tabController.addListener(_onTabChanged);
     _viewModel = LibraryViewModel(
       catalogRepository: widget.catalogRepository,
       offlineRepository: widget.offlineRepository,
@@ -97,8 +133,34 @@ class _LibraryScreenState extends State<LibraryScreen>
   void didUpdateWidget(covariant LibraryScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.initialTab != oldWidget.initialTab) {
-      _tabController.animateTo(widget.initialTab.clamp(0, _tabCount - 1));
+      final nextIndex = widget.initialTab.clamp(0, _tabCount - 1);
+      if (nextIndex != _activeTabIndex) {
+        _activeTabIndex = nextIndex;
+        _viewModel.clearSelection();
+      }
+      _tabController.animateTo(nextIndex);
     }
+  }
+
+  void _onTabChanged() {
+    final nextIndex = _tabController.index;
+    if (nextIndex == _activeTabIndex) return;
+    _activeTabIndex = nextIndex;
+    _viewModel.clearSelection();
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _triggerSelectionHaptic() {
+    if (PlatformInfo.isAndroid && !PlatformInfo.isAndroidTv) {
+      HapticFeedback.selectionClick();
+    }
+  }
+
+  void _enterSelectionOnLongPress(String id) {
+    _triggerSelectionHaptic();
+    _viewModel.enterSelectionMode(id);
   }
 
   void _onActiveChanged() {
@@ -111,6 +173,7 @@ class _LibraryScreenState extends State<LibraryScreen>
 
   @override
   void dispose() {
+    _tabController.removeListener(_onTabChanged);
     widget.offlineRepository.activeDownloads.removeListener(_onActiveChanged);
     _historySearchController.dispose();
     _tabController.dispose();
@@ -155,6 +218,252 @@ class _LibraryScreenState extends State<LibraryScreen>
     _historySearchController.clear();
     _viewModel.setHistorySearchQuery('');
     _showMessage('Đã xóa toàn bộ lịch sử xem.');
+  }
+
+  Future<void> _confirmBulkDelete() async {
+    final count = _viewModel.selectedIds.length;
+    if (count <= 0) return;
+    final String title;
+    final String content;
+    final String confirmLabel;
+    if (_isHistoryTab) {
+      title = 'Xóa $count mục lịch sử?';
+      content =
+          'Các mục đã chọn sẽ bị xóa khỏi lịch sử xem của hồ sơ hiện tại.';
+      confirmLabel = 'Xóa';
+    } else if (_isWatchlistTab) {
+      title = 'Bỏ lưu $count phim đã chọn?';
+      content = 'Các phim đã chọn sẽ bị gỡ khỏi danh sách Đã lưu.';
+      confirmLabel = 'Xóa';
+    } else if (_isDownloadsTab) {
+      title = 'Xóa $count bản tải đã chọn?';
+      content =
+          'Các tệp đã tải ngoại tuyến của những tập phim này sẽ bị xóa khỏi thiết bị.';
+      confirmLabel = 'Xóa';
+    } else {
+      return;
+    }
+
+    final confirmed = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        content: Text(content),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: FilledButton.styleFrom(
+              backgroundColor: AppTheme.danger,
+              foregroundColor: Colors.white,
+            ),
+            child: Text(confirmLabel),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    if (_isHistoryTab) {
+      final removed = await _viewModel.deleteSelectedWatchHistory();
+      if (mounted && removed > 0) {
+        _showMessage('Đã xóa $removed mục khỏi lịch sử xem.');
+      }
+    } else if (_isWatchlistTab) {
+      final removed = await _viewModel.removeSelectedFromWatchlist();
+      if (mounted && removed > 0) {
+        _showMessage('Đã bỏ lưu $removed phim khỏi danh sách.');
+      }
+    } else if (_isDownloadsTab) {
+      final removed = await _viewModel.deleteSelectedDownloads();
+      if (mounted && removed > 0) {
+        _showMessage('Đã xóa $removed bản tải xuống.');
+      }
+    }
+  }
+
+  Future<void> _showBulkAddToCollectionDialog() async {
+    if (_viewModel.selectedIds.isEmpty) return;
+    await showAppDialog<void>(
+      context: context,
+      builder: (dialogContext) => ListenableBuilder(
+        listenable: _viewModel,
+        builder: (context, _) {
+          final collections = _viewModel.collections;
+          return AlertDialog(
+            title: Text(
+              'Thêm ${_viewModel.selectedIds.length} phim vào bộ sưu tập',
+            ),
+            content: SizedBox(
+              width: 380,
+              child: collections.isEmpty
+                  ? const Text(
+                      'Bạn chưa có bộ sưu tập nào. Hãy tạo bộ sưu tập mới để phân loại phim.',
+                      style: TextStyle(color: AppTheme.textSecondary),
+                    )
+                  : ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 320),
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: collections.length,
+                        itemBuilder: (context, index) {
+                          final col = collections[index];
+                          return ListTile(
+                            leading: const Icon(
+                              Icons.collections_bookmark_outlined,
+                            ),
+                            title: Text(
+                              col.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text('${col.titleSlugs.length} phim'),
+                            onTap: () async {
+                              final added = await _viewModel
+                                  .addSelectedWatchlistToCollection(col.id);
+                              if (!dialogContext.mounted) return;
+                              Navigator.of(dialogContext).pop();
+                              if (!mounted) return;
+                              _showMessage(
+                                added > 0
+                                    ? 'Đã thêm $added phim vào "${col.name}".'
+                                    : 'Các phim đã chọn đã có trong "${col.name}".',
+                              );
+                            },
+                          );
+                        },
+                      ),
+                    ),
+            ),
+            actions: [
+              TextButton.icon(
+                onPressed: _showCreateCollectionDialog,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('Tạo mới'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Hủy'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildBulkSelectionBar() {
+    if (!_viewModel.isSelectionMode || !_currentTabSupportsSelection) {
+      return const SizedBox.shrink();
+    }
+    final colors = AppThemeColors.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final selectableIds = _currentTabSelectableIds;
+    final selectedCount = _viewModel.selectedIds.length;
+    final allSelected = selectableIds.isNotEmpty &&
+        selectableIds.every(_viewModel.isSelected);
+
+    return Material(
+      color: colors.surfaceElevated,
+      elevation: 4,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border(
+            top: BorderSide(color: scheme.outlineVariant),
+          ),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 960),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 10,
+                ),
+                child: Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      'Đã chọn $selectedCount mục',
+                      style: AppTheme.tabularFigures.copyWith(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14,
+                      ),
+                    ),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        OutlinedButton(
+                          onPressed: selectableIds.isEmpty || allSelected
+                              ? null
+                              : () => _viewModel.selectAll(selectableIds),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(0, 36),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                            ),
+                          ),
+                          child: const Text('Chọn tất cả'),
+                        ),
+                        if (_isWatchlistTab)
+                          FilledButton.tonalIcon(
+                            onPressed: selectedCount == 0
+                                ? null
+                                : _showBulkAddToCollectionDialog,
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size(0, 36),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                              ),
+                            ),
+                            icon: const Icon(Icons.playlist_add, size: 18),
+                            label: const Text('Thêm vào bộ sưu tập'),
+                          ),
+                        FilledButton.icon(
+                          onPressed: selectedCount == 0
+                              ? null
+                              : _confirmBulkDelete,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: AppTheme.danger,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size(0, 36),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                            ),
+                          ),
+                          icon: const Icon(Icons.delete_outline, size: 18),
+                          label: const Text('Xóa'),
+                        ),
+                        TextButton(
+                          onPressed: _viewModel.clearSelection,
+                          style: TextButton.styleFrom(
+                            minimumSize: const Size(0, 36),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                            ),
+                          ),
+                          child: const Text('Hủy'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _handlePurgeExpiredDownloads() async {
@@ -498,6 +807,36 @@ class _LibraryScreenState extends State<LibraryScreen>
       appBar: AppBar(
         title: const Text('Thư viện'),
         actions: [
+          ListenableBuilder(
+            listenable: _viewModel,
+            builder: (context, _) {
+              if (!_currentTabSupportsSelection) {
+                return const SizedBox.shrink();
+              }
+              if (_viewModel.isSelectionMode) {
+                return TextButton(
+                  onPressed: _viewModel.clearSelection,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  child: const Text('Hủy'),
+                );
+              }
+              if (_currentTabSelectableIds.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              return TextButton.icon(
+                onPressed: _viewModel.enterSelectionMode,
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                icon: const Icon(Icons.checklist_rounded, size: 18),
+                label: const Text('Chọn nhiều'),
+              );
+            },
+          ),
           IconButton(
             tooltip: 'Làm mới',
             onPressed: () => _viewModel.load(force: true),
@@ -529,7 +868,8 @@ class _LibraryScreenState extends State<LibraryScreen>
               _viewModel.watchHistory.isEmpty &&
               _viewModel.watchlist.isEmpty &&
               _viewModel.downloads.isEmpty &&
-              _viewModel.collections.isEmpty) {
+              _viewModel.collections.isEmpty &&
+              _viewModel.savedMoments.isEmpty) {
             body = SkeletonPulseScope(
               key: const ValueKey('library-loading'),
               child: Center(
@@ -581,6 +921,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                     ],
                   ),
                 ),
+                _buildBulkSelectionBar(),
               ],
             );
           }

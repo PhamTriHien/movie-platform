@@ -179,9 +179,10 @@ class _PersonDetailScreenState extends State<PersonDetailScreen> {
   }
 
   Widget _buildLoadingSkeleton() {
-    return CustomScrollView(
+    return SkeletonPulseScope(
       key: const ValueKey('person-loading'),
-      slivers: [
+      child: CustomScrollView(
+        slivers: [
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
           sliver: SliverToBoxAdapter(
@@ -253,6 +254,7 @@ class _PersonDetailScreenState extends State<PersonDetailScreen> {
           ),
         ),
       ],
+      ),
     );
   }
 
@@ -368,6 +370,8 @@ class _PersonDetailScreenState extends State<PersonDetailScreen> {
               childAspectRatio: 0.54,
             );
 
+      final colors = AppThemeColors.of(context);
+      final colorScheme = Theme.of(context).colorScheme;
       body = LayoutBuilder(
         key: const ValueKey('person-content'),
         builder: (context, constraints) {
@@ -390,8 +394,9 @@ class _PersonDetailScreenState extends State<PersonDetailScreen> {
                           children: [
                             CircleAvatar(
                               radius: 28,
-                              backgroundColor: AppTheme.navIndicator,
-                              foregroundColor: AppTheme.primary,
+                              backgroundColor:
+                                  colorScheme.primary.withValues(alpha: 0.16),
+                              foregroundColor: colorScheme.primary,
                               child: Text(
                                 _initials(displayName),
                                 style: const TextStyle(
@@ -438,18 +443,18 @@ class _PersonDetailScreenState extends State<PersonDetailScreen> {
                                     vertical: 5,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: AppTheme.surfaceElevated,
+                                    color: colors.surfaceElevated,
                                     borderRadius: BorderRadius.circular(999),
                                     border: Border.all(
-                                      color: AppTheme.borderHighlight,
+                                      color: colorScheme.outline,
                                     ),
                                   ),
                                   child: Text(
                                     _roleLabel(role),
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 12,
                                       fontWeight: FontWeight.w600,
-                                      color: AppTheme.textPrimary,
+                                      color: colorScheme.onSurface,
                                     ),
                                   ),
                                 ),

@@ -42,6 +42,8 @@ class ScheduleViewModel extends ChangeNotifier {
   ProfileRepository? _boundProfileRepository;
   bool _lastKidsMode = false;
   int _lastNotificationsVersion = 0;
+  int _loadEpoch = 0;
+  int _suppressNotificationRefreshDepth = 0;
   bool _disposed = false;
 
   bool get isLoading => _isLoading;
@@ -94,7 +96,9 @@ class ScheduleViewModel extends ChangeNotifier {
     if (bus == null) return;
     if (bus.notificationsVersion != _lastNotificationsVersion) {
       _lastNotificationsVersion = bus.notificationsVersion;
-      unawaited(refreshReminders());
+      if (_suppressNotificationRefreshDepth == 0) {
+        unawaited(refreshReminders());
+      }
     }
   }
 
@@ -142,6 +146,7 @@ class ScheduleViewModel extends ChangeNotifier {
   }
 
   Future<void> load() async {
+    final epoch = ++_loadEpoch;
     _isLoading = true;
     _errorMessage = null;
     notifyListeners();
@@ -149,6 +154,7 @@ class ScheduleViewModel extends ChangeNotifier {
     final remindersFuture = _fetchRemindedSlugsQuietly();
     try {
       final res = await catalogRepository.fetchReleaseSchedule();
+      if (_disposed || epoch != _loadEpoch) return;
       UpcomingCatalogResponse? fallback;
       if (res.upcomingGroups.isEmpty) {
         try {
@@ -156,7 +162,7 @@ class ScheduleViewModel extends ChangeNotifier {
         } catch (_) {}
       }
       final fetchedReminders = await remindersFuture;
-      if (_disposed) return;
+      if (_disposed || epoch != _loadEpoch) return;
       _schedule = res;
       _upcomingFallback = fallback;
       if (fetchedReminders != null) {
@@ -168,10 +174,10 @@ class ScheduleViewModel extends ChangeNotifier {
         _selectedDayIndex = 0;
       }
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || epoch != _loadEpoch) return;
       _errorMessage = formatUserError(e);
     } finally {
-      if (!_disposed) {
+      if (!_disposed && epoch == _loadEpoch) {
         _isLoading = false;
         notifyListeners();
       }
@@ -215,6 +221,7 @@ class ScheduleViewModel extends ChangeNotifier {
 
     final currentlyReminded = _remindedSlugs.contains(slug);
     _updatingReminderSlugs.add(slug);
+    _suppressNotificationRefreshDepth += 1;
     notifyListeners();
 
     try {
@@ -223,6 +230,7 @@ class ScheduleViewModel extends ChangeNotifier {
         if (!_disposed) {
           _remindedSlugs.remove(slug);
         }
+        activityBus?.notifyNotificationsChanged();
         return (isReminded: false, error: null);
       } else {
         await repo.setReminder(
@@ -236,11 +244,17 @@ class ScheduleViewModel extends ChangeNotifier {
         if (!_disposed) {
           _remindedSlugs.add(slug);
         }
+        activityBus?.notifyNotificationsChanged();
         return (isReminded: true, error: null);
       }
     } catch (e) {
       return (isReminded: null, error: formatUserError(e));
     } finally {
+      _suppressNotificationRefreshDepth -= 1;
+      final bus = activityBus;
+      if (bus != null) {
+        _lastNotificationsVersion = bus.notificationsVersion;
+      }
       _updatingReminderSlugs.remove(slug);
       if (!_disposed) {
         notifyListeners();

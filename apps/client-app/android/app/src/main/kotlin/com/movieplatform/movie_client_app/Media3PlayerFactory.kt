@@ -98,6 +98,11 @@ class Media3PlayerFactory(
             .associate { (it.key as String) to it.value }
     }
 
+    private fun parseDoubleList(raw: Any?): List<Double> {
+        val list = raw as? List<*> ?: return emptyList()
+        return list.mapNotNull { (it as? Number)?.toDouble() }
+    }
+
     override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
         val creationParams = args as? Map<*, *>
         val bufferProfile = Media3PlayerPlatformView.normalizeBufferProfile(
@@ -218,6 +223,19 @@ class Media3PlayerFactory(
                 view.setAudioEnhancement(mode, boostPercent)
                 result.success(null)
             }
+            "setVideoTrackDisabled" -> {
+                val disabled = (call.arguments as? Boolean)
+                    ?: call.argument<Boolean>("disabled")
+                    ?: false
+                result.success(view.setVideoTrackDisabled(disabled))
+            }
+            "setEqualizerBands" -> {
+                val raw = call.argument<Any>("gainsDb") ?: call.arguments
+                result.success(view.setEqualizerBands(parseDoubleList(raw)))
+            }
+            "captureFrame" -> {
+                view.captureFrame { bytes -> result.success(bytes) }
+            }
             "getPlaybackStats" -> {
                 result.success(view.getPlaybackStats())
             }
@@ -297,6 +315,8 @@ class Media3PlayerFactory(
         pendingSubtitleDelayMs = null
         Media3PlayerPlatformView.clearPendingAudioEnhancement()
         Media3PlayerPlatformView.clearPendingAspectRatioPreset()
+        Media3PlayerPlatformView.clearPendingVideoTrackDisabled()
+        Media3PlayerPlatformView.clearPendingEqualizerBands()
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -343,6 +363,19 @@ class Media3PlayerFactory(
             "setAspectRatioPreset" -> {
                 val preset = call.argument<String>("preset") ?: "default"
                 Media3PlayerPlatformView.applyOrQueueAspectRatioPreset(preset)
+                result.success(null)
+            }
+            "setVideoTrackDisabled" -> {
+                val disabled = (call.arguments as? Boolean)
+                    ?: call.argument<Boolean>("disabled")
+                    ?: false
+                result.success(Media3PlayerPlatformView.applyOrQueueVideoTrackDisabled(disabled))
+            }
+            "setEqualizerBands" -> {
+                val raw = call.argument<Any>("gainsDb") ?: call.arguments
+                result.success(Media3PlayerPlatformView.applyOrQueueEqualizerBands(parseDoubleList(raw)))
+            }
+            "captureFrame" -> {
                 result.success(null)
             }
             "play", "pause", "seekTo", "setSpeed", "setVolume",

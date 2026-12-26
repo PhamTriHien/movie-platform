@@ -41,12 +41,18 @@ import {
   buildPlaybackCapabilities,
   clearLiveLeasesForUser,
   createPlaybackSession,
+  getCdnHealthSummary,
   listActivePlaybackSessions,
   proxyHlsRequest,
   releasePlaybackSession,
   renewPlaybackSession,
   serveSignedEmbedFrame,
 } from './playback.service.js';
+import {
+  clearCdnHealthForTests,
+  getCdnOriginHealth,
+  recordCdnOutcome,
+} from './cdn-health.service.js';
 import { resetRateLimitersForTests } from '../../common/security.middleware.js';
 import {
   MAX_PLAYLIST_BYTES,
@@ -2278,5 +2284,187 @@ test('hls-prewarm strips disguised PNG/JPEG prefixes on octet-stream/empty MIME 
     dns.lookup = origLookup;
     globalThis.fetch = origFetch;
     env.playbackSigningSecret = origSecret;
+  }
+});
+
+test('v1.0.31 CDN health EMA/LRU/decay, manifest probing, multi-server ranking, and /v1/health cdn diagnostics', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.lookup;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalSupabaseRest = env.supabaseRestEnabled;
+  const originalSecret = env.playbackSigningSecret;
+  const originalBase = env.phimApiBaseUrl;
+
+  clearCdnHealthForTests();
+  clearPhimApiCache();
+  clearAggregatorCache();
+  clearHealthPingCacheForTests();
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+  env.playbackSigningSecret = 'test-cdn-ranking-secret-key-32-bytes';
+  env.phimApiBaseUrl = 'https://phimapi.test';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  try {
+    // 1. EMA latency, stall penalty, 10-min decay, and bounded LRU (max 200)
+    const t0 = Date.now();
+    recordCdnOutcome('https://fast-cdn.example/a.m3u8', { ok: true, latencyMs: 80, statusCode: 200, nowMs: t0 });
+    recordCdnOutcome('https://fast-cdn.example/b.m3u8', { ok: true, latencyMs: 120, statusCode: 200, nowMs: t0 + 100 });
+    const fastHealth = getCdnOriginHealth('https://fast-cdn.example/a.m3u8', t0 + 100);
+    assert.ok(fastHealth.healthScore >= 80, `Expected high healthScore, got ${fastHealth.healthScore}`);
+    assert.equal(fastHealth.latencyMs, 92);
+
+    recordCdnOutcome('https://bad-cdn.example/a.m3u8', { ok: false, latencyMs: 1200, statusCode: 503, nowMs: t0 });
+    recordCdnOutcome('https://bad-cdn.example/a.m3u8', { ok: false, stalled: true, nowMs: t0 + 50 });
+    const badHealth = getCdnOriginHealth('https://bad-cdn.example/a.m3u8', t0 + 50);
+    assert.ok(badHealth.healthScore < 35, `Expected low healthScore, got ${badHealth.healthScore}`);
+
+    // 10-minute decay halves effective sample weight
+    const decayed = getCdnOriginHealth('https://fast-cdn.example/a.m3u8', t0 + 10 * 60 * 1000 + 100);
+    assert.ok(decayed.sampleCount < fastHealth.sampleCount);
+
+    // Bounded LRU caps tracked origins at 200
+    for (let i = 0; i < 215; i += 1) {
+      recordCdnOutcome(`https://lru-${i}.example/stream.m3u8`, {
+        ok: true,
+        latencyMs: 100,
+        statusCode: 200,
+        nowMs: t0 + 200 + i,
+      });
+    }
+    const summaryAfterLru = getCdnHealthSummary(t0 + 500);
+    assert.ok(summaryAfterLru.trackedOrigins <= 200);
+
+    // 2. Multi-server live playback ranks dead/slow mirror behind healthy fast stream & attaches metadata
+    clearCdnHealthForTests();
+    recordCdnOutcome('https://dead-mirror.example/ep1.m3u8', { ok: false, statusCode: 503 });
+    recordCdnOutcome('https://dead-mirror.example/ep1.m3u8', { ok: false, statusCode: 503 });
+    recordCdnOutcome('https://fast-mirror.example/ep1.m3u8', { ok: true, latencyMs: 65, statusCode: 200 });
+
+    globalThis.fetch = async (url, init) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/phim/cdn-ranked-movie') {
+        return jsonResponse({
+          status: true,
+          movie: {
+            slug: 'cdn-ranked-movie',
+            name: 'CDN Ranked Movie',
+            type: 'single',
+            quality: 'FHD',
+            category: [],
+            country: [],
+          },
+          episodes: [
+            {
+              server_name: 'Vietsub #1 (Dead)',
+              server_data: [
+                {
+                  slug: 'full',
+                  name: 'Full',
+                  link_m3u8: 'https://dead-mirror.example/ep1.m3u8',
+                },
+              ],
+            },
+            {
+              server_name: 'Vietsub #2 (Fast)',
+              server_data: [
+                {
+                  slug: 'full',
+                  name: 'Full',
+                  link_m3u8: 'https://fast-mirror.example/ep1.m3u8',
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (parsed.hostname === 'dead-mirror.example') {
+        return new Response('unavailable', { status: 503 });
+      }
+      if (parsed.hostname === 'fast-mirror.example') {
+        if ((init?.method || 'GET').toUpperCase() === 'HEAD') {
+          return new Response(null, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+        }
+        return new Response('#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n', {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const detail = await getLiveTitleBySlug('cdn-ranked-movie');
+    const ep = detail.episodes[0];
+    const autoRanked = await createPlaybackSession({
+      user: null,
+      episodeId: ep.id,
+      titleSlug: 'cdn-ranked-movie',
+      deviceFingerprint: 'device-cdn-rank-1',
+      platform: 'web',
+    });
+
+    const decodeSourceUpstream = (src) => {
+      const tok = new URL(src.manifestUrl).searchParams.get('token');
+      return verifyHlsProxyToken(tok).url;
+    };
+
+    assert.equal(autoRanked.sources.length, 2);
+    assert.equal(decodeSourceUpstream(autoRanked.sources[0]), 'https://fast-mirror.example/ep1.m3u8');
+    assert.equal(decodeSourceUpstream(autoRanked.sources[1]), 'https://dead-mirror.example/ep1.m3u8');
+    assert.equal(autoRanked.activeSourceId, autoRanked.sources[0].id);
+    assert.equal(typeof autoRanked.sources[0].healthScore, 'number');
+    assert.equal(typeof autoRanked.sources[0].latencyMs, 'number');
+    assert.ok(autoRanked.sources[0].healthScore > autoRanked.sources[1].healthScore);
+
+    // Explicit sourceId still honors user choice
+    const deadSource = autoRanked.sources.find((s) => decodeSourceUpstream(s).includes('dead-mirror'));
+    const explicitSession = await createPlaybackSession({
+      user: null,
+      episodeId: ep.id,
+      titleSlug: 'cdn-ranked-movie',
+      sourceId: deadSource.id,
+      deviceFingerprint: 'device-cdn-rank-1',
+      platform: 'web',
+    });
+    assert.equal(explicitSession.activeSourceId, deadSource.id);
+
+    // 3. proxyHlsRequest feeds recordCdnOutcome automatically
+    const proxyToken = signHlsProxyToken({
+      url: 'https://fast-mirror.example/ep1.m3u8',
+      sessionId: 'sess-cdn-track',
+      episodeId: ep.id,
+    });
+    const proxied = await proxyHlsRequest({ token: proxyToken });
+    assert.equal(proxied.status, 200);
+
+    // 4. /v1/health surfaces compact diagnostics.cdn summary
+    const app = createApp();
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      const healthRes = await originalFetch(`http://127.0.0.1:${port}/v1/health`);
+      assert.equal(healthRes.status, 200);
+      const body = await healthRes.json();
+      assert.ok(body.diagnostics?.cdn);
+      assert.ok(body.diagnostics.cdn.trackedOrigins >= 2);
+      assert.ok(body.diagnostics.cdn.healthyOrigins >= 1);
+      assert.ok(body.diagnostics.cdn.degradedOrigins >= 1);
+      assert.ok(Array.isArray(body.diagnostics.cdn.topSlow));
+      assert.ok(Array.isArray(body.diagnostics.cdn.degraded));
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    clearCdnHealthForTests();
+    clearPhimApiCache();
+    clearAggregatorCache();
+    clearHealthPingCacheForTests();
+    globalThis.fetch = originalFetch;
+    dns.lookup = originalLookup;
+    env.hasDatabaseUrl = originalHasDb;
+    env.supabaseRestEnabled = originalSupabaseRest;
+    env.playbackSigningSecret = originalSecret;
+    env.phimApiBaseUrl = originalBase;
   }
 });

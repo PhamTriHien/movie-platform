@@ -16,6 +16,7 @@ import android.graphics.Rect
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.speech.RecognizerIntent
 import android.util.Rational
@@ -25,6 +26,8 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 class MainActivity : FlutterActivity() {
@@ -39,6 +42,7 @@ class MainActivity : FlutterActivity() {
         private const val PIP_REQ_TOGGLE_PLAY_PAUSE = 2002
         private const val PIP_REQ_SEEK_FORWARD = 2003
         private const val VOICE_SEARCH_REQUEST_CODE = 2101
+        private const val SAVE_JSON_DOCUMENT_REQUEST_CODE = 2102
         private const val MIN_PIP_ASPECT_RATIO = 0.418410
         private const val MAX_PIP_ASPECT_RATIO = 2.39
     }
@@ -47,6 +51,9 @@ class MainActivity : FlutterActivity() {
     private var windowControlsChannel: MethodChannel? = null
     private var voiceSearchChannel: MethodChannel? = null
     private var pendingVoiceSearchResult: MethodChannel.Result? = null
+    private var pendingSaveJsonResult: MethodChannel.Result? = null
+    private var pendingSaveJsonContent: String? = null
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var dubAudioManager: Media3DubAudioManager? = null
     private var media3PlayerFactory: Media3PlayerFactory? = null
     private var isPlaybackActive: Boolean = false
@@ -477,6 +484,119 @@ class MainActivity : FlutterActivity() {
                     }
                     "isUnmeteredNetwork" -> result.success(isUnmeteredNetwork())
                     "setAlwaysOnTop" -> result.success(null)
+                    "syncWatchNextProgram" -> {
+                        val internalProviderId =
+                            call.argument<String>("internalProviderId")?.trim().orEmpty()
+                        val title = call.argument<String>("title")?.trim().orEmpty()
+                        val description = call.argument<String>("description")
+                        val posterArtUri = call.argument<String>("posterArtUri")
+                            ?: call.argument<String>("artworkUrl")
+                        val lastPositionMs =
+                            (call.argument<Number>("lastPlaybackPositionMillis")
+                                ?: call.argument<Number>("positionMs"))?.toLong() ?: 0L
+                        val durationMs =
+                            (call.argument<Number>("durationMillis")
+                                ?: call.argument<Number>("durationMs"))?.toLong() ?: 0L
+                        val rawIntentUri = call.argument<String>("intentUri")?.trim().orEmpty()
+                        val fallbackSlug = call.argument<String>("slug")?.trim().orEmpty()
+                        val intentUri = when {
+                            rawIntentUri.isNotEmpty() -> rawIntentUri
+                            fallbackSlug.isNotEmpty() -> "movieplatform://watch/${Uri.encode(fallbackSlug)}"
+                            else -> ""
+                        }
+                        val watchNextType = call.argument<String>("watchNextType")
+                        val contentType = call.argument<String>("contentType")
+                        val episodeTitle = call.argument<String>("episodeTitle")
+                        val seasonNumber = (call.argument<Number>("seasonNumber"))?.toInt()
+                        val episodeNumber = (call.argument<Number>("episodeNumber"))?.toInt()
+
+                        ioExecutor.execute {
+                            val synced = AndroidTvWatchNextManager.syncProgram(
+                                context = applicationContext,
+                                internalProviderId = internalProviderId,
+                                title = title,
+                                description = description,
+                                posterArtUri = posterArtUri,
+                                lastPlaybackPositionMillis = lastPositionMs,
+                                durationMillis = durationMs,
+                                intentUri = intentUri,
+                                watchNextType = watchNextType,
+                                contentType = contentType,
+                                episodeTitle = episodeTitle,
+                                seasonNumber = seasonNumber,
+                                episodeNumber = episodeNumber,
+                            )
+                            runOnUiThread { result.success(synced) }
+                        }
+                    }
+                    "removeWatchNextProgram" -> {
+                        val internalProviderId = (call.arguments as? String)?.trim()
+                            ?: call.argument<String>("internalProviderId")?.trim().orEmpty()
+                        ioExecutor.execute {
+                            val removed = AndroidTvWatchNextManager.removeProgram(
+                                context = applicationContext,
+                                internalProviderId = internalProviderId,
+                            )
+                            runOnUiThread { result.success(removed) }
+                        }
+                    }
+                    "shareText" -> {
+                        val text = call.argument<String>("text")?.trim()
+                        val subject = call.argument<String>("subject")?.trim()?.takeIf { it.isNotEmpty() }
+                        if (text.isNullOrEmpty()) {
+                            result.success(false)
+                        } else {
+                            try {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, text)
+                                    if (subject != null) {
+                                        putExtra(Intent.EXTRA_SUBJECT, subject)
+                                    }
+                                }
+                                val chooser = Intent.createChooser(sendIntent, subject ?: "Chia sẻ")
+                                startActivity(chooser)
+                                result.success(true)
+                            } catch (_: ActivityNotFoundException) {
+                                result.success(false)
+                            } catch (_: Exception) {
+                                result.success(false)
+                            }
+                        }
+                    }
+                    "saveJsonDocument" -> {
+                        val rawFileName = call.argument<String>("fileName")?.trim().orEmpty()
+                        val content = call.argument<String>("content")
+                        if (content == null) {
+                            result.success(false)
+                        } else {
+                            val safeFileName = when {
+                                rawFileName.isEmpty() -> "movie-platform-backup.json"
+                                rawFileName.lowercase().endsWith(".json") -> rawFileName
+                                else -> "$rawFileName.json"
+                            }
+                            pendingSaveJsonResult?.success(false)
+                            pendingSaveJsonResult = result
+                            pendingSaveJsonContent = content
+                            val createIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "application/json"
+                                putExtra(Intent.EXTRA_TITLE, safeFileName)
+                            }
+                            try {
+                                @Suppress("DEPRECATION")
+                                startActivityForResult(createIntent, SAVE_JSON_DOCUMENT_REQUEST_CODE)
+                            } catch (_: ActivityNotFoundException) {
+                                pendingSaveJsonResult = null
+                                pendingSaveJsonContent = null
+                                result.success(false)
+                            } catch (_: Exception) {
+                                pendingSaveJsonResult = null
+                                pendingSaveJsonContent = null
+                                result.success(false)
+                            }
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -536,7 +656,46 @@ class MainActivity : FlutterActivity() {
             }
             return
         }
+        if (requestCode == SAVE_JSON_DOCUMENT_REQUEST_CODE) {
+            val pending = pendingSaveJsonResult
+            val content = pendingSaveJsonContent
+            pendingSaveJsonResult = null
+            pendingSaveJsonContent = null
+            if (pending != null) {
+                val targetUri = if (resultCode == Activity.RESULT_OK) data?.data else null
+                if (targetUri != null && content != null) {
+                    ioExecutor.execute {
+                        val written = writeUtf8Document(targetUri, content)
+                        runOnUiThread { pending.success(written) }
+                    }
+                } else {
+                    pending.success(false)
+                }
+            }
+            return
+        }
         super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun writeUtf8Document(uri: Uri, content: String): Boolean {
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        return try {
+            contentResolver.openOutputStream(uri, "wt")?.use { output ->
+                output.write(bytes)
+                output.flush()
+                true
+            } ?: false
+        } catch (_: Exception) {
+            try {
+                contentResolver.openOutputStream(uri)?.use { output ->
+                    output.write(bytes)
+                    output.flush()
+                    true
+                } ?: false
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -566,6 +725,10 @@ class MainActivity : FlutterActivity() {
         dubAudioManager = null
         pendingVoiceSearchResult?.success(null)
         pendingVoiceSearchResult = null
+        pendingSaveJsonResult?.success(false)
+        pendingSaveJsonResult = null
+        pendingSaveJsonContent = null
+        ioExecutor.shutdownNow()
         voiceSearchChannel?.setMethodCallHandler(null)
         deepLinkChannel?.setMethodCallHandler(null)
         windowControlsChannel?.setMethodCallHandler(null)

@@ -12,6 +12,7 @@ import '../../../data/repositories/coin_repository.dart';
 import '../../../data/repositories/commercial_repository.dart';
 import '../../../data/repositories/playback_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
+import '../../../data/repositories/settings_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/viewer_profile.dart';
@@ -19,6 +20,7 @@ import '../../../domain/ports/auth_session_port.dart';
 import '../../app_router.dart';
 import '../../core/app_brand_logo.dart';
 import '../../core/app_motion.dart';
+import '../../core/app_shell.dart';
 import '../../core/app_theme.dart';
 import '../../core/fade_in_network_image.dart';
 import '../../core/proxied_image_url.dart';
@@ -28,6 +30,7 @@ import '../../core/trailer_player_dialog.dart';
 import '../../core/tv_focus_utils.dart';
 import '../../core/user_error_formatter.dart';
 import '../../core/vi_text_matcher.dart';
+import 'home_taste_picker.dart';
 import 'home_view_model.dart';
 
 part 'home_continue_watching.dart';
@@ -43,6 +46,7 @@ class HomeScreen extends StatefulWidget {
     required this.authSession,
     this.playbackRepository,
     this.profileRepository,
+    this.settingsRepository,
     this.commercialRepository,
     this.coinRepository,
     this.userSyncRepository,
@@ -54,6 +58,7 @@ class HomeScreen extends StatefulWidget {
   final AuthSessionPort authSession;
   final PlaybackRepository? playbackRepository;
   final ProfileRepository? profileRepository;
+  final SettingsRepository? settingsRepository;
   final CommercialRepository? commercialRepository;
   final CoinRepository? coinRepository;
   final UserSyncRepository? userSyncRepository;
@@ -82,6 +87,7 @@ class _HomeScreenState extends State<HomeScreen> {
       authSession: widget.authSession,
       playbackRepository: widget.playbackRepository,
       profileRepository: widget.profileRepository,
+      settingsRepository: widget.settingsRepository,
       commercialRepository: widget.commercialRepository,
       coinRepository: widget.coinRepository,
       userSyncRepository: widget.userSyncRepository,
@@ -92,6 +98,11 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final host = context.findAncestorWidgetOfExactType<GlobalOverlayHost>();
+    final resolvedSettings = widget.settingsRepository ??
+        host?.settingsRepository ??
+        host?.dependencies?.settingsRepository;
+    _viewModel.attachSettingsRepository(resolvedSettings);
     final nextHeroHeight = _resolveHeroHeight(MediaQuery.sizeOf(context).width);
     if (_heroHeight != nextHeroHeight) {
       _heroHeight = nextHeroHeight;
@@ -110,6 +121,14 @@ class _HomeScreenState extends State<HomeScreen> {
     if (oldWidget.homeRetapSignal != widget.homeRetapSignal) {
       oldWidget.homeRetapSignal?.removeListener(_handleHomeRetap);
       widget.homeRetapSignal?.addListener(_handleHomeRetap);
+    }
+    if (oldWidget.settingsRepository != widget.settingsRepository) {
+      final host = context.findAncestorWidgetOfExactType<GlobalOverlayHost>();
+      _viewModel.attachSettingsRepository(
+        widget.settingsRepository ??
+            host?.settingsRepository ??
+            host?.dependencies?.settingsRepository,
+      );
     }
   }
 
@@ -320,6 +339,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 final catalog = _viewModel.catalog!;
                 final heroItems = _viewModel.heroItems;
                 final extraRails = _viewModel.extraRails;
+                final visibleExtraRails = _viewModel.visibleExtraRails;
 
                 body = RefreshIndicator(
                   key: const ValueKey('home-content'),
@@ -384,13 +404,24 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                       ),
+                      if (_viewModel.shouldShowTastePicker)
+                        SliverToBoxAdapter(
+                          child: RepaintBoundary(
+                            child: HomeTastePicker(
+                              isKidsMode: _viewModel.isKidsMode,
+                              isSaving: _viewModel.isSavingTasteGenres,
+                              onSaveGenres: _viewModel.saveTasteGenres,
+                              onDismiss: _viewModel.dismissTastePicker,
+                            ),
+                          ),
+                        ),
                       if (_viewModel.recommendedTitles.isNotEmpty)
                         SliverToBoxAdapter(
                           child: RepaintBoundary(
                             child: _TitleListRailSection(
                               title: _viewModel
                                       .recommendationReasonGenres.isNotEmpty
-                                  ? 'Dành cho bạn · ${_viewModel.recommendationReasonGenres.take(2).join(', ')}'
+                                  ? 'Dành cho bạn · ${_viewModel.recommendationReasonGenres.take(2).map(HomeTastePicker.labelForSlug).join(', ')}'
                                   : 'Dành cho bạn',
                               items: _viewModel.recommendedTitles,
                               isLandscape: _viewModel
@@ -449,9 +480,19 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                       if (extraRails.isNotEmpty)
+                        SliverToBoxAdapter(
+                          child: RepaintBoundary(
+                            child: _MoodQuickFilterBar(
+                              selectedMood: _viewModel.selectedMoodFilter,
+                              hasMatches: visibleExtraRails.isNotEmpty,
+                              onSelectMood: _viewModel.selectMoodFilter,
+                            ),
+                          ),
+                        ),
+                      if (visibleExtraRails.isNotEmpty)
                         SliverVariedExtentList.builder(
                           itemExtentBuilder: (index, _) {
-                            final rail = extraRails[index];
+                            final rail = visibleExtraRails[index];
                             final isLandscape = rail.isLandscapeRail ||
                                 (rail.cardAspect == null &&
                                     rail.items.isNotEmpty &&
@@ -464,9 +505,9 @@ class _HomeScreenState extends State<HomeScreen> {
                           },
                           addAutomaticKeepAlives: false,
                           addRepaintBoundaries: false,
-                          itemCount: extraRails.length,
+                          itemCount: visibleExtraRails.length,
                           itemBuilder: (context, index) {
-                            final rail = extraRails[index];
+                            final rail = visibleExtraRails[index];
                             final isLandscape = rail.isLandscapeRail ||
                                 (rail.cardAspect == null &&
                                     rail.items.isNotEmpty &&

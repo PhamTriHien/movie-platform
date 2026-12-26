@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +10,8 @@ import { clearPhimApiCache, getLiveTitleBySlug } from '../../integrations/video-
 import { createPlaybackSession } from './playback.service.js';
 import {
   _setSkipMarkersDbQueryForTests,
+  clearAutoSkipCache,
+  detectAutoSkipMarkers,
   getSkipMarkers,
   submitSkipMarkers,
 } from './skip-markers.service.js';
@@ -634,6 +637,182 @@ test('skip-markers supports optional recap bounds, community median consensus, a
     });
   } finally {
     _setSkipMarkersDbQueryForTests(null);
+    env.dataDir = origDataDir;
+    env.hasDatabaseUrl = origHasDb;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.31 Skip Markers Postgres FOR UPDATE quorum (>=2 agreeing within +-10s), 11-col vote_count/confidence_score, AniSkip cache, and cue-gap auto fallback', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skip-markers-v1031-'));
+  const origDataDir = env.dataDir;
+  const origHasDb = env.hasDatabaseUrl;
+  const origFetch = globalThis.fetch;
+  const origLookup = dns.lookup;
+
+  env.dataDir = tempDir;
+  env.hasDatabaseUrl = true;
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  clearAutoSkipCache();
+
+  try {
+    const pgTable = new Map();
+    let sawForUpdate = false;
+    let lastVoteCount = null;
+    let lastConfidence = null;
+
+    _setSkipMarkersDbQueryForTests(async (sql, params) => {
+      if (sql.includes('FOR UPDATE')) {
+        sawForUpdate = true;
+      }
+      if (sql.includes('INSERT INTO movie.episode_skip_markers')) {
+        const [
+          slug,
+          epNum,
+          iStart,
+          iEnd,
+          oStart,
+          submissionsJson,
+          isAdminOverride,
+          rStart,
+          rEnd,
+          voteCount,
+          confidenceScore,
+        ] = params;
+        lastVoteCount = voteCount;
+        lastConfidence = confidenceScore;
+        pgTable.set(`${slug}::${epNum}`, {
+          title_slug: slug,
+          episode_number: epNum,
+          intro_start_seconds: iStart,
+          intro_end_seconds: iEnd,
+          outro_start_seconds: oStart,
+          recap_start_seconds: rStart ?? null,
+          recap_end_seconds: rEnd ?? null,
+          vote_count: voteCount ?? 0,
+          confidence_score: confidenceScore ?? 0,
+          submissions: JSON.parse(submissionsJson),
+          is_admin_override: isAdminOverride,
+          updated_at: new Date().toISOString(),
+        });
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes('episode_number IN ($2, 0)')) {
+        const [slug, epNum] = params;
+        const exact = pgTable.get(`${slug}::${epNum}`);
+        const series = pgTable.get(`${slug}::0`);
+        return { rows: exact ? [exact] : series ? [series] : [] };
+      }
+      const [slug, epNum] = params;
+      const row = pgTable.get(`${slug}::${epNum ?? 0}`);
+      return { rows: row ? [row] : [] };
+    });
+
+    // Single viewer vote on PG returns submitter preview cleanly, but stays non-authoritative (<2 quorum)
+    const firstVote = await submitSkipMarkers({
+      user: { id: 'v1', role: 'viewer' },
+      titleSlug: 'quorum-anime',
+      episodeNumber: 1,
+      introStartSeconds: 10,
+      introEndSeconds: 95,
+      outroStartSeconds: 1320,
+    });
+    assert.equal(sawForUpdate, true);
+    assert.equal(firstVote.skipMarkers.introStartSeconds, 10);
+    assert.equal(await getSkipMarkers({ titleSlug: 'quorum-anime', episodeNumber: 1 }), null);
+
+    // Second viewer vote disagreeing by >10s does NOT reach quorum
+    await submitSkipMarkers({
+      user: { id: 'v2', role: 'viewer' },
+      titleSlug: 'quorum-anime',
+      episodeNumber: 1,
+      introStartSeconds: 45,
+      introEndSeconds: 140,
+      outroStartSeconds: 1380,
+    });
+    assert.equal(await getSkipMarkers({ titleSlug: 'quorum-anime', episodeNumber: 1 }), null);
+
+    // Third viewer vote agreeing with v1 within +-10s satisfies quorum and persists vote_count + confidence_score
+    await submitSkipMarkers({
+      user: { id: 'v3', role: 'viewer' },
+      titleSlug: 'quorum-anime',
+      episodeNumber: 1,
+      introStartSeconds: 14,
+      introEndSeconds: 99,
+      outroStartSeconds: 1326,
+    });
+    const authoritative = await getSkipMarkers({ titleSlug: 'quorum-anime', episodeNumber: 1 });
+    assert.deepEqual(authoritative, {
+      introStartSeconds: 14,
+      introEndSeconds: 99,
+      outroStartSeconds: 1326,
+      source: 'community',
+    });
+    assert.equal(lastVoteCount, 3);
+    assert.ok(lastConfidence > 0.5 && lastConfidence <= 1);
+
+    // AniSkip lookup + 24h caching
+    let aniskipCalls = 0;
+    globalThis.fetch = async (url) => {
+      if (String(url).startsWith('https://api.aniskip.com/v2/skip-times/21/5')) {
+        aniskipCalls += 1;
+        return jsonResponse({
+          found: true,
+          results: [
+            { skipType: 'op', interval: { startTime: 85.4, endTime: 175.2 } },
+            { skipType: 'ed', interval: { startTime: 1310.6, endTime: 1400.0 } },
+          ],
+        });
+      }
+      return jsonResponse({ found: false, results: [] }, 404);
+    };
+
+    const aniFirst = await detectAutoSkipMarkers({ malId: 21, episodeNumber: 5, durationSeconds: 1420 });
+    assert.deepEqual(aniFirst, {
+      introStartSeconds: 85,
+      introEndSeconds: 175,
+      outroStartSeconds: 1311,
+      source: 'aniskip',
+    });
+    const aniCached = await detectAutoSkipMarkers({ malId: 21, episodeNumber: 5, durationSeconds: 1420 });
+    assert.deepEqual(aniCached, aniFirst);
+    assert.equal(aniskipCalls, 1);
+
+    // Cue-gap trailing credits fallback when AniSkip unavailable + duration > 600s
+    const cueGap = await detectAutoSkipMarkers({
+      episodeNumber: 1,
+      durationSeconds: 1440,
+      cues: [
+        { startSeconds: 5, endSeconds: 12, text: 'a' },
+        { startSeconds: 100, endSeconds: 110, text: 'b' },
+        { startSeconds: 600, endSeconds: 608, text: 'c' },
+        { startSeconds: 1310, endSeconds: 1318, text: 'last line' },
+      ],
+    });
+    assert.deepEqual(cueGap, {
+      introStartSeconds: null,
+      introEndSeconds: null,
+      outroStartSeconds: 1320,
+      source: 'auto',
+    });
+
+    // Short video (<= 600s) does not trigger cue-gap heuristic
+    const shortCueGap = await detectAutoSkipMarkers({
+      episodeNumber: 1,
+      durationSeconds: 480,
+      cues: [
+        { startSeconds: 5, endSeconds: 10 },
+        { startSeconds: 100, endSeconds: 110 },
+        { startSeconds: 200, endSeconds: 210 },
+        { startSeconds: 380, endSeconds: 390 },
+      ],
+    });
+    assert.equal(shortCueGap, null);
+  } finally {
+    clearAutoSkipCache();
+    _setSkipMarkersDbQueryForTests(null);
+    globalThis.fetch = origFetch;
+    dns.lookup = origLookup;
     env.dataDir = origDataDir;
     env.hasDatabaseUrl = origHasDb;
     await fs.rm(tempDir, { recursive: true, force: true });

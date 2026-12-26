@@ -130,6 +130,7 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
   bool _verifyingGatePin = false;
   late String _themeSurfaceMode;
   late String _accentColorKey;
+  late bool _minimizeToTray;
   late ThemeData _cachedTheme;
 
   static String _themeColorHexFor(String surfaceMode) =>
@@ -143,8 +144,19 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
     );
   }
 
+  void _syncMinimizeToTray(bool enabled) {
+    if (!PlatformInfo.isWindows) return;
+    unawaited(
+      widget.dependencies.windowControl.setMinimizeToTray(enabled),
+    );
+  }
+
   void _handleSettingsChanged() {
     final settings = widget.dependencies.settingsRepository.current;
+    if (settings.minimizeToTray != _minimizeToTray) {
+      _minimizeToTray = settings.minimizeToTray;
+      _syncMinimizeToTray(_minimizeToTray);
+    }
     if (settings.themeSurfaceMode == _themeSurfaceMode &&
         settings.accentColorKey == _accentColorKey) {
       return;
@@ -167,12 +179,14 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
     final initialSettings = widget.dependencies.settingsRepository.current;
     _themeSurfaceMode = initialSettings.themeSurfaceMode;
     _accentColorKey = initialSettings.accentColorKey;
+    _minimizeToTray = initialSettings.minimizeToTray;
     _cachedTheme = AppTheme.dark(
       surfaceMode: _themeSurfaceMode,
       accentColorKey: _accentColorKey,
     );
     widget.dependencies.settingsRepository.addListener(_handleSettingsChanged);
     _syncBrowserThemeColor(_themeSurfaceMode);
+    _syncMinimizeToTray(_minimizeToTray);
     WidgetsBinding.instance.addObserver(this);
     _stopWebStorageListener = PlatformInfo.listenWebStorageChanges(
       _handleWebStorageChange,

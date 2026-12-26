@@ -1,5 +1,105 @@
 part of 'home_screen.dart';
 
+class _MoodQuickFilterBar extends StatelessWidget {
+  const _MoodQuickFilterBar({
+    required this.selectedMood,
+    required this.hasMatches,
+    required this.onSelectMood,
+  });
+
+  final String selectedMood;
+  final bool hasMatches;
+  final ValueChanged<String> onSelectMood;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.mood_rounded,
+                  size: 18,
+                  color: colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  'Lọc theo tâm trạng',
+                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                ),
+              ],
+            ),
+          ),
+          SizedBox(
+            height: 40,
+            child: ListView.separated(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              scrollDirection: Axis.horizontal,
+              itemCount: HomeViewModel.moodFilterOptions.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (context, index) {
+                final mood = HomeViewModel.moodFilterOptions[index];
+                return ChoiceChip(
+                  label: Text(mood.label),
+                  selected: selectedMood == mood.key,
+                  onSelected: (_) => onSelectMood(mood.key),
+                );
+              },
+            ),
+          ),
+          if (!hasMatches && selectedMood != 'all')
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: colors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: colorScheme.outline),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.movie_filter_outlined,
+                      size: 20,
+                      color: AppTheme.textSecondary,
+                    ),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Text(
+                        'Chưa có danh mục phù hợp với tâm trạng này.',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () => onSelectMood('all'),
+                      child: const Text('Xem tất cả'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class _GenreCategorySection extends StatelessWidget {
   const _GenreCategorySection({
     required this.genres,

@@ -2,16 +2,18 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../core/app_dependencies.dart';
+import '../data/repositories/playback_repository.dart';
 import '../data/repositories/watch_party_repository.dart';
 import 'core/app_motion.dart';
 import 'core/app_shell.dart';
 import 'core/app_theme.dart';
 import 'core/app_transitions.dart';
+import 'core/tv_focus_utils.dart';
 import 'core/user_error_formatter.dart';
-import 'features/account/account_screen.dart';
+import 'features/account/account_screen.dart' deferred as account_screen_lib;
 import 'features/admin/admin_screen.dart' deferred as admin_screen_lib;
 import 'features/home/home_screen.dart';
-import 'features/library/library_screen.dart';
+import 'features/library/library_screen.dart' deferred as library_screen_lib;
 import 'features/notifications/notifications_screen.dart'
     deferred as notifications_screen_lib;
 import 'features/person/person_detail_screen.dart'
@@ -20,7 +22,7 @@ import 'features/plans/plans_screen.dart' deferred as plans_screen_lib;
 import 'features/rewards/rewards_screen.dart' deferred as rewards_screen_lib;
 import 'features/schedule/schedule_screen.dart'
     deferred as schedule_screen_lib;
-import 'features/search/search_screen.dart';
+import 'features/search/search_screen.dart' deferred as search_screen_lib;
 import 'features/shorts/shorts_screen.dart' deferred as shorts_screen_lib;
 import 'features/support/support_screen.dart'
     deferred as support_screen_lib;
@@ -355,6 +357,139 @@ class _WatchPartyDeepLinkResolverState
   }
 }
 
+class _HandoffClaimResolver extends StatefulWidget {
+  const _HandoffClaimResolver({
+    required this.handoffId,
+    required this.playbackRepository,
+  });
+
+  final String handoffId;
+  final PlaybackRepository playbackRepository;
+
+  @override
+  State<_HandoffClaimResolver> createState() => _HandoffClaimResolverState();
+}
+
+class _HandoffClaimResolverState extends State<_HandoffClaimResolver> {
+  String? _errorMessage;
+  bool _isResolving = true;
+  int _resolveEpoch = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolve();
+  }
+
+  @override
+  void didUpdateWidget(covariant _HandoffClaimResolver oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.handoffId != widget.handoffId) {
+      _resolve();
+    }
+  }
+
+  Future<void> _resolve() async {
+    final epoch = ++_resolveEpoch;
+    if (mounted) {
+      setState(() {
+        _isResolving = true;
+        _errorMessage = null;
+      });
+    }
+    try {
+      final handoff = await widget.playbackRepository.claimHandoff(
+        widget.handoffId,
+      );
+      if (!mounted || epoch != _resolveEpoch) return;
+      final slug = handoff?.titleSlug.trim() ?? '';
+      if (handoff == null || slug.isEmpty) {
+        setState(() {
+          _isResolving = false;
+          _errorMessage = 'Liên kết chuyển tiếp đã hết hạn hoặc không hợp lệ.';
+        });
+        return;
+      }
+      final resumeSeconds = handoff.positionSeconds.round();
+      final target = buildWatchRoute(
+        slug,
+        episodeId: handoff.episodeId,
+        sourceId: handoff.sourceId,
+        resumeSeconds: resumeSeconds > 0 ? resumeSeconds : null,
+      );
+      context.pushReplacement(target);
+    } catch (e) {
+      if (!mounted || epoch != _resolveEpoch) return;
+      setState(() {
+        _isResolving = false;
+        _errorMessage = formatUserError(e);
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    if (_isResolving) {
+      return Scaffold(
+        backgroundColor: colors.background,
+        body: Center(
+          child: SizedBox(
+            width: 28,
+            height: 28,
+            child: CircularProgressIndicator(
+              strokeWidth: 2.5,
+              color: colorScheme.primary,
+            ),
+          ),
+        ),
+      );
+    }
+    return Scaffold(
+      backgroundColor: colors.background,
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.devices_rounded,
+                size: 48,
+                color: textTheme.bodySmall?.color,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                _errorMessage ?? 'Không thể tiếp tục phiên phát từ thiết bị khác.',
+                textAlign: TextAlign.center,
+                style: textTheme.bodyMedium,
+              ),
+              const SizedBox(height: 18),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  OutlinedButton(
+                    onPressed: _resolve,
+                    child: const Text('Thử lại'),
+                  ),
+                  FilledButton(
+                    onPressed: () => context.go('/'),
+                    child: const Text('Về Trang chủ'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 String? normalizeDeepLinkUri(Uri uri) {
   if (uri.scheme.toLowerCase() == 'movieplatform') {
     final segments = <String>[
@@ -390,6 +525,24 @@ String? normalizeDeepLinkUri(Uri uri) {
       return params.isEmpty
           ? '/shorts'
           : Uri(path: '/shorts', queryParameters: params).toString();
+    }
+
+    if (segments.isNotEmpty && segments[0] == 'handoff') {
+      final rawId = segments.length >= 2
+          ? segments[1]
+          : (uri.queryParameters['id'] ??
+              uri.queryParameters['handoffId'] ??
+              '');
+      final handoffId = rawId.trim();
+      if (handoffId.isNotEmpty) {
+        final remainingQuery = Map<String, String>.from(uri.queryParameters)
+          ..remove('id')
+          ..remove('handoffId');
+        final basePath = '/handoff/${Uri.encodeComponent(handoffId)}';
+        return remainingQuery.isEmpty
+            ? basePath
+            : Uri(path: basePath, queryParameters: remainingQuery).toString();
+      }
     }
 
     if (segments.isNotEmpty && segments[0] == 'party') {
@@ -613,7 +766,9 @@ GoRouter createAppRouter(
                   child: HomeScreen(
                     catalogRepository: deps.catalogRepository,
                     authSession: deps.authRepository,
+                    playbackRepository: deps.playbackRepository,
                     profileRepository: deps.profileRepository,
+                    settingsRepository: deps.settingsRepository,
                     commercialRepository: deps.commercialRepository,
                     coinRepository: deps.coinRepository,
                     userSyncRepository: deps.userSyncRepository,
@@ -644,6 +799,8 @@ GoRouter createAppRouter(
                       activityBus: deps.activityBus,
                       settingsRepository: deps.settingsRepository,
                       profileRepository: deps.profileRepository,
+                      localDb: deps.localDb,
+                      commercialRepository: deps.commercialRepository,
                     ),
                   ),
                 ),
@@ -666,21 +823,26 @@ GoRouter createAppRouter(
                               : null;
                   return buildShellTabPage(
                     key: state.pageKey,
-                    child: SearchScreen(
-                      catalogRepository: deps.catalogRepository,
-                      profileRepository: deps.profileRepository,
-                      authSession: deps.authRepository,
-                      userSyncRepository: deps.userSyncRepository,
-                      activityBus: deps.activityBus,
-                      routeTriggerEpoch: searchRouteEpoch,
-                      initialQuery: state.uri.queryParameters['q'],
-                      initialSort: state.uri.queryParameters['sort'],
-                      initialGenre: state.uri.queryParameters['genre'],
-                      initialType: state.uri.queryParameters['type'],
-                      initialCountry: state.uri.queryParameters['country'],
-                      initialCategory: resolvedCategory,
-                      initialYear:
-                          int.tryParse(state.uri.queryParameters['year'] ?? ''),
+                    child: _DeferredScreenLoader(
+                      libraryKey: 'search',
+                      loadLibrary: search_screen_lib.loadLibrary,
+                      builder: (_) => search_screen_lib.SearchScreen(
+                        catalogRepository: deps.catalogRepository,
+                        profileRepository: deps.profileRepository,
+                        authSession: deps.authRepository,
+                        userSyncRepository: deps.userSyncRepository,
+                        activityBus: deps.activityBus,
+                        routeTriggerEpoch: searchRouteEpoch,
+                        initialQuery: state.uri.queryParameters['q'],
+                        initialSort: state.uri.queryParameters['sort'],
+                        initialGenre: state.uri.queryParameters['genre'],
+                        initialType: state.uri.queryParameters['type'],
+                        initialCountry: state.uri.queryParameters['country'],
+                        initialCategory: resolvedCategory,
+                        initialYear: int.tryParse(
+                          state.uri.queryParameters['year'] ?? '',
+                        ),
+                      ),
                     ),
                   );
                 },
@@ -699,15 +861,19 @@ GoRouter createAppRouter(
                       : (int.tryParse(rawTab ?? '0') ?? 0);
                   return buildShellTabPage(
                     key: state.pageKey,
-                    child: LibraryScreen(
-                      initialTab: tab,
-                      catalogRepository: deps.catalogRepository,
-                      offlineRepository: deps.offlineRepository,
-                      authSession: deps.authRepository,
-                      playbackRepository: deps.playbackRepository,
-                      profileRepository: deps.profileRepository,
-                      userSyncRepository: deps.userSyncRepository,
-                      activityBus: deps.activityBus,
+                    child: _DeferredScreenLoader(
+                      libraryKey: 'library',
+                      loadLibrary: library_screen_lib.loadLibrary,
+                      builder: (_) => library_screen_lib.LibraryScreen(
+                        initialTab: tab,
+                        catalogRepository: deps.catalogRepository,
+                        offlineRepository: deps.offlineRepository,
+                        authSession: deps.authRepository,
+                        playbackRepository: deps.playbackRepository,
+                        profileRepository: deps.profileRepository,
+                        userSyncRepository: deps.userSyncRepository,
+                        activityBus: deps.activityBus,
+                      ),
                     ),
                   );
                 },
@@ -720,15 +886,22 @@ GoRouter createAppRouter(
                 path: '/account',
                 pageBuilder: (context, state) => buildShellTabPage(
                   key: state.pageKey,
-                  child: AccountScreen(
-                    authSession: deps.authRepository,
-                    billingRepository: deps.billingRepository,
-                    settingsRepository: deps.settingsRepository,
-                    profileRepository: deps.profileRepository,
-                    coinRepository: deps.coinRepository,
-                    userSyncRepository: deps.userSyncRepository,
-                    activityBus: deps.activityBus,
-                    consumePendingAuthError: deps.consumePendingAuthError,
+                  child: _DeferredScreenLoader(
+                    libraryKey: 'account',
+                    loadLibrary: account_screen_lib.loadLibrary,
+                    builder: (_) => account_screen_lib.AccountScreen(
+                      authSession: deps.authRepository,
+                      billingRepository: deps.billingRepository,
+                      settingsRepository: deps.settingsRepository,
+                      profileRepository: deps.profileRepository,
+                      coinRepository: deps.coinRepository,
+                      userSyncRepository: deps.userSyncRepository,
+                      activityBus: deps.activityBus,
+                      consumePendingAuthError: deps.consumePendingAuthError,
+                      appUpdateService: deps.appUpdateService,
+                      pwaInstallService: deps.pwaInstallService,
+                      windowControl: deps.windowControl,
+                    ),
                   ),
                 ),
               ),
@@ -741,15 +914,17 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: _DeferredScreenLoader(
-            libraryKey: 'schedule',
-            loadLibrary: schedule_screen_lib.loadLibrary,
-            builder: (_) => schedule_screen_lib.ScheduleScreen(
-              catalogRepository: deps.catalogRepository,
-              profileRepository: deps.profileRepository,
-              commercialRepository: deps.commercialRepository,
-              activityBus: deps.activityBus,
-              initialTab: state.uri.queryParameters['tab'],
+          child: TvOverscanGuard(
+            child: _DeferredScreenLoader(
+              libraryKey: 'schedule',
+              loadLibrary: schedule_screen_lib.loadLibrary,
+              builder: (_) => schedule_screen_lib.ScheduleScreen(
+                catalogRepository: deps.catalogRepository,
+                profileRepository: deps.profileRepository,
+                commercialRepository: deps.commercialRepository,
+                activityBus: deps.activityBus,
+                initialTab: state.uri.queryParameters['tab'],
+              ),
             ),
           ),
         ),
@@ -759,12 +934,15 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: _DeferredScreenLoader(
-            libraryKey: 'notifications',
-            loadLibrary: notifications_screen_lib.loadLibrary,
-            builder: (_) => notifications_screen_lib.NotificationsScreen(
-              commercialRepository: deps.commercialRepository,
-              activityBus: deps.activityBus,
+          child: TvOverscanGuard(
+            child: _DeferredScreenLoader(
+              libraryKey: 'notifications',
+              loadLibrary: notifications_screen_lib.loadLibrary,
+              builder: (_) => notifications_screen_lib.NotificationsScreen(
+                commercialRepository: deps.commercialRepository,
+                activityBus: deps.activityBus,
+                settingsRepository: deps.settingsRepository,
+              ),
             ),
           ),
         ),
@@ -774,12 +952,14 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: _DeferredScreenLoader(
-            libraryKey: 'support',
-            loadLibrary: support_screen_lib.loadLibrary,
-            builder: (_) => support_screen_lib.SupportScreen(
-              commercialRepository: deps.commercialRepository,
-              authSession: deps.authRepository,
+          child: TvOverscanGuard(
+            child: _DeferredScreenLoader(
+              libraryKey: 'support',
+              loadLibrary: support_screen_lib.loadLibrary,
+              builder: (_) => support_screen_lib.SupportScreen(
+                commercialRepository: deps.commercialRepository,
+                authSession: deps.authRepository,
+              ),
             ),
           ),
         ),
@@ -789,16 +969,18 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: _DeferredScreenLoader(
-            libraryKey: 'plans',
-            loadLibrary: plans_screen_lib.loadLibrary,
-            builder: (_) => plans_screen_lib.PlansScreen(
-              billingRepository: deps.billingRepository,
-              authSession: deps.authRepository,
-              commercialRepository: deps.commercialRepository,
-              userSyncRepository: deps.userSyncRepository,
-              activityBus: deps.activityBus,
-              initialPaymentStatus: state.uri.queryParameters['status'],
+          child: TvOverscanGuard(
+            child: _DeferredScreenLoader(
+              libraryKey: 'plans',
+              loadLibrary: plans_screen_lib.loadLibrary,
+              builder: (_) => plans_screen_lib.PlansScreen(
+                billingRepository: deps.billingRepository,
+                authSession: deps.authRepository,
+                commercialRepository: deps.commercialRepository,
+                userSyncRepository: deps.userSyncRepository,
+                activityBus: deps.activityBus,
+                initialPaymentStatus: state.uri.queryParameters['status'],
+              ),
             ),
           ),
         ),
@@ -808,13 +990,15 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: _DeferredScreenLoader(
-            libraryKey: 'rewards',
-            loadLibrary: rewards_screen_lib.loadLibrary,
-            builder: (_) => rewards_screen_lib.RewardsScreen(
-              coinRepository: deps.coinRepository,
-              authSession: deps.authRepository,
-              activityBus: deps.activityBus,
+          child: TvOverscanGuard(
+            child: _DeferredScreenLoader(
+              libraryKey: 'rewards',
+              loadLibrary: rewards_screen_lib.loadLibrary,
+              builder: (_) => rewards_screen_lib.RewardsScreen(
+                coinRepository: deps.coinRepository,
+                authSession: deps.authRepository,
+                activityBus: deps.activityBus,
+              ),
             ),
           ),
         ),
@@ -824,15 +1008,17 @@ GoRouter createAppRouter(
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) => buildDetailTransitionPage(
           key: state.pageKey,
-          child: _DeferredScreenLoader(
-            libraryKey: 'admin',
-            loadLibrary: admin_screen_lib.loadLibrary,
-            builder: (_) => admin_screen_lib.AdminScreen(
-              reviewRepository: deps.reviewRepository,
-              catalogRepository: deps.catalogRepository,
-              authSession: deps.authRepository,
-              commercialRepository: deps.commercialRepository,
-              billingRepository: deps.billingRepository,
+          child: TvOverscanGuard(
+            child: _DeferredScreenLoader(
+              libraryKey: 'admin',
+              loadLibrary: admin_screen_lib.loadLibrary,
+              builder: (_) => admin_screen_lib.AdminScreen(
+                reviewRepository: deps.reviewRepository,
+                catalogRepository: deps.catalogRepository,
+                authSession: deps.authRepository,
+                commercialRepository: deps.commercialRepository,
+                billingRepository: deps.billingRepository,
+              ),
             ),
           ),
         ),
@@ -844,13 +1030,15 @@ GoRouter createAppRouter(
           final personName = state.pathParameters['name']!;
           return buildDetailTransitionPage(
             key: state.pageKey,
-            child: _DeferredScreenLoader(
-              libraryKey: 'person_detail',
-              loadLibrary: person_detail_screen_lib.loadLibrary,
-              builder: (_) => person_detail_screen_lib.PersonDetailScreen(
-                personName: personName,
-                catalogRepository: deps.catalogRepository,
-                profileRepository: deps.profileRepository,
+            child: TvOverscanGuard(
+              child: _DeferredScreenLoader(
+                libraryKey: 'person_detail',
+                loadLibrary: person_detail_screen_lib.loadLibrary,
+                builder: (_) => person_detail_screen_lib.PersonDetailScreen(
+                  personName: personName,
+                  catalogRepository: deps.catalogRepository,
+                  profileRepository: deps.profileRepository,
+                ),
               ),
             ),
           );
@@ -863,22 +1051,25 @@ GoRouter createAppRouter(
           final slug = state.pathParameters['slug']!;
           return buildDetailTransitionPage(
             key: state.pageKey,
-            child: _DeferredScreenLoader(
-              libraryKey: 'title_detail',
-              loadLibrary: title_detail_screen_lib.loadLibrary,
-              builder: (_) => title_detail_screen_lib.TitleDetailScreen(
-                slug: slug,
-                catalogRepository: deps.catalogRepository,
-                offlineRepository: deps.offlineRepository,
-                reviewRepository: deps.reviewRepository,
-                authSession: deps.authRepository,
-                profileRepository: deps.profileRepository,
-                settingsRepository: deps.settingsRepository,
-                billingRepository: deps.billingRepository,
-                commercialRepository: deps.commercialRepository,
-                coinRepository: deps.coinRepository,
-                userSyncRepository: deps.userSyncRepository,
-                activityBus: deps.activityBus,
+            child: TvOverscanGuard(
+              child: _DeferredScreenLoader(
+                libraryKey: 'title_detail',
+                loadLibrary: title_detail_screen_lib.loadLibrary,
+                builder: (_) => title_detail_screen_lib.TitleDetailScreen(
+                  slug: slug,
+                  catalogRepository: deps.catalogRepository,
+                  offlineRepository: deps.offlineRepository,
+                  reviewRepository: deps.reviewRepository,
+                  authSession: deps.authRepository,
+                  profileRepository: deps.profileRepository,
+                  settingsRepository: deps.settingsRepository,
+                  billingRepository: deps.billingRepository,
+                  commercialRepository: deps.commercialRepository,
+                  coinRepository: deps.coinRepository,
+                  userSyncRepository: deps.userSyncRepository,
+                  activityBus: deps.activityBus,
+                  windowControl: deps.windowControl,
+                ),
               ),
             ),
           );
@@ -891,14 +1082,32 @@ GoRouter createAppRouter(
           final code = state.pathParameters['code']!.trim().toUpperCase();
           return buildDetailTransitionPage(
             key: state.pageKey,
-            child: _WatchPartyDeepLinkResolver(
-              code: code,
-              watchPartyRepository: deps.watchPartyRepository,
-              fallbackSlug: state.uri.queryParameters['slug'],
-              fallbackEpisodeId: state.uri.queryParameters['episodeId'],
-              sourceId: state.uri.queryParameters['sourceId'],
-              resumeSeconds:
-                  parseWatchResumeSeconds(state.uri.queryParameters),
+            child: TvOverscanGuard(
+              child: _WatchPartyDeepLinkResolver(
+                code: code,
+                watchPartyRepository: deps.watchPartyRepository,
+                fallbackSlug: state.uri.queryParameters['slug'],
+                fallbackEpisodeId: state.uri.queryParameters['episodeId'],
+                sourceId: state.uri.queryParameters['sourceId'],
+                resumeSeconds:
+                    parseWatchResumeSeconds(state.uri.queryParameters),
+              ),
+            ),
+          );
+        },
+      ),
+      GoRoute(
+        path: '/handoff/:handoffId',
+        parentNavigatorKey: rootNavigatorKey,
+        pageBuilder: (context, state) {
+          final handoffId = state.pathParameters['handoffId']!.trim();
+          return buildDetailTransitionPage(
+            key: state.pageKey,
+            child: TvOverscanGuard(
+              child: _HandoffClaimResolver(
+                handoffId: handoffId,
+                playbackRepository: deps.playbackRepository,
+              ),
             ),
           );
         },

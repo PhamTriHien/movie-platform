@@ -169,7 +169,15 @@ void main() {
             case 'startWindowDrag':
             case 'setPipPlaybackState':
             case 'updateMediaMetadata':
+            case 'updateMediaPositionState':
+            case 'syncWatchNextProgram':
+            case 'removeWatchNextProgram':
+            case 'shareText':
+            case 'saveJsonDocument':
               return true;
+            case 'setMinimizeToTray':
+              final args = call.arguments as Map<Object?, Object?>?;
+              return args?['enabled'] == true;
             default:
               return null;
           }
@@ -277,13 +285,19 @@ void main() {
       await emitNativeCallback('onMediaCommand', 'togglePlayPause');
       await emitNativeCallback('onMediaCommand', 'seekForward');
       await emitNativeCallback('onMediaCommand', 'next');
+      await emitNativeCallback('onMediaCommand', 'seek:125');
 
       await emitNativeCallback('onPictureInPictureModeChanged', false);
       expect(service.isInPictureInPicture.value, isFalse);
       await Future<void>.delayed(Duration.zero);
 
       expect(pipTransitions, [true, false]);
-      expect(receivedCommands, ['togglePlayPause', 'seekForward', 'next']);
+      expect(receivedCommands, [
+        'togglePlayPause',
+        'seekForward',
+        'next',
+        'seek:125',
+      ]);
     });
 
     test(
@@ -353,6 +367,244 @@ void main() {
         final metaArgs = metaCall.arguments as Map<Object?, Object?>;
         expect(metaArgs['artist'], 'Đạo diễn A');
         expect(metaArgs['album'], 'Mùa 1');
+      },
+    );
+
+    test(
+      'forwards Windows SMTC2 timeline and system tray calls and guards non-Windows',
+      () async {
+        final winService = PlatformWindowService(
+          isWindowsOverride: true,
+          isAndroidOverride: false,
+        );
+        addTearDown(winService.dispose);
+
+        await winService.updateMediaPositionState(
+          durationSeconds: 1800,
+          positionSeconds: 420,
+          playbackRate: 1.25,
+        );
+        await winService.updateMediaPositionState(
+          durationSeconds: 120,
+          positionSeconds: 999,
+          playbackRate: 0.0,
+        );
+        await winService.updateMediaPositionState(
+          durationSeconds: 0,
+          positionSeconds: 10,
+          playbackRate: 0.0,
+        );
+        expect(await winService.setMinimizeToTray(true), isTrue);
+        expect(await winService.setMinimizeToTray(false), isFalse);
+
+        final posCalls = recordedCalls
+            .where((c) => c.method == 'updateMediaPositionState')
+            .toList();
+        expect(posCalls, hasLength(3));
+        expect(posCalls[0].arguments, {
+          'durationSeconds': 1800.0,
+          'positionSeconds': 420.0,
+          'playbackRate': 1.25,
+        });
+        expect(posCalls[1].arguments, {
+          'durationSeconds': 120.0,
+          'positionSeconds': 120.0,
+          'playbackRate': 0.0,
+        });
+        expect(posCalls[2].arguments, {
+          'durationSeconds': 0.0,
+          'positionSeconds': 0.0,
+          'playbackRate': 0.0,
+        });
+
+        final trayCalls = recordedCalls
+            .where((c) => c.method == 'setMinimizeToTray')
+            .toList();
+        expect(trayCalls, hasLength(2));
+        expect(trayCalls[0].arguments, {'enabled': true});
+        expect(trayCalls[1].arguments, {'enabled': false});
+
+        recordedCalls.clear();
+        final nonWinService = PlatformWindowService(
+          isWindowsOverride: false,
+          isAndroidOverride: false,
+        );
+        addTearDown(nonWinService.dispose);
+        await nonWinService.updateMediaPositionState(
+          durationSeconds: 600,
+          positionSeconds: 30,
+        );
+        expect(await nonWinService.setMinimizeToTray(true), isFalse);
+        expect(recordedCalls, isEmpty);
+      },
+    );
+
+    test(
+      'forwards Android Watch Next, Share Sheet, and SAF JSON document calls and guards non-Android',
+      () async {
+        final androidService = PlatformWindowService(
+          isWindowsOverride: false,
+          isAndroidOverride: true,
+        );
+        addTearDown(androidService.dispose);
+
+        expect(
+          await androidService.syncWatchNextProgram(
+            internalProviderId: 'movie-123',
+            title: 'Hành Trình Phương Đông',
+            intentUri: 'movieplatform://watch/hanh-trinh-phuong-dong',
+            description: 'Tập mới nhất',
+            posterArtUri: 'https://cdn.example.com/poster-16x9.jpg',
+            lastPlaybackPositionMillis: 125000,
+            durationMillis: 2700000,
+            watchNextType: 'continue',
+            contentType: 'episode',
+            episodeTitle: 'Tập 4',
+            seasonNumber: 1,
+            episodeNumber: 4,
+          ),
+          isTrue,
+        );
+        expect(
+          await androidService.syncWatchNextProgram(
+            internalProviderId: '   ',
+            title: 'Invalid',
+            intentUri: 'movieplatform://watch/invalid',
+          ),
+          isFalse,
+        );
+        expect(
+          await androidService.removeWatchNextProgram('movie-123'),
+          isTrue,
+        );
+        expect(await androidService.removeWatchNextProgram('  '), isFalse);
+        expect(
+          await androidService.shareText(
+            text: 'https://movie.example.com/watch/phim-hay',
+            subject: 'Chia sẻ phim',
+          ),
+          isTrue,
+        );
+        expect(await androidService.shareText(text: '   '), isFalse);
+        expect(
+          await androidService.saveJsonDocument(
+            fileName: 'backup-2026.json',
+            content: '{"bookmarks":["phim-hay"]}',
+          ),
+          isTrue,
+        );
+
+        final syncCall = recordedCalls
+            .firstWhere((c) => c.method == 'syncWatchNextProgram');
+        expect(syncCall.arguments, {
+          'internalProviderId': 'movie-123',
+          'title': 'Hành Trình Phương Đông',
+          'intentUri': 'movieplatform://watch/hanh-trinh-phuong-dong',
+          'description': 'Tập mới nhất',
+          'posterArtUri': 'https://cdn.example.com/poster-16x9.jpg',
+          'lastPlaybackPositionMillis': 125000,
+          'durationMillis': 2700000,
+          'watchNextType': 'continue',
+          'contentType': 'episode',
+          'episodeTitle': 'Tập 4',
+          'seasonNumber': 1,
+          'episodeNumber': 4,
+        });
+
+        final removeCall = recordedCalls
+            .firstWhere((c) => c.method == 'removeWatchNextProgram');
+        expect(removeCall.arguments, {'internalProviderId': 'movie-123'});
+
+        final shareCall = recordedCalls
+            .firstWhere((c) => c.method == 'shareText');
+        expect(shareCall.arguments, {
+          'text': 'https://movie.example.com/watch/phim-hay',
+          'subject': 'Chia sẻ phim',
+        });
+
+        final saveCall = recordedCalls
+            .firstWhere((c) => c.method == 'saveJsonDocument');
+        expect(saveCall.arguments, {
+          'fileName': 'backup-2026.json',
+          'content': '{"bookmarks":["phim-hay"]}',
+        });
+
+        recordedCalls.clear();
+        final nonAndroidService = PlatformWindowService(
+          isWindowsOverride: true,
+          isAndroidOverride: false,
+        );
+        addTearDown(nonAndroidService.dispose);
+        expect(
+          await nonAndroidService.syncWatchNextProgram(
+            internalProviderId: 'movie-123',
+            title: 'Test',
+            intentUri: 'movieplatform://watch/test',
+          ),
+          isFalse,
+        );
+        expect(
+          await nonAndroidService.removeWatchNextProgram('movie-123'),
+          isFalse,
+        );
+        expect(await nonAndroidService.shareText(text: 'hello'), isFalse);
+        expect(
+          await nonAndroidService.saveJsonDocument(
+            fileName: 'a.json',
+            content: '{}',
+          ),
+          isFalse,
+        );
+        expect(recordedCalls, isEmpty);
+      },
+    );
+
+    test(
+      'handles MissingPluginException and PlatformException safely on new bridge methods',
+      () async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+          const MethodChannel(channelName),
+          (call) async {
+            if (call.method == 'setMinimizeToTray' ||
+                call.method == 'shareText') {
+              throw MissingPluginException('missing');
+            }
+            throw PlatformException(code: 'NATIVE_ERROR');
+          },
+        );
+
+        final allPlatformsService = PlatformWindowService(
+          isWindowsOverride: true,
+          isAndroidOverride: true,
+        );
+        addTearDown(allPlatformsService.dispose);
+
+        await allPlatformsService.updateMediaPositionState(
+          durationSeconds: 300,
+          positionSeconds: 60,
+        );
+        expect(await allPlatformsService.setMinimizeToTray(true), isFalse);
+        expect(
+          await allPlatformsService.syncWatchNextProgram(
+            internalProviderId: 'id-1',
+            title: 'Title',
+            intentUri: 'movieplatform://watch/title',
+          ),
+          isFalse,
+        );
+        expect(
+          await allPlatformsService.removeWatchNextProgram('id-1'),
+          isFalse,
+        );
+        expect(await allPlatformsService.shareText(text: 'hi'), isFalse);
+        expect(
+          await allPlatformsService.saveJsonDocument(
+            fileName: 'x.json',
+            content: '{}',
+          ),
+          isFalse,
+        );
       },
     );
   });

@@ -1,12 +1,17 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../../../domain/models/playback_models.dart';
 import '../../../domain/models/review_models.dart';
 import '../../../domain/models/short_models.dart';
 import '../../../player/ai_dubbing_models.dart';
 import '../../core/app_motion.dart';
 import '../../core/app_theme.dart';
+import '../../core/fade_in_network_image.dart';
+import '../../core/proxied_image_url.dart';
 import '../../core/skeleton_box.dart';
 import '../../core/tv_focus_utils.dart';
 import 'shorts_action_rail.dart';
@@ -288,28 +293,53 @@ class _ShortsCommentsSheetContent extends StatefulWidget {
 
 class _ShortsCommentsSheetContentState
     extends State<_ShortsCommentsSheetContent> {
+  static const int _commentsPageLimit = 20;
+  static const List<String> _reportReasonPresets = <String>[
+    'Ngôn từ không phù hợp',
+    'Tiết lộ nội dung',
+    'Spam / Quảng cáo',
+  ];
+
   final TextEditingController _commentController = TextEditingController();
   final FocusNode _commentFocusNode = FocusNode();
+  final ScrollController _scrollController = ScrollController();
   final Set<String> _revealedSpoilerIds = <String>{};
+  final Set<String> _deletingCommentIds = <String>{};
   EpisodeCommentsResponse? _response;
   EpisodeCommentItem? _replyingTo;
   bool _isSpoiler = false;
   bool _isLoading = true;
+  bool _isLoadingMore = false;
+  bool _hasMore = false;
+  int _page = 1;
   bool _isSubmitting = false;
   String? _error;
+  String? _loadMoreError;
   String? _actionError;
 
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_handleScroll);
     _loadComments();
   }
 
   @override
   void dispose() {
+    _scrollController.removeListener(_handleScroll);
+    _scrollController.dispose();
     _commentController.dispose();
     _commentFocusNode.dispose();
     super.dispose();
+  }
+
+  void _handleScroll() {
+    if (!_scrollController.hasClients) return;
+    if (_isLoading || _isLoadingMore || !_hasMore) return;
+    final position = _scrollController.position;
+    if (position.maxScrollExtent - position.pixels <= 160) {
+      unawaited(_loadMoreComments());
+    }
   }
 
   String _defaultAuthorName() {
@@ -324,18 +354,24 @@ class _ShortsCommentsSheetContentState
   Future<void> _loadComments() async {
     setState(() {
       _isLoading = true;
+      _isLoadingMore = false;
+      _hasMore = false;
+      _page = 1;
       _error = null;
+      _loadMoreError = null;
     });
     try {
       final res = await widget.viewModel.reviewRepository.fetchEpisodeComments(
         widget.item.titleSlug,
         episodeId: widget.item.episodeId,
         page: 1,
-        limit: 30,
+        limit: _commentsPageLimit,
       );
       if (!mounted) return;
       setState(() {
         _response = res;
+        _page = res.page;
+        _hasMore = res.comments.length < res.total;
         _isLoading = false;
       });
     } catch (_) {
@@ -343,6 +379,50 @@ class _ShortsCommentsSheetContentState
       setState(() {
         _isLoading = false;
         _error = 'Không thể tải bình luận lúc này.';
+      });
+    }
+  }
+
+  Future<void> _loadMoreComments() async {
+    final current = _response;
+    if (_isLoading || _isLoadingMore || !_hasMore || current == null) return;
+    final nextPage = _page + 1;
+    setState(() {
+      _isLoadingMore = true;
+      _loadMoreError = null;
+    });
+    try {
+      final res = await widget.viewModel.reviewRepository.fetchEpisodeComments(
+        widget.item.titleSlug,
+        episodeId: widget.item.episodeId,
+        page: nextPage,
+        limit: _commentsPageLimit,
+      );
+      if (!mounted) return;
+      final existingIds = current.comments.map((c) => c.id).toSet();
+      final appended = res.comments
+          .where((c) => c.id.isNotEmpty && existingIds.add(c.id))
+          .toList(growable: false);
+      final merged = <EpisodeCommentItem>[
+        ...current.comments,
+        ...appended,
+      ];
+      final nextTotal = math.max(res.total, merged.length);
+      setState(() {
+        _response = res.copyWith(
+          comments: merged,
+          page: res.page,
+          total: nextTotal,
+        );
+        _page = res.page;
+        _hasMore = appended.isNotEmpty && merged.length < nextTotal;
+        _isLoadingMore = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isLoadingMore = false;
+        _loadMoreError = 'Không thể tải thêm bình luận.';
       });
     }
   }
@@ -432,7 +512,7 @@ class _ShortsCommentsSheetContentState
             summary: created.summary,
             comments: [created.comment],
             page: 1,
-            limit: 30,
+            limit: _commentsPageLimit,
             total: 1,
           );
         }
@@ -510,6 +590,139 @@ class _ShortsCommentsSheetContentState
     setState(() {
       _response = current.copyWith(comments: nextList);
     });
+  }
+
+  void _removeCommentLocally(String commentId) {
+    final current = _response;
+    if (current == null) return;
+    var removedTopLevel = false;
+    var removedAny = false;
+    final nextList = <EpisodeCommentItem>[];
+    for (final item in current.comments) {
+      if (item.id == commentId) {
+        removedTopLevel = true;
+        removedAny = true;
+        continue;
+      }
+      if (item.replies.isNotEmpty) {
+        final filteredReplies = item.replies
+            .where((r) => r.id != commentId)
+            .toList(growable: false);
+        if (filteredReplies.length != item.replies.length) {
+          removedAny = true;
+          nextList.add(
+            item.copyWith(
+              replyCount: math.max(
+                0,
+                item.replyCount -
+                    (item.replies.length - filteredReplies.length),
+              ),
+              replies: filteredReplies,
+            ),
+          );
+          continue;
+        }
+      }
+      nextList.add(item);
+    }
+    if (!removedAny) return;
+    final nextTotal =
+        removedTopLevel ? math.max(0, current.total - 1) : current.total;
+    final nextSummary = EpisodeCommentsSummary(
+      count: math.max(0, current.summary.count - 1),
+      ratedCount: current.summary.ratedCount,
+      averageRating: current.summary.averageRating,
+    );
+    setState(() {
+      _response = current.copyWith(
+        comments: nextList,
+        total: nextTotal,
+        summary: nextSummary,
+      );
+      _hasMore = nextList.length < nextTotal;
+      if (_replyingTo?.id == commentId) {
+        _replyingTo = null;
+      }
+    });
+  }
+
+  void _showSnack(String message) {
+    if (!mounted || message.isEmpty) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+  }
+
+  Future<void> _confirmAndDeleteComment(EpisodeCommentItem comment) async {
+    if (_deletingCommentIds.contains(comment.id)) return;
+    final confirmed = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Xóa bình luận'),
+        content: const Text('Bạn có chắc muốn xóa bình luận này không?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Xóa'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _deletingCommentIds.add(comment.id);
+      _actionError = null;
+    });
+    try {
+      final deleted = await widget.viewModel.deleteComment(
+        slug: widget.item.titleSlug,
+        commentId: comment.id,
+      );
+      if (!mounted) return;
+      setState(() => _deletingCommentIds.remove(comment.id));
+      if (deleted) {
+        _removeCommentLocally(comment.id);
+        _showSnack('Đã xóa bình luận.');
+      } else {
+        setState(() {
+          _actionError = 'Không thể xóa bình luận. Vui lòng thử lại.';
+        });
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _deletingCommentIds.remove(comment.id);
+        _actionError = 'Không thể xóa bình luận. Vui lòng thử lại.';
+      });
+    }
+  }
+
+  Future<void> _openReportCommentDialog(EpisodeCommentItem comment) async {
+    final reported = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => _ShortsReportCommentDialog(
+        comment: comment,
+        presets: _reportReasonPresets,
+        onSubmit: (reason) => widget.viewModel.reportComment(
+          item: widget.item,
+          comment: comment,
+          reason: reason,
+        ),
+        onShowError: _showSnack,
+      ),
+    );
+    if (reported == true && mounted) {
+      _showSnack('Đã gửi báo cáo bình luận.');
+    }
   }
 
   String _formatDate(DateTime dt) {
@@ -744,21 +957,192 @@ class _ShortsCommentsSheetContentState
       );
     }
 
+    final showFooter = _hasMore || _isLoadingMore || _loadMoreError != null;
     return ListView.separated(
+      controller: _scrollController,
       padding: const EdgeInsets.all(14),
-      itemCount: comments.length,
+      itemCount: comments.length + (showFooter ? 1 : 0),
       separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (context, index) {
+        if (index >= comments.length) {
+          if (_isLoadingMore) {
+            return const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Center(
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            );
+          }
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_loadMoreError != null) ...[
+                  Text(
+                    _loadMoreError!,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                ],
+                OutlinedButton(
+                  onPressed: _loadMoreComments,
+                  child: const Text('Tải thêm bình luận'),
+                ),
+              ],
+            ),
+          );
+        }
         final comment = comments[index];
         return _ShortCommentTile(
           comment: comment,
           formatDate: _formatDate,
           revealedSpoilerIds: _revealedSpoilerIds,
+          deletingCommentIds: _deletingCommentIds,
           onRevealSpoiler: _revealSpoiler,
           onToggleLike: _toggleLike,
           onReply: _startReply,
+          onDelete: _confirmAndDeleteComment,
+          onReport: _openReportCommentDialog,
         );
       },
+    );
+  }
+}
+
+class _ShortsReportCommentDialog extends StatefulWidget {
+  const _ShortsReportCommentDialog({
+    required this.comment,
+    required this.presets,
+    required this.onSubmit,
+    required this.onShowError,
+  });
+
+  final EpisodeCommentItem comment;
+  final List<String> presets;
+  final Future<String?> Function(String reason) onSubmit;
+  final ValueChanged<String> onShowError;
+
+  @override
+  State<_ShortsReportCommentDialog> createState() =>
+      _ShortsReportCommentDialogState();
+}
+
+class _ShortsReportCommentDialogState
+    extends State<_ShortsReportCommentDialog> {
+  late final TextEditingController _reasonController;
+  late String _selectedPreset;
+  bool _isSubmitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedPreset = widget.presets.isNotEmpty ? widget.presets.first : '';
+    _reasonController = TextEditingController(text: _selectedPreset);
+  }
+
+  @override
+  void dispose() {
+    _reasonController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _handleSubmit() async {
+    final reason = _reasonController.text.trim();
+    if (reason.length < 2) {
+      widget.onShowError('Vui lòng nhập lý do báo cáo.');
+      return;
+    }
+    setState(() => _isSubmitting = true);
+    final err = await widget.onSubmit(reason);
+    if (!mounted) return;
+    if (err != null) {
+      setState(() => _isSubmitting = false);
+      widget.onShowError(err);
+      return;
+    }
+    Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Báo cáo bình luận'),
+      content: SizedBox(
+        width: 360,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Bình luận của ${widget.comment.authorName}: "${widget.comment.comment}"',
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12.5,
+                color: AppTheme.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final preset in widget.presets)
+                  ChoiceChip(
+                    label: Text(
+                      preset,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    selected: _selectedPreset == preset,
+                    onSelected: _isSubmitting
+                        ? null
+                        : (_) {
+                            setState(() {
+                              _selectedPreset = preset;
+                              _reasonController.text = preset;
+                            });
+                          },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _reasonController,
+              enabled: !_isSubmitting,
+              decoration: const InputDecoration(
+                labelText: 'Lý do báo cáo',
+                hintText: 'Nhập lý do báo cáo...',
+                isDense: true,
+              ),
+              onChanged: (value) {
+                if (_selectedPreset.isNotEmpty &&
+                    value.trim() != _selectedPreset) {
+                  setState(() => _selectedPreset = '');
+                }
+              },
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed:
+              _isSubmitting ? null : () => Navigator.of(context).pop(false),
+          child: const Text('Hủy'),
+        ),
+        FilledButton(
+          onPressed: _isSubmitting ? null : _handleSubmit,
+          child: Text(_isSubmitting ? 'Đang gửi...' : 'Gửi báo cáo'),
+        ),
+      ],
     );
   }
 }
@@ -768,18 +1152,24 @@ class _ShortCommentTile extends StatelessWidget {
     required this.comment,
     required this.formatDate,
     required this.revealedSpoilerIds,
+    required this.deletingCommentIds,
     required this.onRevealSpoiler,
     required this.onToggleLike,
     required this.onReply,
+    required this.onDelete,
+    required this.onReport,
     this.isReply = false,
   });
 
   final EpisodeCommentItem comment;
   final String Function(DateTime) formatDate;
   final Set<String> revealedSpoilerIds;
+  final Set<String> deletingCommentIds;
   final ValueChanged<String> onRevealSpoiler;
   final ValueChanged<EpisodeCommentItem> onToggleLike;
   final ValueChanged<EpisodeCommentItem> onReply;
+  final ValueChanged<EpisodeCommentItem> onDelete;
+  final ValueChanged<EpisodeCommentItem> onReport;
   final bool isReply;
 
   @override
@@ -958,6 +1348,73 @@ class _ShortCommentTile extends StatelessWidget {
                   ),
                 ),
               ),
+              const Spacer(),
+              if (comment.isMine)
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: deletingCommentIds.contains(comment.id)
+                      ? null
+                      : () => onDelete(comment),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 4,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (deletingCommentIds.contains(comment.id))
+                          const SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(strokeWidth: 1.8),
+                          )
+                        else
+                          const Icon(
+                            Icons.delete_outline_rounded,
+                            size: 15,
+                            color: Color(0xFFEF4444),
+                          ),
+                        const SizedBox(width: 4),
+                        const Text(
+                          'Xóa',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFFEF4444),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => onReport(comment),
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.flag_outlined,
+                          size: 14,
+                          color: AppTheme.textSecondary,
+                        ),
+                        SizedBox(width: 4),
+                        Text(
+                          'Báo cáo',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: AppTheme.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
             ],
           ),
           if (comment.replies.isNotEmpty) ...[
@@ -982,9 +1439,12 @@ class _ShortCommentTile extends StatelessWidget {
                       comment: comment.replies[i],
                       formatDate: formatDate,
                       revealedSpoilerIds: revealedSpoilerIds,
+                      deletingCommentIds: deletingCommentIds,
                       onRevealSpoiler: onRevealSpoiler,
                       onToggleLike: onToggleLike,
                       onReply: onReply,
+                      onDelete: onDelete,
+                      onReport: onReport,
                       isReply: true,
                     ),
                   ],
@@ -1014,7 +1474,7 @@ Future<void> showShortsAiOptionsSheet({
       );
       if (isWide) return content;
       return SizedBox(
-        height: MediaQuery.sizeOf(sheetContext).height * 0.62,
+        height: MediaQuery.sizeOf(sheetContext).height * 0.68,
         child: content,
       );
     },
@@ -1104,14 +1564,74 @@ class _ShortsAiOptionsSheetContent extends StatelessWidget {
                       ),
                       const SizedBox(height: 8),
                     ],
-                    const SizedBox(height: 10),
-                    const Text(
-                      'Giọng đọc',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: AppTheme.textSecondary,
+                    const Divider(height: 20),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text(
+                        'Tự động phân giọng nhân vật',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.textPrimary,
+                        ),
                       ),
+                      subtitle: const Text(
+                        'Phân bổ giọng khác nhau theo từng nhân vật trong lời thoại',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                      value: viewModel.multiSpeakerDubbing,
+                      onChanged: (enabled) => unawaited(
+                        viewModel.setMultiSpeakerDubbing(enabled),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        const Expanded(
+                          child: Text(
+                            'Giọng đọc',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: viewModel.isPreviewingVoice
+                              ? null
+                              : () => unawaited(
+                                    viewModel.previewAiVoice(viewModel.aiVoice),
+                                  ),
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                          ),
+                          icon: viewModel.isPreviewingVoice
+                              ? const SizedBox(
+                                  width: 13,
+                                  height: 13,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.volume_up_rounded,
+                                  size: 15,
+                                ),
+                          label: const Text(
+                            'Nghe thử giọng',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 8),
                     Wrap(
@@ -1305,6 +1825,337 @@ class _SelectableSheetRow extends StatelessWidget {
               ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+Future<void> showShortsWatchHistorySheet({
+  required BuildContext context,
+  required ShortsViewModel viewModel,
+  required ValueChanged<ShortWatchHistoryEntry> onSelectEntry,
+}) async {
+  await showAppAdaptiveSheet<void>(
+    context: context,
+    desktopWidth: 400,
+    barrierLabel: 'Đóng lịch sử đã xem',
+    builder: (sheetContext) {
+      final isWide = MediaQuery.sizeOf(sheetContext).width >= 720;
+      final content = _ShortsWatchHistorySheetContent(
+        viewModel: viewModel,
+        onSelectEntry: (entry) {
+          Navigator.of(sheetContext).pop();
+          onSelectEntry(entry);
+        },
+        onClose: () => Navigator.of(sheetContext).pop(),
+      );
+      if (isWide) return content;
+      return SizedBox(
+        height: MediaQuery.sizeOf(sheetContext).height * 0.68,
+        child: content,
+      );
+    },
+  );
+}
+
+class _ShortsWatchHistorySheetContent extends StatefulWidget {
+  const _ShortsWatchHistorySheetContent({
+    required this.viewModel,
+    required this.onSelectEntry,
+    required this.onClose,
+  });
+
+  final ShortsViewModel viewModel;
+  final ValueChanged<ShortWatchHistoryEntry> onSelectEntry;
+  final VoidCallback onClose;
+
+  @override
+  State<_ShortsWatchHistorySheetContent> createState() =>
+      _ShortsWatchHistorySheetContentState();
+}
+
+class _ShortsWatchHistorySheetContentState
+    extends State<_ShortsWatchHistorySheetContent> {
+  List<ShortWatchHistoryEntry> _entries = const [];
+  bool _isLoading = true;
+  bool _isClearing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _isLoading = true);
+    final list = await widget.viewModel.loadWatchHistory();
+    if (!mounted) return;
+    setState(() {
+      _entries = list;
+      _isLoading = false;
+    });
+  }
+
+  Future<void> _handleClear() async {
+    if (_isClearing || _entries.isEmpty) return;
+    setState(() => _isClearing = true);
+    await widget.viewModel.clearWatchHistory();
+    if (!mounted) return;
+    setState(() {
+      _entries = const [];
+      _isClearing = false;
+    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('Đã xóa lịch sử xem.'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+  }
+
+  String _formatWatchedAt(DateTime dt) {
+    final local = dt.toLocal();
+    final diff = DateTime.now().difference(local);
+    if (diff.inMinutes < 1) return 'Vừa xong';
+    if (diff.inHours < 1) return '${diff.inMinutes} phút trước';
+    if (diff.inDays < 1) return '${diff.inHours} giờ trước';
+    final d = local.day.toString().padLeft(2, '0');
+    final m = local.month.toString().padLeft(2, '0');
+    return '$d/$m/${local.year}';
+  }
+
+  String _formatSeconds(int seconds) {
+    final safe = seconds < 0 ? 0 : seconds;
+    final mins = safe ~/ 60;
+    final secs = (safe % 60).toString().padLeft(2, '0');
+    return '$mins:$secs';
+  }
+
+  String _resolvePoster(String? rawUrl) {
+    final raw = rawUrl?.trim() ?? '';
+    if (raw.isEmpty) return '';
+    return resolveDisplayImageUrl(
+          raw,
+          apiBaseUrl: widget.viewModel.authSession.apiBaseUrl,
+          maxWidth: 160,
+        ) ??
+        '';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppThemeColors.of(context);
+    return SafeArea(
+      top: true,
+      bottom: true,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 14, 10, 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Đã xem gần đây',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                      if (!_isLoading && _entries.isNotEmpty)
+                        Text(
+                          '${_entries.length} video ngắn',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppTheme.textSecondary,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                if (!_isLoading && _entries.isNotEmpty)
+                  TextButton(
+                    onPressed: _isClearing ? null : _handleClear,
+                    child: const Text('Xóa lịch sử'),
+                  ),
+                IconButton(
+                  tooltip: 'Đóng',
+                  onPressed: widget.onClose,
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: _isLoading
+                ? const Center(
+                    child: SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: CircularProgressIndicator(strokeWidth: 2.2),
+                    ),
+                  )
+                : _entries.isEmpty
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.history_rounded,
+                                size: 42,
+                                color: AppTheme.textSecondary,
+                              ),
+                              SizedBox(height: 10),
+                              Text(
+                                'Chưa có video ngắn nào được xem gần đây.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: AppTheme.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        padding: const EdgeInsets.all(14),
+                        itemCount: _entries.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 10),
+                        itemBuilder: (context, index) {
+                          final entry = _entries[index];
+                          final poster = _resolvePoster(entry.posterUrl);
+                          final hasProgress = entry.positionSeconds > 0;
+                          final progressLabel = hasProgress
+                              ? (entry.durationSeconds > 0
+                                  ? '${_formatSeconds(entry.positionSeconds)} / ${_formatSeconds(entry.durationSeconds)}'
+                                  : _formatSeconds(entry.positionSeconds))
+                              : null;
+                          return TvFocusable(
+                            borderRadius: BorderRadius.circular(12),
+                            semanticLabel: entry.title,
+                            onTap: () => widget.onSelectEntry(entry),
+                            builder: (_, isFocused, isHovered) => Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: isHovered
+                                    ? colors.surfaceElevated
+                                    : colors.background,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: isFocused
+                                      ? Theme.of(context).colorScheme.primary
+                                      : AppTheme.borderSubtle,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: SizedBox(
+                                      width: 46,
+                                      height: 66,
+                                      child: poster.isNotEmpty
+                                          ? FadeInNetworkImage(
+                                              url: poster,
+                                              fit: BoxFit.cover,
+                                              cacheWidth: kIsWeb ? null : 160,
+                                              errorBuilder: (_, _, _) =>
+                                                  ColoredBox(
+                                                color: colors.surfaceElevated,
+                                                child: const Icon(
+                                                  Icons
+                                                      .play_circle_outline_rounded,
+                                                  size: 22,
+                                                  color:
+                                                      AppTheme.textSecondary,
+                                                ),
+                                              ),
+                                            )
+                                          : ColoredBox(
+                                              color: colors.surfaceElevated,
+                                              child: const Icon(
+                                                Icons
+                                                    .play_circle_outline_rounded,
+                                                size: 22,
+                                                color: AppTheme.textSecondary,
+                                              ),
+                                            ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          entry.title,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: AppTheme.textPrimary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 5),
+                                        Row(
+                                          children: [
+                                            Text(
+                                              _formatWatchedAt(entry.watchedAt),
+                                              style: const TextStyle(
+                                                fontSize: 11.5,
+                                                color: AppTheme.textSecondary,
+                                              ),
+                                            ),
+                                            if (progressLabel != null) ...[
+                                              const Text(
+                                                ' • ',
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: AppTheme.textSecondary,
+                                                ),
+                                              ),
+                                              Text(
+                                                progressLabel,
+                                                style: const TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: AppTheme.textSecondary,
+                                                  fontFeatures: [
+                                                    FontFeature.tabularFigures(),
+                                                  ],
+                                                ),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  const Icon(
+                                    Icons.play_arrow_rounded,
+                                    size: 20,
+                                    color: AppTheme.textSecondary,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+          ),
+        ],
       ),
     );
   }

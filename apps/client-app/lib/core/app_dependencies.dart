@@ -35,6 +35,7 @@ import 'user_activity_bus.dart';
 class AppDependencies {
   AppDependencies._({
     required this.authRepository,
+    required this.localDb,
     required this.catalogRepository,
     required this.playbackRepository,
     required this.billingRepository,
@@ -129,6 +130,7 @@ class AppDependencies {
 
     return AppDependencies._(
       authRepository: authRepository,
+      localDb: localOfflineDb,
       catalogRepository: CatalogRepository(
         apiClient: apiClient,
         localDb: localOfflineDb,
@@ -187,6 +189,7 @@ class AppDependencies {
   }
 
   final AuthSessionPort authRepository;
+  final LocalOfflineStore localDb;
   final CatalogRepository catalogRepository;
   final PlaybackRepository playbackRepository;
   final BillingRepository billingRepository;

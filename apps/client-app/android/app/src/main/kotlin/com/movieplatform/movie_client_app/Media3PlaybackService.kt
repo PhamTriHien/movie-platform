@@ -1,18 +1,25 @@
 package com.movieplatform.movie_client_app
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.media3.common.FlagSet
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.CacheBitmapLoader
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import java.util.concurrent.CopyOnWriteArraySet
@@ -80,6 +87,11 @@ class Media3PlaybackService : MediaSessionService() {
             runOnMain {
                 if (activePlayer === player) {
                     activePlayer = null
+                    metadataTitle = null
+                    metadataSubtitle = null
+                    metadataArtworkUrl = null
+                    canGoNext = false
+                    canGoPrevious = false
                     serviceInstance?.bindPlayer(null)
                 }
             }
@@ -154,9 +166,22 @@ class Media3PlaybackService : MediaSessionService() {
         }
 
         private fun startPlaybackServiceSafely(appContext: Context) {
+            val intent = Intent(appContext, Media3PlaybackService::class.java)
+            val player = activePlayer
+            val shouldStartForeground = player != null &&
+                (player.isPlaying || (player.playWhenReady && player.playbackState != Player.STATE_IDLE))
             try {
-                appContext.startService(Intent(appContext, Media3PlaybackService::class.java))
-            } catch (_: IllegalStateException) {
+                if (shouldStartForeground) {
+                    ContextCompat.startForegroundService(appContext, intent)
+                } else {
+                    appContext.startService(intent)
+                }
+            } catch (e: IllegalStateException) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    e is ForegroundServiceStartNotAllowedException
+                ) {
+                    return
+                }
             } catch (_: SecurityException) {
             }
         }
@@ -262,6 +287,7 @@ class Media3PlaybackService : MediaSessionService() {
         override fun stop() {
             dispatchMediaCommand("stop")
             super.pause()
+            stopPlaybackAndNotification()
         }
 
         override fun seekToNext() {
@@ -341,6 +367,12 @@ class Media3PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         serviceInstance = this
+        val notificationProvider = DefaultMediaNotificationProvider.Builder(this)
+            .build()
+            .apply {
+                setSmallIcon(R.drawable.ic_notification_movie)
+            }
+        setMediaNotificationProvider(notificationProvider)
         activePlayer?.let { bindPlayer(it) }
     }
 
@@ -373,8 +405,7 @@ class Media3PlaybackService : MediaSessionService() {
 
     private fun bindPlayer(player: ExoPlayer?) {
         if (player == null) {
-            releaseSessionOnly()
-            stopSelf()
+            stopPlaybackAndNotification()
             return
         }
         val existingForwarder = forwardingPlayer
@@ -402,10 +433,16 @@ class Media3PlaybackService : MediaSessionService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val bitmapLoader = CacheBitmapLoader(
+            DataSourceBitmapLoader.Builder(this)
+                .setMaximumOutputDimension(512)
+                .build(),
+        )
         val created = MediaSession.Builder(this, nextForwarder)
             .setId(SESSION_ID)
             .setSessionActivity(sessionActivityPendingIntent)
             .setCallback(PlaybackSessionCallback())
+            .setBitmapLoader(bitmapLoader)
             .build()
         mediaSession = created
         addSession(created)
@@ -414,6 +451,15 @@ class Media3PlaybackService : MediaSessionService() {
 
     private fun notifyMetadataChanged() {
         forwardingPlayer?.notifyMetadataAndCommandsChanged()
+    }
+
+    private fun stopPlaybackAndNotification() {
+        releaseSessionOnly()
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        stopSelf()
     }
 
     private fun releaseSessionOnly() {

@@ -1,13 +1,20 @@
 package com.movieplatform.movie_client_app
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
+import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.TypedValue
+import android.view.PixelCopy
+import android.view.SurfaceView
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -34,13 +41,18 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.platform.PlatformView
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
 class Media3PlayerPlatformView(
@@ -157,10 +169,14 @@ class Media3PlayerPlatformView(
     companion object {
         const val BUFFER_PROFILE_DEFAULT = "default"
         const val BUFFER_PROFILE_SHORTS = "shorts"
+        private val UI_EQ_FREQUENCIES_HZ = doubleArrayOf(60.0, 230.0, 910.0, 3600.0, 14000.0)
+        private const val MAX_CAPTURE_DIMENSION = 1920
 
         private var activeInstance: Media3PlayerPlatformView? = null
         private var pendingAudioEnhancement: Pair<String, Int>? = null
         private var pendingAspectRatioPreset: String? = null
+        private var pendingVideoTrackDisabled: Boolean? = null
+        private var pendingEqualizerGainsDb: List<Double>? = null
 
         fun normalizeBufferProfile(raw: String?): String {
             return if (raw?.trim().equals(BUFFER_PROFILE_SHORTS, ignoreCase = true)) {
@@ -196,6 +212,34 @@ class Media3PlayerPlatformView(
             pendingAspectRatioPreset = null
         }
 
+        fun applyOrQueueVideoTrackDisabled(disabled: Boolean): Boolean {
+            val instance = activeInstance
+            return if (instance != null && !instance.isDisposed) {
+                instance.setVideoTrackDisabled(disabled)
+            } else {
+                pendingVideoTrackDisabled = disabled
+                true
+            }
+        }
+
+        fun clearPendingVideoTrackDisabled() {
+            pendingVideoTrackDisabled = null
+        }
+
+        fun applyOrQueueEqualizerBands(gainsDb: List<Double>): Boolean {
+            val instance = activeInstance
+            return if (instance != null && !instance.isDisposed) {
+                instance.setEqualizerBands(gainsDb)
+            } else {
+                pendingEqualizerGainsDb = gainsDb
+                true
+            }
+        }
+
+        fun clearPendingEqualizerBands() {
+            pendingEqualizerGainsDb = null
+        }
+
         fun getActivePlaybackStats(): Map<String, Any?> {
             val instance = activeInstance
             if (instance != null && !instance.isDisposed) {
@@ -225,6 +269,10 @@ class Media3PlayerPlatformView(
     private var loudnessEnhancerSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var audioEnhancementMode: String = "normal"
     private var audioEnhancementBoostPercent: Int = 0
+    private var isVideoTrackDisabled: Boolean = false
+    private var equalizer: Equalizer? = null
+    private var equalizerSessionId: Int = C.AUDIO_SESSION_ID_UNSET
+    private var equalizerGainsDb: List<Double> = emptyList()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val subtitleExecutor: ExecutorService = Executors.newCachedThreadPool()
     private var isDisposed = false
@@ -300,7 +348,14 @@ class Media3PlayerPlatformView(
             FrameLayout.LayoutParams.MATCH_PARENT,
         )
         rootContainer.addView(playerView, fillParams)
-        applySubtitleViewStyle(customSubtitleView, 22f, Color.WHITE, 0.65f)
+        applySubtitleViewStyle(
+            subtitleView = customSubtitleView,
+            fontSize = 22f,
+            colorHex = Color.WHITE,
+            backgroundColor = Color.argb((0.65f * 255f).toInt(), 0, 0, 0),
+            edgeType = CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+            typeface = null,
+        )
         rootContainer.addView(customSubtitleView, fillParams)
         createPlayer(activeBufferProfile)
         if (isPrimaryInstance) {
@@ -314,6 +369,16 @@ class Media3PlayerPlatformView(
             if (pendingPreset != null) {
                 pendingAspectRatioPreset = null
                 setAspectRatioPreset(pendingPreset)
+            }
+            val pendingVideoDisabled = pendingVideoTrackDisabled
+            if (pendingVideoDisabled != null) {
+                pendingVideoTrackDisabled = null
+                setVideoTrackDisabled(pendingVideoDisabled)
+            }
+            val pendingEq = pendingEqualizerGainsDb
+            if (pendingEq != null) {
+                pendingEqualizerGainsDb = null
+                setEqualizerBands(pendingEq)
             }
         }
     }
@@ -374,6 +439,7 @@ class Media3PlayerPlatformView(
         if (previousPlayer != null) {
             Media3PlaybackService.detachPlayer(previousPlayer)
             releaseLoudnessEnhancer()
+            releaseEqualizer()
             playerView.player = null
             previousPlayer.release()
             exoPlayer = null
@@ -424,6 +490,7 @@ class Media3PlayerPlatformView(
 
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
                 applyAudioEnhancementToSession(audioSessionId)
+                applyEqualizerToSession(audioSessionId)
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -435,10 +502,16 @@ class Media3PlayerPlatformView(
                 )
             }
         })
+        if (isVideoTrackDisabled) {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                .build()
+        }
         activeBufferProfile = normalizedProfile
         exoPlayer = player
         playerView.player = player
         applyAudioEnhancementToSession(player.audioSessionId)
+        applyEqualizerToSession(player.audioSessionId)
         if (isPrimaryInstance) {
             Media3PlaybackService.attachPlayer(context, player)
         }
@@ -565,6 +638,7 @@ class Media3PlayerPlatformView(
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, isVideoTrackDisabled)
             .build()
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
         val mediaSource = mediaSourceFactory.createMediaSource(mediaItemBuilder.build())
@@ -596,6 +670,7 @@ class Media3PlayerPlatformView(
         val player = exoPlayer ?: return
         if (isPrimaryInstance) {
             player.setAudioAttributes(movieAudioAttributes(), true)
+            Media3PlaybackService.attachPlayer(context, player)
         }
         player.play()
     }
@@ -1097,31 +1172,285 @@ class Media3PlayerPlatformView(
     }
 
     fun setSubtitleStyle(args: Map<String, Any?>) {
-        val fontSize = (args["fontSize"] as? Number)?.toFloat()?.coerceIn(12f, 40f) ?: 22f
+        val fontSize = (args["fontSize"] as? Number)?.toFloat()?.coerceIn(12f, 48f) ?: 22f
         val colorHex = (args["colorHex"] as? Number)?.toLong()?.toInt() ?: Color.WHITE
         val opacity = (args["backgroundOpacity"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.65f
-        playerView.subtitleView?.let { applySubtitleViewStyle(it, fontSize, colorHex, opacity) }
-        applySubtitleViewStyle(customSubtitleView, fontSize, colorHex, opacity)
+        val bgAlpha = (opacity * 255f).toInt().coerceIn(0, 255)
+        val rawBgColor = (args["backgroundColor"] as? Number)?.toLong()?.toInt()
+        val resolvedBgColor = when {
+            rawBgColor == null -> Color.argb(bgAlpha, 0, 0, 0)
+            rawBgColor == 0 -> Color.TRANSPARENT
+            (rawBgColor ushr 24) == 0 -> Color.argb(
+                bgAlpha,
+                Color.red(rawBgColor),
+                Color.green(rawBgColor),
+                Color.blue(rawBgColor),
+            )
+            else -> rawBgColor
+        }
+        val outlineEnabled = (args["outlineEnabled"] as? Boolean) ?: true
+        val resolvedEdgeType = when ((args["edgeType"] as? String)?.trim()?.lowercase(Locale.ROOT)) {
+            "none" -> CaptionStyleCompat.EDGE_TYPE_NONE
+            "shadow", "drop_shadow" -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+            "outline" -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+            "raised" -> CaptionStyleCompat.EDGE_TYPE_RAISED
+            "depressed" -> CaptionStyleCompat.EDGE_TYPE_DEPRESSED
+            else -> if (outlineEnabled) {
+                CaptionStyleCompat.EDGE_TYPE_OUTLINE
+            } else {
+                CaptionStyleCompat.EDGE_TYPE_NONE
+            }
+        }
+        val resolvedTypeface = when ((args["fontFamily"] as? String)?.trim()?.lowercase(Locale.ROOT)) {
+            "sans", "sans-serif" -> Typeface.SANS_SERIF
+            "serif" -> Typeface.SERIF
+            "rounded" -> Typeface.create("sans-serif-rounded", Typeface.NORMAL)
+            "mono", "monospace" -> Typeface.MONOSPACE
+            else -> null
+        }
+        playerView.subtitleView?.let {
+            applySubtitleViewStyle(
+                subtitleView = it,
+                fontSize = fontSize,
+                colorHex = colorHex,
+                backgroundColor = resolvedBgColor,
+                edgeType = resolvedEdgeType,
+                typeface = resolvedTypeface,
+            )
+        }
+        applySubtitleViewStyle(
+            subtitleView = customSubtitleView,
+            fontSize = fontSize,
+            colorHex = colorHex,
+            backgroundColor = resolvedBgColor,
+            edgeType = resolvedEdgeType,
+            typeface = resolvedTypeface,
+        )
     }
 
     private fun applySubtitleViewStyle(
         subtitleView: SubtitleView,
         fontSize: Float,
         colorHex: Int,
-        opacity: Float,
+        backgroundColor: Int,
+        edgeType: Int,
+        typeface: Typeface?,
     ) {
-        val bgAlpha = (opacity * 255f).toInt().coerceIn(0, 255)
-        val bgColor = Color.argb(bgAlpha, 0, 0, 0)
         val captionStyle = CaptionStyleCompat(
             colorHex,
-            bgColor,
+            backgroundColor,
             Color.TRANSPARENT,
-            CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+            edgeType,
             Color.BLACK,
-            null,
+            typeface,
         )
         subtitleView.setStyle(captionStyle)
         subtitleView.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, fontSize)
+    }
+
+    fun setVideoTrackDisabled(disabled: Boolean): Boolean {
+        if (isDisposed) return false
+        isVideoTrackDisabled = disabled
+        val player = exoPlayer ?: return false
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, disabled)
+            .build()
+        emitCurrentState()
+        return true
+    }
+
+    fun setEqualizerBands(gainsDb: List<Double>): Boolean {
+        if (isDisposed) return false
+        equalizerGainsDb = gainsDb.map { value ->
+            if (value.isFinite()) value.coerceIn(-12.0, 12.0) else 0.0
+        }
+        val sessionId = exoPlayer?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
+        return applyEqualizerToSession(sessionId)
+    }
+
+    private fun releaseEqualizer() {
+        try {
+            equalizer?.enabled = false
+        } catch (_: Throwable) {
+        }
+        try {
+            equalizer?.release()
+        } catch (_: Throwable) {
+        }
+        equalizer = null
+        equalizerSessionId = C.AUDIO_SESSION_ID_UNSET
+    }
+
+    private fun applyEqualizerToSession(sessionId: Int): Boolean {
+        if (isDisposed) return false
+        val gains = equalizerGainsDb
+        if (gains.isEmpty() || gains.all { abs(it) < 0.05 }) {
+            releaseEqualizer()
+            return true
+        }
+        if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) {
+            return true
+        }
+        return try {
+            if (equalizer == null || equalizerSessionId != sessionId) {
+                releaseEqualizer()
+                equalizer = Equalizer(0, sessionId)
+                equalizerSessionId = sessionId
+            }
+            val eq = equalizer ?: return false
+            val bandCount = eq.numberOfBands.toInt()
+            if (bandCount <= 0) {
+                releaseEqualizer()
+                return false
+            }
+            val range = eq.bandLevelRange
+            val minLevel = range.getOrNull(0)?.toInt() ?: -1200
+            val maxLevel = range.getOrNull(1)?.toInt() ?: 1200
+            for (bandIndex in 0 until bandCount) {
+                val targetDb = if (bandCount == gains.size) {
+                    gains[bandIndex]
+                } else {
+                    val centerHz = eq.getCenterFreq(bandIndex.toShort()) / 1000.0
+                    if (centerHz > 0.0) {
+                        interpolateEqGainDb(centerHz, gains)
+                    } else {
+                        val mappedIndex = ((bandIndex.toDouble() / maxOf(bandCount - 1, 1)) *
+                            (gains.size - 1)).roundToInt().coerceIn(0, gains.lastIndex)
+                        gains[mappedIndex]
+                    }
+                }
+                val levelMb = (targetDb * 100.0).roundToInt().coerceIn(minLevel, maxLevel).toShort()
+                eq.setBandLevel(bandIndex.toShort(), levelMb)
+            }
+            eq.enabled = true
+            true
+        } catch (_: Throwable) {
+            releaseEqualizer()
+            false
+        }
+    }
+
+    private fun interpolateEqGainDb(centerHz: Double, uiGains: List<Double>): Double {
+        if (uiGains.isEmpty()) return 0.0
+        if (uiGains.size == 1) return uiGains[0]
+        val count = minOf(uiGains.size, UI_EQ_FREQUENCIES_HZ.size)
+        if (centerHz <= UI_EQ_FREQUENCIES_HZ[0]) return uiGains[0]
+        if (centerHz >= UI_EQ_FREQUENCIES_HZ[count - 1]) return uiGains[count - 1]
+        val logCenter = ln(centerHz)
+        for (i in 0 until count - 1) {
+            val f0 = UI_EQ_FREQUENCIES_HZ[i]
+            val f1 = UI_EQ_FREQUENCIES_HZ[i + 1]
+            if (centerHz in f0..f1) {
+                val t = (logCenter - ln(f0)) / (ln(f1) - ln(f0))
+                return uiGains[i] + (uiGains[i + 1] - uiGains[i]) * t
+            }
+        }
+        return uiGains[count - 1]
+    }
+
+    fun captureFrame(onResult: (ByteArray?) -> Unit) {
+        if (isDisposed || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            onResult(null)
+            return
+        }
+        val videoSurface = playerView.videoSurfaceView
+        if (videoSurface is SurfaceView) {
+            val surface = videoSurface.holder?.surface
+            if (surface == null || !surface.isValid || videoSurface.width <= 0 || videoSurface.height <= 0) {
+                onResult(null)
+                return
+            }
+            val (targetWidth, targetHeight) = resolveCaptureDimensions(videoSurface)
+            if (targetWidth <= 0 || targetHeight <= 0) {
+                onResult(null)
+                return
+            }
+            val bitmap = try {
+                Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+            } catch (_: OutOfMemoryError) {
+                onResult(null)
+                return
+            } catch (_: IllegalArgumentException) {
+                onResult(null)
+                return
+            }
+            try {
+                PixelCopy.request(
+                    videoSurface,
+                    bitmap,
+                    { copyResult ->
+                        if (copyResult == PixelCopy.SUCCESS && !isDisposed) {
+                            encodeBitmapPngAsync(bitmap, onResult)
+                        } else {
+                            bitmap.recycle()
+                            onResult(null)
+                        }
+                    },
+                    mainHandler,
+                )
+            } catch (_: IllegalArgumentException) {
+                bitmap.recycle()
+                onResult(null)
+            } catch (_: Exception) {
+                bitmap.recycle()
+                onResult(null)
+            }
+            return
+        }
+        if (videoSurface is TextureView) {
+            val bitmap = videoSurface.bitmap
+            if (bitmap == null) {
+                onResult(null)
+                return
+            }
+            encodeBitmapPngAsync(bitmap, onResult)
+            return
+        }
+        onResult(null)
+    }
+
+    private fun resolveCaptureDimensions(surfaceView: SurfaceView): Pair<Int, Int> {
+        val videoSize = exoPlayer?.videoSize
+        val rawW = if (videoSize != null && videoSize.width > 0 && videoSize.height > 0) {
+            videoSize.width
+        } else {
+            surfaceView.width
+        }
+        val rawH = if (videoSize != null && videoSize.width > 0 && videoSize.height > 0) {
+            videoSize.height
+        } else {
+            surfaceView.height
+        }
+        if (rawW <= 0 || rawH <= 0) return 0 to 0
+        val maxDim = maxOf(rawW, rawH)
+        if (maxDim <= MAX_CAPTURE_DIMENSION) return rawW to rawH
+        val scale = MAX_CAPTURE_DIMENSION.toDouble() / maxDim.toDouble()
+        return (rawW * scale).roundToInt().coerceAtLeast(1) to
+            (rawH * scale).roundToInt().coerceAtLeast(1)
+    }
+
+    private fun encodeBitmapPngAsync(bitmap: Bitmap, onResult: (ByteArray?) -> Unit) {
+        try {
+            subtitleExecutor.execute {
+                val bytes = try {
+                    ByteArrayOutputStream().use { out ->
+                        if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                            out.toByteArray()
+                        } else {
+                            null
+                        }
+                    }
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    bitmap.recycle()
+                }
+                mainHandler.post { onResult(bytes) }
+            }
+        } catch (_: RejectedExecutionException) {
+            bitmap.recycle()
+            onResult(null)
+        }
     }
 
     fun selectVideoQuality(maxHeight: Int?) {
@@ -1408,6 +1737,7 @@ class Media3PlayerPlatformView(
         mainHandler.removeCallbacksAndMessages(null)
         subtitleExecutor.shutdownNow()
         releaseLoudnessEnhancer()
+        releaseEqualizer()
         customSubtitleView.setCues(emptyList())
         playerView.player = null
         exoPlayer?.let { player ->

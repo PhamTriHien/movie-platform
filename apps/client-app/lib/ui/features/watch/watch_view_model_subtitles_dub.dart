@@ -2,15 +2,64 @@ part of 'watch_view_model.dart';
 
 extension WatchViewModelSubtitlesDub on WatchViewModel {
   Future<void> updateSubtitleStyle(SubtitleStyleConfig style) async {
-    _subtitleStyle = style;
-    await _playerEngine.setSubtitleStyle(style);
+    final normalizedEdge = AppSettings.allowedSubtitleEdgeStyles
+            .contains(style.edgeStyle)
+        ? style.edgeStyle
+        : (style.outlineEnabled ? 'outline' : 'none');
+    final normalizedFont = AppSettings.allowedSubtitleFontFamilies
+            .contains(style.fontFamily)
+        ? style.fontFamily
+        : 'sans';
+    final effectiveOutline = normalizedEdge == 'none'
+        ? false
+        : (normalizedEdge == 'outline' ? true : style.outlineEnabled);
+    final resolvedStyle = style.copyWith(
+      fontFamily: normalizedFont,
+      edgeStyle: normalizedEdge,
+      outlineEnabled: effectiveOutline,
+      backgroundColorHex: style.backgroundColorHex & 0x00FFFFFF,
+    );
+    _subtitleStyle = resolvedStyle;
+    await _playerEngine.setSubtitleStyle(resolvedStyle);
     _scheduleSettingsSave(
       (s) => s.copyWith(
-        subtitleFontSize: style.fontSize,
-        subtitleColorHex: style.colorHex,
-        subtitleBgOpacity: style.backgroundOpacity,
-        subtitleOutlineEnabled: style.outlineEnabled,
-        subtitleBottomOffset: style.bottomOffset,
+        subtitleFontSize: resolvedStyle.fontSize,
+        subtitleColorHex: resolvedStyle.colorHex,
+        subtitleBgOpacity: resolvedStyle.backgroundOpacity,
+        subtitleOutlineEnabled: resolvedStyle.outlineEnabled,
+        subtitleBottomOffset: resolvedStyle.bottomOffset,
+        subtitleFontFamily: resolvedStyle.fontFamily,
+        subtitleEdgeStyle: resolvedStyle.edgeStyle,
+        subtitleBackgroundColorHex: resolvedStyle.backgroundColorHex,
+      ),
+    );
+    if (!_disposed) {
+      _notifyStateChanged();
+    }
+  }
+
+  void updateSecondarySubtitleStyle({
+    double? scale,
+    int? colorHex,
+  }) {
+    var changed = false;
+    if (scale != null && scale.isFinite) {
+      final clamped = scale.clamp(0.5, 1.5).toDouble();
+      if ((clamped - secondarySubtitleScale).abs() > 0.005) {
+        secondarySubtitleScale = clamped;
+        changed = true;
+      }
+    }
+    if (colorHex != null && colorHex != secondarySubtitleColorHex) {
+      secondarySubtitleColorHex = colorHex;
+      changed = true;
+    }
+    if (!changed) return;
+    onUserInteraction();
+    _scheduleSettingsSave(
+      (s) => s.copyWith(
+        secondarySubtitleScale: secondarySubtitleScale,
+        secondarySubtitleColorHex: secondarySubtitleColorHex,
       ),
     );
     if (!_disposed) {
@@ -168,6 +217,7 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
 
   Future<void> resetSubtitleDelay() async {
     subtitleDelaySeconds = 0.0;
+    subtitleAutoSyncMessage = null;
     if (isAiDubbingEnabled && !_isAiDubSpeaking) {
       _spokenCueKeys.clear();
       _lastSpokenCueStartSeconds = -1.0;
@@ -182,6 +232,137 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
     if (!_disposed) {
       _notifyStateChanged();
     }
+  }
+
+  String _formatSignedDelaySeconds(double seconds) {
+    if (seconds.abs() < 0.05) return '0.0s';
+    final sign = seconds > 0 ? '+' : '';
+    return '$sign${seconds.toStringAsFixed(1)}s';
+  }
+
+  Future<void> _applyCalibratedSubtitleDelay(double nextSeconds) async {
+    subtitleDelaySeconds =
+        ((nextSeconds * 10).round() / 10.0).clamp(-10.0, 10.0).toDouble();
+    if (isAiDubbingEnabled && !_isAiDubSpeaking) {
+      _spokenCueKeys.clear();
+      _lastSpokenCueStartSeconds = -1.0;
+      _lastSpokenCueEndSeconds = -1.0;
+      _lastSpokenNormalizedText = null;
+    }
+    await _playerEngine.setSubtitleDelay(subtitleDelaySeconds);
+    _updateSecondarySubtitleText(playerSnapshot.position);
+    _updatePrimarySubtitleText(playerSnapshot.position);
+    _persistEpisodeSubtitleDelay(subtitleDelaySeconds, immediate: true);
+  }
+
+  Future<SubtitleAutoSyncResult?> autoSyncCurrentSubtitle() async {
+    final track = selectedSubtitle;
+    if (_disposed ||
+        isAutoSyncingSubtitles ||
+        track == null ||
+        !capabilities.supportsSubtitles) {
+      return null;
+    }
+    isAutoSyncingSubtitles = true;
+    subtitleAutoSyncMessage = null;
+    onUserInteraction();
+    _notifyStateChanged();
+    try {
+      final rawStream = activeSource?.directManifestUrl.trim() ??
+          activeSession?.directManifestUrl.trim() ??
+          activeSession?.manifestUrl.trim();
+      final streamUrl = (rawStream != null && rawStream.isNotEmpty)
+          ? _resolvePlayableUrl(rawStream)
+          : null;
+      final rawSubUrl = track.url.trim();
+      final isHttpSub = rawSubUrl.startsWith('http://') ||
+          rawSubUrl.startsWith('https://') ||
+          rawSubUrl.startsWith('/v1/');
+      final vttUrl = isHttpSub ? _resolvePlayableUrl(rawSubUrl) : null;
+      String? vttText;
+      if (!isHttpSub && rawSubUrl.isNotEmpty) {
+        vttText = await PlatformInfo.readLocalFileText(rawSubUrl);
+      }
+      final result = await _playbackRepository.autoSyncSubtitles(
+        streamUrl: streamUrl,
+        episodeId: currentEpisode?.id,
+        vttUrl: vttUrl,
+        vttText: vttText,
+        sourceId: selectedSourceId,
+        titleSlug: detail?.slug ?? slug,
+      );
+      if (_disposed) return result;
+      await _applyCalibratedSubtitleDelay(result.shiftSeconds);
+      final delayText = _formatSignedDelaySeconds(subtitleDelaySeconds);
+      final confPct = (result.confidence * 100).round();
+      final message = confPct > 0
+          ? 'Đã căn lệch tự động: $delayText (độ khớp $confPct%)'
+          : 'Đã căn lệch tự động: $delayText';
+      subtitleAutoSyncMessage = message;
+      _showPlayerNotice(message);
+      return result;
+    } catch (e) {
+      if (!_disposed) {
+        final err = formatUserError(e);
+        subtitleAutoSyncMessage = err;
+        _showPlayerNotice(err);
+      }
+      return null;
+    } finally {
+      if (!_disposed) {
+        isAutoSyncingSubtitles = false;
+        _notifyStateChanged();
+      }
+    }
+  }
+
+  Future<bool> calibrateSubtitleDelayToCurrentLine() async {
+    final track = selectedSubtitle;
+    if (_disposed || track == null || !capabilities.supportsSubtitles) {
+      return false;
+    }
+    onUserInteraction();
+    if (primarySubtitleCues.isEmpty) {
+      await _loadPrimarySubtitleCues(track);
+      if (_disposed) return false;
+    }
+    if (primarySubtitleCues.isEmpty) {
+      const msg = 'Chưa có dữ liệu dòng phụ đề để căn chỉnh.';
+      subtitleAutoSyncMessage = msg;
+      _showPlayerNotice(msg);
+      _notifyStateChanged();
+      return false;
+    }
+    final posSec = playerSnapshot.position.inMilliseconds / 1000.0;
+    final effectiveSec = posSec - subtitleDelaySeconds;
+    SubtitleCue? activeCue;
+    SubtitleCue? nearestCue;
+    var bestDistance = double.infinity;
+    for (final cue in primarySubtitleCues) {
+      if (cue.startSeconds <= effectiveSec && effectiveSec <= cue.endSeconds) {
+        activeCue = cue;
+        break;
+      }
+      final dist = effectiveSec < cue.startSeconds
+          ? (cue.startSeconds - effectiveSec)
+          : (effectiveSec - cue.endSeconds);
+      if (dist < bestDistance) {
+        bestDistance = dist;
+        nearestCue = cue;
+      }
+    }
+    final targetCue = activeCue ?? nearestCue;
+    if (targetCue == null) return false;
+    final rawShift = posSec - targetCue.startSeconds;
+    await _applyCalibratedSubtitleDelay(rawShift);
+    final delayText = _formatSignedDelaySeconds(subtitleDelaySeconds);
+    final message = 'Đã khớp dòng phụ đề hiện tại ($delayText)';
+    subtitleAutoSyncMessage = message;
+    _showPlayerNotice(message);
+    if (!_disposed) {
+      _notifyStateChanged();
+    }
+    return true;
   }
 
   void _clearSecondarySubtitleState() {

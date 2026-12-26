@@ -33,10 +33,12 @@ import {
   saveStoryBibleGlossary,
 } from './story-bible-store.service.js';
 import {
+  autoSyncSubtitles,
   convertWebVttToSrt,
   createCustomVietsubTrack,
   getCachedCustomVtt,
   serveSignedSubtitleVtt,
+  shiftWebVttText,
 } from './subtitle.service.js';
 import {
   getTrickplayStatus,
@@ -353,13 +355,26 @@ playbackRouter.get('/embed-frame', (req, res) => {
   return res.status(200).send(html);
 });
 
+function parseSubtitleShiftQuery(rawShift) {
+  if (rawShift === undefined || rawShift === null || rawShift === '') {
+    return undefined;
+  }
+  const parsed = Number(rawShift);
+  if (!Number.isFinite(parsed)) {
+    throw new HttpError(400, 'shift must be a finite number between -30 and 30');
+  }
+  const clamped = Math.max(-30, Math.min(30, parsed));
+  return Math.round(clamped * 1000) / 1000;
+}
+
 playbackRouter.get('/subtitles/vtt', async (req, res) => {
   const token = typeof req.query.token === 'string' ? req.query.token : '';
   if (!token) {
     throw new HttpError(400, 'Missing token query parameter');
   }
 
-  const vtt = await serveSignedSubtitleVtt(token);
+  const shiftSeconds = parseSubtitleShiftQuery(req.query.shift);
+  const vtt = await serveSignedSubtitleVtt(token, { shiftSeconds });
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
@@ -393,7 +408,13 @@ playbackRouter.get('/subtitles/export', async (req, res) => {
     throw new HttpError(400, 'format must be srt or vtt');
   }
 
-  const vtt = cacheId ? getCachedCustomVtt(cacheId) : await serveSignedSubtitleVtt(token);
+  const shiftSeconds = parseSubtitleShiftQuery(req.query.shift);
+  let vtt = cacheId
+    ? getCachedCustomVtt(cacheId)
+    : await serveSignedSubtitleVtt(token, { shiftSeconds });
+  if (cacheId && shiftSeconds) {
+    vtt = shiftWebVttText(vtt, shiftSeconds);
+  }
   const output = rawFormat === 'srt' ? convertWebVttToSrt(vtt) : vtt;
   const safeFilename = sanitizeExportFilename(req.query.filename);
   const contentType =
@@ -408,6 +429,22 @@ playbackRouter.get('/subtitles/export', async (req, res) => {
   res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}.${rawFormat}"`);
   res.setHeader('Cache-Control', 'no-store');
   return res.status(200).send(output);
+});
+
+playbackRouter.post('/subtitles/auto-sync', optionalAuth, async (req, res) => {
+  const body = req.body || {};
+  const result = await autoSyncSubtitles({
+    streamUrl: body.streamUrl ?? null,
+    episodeId: body.episodeId ?? null,
+    sourceId: body.sourceId ?? null,
+    titleSlug: body.titleSlug ?? null,
+    vttText: body.vttText ?? null,
+    vttUrl: body.vttUrl ?? null,
+    cueTimestamps: body.cueTimestamps ?? null,
+    speechIntervals: body.speechIntervals ?? null,
+    headers: body.headers ?? null,
+  });
+  return res.json(result);
 });
 
 playbackRouter.get('/subtitles/cached/:cacheId.vtt', (req, res) => {

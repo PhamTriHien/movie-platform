@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart' as mk;
@@ -9,6 +10,7 @@ import 'app_player_engine.dart';
 
 class DesktopMpvPlayerEngine implements AppPlayerEngine {
   static bool _mediaKitInitialized = false;
+  static const List<int> _eqFrequenciesHz = [60, 230, 910, 3600, 14000];
 
   mk.Player? _player;
   mkv.VideoController? _videoController;
@@ -23,6 +25,8 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
   SubtitleStyleConfig _subtitleStyle = const SubtitleStyleConfig();
   double _subtitleDelaySeconds = 0.0;
   String _audioEnhancementMode = 'normal';
+  List<double> _equalizerGainsDb = const [0.0, 0.0, 0.0, 0.0, 0.0];
+  bool _videoTrackDisabled = false;
   bool _disposed = false;
   int _loadEpoch = 0;
   int _pendingInitialSeekEpoch = 0;
@@ -60,8 +64,15 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     final controller = mkv.VideoController(player);
     _player = player;
     _videoController = controller;
-    if (_audioEnhancementMode != 'normal') {
-      await _applyAudioEnhancement();
+    if (_audioEnhancementMode != 'normal' ||
+        _equalizerGainsDb.any((g) => g.abs() >= 0.05)) {
+      await _applyAudioFilterChain();
+    }
+    if (_videoTrackDisabled) {
+      await _applyVideoTrackDisabled();
+    }
+    if (_subtitleStyle != const SubtitleStyleConfig()) {
+      await _applyMpvSubtitleStyle();
     }
     if (_aspectRatioPreset != 'default') {
       await _applyAspectRatioPreset();
@@ -306,6 +317,11 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       }
     }
 
+    if (_videoTrackDisabled) {
+      await _applyVideoTrackDisabled();
+      if (_disposed || loadEpoch != _loadEpoch) return;
+    }
+
     if (source.bufferProfile == PlayerBufferProfile.shorts &&
         !source.autoPlay) {
       await player.setVolume(0);
@@ -324,6 +340,10 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       play: source.autoPlay,
     );
     if (_disposed || loadEpoch != _loadEpoch) return;
+    if (_videoTrackDisabled) {
+      await _applyVideoTrackDisabled();
+      if (_disposed || loadEpoch != _loadEpoch) return;
+    }
     _loadOpenCompleted = true;
     if (initialSeek != null) {
       _pendingInitialSeek = initialSeek;
@@ -367,27 +387,78 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
       'loudness' || 'night' || 'boost' => normalized,
       _ => 'normal',
     };
-    await _applyAudioEnhancement();
+    await _applyAudioFilterChain();
   }
 
-  Future<void> _applyAudioEnhancement() async {
+  @override
+  Future<void> setVideoTrackDisabled(bool disabled) async {
+    _videoTrackDisabled = disabled;
+    await _applyVideoTrackDisabled();
+  }
+
+  Future<void> _applyVideoTrackDisabled() async {
     final player = _player;
     if (player == null || _disposed) return;
     final platform = player.platform;
     if (platform is! mk.NativePlayer) return;
     try {
-      switch (_audioEnhancementMode) {
-        case 'loudness':
-          await platform.setProperty('af', 'loudnorm=I=-16:TP=-1.5:LRA=11');
-        case 'night':
-          await platform.setProperty('af', 'dynaudnorm=f=150:g=15');
-        case 'boost':
-          await platform.setProperty('af', 'volume=6dB');
-        case 'normal':
-        default:
-          await platform.setProperty('af', '');
-      }
+      await platform.setProperty('vid', _videoTrackDisabled ? 'no' : 'auto');
     } catch (_) {}
+  }
+
+  @override
+  Future<void> setEqualizerBands(List<double> gainsDb) async {
+    _equalizerGainsDb = List<double>.generate(
+      _eqFrequenciesHz.length,
+      (i) {
+        if (i >= gainsDb.length) return 0.0;
+        final v = gainsDb[i];
+        return v.isFinite ? v.clamp(-12.0, 12.0).toDouble() : 0.0;
+      },
+      growable: false,
+    );
+    await _applyAudioFilterChain();
+  }
+
+  Future<void> _applyAudioFilterChain() async {
+    final player = _player;
+    if (player == null || _disposed) return;
+    final platform = player.platform;
+    if (platform is! mk.NativePlayer) return;
+    final filters = <String>[];
+    switch (_audioEnhancementMode) {
+      case 'loudness':
+        filters.add('loudnorm=I=-16:TP=-1.5:LRA=11');
+      case 'night':
+        filters.add('dynaudnorm=f=150:g=15');
+      case 'boost':
+        filters.add('volume=6dB');
+      case 'normal':
+      default:
+        break;
+    }
+    for (var i = 0; i < _eqFrequenciesHz.length; i += 1) {
+      final gain = i < _equalizerGainsDb.length ? _equalizerGainsDb[i] : 0.0;
+      if (gain.abs() >= 0.05) {
+        filters.add(
+          'equalizer=f=${_eqFrequenciesHz[i]}:t=q:w=1.2:g=${gain.toStringAsFixed(1)}',
+        );
+      }
+    }
+    try {
+      await platform.setProperty('af', filters.join(','));
+    } catch (_) {}
+  }
+
+  @override
+  Future<Uint8List?> captureFrame() async {
+    final player = _player;
+    if (player == null || _disposed) return null;
+    try {
+      return await player.screenshot(format: 'image/png');
+    } catch (_) {
+      return null;
+    }
   }
 
   String _normalizeSubtitleUri(String rawUrl) {
@@ -449,9 +520,58 @@ class DesktopMpvPlayerEngine implements AppPlayerEngine {
     await selectSubtitle(track);
   }
 
+  String _resolveEffectiveEdgeStyle(SubtitleStyleConfig style) {
+    final normalized = style.edgeStyle.trim().toLowerCase();
+    if (!style.outlineEnabled && normalized == 'outline') {
+      return 'none';
+    }
+    return switch (normalized) {
+      'none' || 'shadow' || 'outline' || 'raised' => normalized,
+      _ => style.outlineEnabled ? 'outline' : 'none',
+    };
+  }
+
+  Future<void> _applyMpvSubtitleStyle() async {
+    final player = _player;
+    if (player == null || _disposed) return;
+    final platform = player.platform;
+    if (platform is! mk.NativePlayer) return;
+    final style = _subtitleStyle;
+    final subFont = switch (style.fontFamily.trim().toLowerCase()) {
+      'serif' => 'Georgia',
+      'rounded' => 'Arial Rounded MT Bold',
+      'mono' => 'monospace',
+      _ => 'sans-serif',
+    };
+    final effectiveEdge = _resolveEffectiveEdgeStyle(style);
+    final (borderSize, shadowOffset) = switch (effectiveEdge) {
+      'none' => ('0', '0'),
+      'shadow' => ('0', '2.5'),
+      'raised' => ('1.5', '2.0'),
+      _ => ('3.0', '1.0'),
+    };
+    final alphaHex = (style.backgroundOpacity.clamp(0.0, 1.0) * 255.0)
+        .round()
+        .clamp(0, 255)
+        .toRadixString(16)
+        .padLeft(2, '0')
+        .toUpperCase();
+    final rgbHex = (style.backgroundColorHex & 0x00FFFFFF)
+        .toRadixString(16)
+        .padLeft(6, '0')
+        .toUpperCase();
+    try {
+      await platform.setProperty('sub-font', subFont);
+      await platform.setProperty('sub-border-size', borderSize);
+      await platform.setProperty('sub-shadow-offset', shadowOffset);
+      await platform.setProperty('sub-back-color', '#$alphaHex$rgbHex');
+    } catch (_) {}
+  }
+
   @override
   Future<void> setSubtitleStyle(SubtitleStyleConfig style) async {
     _subtitleStyle = style;
+    await _applyMpvSubtitleStyle();
   }
 
   @override
@@ -715,50 +835,100 @@ class _MpvSubtitleOverlay extends StatelessWidget {
         }
         final bottomPadding = 24.0 + style.bottomOffset.clamp(0.0, 120.0);
         final bgOpacity = style.backgroundOpacity.clamp(0.0, 1.0);
+        final bgBaseColor = Color(0xFF000000 | (style.backgroundColorHex & 0x00FFFFFF));
+        final (fontFamily, fontFallback) = switch (style.fontFamily.trim().toLowerCase()) {
+          'serif' => ('Georgia', const <String>['Times New Roman', 'serif']),
+          'rounded' => ('BeVietnamPro', const <String>['ui-rounded', 'Segoe UI', 'sans-serif']),
+          'mono' => ('Consolas', const <String>['Courier New', 'monospace']),
+          _ => ('BeVietnamPro', const <String>['sans-serif']),
+        };
+        final normalizedEdge = style.edgeStyle.trim().toLowerCase();
+        final effectiveEdge = (!style.outlineEnabled && normalizedEdge == 'outline')
+            ? 'none'
+            : switch (normalizedEdge) {
+                'none' || 'shadow' || 'outline' || 'raised' => normalizedEdge,
+                _ => style.outlineEnabled ? 'outline' : 'none',
+              };
         final baseStyle = TextStyle(
           height: 1.38,
           fontSize: style.fontSize.clamp(12.0, 48.0),
           fontWeight: style.fontWeight,
+          fontFamily: fontFamily,
+          fontFamilyFallback: fontFallback,
         );
 
-        final Widget textWidget = style.outlineEnabled
-            ? Stack(
-                alignment: Alignment.center,
-                children: [
-                  Text(
-                    text,
-                    textAlign: TextAlign.center,
-                    style: baseStyle.copyWith(
-                      foreground: Paint()
-                        ..style = PaintingStyle.stroke
-                        ..strokeWidth = 3.2
-                        ..strokeJoin = StrokeJoin.round
-                        ..color = const Color(0xEB000000),
-                    ),
-                  ),
-                  Text(
-                    text,
-                    textAlign: TextAlign.center,
-                    style: baseStyle.copyWith(
-                      color: Color(style.colorHex),
-                      shadows: const [
-                        Shadow(
-                          color: Color(0xCC000000),
-                          offset: Offset(0, 1.5),
-                          blurRadius: 3.5,
-                        ),
-                      ],
-                    ),
+        final Widget textWidget = switch (effectiveEdge) {
+          'none' => Text(
+              text,
+              textAlign: TextAlign.center,
+              style: baseStyle.copyWith(
+                color: Color(style.colorHex),
+              ),
+            ),
+          'shadow' => Text(
+              text,
+              textAlign: TextAlign.center,
+              style: baseStyle.copyWith(
+                color: Color(style.colorHex),
+                shadows: const [
+                  Shadow(
+                    color: Color(0xE6000000),
+                    offset: Offset(1.5, 2.0),
+                    blurRadius: 4.0,
                   ),
                 ],
-              )
-            : Text(
-                text,
-                textAlign: TextAlign.center,
-                style: baseStyle.copyWith(
-                  color: Color(style.colorHex),
+              ),
+            ),
+          'raised' => Text(
+              text,
+              textAlign: TextAlign.center,
+              style: baseStyle.copyWith(
+                color: Color(style.colorHex),
+                shadows: const [
+                  Shadow(
+                    color: Color(0x73FFFFFF),
+                    offset: Offset(-0.8, -0.8),
+                    blurRadius: 0.5,
+                  ),
+                  Shadow(
+                    color: Color(0xE6000000),
+                    offset: Offset(1.5, 2.0),
+                    blurRadius: 2.5,
+                  ),
+                ],
+              ),
+            ),
+          _ => Stack(
+              alignment: Alignment.center,
+              children: [
+                Text(
+                  text,
+                  textAlign: TextAlign.center,
+                  style: baseStyle.copyWith(
+                    foreground: Paint()
+                      ..style = PaintingStyle.stroke
+                      ..strokeWidth = 3.2
+                      ..strokeJoin = StrokeJoin.round
+                      ..color = const Color(0xEB000000),
+                  ),
                 ),
-              );
+                Text(
+                  text,
+                  textAlign: TextAlign.center,
+                  style: baseStyle.copyWith(
+                    color: Color(style.colorHex),
+                    shadows: const [
+                      Shadow(
+                        color: Color(0xCC000000),
+                        offset: Offset(0, 1.5),
+                        blurRadius: 3.5,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+        };
 
         return Align(
           alignment: Alignment.bottomCenter,
@@ -767,7 +937,7 @@ class _MpvSubtitleOverlay extends StatelessWidget {
             child: DecoratedBox(
               decoration: BoxDecoration(
                 color: bgOpacity > 0.005
-                    ? Colors.black.withValues(alpha: bgOpacity)
+                    ? bgBaseColor.withValues(alpha: bgOpacity)
                     : Colors.transparent,
                 borderRadius: BorderRadius.circular(6),
               ),
