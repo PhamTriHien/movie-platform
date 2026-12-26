@@ -7,7 +7,9 @@ import test from 'node:test';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../../app.js';
 import {
+  _setRedisPubSubForTests,
   closeAllSseConnections,
+  listOnlineDevices,
   subscribeUserEvents,
 } from '../../common/events.bus.js';
 import { resetRateLimitersForTests } from '../../common/security.middleware.js';
@@ -15,6 +17,7 @@ import { env } from '../../config/env.js';
 import {
   clearDeviceHandoffsForTests,
   getDeviceHandoffRecord,
+  isDeviceRevoked,
   registerUserDevice,
   revokeUserDevice,
   VALID_PLATFORMS,
@@ -283,7 +286,7 @@ test('Device Handoff & Remote Cast control plane supports expanded platforms, on
     assert.equal(offlineHandoff.delivered, 0);
     assert.equal(offlineHandoff.online, false);
 
-    // Revoked device rejected with 403
+    // Revoked device rejected with 403 by fingerprint AND by device UUID
     const revokedHandoffRes = await originalFetch(`${baseUrl}/v1/devices/handoff`, {
       method: 'POST',
       headers: {
@@ -296,6 +299,36 @@ test('Device Handoff & Remote Cast control plane supports expanded platforms, on
       }),
     });
     assert.equal(revokedHandoffRes.status, 403);
+
+    assert.equal(
+      await isDeviceRevoked({ userId: 'handoff-user-a', deviceFingerprint: revokedDevice.id }),
+      true
+    );
+    const revokedUuidHandoffRes = await originalFetch(`${baseUrl}/v1/devices/handoff`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        targetDeviceId: revokedDevice.id,
+        titleSlug: 'inception-2010',
+      }),
+    });
+    assert.equal(revokedUuidHandoffRes.status, 403);
+
+    const revokedUuidCmdRes = await originalFetch(
+      `${baseUrl}/v1/devices/${revokedDevice.id}/remote-command`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ command: 'pause' }),
+      }
+    );
+    assert.equal(revokedUuidCmdRes.status, 403);
 
     // 4. POST /v1/devices/:deviceId/remote-command validation & owner-only isolation
     const invalidCmdRes = await originalFetch(
@@ -353,6 +386,41 @@ test('Device Handoff & Remote Cast control plane supports expanded platforms, on
     assert.equal(tvCmdEvt.data.value, 15);
     assert.equal(tvCmdEvt.data.senderDeviceName, 'iPhone 16 Pro');
 
+    // Transport commands strip arbitrary value objects before SSE/Redis publication
+    const transportObjCmdRes = await originalFetch(
+      `${baseUrl}/v1/devices/fp-living-room-tv/remote-command`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          command: 'pause',
+          value: { malicious: true, nested: [1, 2, 3] },
+        }),
+      }
+    );
+    assert.equal(transportObjCmdRes.status, 200);
+    const pauseEvt = parseLastEvent(tvSse);
+    assert.equal(pauseEvt.event, 'remote_command');
+    assert.equal(pauseEvt.data.command, 'pause');
+    assert.equal(pauseEvt.data.value, null);
+
+    // Boolean/empty values rejected for numeric commands
+    const badVolumeRes = await originalFetch(
+      `${baseUrl}/v1/devices/fp-living-room-tv/remote-command`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ command: 'volume', value: '' }),
+      }
+    );
+    assert.equal(badVolumeRes.status, 400);
+
     // Cross-user isolation: User B sending remote command to same deviceId only reaches User B's TV, never User A's TV
     const tvWritesBefore = tvSse.writes.length;
     const userBCmdRes = await originalFetch(
@@ -370,8 +438,61 @@ test('Device Handoff & Remote Cast control plane supports expanded platforms, on
     assert.equal(tvSse.writes.length, tvWritesBefore);
     assert.equal(userBSse.writes.length, 2);
     assert.equal(parseLastEvent(userBSse).data.command, 'pause');
+
+    // Revoking an active device immediately closes its SSE streams (by fingerprint and by UUID)
+    const tvUuidSse = createMockSseRes();
+    subscribeUserEvents('handoff-user-a', tvUuidSse, {
+      deviceId: tvDevice.id,
+      deviceName: 'Sony Bravia UUID Stream',
+      platform: 'android_tv',
+    });
+    assert.equal(tvSse.writableEnded, false);
+    assert.equal(tvUuidSse.writableEnded, false);
+
+    const revokeRes = await originalFetch(`${baseUrl}/v1/devices/${tvDevice.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal(tvSse.writableEnded, true);
+    assert.equal(tvUuidSse.writableEnded, true);
+    assert.equal(webTabSse.writableEnded, false);
+    assert.equal(userBSse.writableEnded, false);
+    assert.equal(
+      listOnlineDevices('handoff-user-a').some(
+        (d) => d.deviceId === 'fp-living-room-tv' || d.deviceId === tvDevice.id
+      ),
+      false
+    );
+
+    // Async closeAllSseConnections awaits Redis pub/sub client shutdown
+    let pubQuitResolved = false;
+    let subQuitResolved = false;
+    _setRedisPubSubForTests({
+      pub: {
+        publish: async () => {},
+        quit: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          pubQuitResolved = true;
+        },
+      },
+      sub: {
+        on() {},
+        subscribe: async () => {},
+        unsubscribe: async () => {},
+        quit: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          subQuitResolved = true;
+        },
+      },
+    });
+    await closeAllSseConnections();
+    assert.equal(pubQuitResolved, true);
+    assert.equal(subQuitResolved, true);
+    _setRedisPubSubForTests(null);
   } finally {
-    closeAllSseConnections();
+    _setRedisPubSubForTests(null);
+    await closeAllSseConnections();
     clearDeviceHandoffsForTests();
     await new Promise((resolve) => server.close(resolve));
     globalThis.fetch = originalFetch;

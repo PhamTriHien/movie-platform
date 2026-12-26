@@ -45,8 +45,27 @@ class DesktopOfflineVault {
   final AesGcm _aesGcm = AesGcm.with256bits();
   final Uuid _uuid = const Uuid();
 
+  final Map<String, int> _activeEpisodeOps = <String, int>{};
   SecretKey? _cachedKey;
   bool _disposed = false;
+
+  String _beginEpisodeOp(String episodeId) {
+    final safeId = p.basename(episodeId.trim());
+    if (safeId.isNotEmpty) {
+      _activeEpisodeOps[safeId] = (_activeEpisodeOps[safeId] ?? 0) + 1;
+    }
+    return safeId;
+  }
+
+  void _endEpisodeOp(String safeId) {
+    if (safeId.isEmpty) return;
+    final next = (_activeEpisodeOps[safeId] ?? 1) - 1;
+    if (next <= 0) {
+      _activeEpisodeOps.remove(safeId);
+    } else {
+      _activeEpisodeOps[safeId] = next;
+    }
+  }
 
   void dispose() {
     if (_disposed) return;
@@ -274,6 +293,31 @@ class DesktopOfflineVault {
   }
 
   Future<String> downloadAndEncryptHls({
+    required String episodeId,
+    required String manifestUrl,
+    Map<String, String> headers = const {},
+    int? maxHeight,
+    void Function(int completed, int total)? onProgress,
+    bool Function()? isCancelled,
+    Future<void> Function()? waitIfPaused,
+  }) async {
+    final safeEpisodeId = _beginEpisodeOp(episodeId);
+    try {
+      return await _downloadAndEncryptHlsInternal(
+        episodeId: episodeId,
+        manifestUrl: manifestUrl,
+        headers: headers,
+        maxHeight: maxHeight,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+        waitIfPaused: waitIfPaused,
+      );
+    } finally {
+      _endEpisodeOp(safeEpisodeId);
+    }
+  }
+
+  Future<String> _downloadAndEncryptHlsInternal({
     required String episodeId,
     required String manifestUrl,
     Map<String, String> headers = const {},
@@ -611,6 +655,29 @@ class DesktopOfflineVault {
   }
 
   Future<String> downloadAndEncryptMp4({
+    required String episodeId,
+    required String mediaUrl,
+    Map<String, String> headers = const {},
+    void Function(int completed, int total)? onProgress,
+    bool Function()? isCancelled,
+    Future<void> Function()? waitIfPaused,
+  }) async {
+    final safeEpisodeId = _beginEpisodeOp(episodeId);
+    try {
+      return await _downloadAndEncryptMp4Internal(
+        episodeId: episodeId,
+        mediaUrl: mediaUrl,
+        headers: headers,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+        waitIfPaused: waitIfPaused,
+      );
+    } finally {
+      _endEpisodeOp(safeEpisodeId);
+    }
+  }
+
+  Future<String> _downloadAndEncryptMp4Internal({
     required String episodeId,
     required String mediaUrl,
     Map<String, String> headers = const {},
@@ -957,6 +1024,64 @@ class DesktopOfflineVault {
     );
   }
 
+  static final RegExp _assHeaderPattern = RegExp(
+    r'^\s*\[script info\]',
+    caseSensitive: false,
+    multiLine: true,
+  );
+  static final RegExp _srtTimingPattern = RegExp(
+    r'\d{1,2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2},\d{3}',
+  );
+  static final RegExp _vttTimingPattern = RegExp(
+    r'\d{1,2}:\d{2}(?::\d{2})?\.\d{3}\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?\.\d{3}',
+  );
+
+  static String detectSubtitleExtension({
+    required Uri uri,
+    required String content,
+  }) {
+    final normalizedContent =
+        content.replaceFirst(RegExp(r'^\uFEFF'), '').trimLeft();
+    final upperHead = normalizedContent.length > 16
+        ? normalizedContent.substring(0, 16).toUpperCase()
+        : normalizedContent.toUpperCase();
+    if (upperHead == 'WEBVTT' ||
+        upperHead.startsWith('WEBVTT ') ||
+        upperHead.startsWith('WEBVTT\t') ||
+        upperHead.startsWith('WEBVTT\r') ||
+        upperHead.startsWith('WEBVTT\n')) {
+      return 'vtt';
+    }
+    final sniffWindow = normalizedContent.length > 4096
+        ? normalizedContent.substring(0, 4096)
+        : normalizedContent;
+    if (_assHeaderPattern.hasMatch(sniffWindow)) {
+      return 'ass';
+    }
+    if (_srtTimingPattern.hasMatch(sniffWindow)) {
+      return 'srt';
+    }
+    if (_vttTimingPattern.hasMatch(sniffWindow)) {
+      return 'vtt';
+    }
+
+    final lowerPath = uri.path.toLowerCase();
+    if (lowerPath.endsWith('.ass') || lowerPath.endsWith('.ssa')) {
+      return 'ass';
+    }
+    if (lowerPath.endsWith('.srt')) {
+      return 'srt';
+    }
+    if (lowerPath.endsWith('.vtt')) {
+      return 'vtt';
+    }
+    final queryFmt = uri.queryParameters['format']?.trim().toLowerCase();
+    if (queryFmt == 'ass' || queryFmt == 'ssa') return 'ass';
+    if (queryFmt == 'srt') return 'srt';
+    if (queryFmt == 'vtt') return 'vtt';
+    return 'vtt';
+  }
+
   Future<String?> downloadOfflineSubtitle({
     required String episodeId,
     required String subtitleUrl,
@@ -972,26 +1097,34 @@ class DesktopOfflineVault {
         (uri.scheme != 'http' && uri.scheme != 'https')) {
       return null;
     }
-    final response = await _getWithRetry(
-      uri,
-      headers,
-      timeout: const Duration(seconds: 20),
-      errorPrefix: 'Tải phụ đề thất bại',
-      isCancelled: isCancelled,
-    );
-    final content = utf8.decode(response.bodyBytes, allowMalformed: true).trim();
-    if (content.isEmpty) return null;
+    final safeEpisodeId = _beginEpisodeOp(episodeId);
+    try {
+      final response = await _getWithRetry(
+        uri,
+        headers,
+        timeout: const Duration(seconds: 20),
+        errorPrefix: 'Tải phụ đề thất bại',
+        isCancelled: isCancelled,
+      );
+      final content =
+          utf8.decode(response.bodyBytes, allowMalformed: true).trim();
+      if (content.isEmpty) return null;
 
-    final episodeDir = await getEpisodeDirectory(episodeId);
-    final sanitizedLang = (language ?? '')
-        .trim()
-        .toLowerCase()
-        .replaceAll(RegExp(r'[^a-z0-9_-]'), '');
-    final fileName =
-        sanitizedLang.isEmpty ? 'subtitle.vtt' : 'subtitle_$sanitizedLang.vtt';
-    final targetFile = File(p.join(episodeDir.path, fileName));
-    await _writeStringAtomically(targetFile, content);
-    return targetFile.path;
+      final episodeDir = await getEpisodeDirectory(episodeId);
+      final sanitizedLang = (language ?? '')
+          .trim()
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9_-]'), '');
+      final ext = detectSubtitleExtension(uri: uri, content: content);
+      final fileName = sanitizedLang.isEmpty
+          ? 'subtitle.$ext'
+          : 'subtitle_$sanitizedLang.$ext';
+      final targetFile = File(p.join(episodeDir.path, fileName));
+      await _writeStringAtomically(targetFile, content);
+      return targetFile.path;
+    } finally {
+      _endEpisodeOp(safeEpisodeId);
+    }
   }
 
   Future<void> deleteLocalFile(String? filePath) async {
@@ -1044,6 +1177,32 @@ class DesktopOfflineVault {
       final safeEpisodeId = p.basename(episodeId);
       final dir = Directory(p.join(root.path, safeEpisodeId));
       return await _sumDirectorySizeBytes(dir);
+    } on FileSystemException {
+      return 0;
+    }
+  }
+
+  Future<int> pruneOrphanVaultDirectories(Set<String> validEpisodeIds) async {
+    try {
+      final root = await _resolveVaultRootIfExists();
+      if (root == null) return 0;
+      final safeValid = validEpisodeIds
+          .map((id) => p.basename(id.trim()))
+          .where((id) => id.isNotEmpty)
+          .toSet();
+      var pruned = 0;
+      await for (final entity in root.list(followLinks: false)) {
+        if (entity is! Directory) continue;
+        final dirName = p.basename(entity.path);
+        if (dirName.isEmpty || dirName.startsWith('.')) continue;
+        if (safeValid.contains(dirName)) continue;
+        if ((_activeEpisodeOps[dirName] ?? 0) > 0) continue;
+        try {
+          await entity.delete(recursive: true);
+          pruned += 1;
+        } catch (_) {}
+      }
+      return pruned;
     } on FileSystemException {
       return 0;
     }

@@ -1,7 +1,8 @@
-const CACHE_VERSION = 'movie-platform-v2';
+const CACHE_VERSION = 'movie-platform-v3';
 const APP_SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 const ACTIVE_CACHES = new Set([APP_SHELL_CACHE, RUNTIME_CACHE]);
+const MAX_RUNTIME_ENTRIES = 80;
 
 const PRECACHE_URLS = [
   './index.html',
@@ -44,20 +45,9 @@ function isExcludedRequest(url) {
   );
 }
 
-function isNetworkFirstEntrypoint(pathname) {
-  return NETWORK_FIRST_PATHS.has(pathname.toLowerCase());
-}
-
-function isCacheFirstStaticAsset(pathname) {
+function isNetworkFirstAppEntry(pathname) {
   const lower = pathname.toLowerCase();
-  if (
-    lower.startsWith('/canvaskit/') ||
-    lower.startsWith('/vendor/') ||
-    lower.startsWith('/assets/fonts/') ||
-    lower.startsWith('/assets/assets/fonts/') ||
-    lower.startsWith('/icons/') ||
-    lower === '/favicon.png'
-  ) {
+  if (NETWORK_FIRST_PATHS.has(lower)) {
     return true;
   }
   if (lower.endsWith('.part.js')) {
@@ -66,12 +56,41 @@ function isCacheFirstStaticAsset(pathname) {
   return /^\/main\.dart\.[^/]+\.wasm$/.test(lower);
 }
 
+function isCacheFirstStaticAsset(pathname) {
+  const lower = pathname.toLowerCase();
+  return (
+    lower.startsWith('/canvaskit/') ||
+    lower.startsWith('/vendor/') ||
+    lower.startsWith('/assets/fonts/') ||
+    lower.startsWith('/assets/assets/fonts/') ||
+    lower.startsWith('/icons/') ||
+    lower === '/favicon.png'
+  );
+}
+
+async function trimCacheEntries(cache, maxEntries) {
+  const keys = await cache.keys();
+  const overflow = keys.length - maxEntries;
+  if (overflow <= 0) {
+    return;
+  }
+  await Promise.all(keys.slice(0, overflow).map((key) => cache.delete(key)));
+}
+
 function cacheIfValid(cacheName, cacheKey, response) {
   if (response && response.status === 200 && response.type === 'basic') {
     const copy = response.clone();
     caches
       .open(cacheName)
-      .then((cache) => cache.put(cacheKey, copy))
+      .then(async (cache) => {
+        if (cacheName === RUNTIME_CACHE) {
+          await cache.delete(cacheKey).catch(() => false);
+        }
+        await cache.put(cacheKey, copy);
+        if (cacheName === RUNTIME_CACHE) {
+          await trimCacheEntries(cache, MAX_RUNTIME_ENTRIES);
+        }
+      })
       .catch(() => undefined);
   }
 }
@@ -155,7 +174,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (isNetworkFirstEntrypoint(url.pathname)) {
+  if (isNetworkFirstAppEntry(url.pathname)) {
     event.respondWith(
       fetch(request)
         .then((response) => {
@@ -176,10 +195,12 @@ self.addEventListener('fetch', (event) => {
         if (cached) {
           return cached;
         }
-        return fetch(request).then((response) => {
-          cacheIfValid(RUNTIME_CACHE, request, response);
-          return response;
-        });
+        return fetch(request)
+          .then((response) => {
+            cacheIfValid(RUNTIME_CACHE, request, response);
+            return response;
+          })
+          .catch(() => offlineResponse());
       })
     );
   }

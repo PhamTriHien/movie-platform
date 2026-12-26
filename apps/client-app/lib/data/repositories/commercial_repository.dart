@@ -96,6 +96,70 @@ class AdminHttpMetrics {
   }
 }
 
+class AdminHttpRouteMetric {
+  const AdminHttpRouteMetric({
+    required this.route,
+    required this.count,
+    required this.errorCount,
+    required this.avgMs,
+    required this.p95Ms,
+  });
+
+  final String route;
+  final int count;
+  final int errorCount;
+  final double avgMs;
+  final int p95Ms;
+
+  factory AdminHttpRouteMetric.fromJson(Map<String, dynamic> json) {
+    return AdminHttpRouteMetric(
+      route: (json['route'] ?? '').toString(),
+      count: (json['count'] as num?)?.toInt() ?? 0,
+      errorCount: (json['errorCount'] as num?)?.toInt() ?? 0,
+      avgMs: (json['avgMs'] as num?)?.toDouble() ?? 0.0,
+      p95Ms: (json['p95Ms'] as num?)?.round() ?? 0,
+    );
+  }
+
+  static List<AdminHttpRouteMetric> parseFromDiagnosticsPayload(Object? raw) {
+    if (raw is! Map) return const [];
+    final map =
+        raw is Map<String, dynamic> ? raw : Map<String, dynamic>.from(raw);
+    Object? rawRoutes;
+    final httpBlock = map['http'];
+    if (httpBlock is Map && httpBlock['routes'] is List) {
+      rawRoutes = httpBlock['routes'];
+    }
+    if (rawRoutes == null) {
+      final httpMetricsBlock = map['httpMetrics'];
+      if (httpMetricsBlock is Map && httpMetricsBlock['routes'] is List) {
+        rawRoutes = httpMetricsBlock['routes'];
+      }
+    }
+    if (rawRoutes == null) {
+      final diagBlock = map['diagnostics'];
+      if (diagBlock is Map) {
+        final nestedHttp = diagBlock['http'] ?? diagBlock['httpMetrics'];
+        if (nestedHttp is Map && nestedHttp['routes'] is List) {
+          rawRoutes = nestedHttp['routes'];
+        }
+      }
+    }
+    if (rawRoutes is! List) return const [];
+    return rawRoutes
+        .whereType<Map>()
+        .map(
+          (entry) => AdminHttpRouteMetric.fromJson(
+            entry is Map<String, dynamic>
+                ? entry
+                : Map<String, dynamic>.from(entry),
+          ),
+        )
+        .where((item) => item.route.isNotEmpty)
+        .toList(growable: false);
+  }
+}
+
 class AdminHlsPrewarmStats {
   const AdminHlsPrewarmStats({
     this.playlists = 0,
@@ -154,6 +218,7 @@ class AdminDiagnosticsSnapshot {
     required this.checks,
     required this.providers,
     required this.httpMetrics,
+    this.httpRouteMetrics = const [],
     required this.hlsPrewarm,
     required this.sse,
     required this.activePlaybackLeases,
@@ -166,6 +231,7 @@ class AdminDiagnosticsSnapshot {
   final Map<String, AdminServiceCheck> checks;
   final List<AdminProviderHealthItem> providers;
   final AdminHttpMetrics httpMetrics;
+  final List<AdminHttpRouteMetric> httpRouteMetrics;
   final AdminHlsPrewarmStats hlsPrewarm;
   final AdminSseStats sse;
   final int activePlaybackLeases;
@@ -194,7 +260,11 @@ class AdminDiagnosticsSnapshot {
         .toList(growable: false);
     final rawHttp = json['httpMetrics'] is Map
         ? Map<String, dynamic>.from(json['httpMetrics'] as Map)
-        : const <String, dynamic>{};
+        : (json['http'] is Map
+            ? Map<String, dynamic>.from(json['http'] as Map)
+            : const <String, dynamic>{});
+    final httpRouteMetrics =
+        AdminHttpRouteMetric.parseFromDiagnosticsPayload(json);
     final rawHls = json['hlsPrewarm'] is Map
         ? Map<String, dynamic>.from(json['hlsPrewarm'] as Map)
         : const <String, dynamic>{};
@@ -210,6 +280,7 @@ class AdminDiagnosticsSnapshot {
       checks: checks,
       providers: providers,
       httpMetrics: AdminHttpMetrics.fromJson(rawHttp),
+      httpRouteMetrics: httpRouteMetrics,
       hlsPrewarm: AdminHlsPrewarmStats.fromJson(rawHls),
       sse: AdminSseStats.fromJson(rawSse),
       activePlaybackLeases:

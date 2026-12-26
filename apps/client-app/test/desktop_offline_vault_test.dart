@@ -439,6 +439,136 @@ void main() {
         expect(clientClosed, isTrue);
       },
     );
+
+    test(
+      'detects real subtitle extension (.vtt, .srt, .ass) from sniffed content and URL path',
+      () async {
+        const srtContent =
+            '1\n00:00:01,000 --> 00:00:03,500\nPhụ đề SRT ngoại tuyến\n';
+        const assContent =
+            '[Script Info]\nTitle: Anime\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Xin chào ASS\n';
+        const vttContent =
+            'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nPhụ đề VTT\n';
+
+        final originServer =
+            await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        originServer.listen((request) async {
+          if (request.uri.path == '/subs/proxy' &&
+              request.uri.queryParameters['kind'] == 'srt') {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..write(srtContent);
+          } else if (request.uri.path == '/subs/proxy' &&
+              request.uri.queryParameters['kind'] == 'ass') {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..write(assContent);
+          } else if (request.uri.path == '/subs/proxy' &&
+              request.uri.queryParameters['kind'] == 'vtt') {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..write(vttContent);
+          } else {
+            request.response.statusCode = HttpStatus.notFound;
+          }
+          await request.response.close();
+        });
+
+        try {
+          final srtPath = await vault.downloadOfflineSubtitle(
+            episodeId: 'ep-fmt',
+            subtitleUrl:
+                'http://127.0.0.1:${originServer.port}/subs/proxy?kind=srt',
+            language: 'vi',
+          );
+          final assPath = await vault.downloadOfflineSubtitle(
+            episodeId: 'ep-fmt',
+            subtitleUrl:
+                'http://127.0.0.1:${originServer.port}/subs/proxy?kind=ass',
+            language: 'vi',
+          );
+          final vttPath = await vault.downloadOfflineSubtitle(
+            episodeId: 'ep-fmt',
+            subtitleUrl:
+                'http://127.0.0.1:${originServer.port}/subs/proxy?kind=vtt',
+            language: 'vi',
+          );
+
+          expect(srtPath, endsWith('subtitle_vi.srt'));
+          expect(assPath, endsWith('subtitle_vi.ass'));
+          expect(vttPath, endsWith('subtitle_vi.vtt'));
+          expect(await File(srtPath!).exists(), isTrue);
+          expect(await File(assPath!).exists(), isTrue);
+          expect(await File(vttPath!).exists(), isTrue);
+        } finally {
+          await originServer.close(force: true);
+        }
+      },
+    );
+
+    test(
+      'pruneOrphanVaultDirectories deletes orphan subdirs while preserving valid, regular files, and active downloads',
+      () async {
+        final validDir = Directory(p.join(tempDir.path, 'ep-valid'));
+        final orphan1 = Directory(p.join(tempDir.path, 'ep-orphan-1'));
+        final orphan2 = Directory(p.join(tempDir.path, 'ep-orphan-2'));
+        await validDir.create(recursive: true);
+        await orphan1.create(recursive: true);
+        await orphan2.create(recursive: true);
+        await File(p.join(validDir.path, 'playlist.m3u8')).writeAsString('#EXTM3U');
+        await File(p.join(orphan1.path, 'seg_00000.enc')).writeAsBytes([1, 2, 3]);
+        final dbFile = File(p.join(tempDir.path, 'offline.db'));
+        await dbFile.writeAsString('sqlite-placeholder');
+
+        final segBytes = Uint8List.fromList([0x47, 0x40, 0x00, 0x10, 1, 2]);
+        final originServer =
+            await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final hitActive = Completer<void>();
+        final releaseActive = Completer<void>();
+        originServer.listen((request) async {
+          if (request.uri.path == '/active/media.m3u8') {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..write('#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n');
+          } else if (request.uri.path == '/active/seg0.ts') {
+            if (!hitActive.isCompleted) hitActive.complete();
+            await releaseActive.future;
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..add(segBytes);
+          } else {
+            request.response.statusCode = HttpStatus.notFound;
+          }
+          await request.response.close();
+        });
+
+        try {
+          final activeDownloadFuture = vault.downloadAndEncryptHls(
+            episodeId: 'ep-active',
+            manifestUrl: 'http://127.0.0.1:${originServer.port}/active/media.m3u8',
+          );
+          await hitActive.future;
+
+          final pruned = await vault.pruneOrphanVaultDirectories({'ep-valid'});
+          expect(pruned, 2);
+          expect(await validDir.exists(), isTrue);
+          expect(await orphan1.exists(), isFalse);
+          expect(await orphan2.exists(), isFalse);
+          expect(await dbFile.exists(), isTrue);
+          expect(
+            await Directory(p.join(tempDir.path, 'ep-active')).exists(),
+            isTrue,
+          );
+
+          releaseActive.complete();
+          final playlistPath = await activeDownloadFuture;
+          expect(await File(playlistPath).exists(), isTrue);
+        } finally {
+          if (!releaseActive.isCompleted) releaseActive.complete();
+          await originServer.close(force: true);
+        }
+      },
+    );
   });
 }
 

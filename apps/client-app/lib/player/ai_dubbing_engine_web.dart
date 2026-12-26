@@ -21,6 +21,10 @@ class _CachedWebAudio {
 class WebAiDubbingEngine implements AiDubbingEngine {
   static const int _maxCachedBlobs = 32;
   static const int _maxConcurrentPrefetches = 2;
+  static const List<Duration> _retryDelays = <Duration>[
+    Duration(milliseconds: 250),
+    Duration(milliseconds: 600),
+  ];
 
   web.HTMLAudioElement? _audio;
   final Map<String, _CachedWebAudio> _blobUrlCache = <String, _CachedWebAudio>{};
@@ -28,6 +32,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       <String, Future<_CachedWebAudio?>>{};
   final List<String> _prefetchQueue = <String>[];
   final Set<String> _queuedPrefetchUrls = <String>{};
+  final Set<String> _activePrefetchUrls = <String>{};
   final Set<String> _promotedPrefetchUrls = <String>{};
   final Map<String, web.AbortController> _activePrefetchControllers =
       <String, web.AbortController>{};
@@ -48,7 +53,25 @@ class WebAiDubbingEngine implements AiDubbingEngine {
   double _effectiveClientRate() =>
       (_targetRate / _activeAppliedRate).clamp(0.5, 2.5).toDouble();
 
+  void _flushDeferredRevokes({String? keepUrl}) {
+    if (_deferredRevokeUrls.isEmpty) return;
+    final remaining = <String>[];
+    for (final url in _deferredRevokeUrls) {
+      if (keepUrl != null && url == keepUrl) {
+        remaining.add(url);
+        continue;
+      }
+      try {
+        web.URL.revokeObjectURL(url);
+      } catch (_) {}
+    }
+    _deferredRevokeUrls
+      ..clear()
+      ..addAll(remaining);
+  }
+
   void _completeActiveAudio({bool isError = false}) {
+    _flushDeferredRevokes();
     if (_disposed || _activeAudioToken == 0 || _activeAudioToken != _playToken) {
       return;
     }
@@ -134,6 +157,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
     if (_queuedPrefetchUrls.remove(url)) {
       _prefetchQueue.remove(url);
     }
+    _activePrefetchUrls.remove(url);
     _activePrefetchControllers.remove(url);
     if (markPromoted) {
       _promotedPrefetchUrls.add(url);
@@ -142,7 +166,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
 
   void _pumpPrefetchQueue() {
     while (!_disposed &&
-        _activePrefetchControllers.length < _maxConcurrentPrefetches &&
+        _activePrefetchUrls.length < _maxConcurrentPrefetches &&
         _prefetchQueue.isNotEmpty) {
       final nextUrl = _prefetchQueue.removeAt(0);
       _queuedPrefetchUrls.remove(nextUrl);
@@ -174,9 +198,8 @@ class WebAiDubbingEngine implements AiDubbingEngine {
     }
     final fetchUrl = isPrefetch ? _withPrefetchPriority(url) : url;
     final myCancelEpoch = _prefetchCancelEpoch;
-    final abortController = web.AbortController();
     if (isPrefetch) {
-      _activePrefetchControllers[url] = abortController;
+      _activePrefetchUrls.add(url);
     }
     bool isCancelledPrefetch() =>
         isPrefetch &&
@@ -185,56 +208,100 @@ class WebAiDubbingEngine implements AiDubbingEngine {
 
     late final Future<_CachedWebAudio?> task;
     task = () async {
-      final timeoutTimer = Timer(const Duration(seconds: 15), () {
-        try {
-          abortController.abort();
-        } catch (_) {}
-      });
       try {
-        if (_disposed || isCancelledPrefetch()) return null;
-        final response = await web.window
-            .fetch(
-              fetchUrl.toJS,
-              web.RequestInit(signal: abortController.signal),
-            )
-            .toDart;
-        if (!response.ok) return null;
-        if (_disposed || isCancelledPrefetch()) {
-          return null;
-        }
-        final rawRate = response.headers.get('x-tts-applied-rate');
-        final parsedRate = rawRate != null ? double.tryParse(rawRate.trim()) : null;
-        final appliedRate = (parsedRate != null && parsedRate.isFinite)
-            ? parsedRate.clamp(0.5, 2.5).toDouble()
-            : 1.0;
-        final blob = await response.blob().toDart;
-        if (_disposed || isCancelledPrefetch()) {
-          return null;
-        }
-        final objectUrl = web.URL.createObjectURL(blob);
-        _blobUrlCache.remove(url);
-        if (_blobUrlCache.length >= _maxCachedBlobs) {
-          final oldestKey = _blobUrlCache.keys.first;
-          final oldestEntry = _blobUrlCache.remove(oldestKey);
-          if (oldestEntry != null) {
-            if (_audio?.src != oldestEntry.blobUrl) {
-              try {
-                web.URL.revokeObjectURL(oldestEntry.blobUrl);
-              } catch (_) {}
+        for (var attempt = 0; attempt <= _retryDelays.length; attempt += 1) {
+          if (_disposed || isCancelledPrefetch()) return null;
+
+          final attemptController = web.AbortController();
+          var timedOut = false;
+          if (isPrefetch && !_promotedPrefetchUrls.contains(url)) {
+            _activePrefetchControllers[url] = attemptController;
+          }
+          final timeoutTimer = Timer(const Duration(seconds: 15), () {
+            timedOut = true;
+            try {
+              attemptController.abort();
+            } catch (_) {}
+          });
+
+          var shouldRetry = false;
+          try {
+            final response = await web.window
+                .fetch(
+                  fetchUrl.toJS,
+                  web.RequestInit(signal: attemptController.signal),
+                )
+                .toDart;
+            if (_disposed || isCancelledPrefetch()) {
+              return null;
+            }
+            if (!response.ok) {
+              final status = response.status;
+              if ((status == 429 || status == 408 || status >= 500) &&
+                  attempt < _retryDelays.length) {
+                shouldRetry = true;
+              } else {
+                return null;
+              }
             } else {
-              _deferredRevokeUrls.add(oldestEntry.blobUrl);
+              final rawRate = response.headers.get('x-tts-applied-rate');
+              final parsedRate =
+                  rawRate != null ? double.tryParse(rawRate.trim()) : null;
+              final appliedRate = (parsedRate != null && parsedRate.isFinite)
+                  ? parsedRate.clamp(0.5, 2.5).toDouble()
+                  : 1.0;
+              final blob = await response.blob().toDart;
+              if (_disposed || isCancelledPrefetch()) {
+                return null;
+              }
+              final objectUrl = web.URL.createObjectURL(blob);
+              _blobUrlCache.remove(url);
+              if (_blobUrlCache.length >= _maxCachedBlobs) {
+                final oldestKey = _blobUrlCache.keys.first;
+                final oldestEntry = _blobUrlCache.remove(oldestKey);
+                if (oldestEntry != null) {
+                  if (_audio?.src != oldestEntry.blobUrl) {
+                    try {
+                      web.URL.revokeObjectURL(oldestEntry.blobUrl);
+                    } catch (_) {}
+                  } else {
+                    _deferredRevokeUrls.add(oldestEntry.blobUrl);
+                  }
+                }
+              }
+              final entry = _CachedWebAudio(objectUrl, appliedRate);
+              _blobUrlCache[url] = entry;
+              return entry;
+            }
+          } catch (_) {
+            if (_disposed || isCancelledPrefetch()) {
+              return null;
+            }
+            if (attempt < _retryDelays.length &&
+                (timedOut || !attemptController.signal.aborted)) {
+              shouldRetry = true;
+            } else {
+              return null;
+            }
+          } finally {
+            timeoutTimer.cancel();
+            if (identical(_activePrefetchControllers[url], attemptController)) {
+              _activePrefetchControllers.remove(url);
             }
           }
+
+          if (shouldRetry) {
+            if (_disposed || isCancelledPrefetch()) return null;
+            await Future<void>.delayed(_retryDelays[attempt]);
+            if (_disposed || isCancelledPrefetch()) return null;
+          }
         }
-        final entry = _CachedWebAudio(objectUrl, appliedRate);
-        _blobUrlCache[url] = entry;
-        return entry;
+        return null;
       } catch (_) {
         return null;
       } finally {
-        timeoutTimer.cancel();
-        if (identical(_activePrefetchControllers[url], abortController)) {
-          _activePrefetchControllers.remove(url);
+        if (isPrefetch && myCancelEpoch == _prefetchCancelEpoch) {
+          _activePrefetchUrls.remove(url);
         }
         if (identical(_inFlightPrefetch[url], task)) {
           _inFlightPrefetch.remove(url);
@@ -327,6 +394,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       el.volume = volume.clamp(0.0, 1.0);
       el.defaultPlaybackRate = effective;
       el.src = resolvedSrc;
+      _flushDeferredRevokes(keepUrl: resolvedSrc);
       el.currentTime = 0;
       el.playbackRate = effective;
       el.preservesPitchFlag = preservePitch;
@@ -381,6 +449,11 @@ class WebAiDubbingEngine implements AiDubbingEngine {
     _prefetchCancelEpoch += 1;
     _prefetchQueue.clear();
     _queuedPrefetchUrls.clear();
+    final urls = _activePrefetchUrls.toList(growable: false);
+    _activePrefetchUrls.clear();
+    for (final url in urls) {
+      _inFlightPrefetch.remove(url);
+    }
     if (_activePrefetchControllers.isEmpty) return;
     final entries = _activePrefetchControllers.entries.toList(growable: false);
     _activePrefetchControllers.clear();
@@ -448,12 +521,7 @@ class WebAiDubbingEngine implements AiDubbingEngine {
       el.pause();
       el.removeAttribute('src');
     }
-    for (final url in _deferredRevokeUrls) {
-      try {
-        web.URL.revokeObjectURL(url);
-      } catch (_) {}
-    }
-    _deferredRevokeUrls.clear();
+    _flushDeferredRevokes();
   }
 
   @override

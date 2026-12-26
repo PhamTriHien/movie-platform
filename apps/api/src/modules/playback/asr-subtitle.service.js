@@ -1989,6 +1989,7 @@ export async function startProgressiveVietsubFromInput({
   titleSlug = null,
   context = null,
   startSeconds = 0,
+  ownerKey = null,
 } = {}) {
   const { cues } = await loadSubtitleCuesFromInput({ url, content });
   const mergedCtx = compactSubtitleContext({
@@ -2001,6 +2002,7 @@ export async function startProgressiveVietsubFromInput({
     label,
     apiPublicUrl,
     startSeconds,
+    ownerKey,
   });
 }
 

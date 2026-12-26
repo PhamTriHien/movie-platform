@@ -559,5 +559,122 @@ void main() {
       expect(completedCount, 1);
       }, _RealLoopbackHttpOverrides());
     });
+
+    test('Android singleton channel owner guard prevents Watch dispose from killing Shorts dubbing', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+
+        server.listen((HttpRequest req) async {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.set('content-type', 'audio/mpeg')
+            ..add(const <int>[0x49, 0x44, 0x33, 0x03, 0x00, 0x03]);
+          await req.response.close();
+        });
+
+        final nativeMethods = <String>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(androidDubChannel, (MethodCall call) async {
+          nativeMethods.add(call.method);
+          return true;
+        });
+
+        final watchEngine =
+            IoAiDubbingEngine(useAndroidNativeChannelOverride: true);
+        final shortsEngine =
+            IoAiDubbingEngine(useAndroidNativeChannelOverride: true);
+        addTearDown(() async {
+          await watchEngine.dispose();
+          await shortsEngine.dispose();
+        });
+
+        await watchEngine.playUrl(
+          'http://127.0.0.1:${server.port}/watch.mp3',
+          rate: 1.0,
+          preservePitch: true,
+          volume: 0.8,
+        );
+
+        var shortsCompleted = 0;
+        await shortsEngine.playUrl(
+          'http://127.0.0.1:${server.port}/shorts.mp3',
+          rate: 1.0,
+          preservePitch: true,
+          volume: 0.9,
+          onCompleted: () => shortsCompleted += 1,
+        );
+
+        // Watch dispose MUST NOT invoke native 'dispose' or clear Shorts's callback handler.
+        await watchEngine.dispose();
+        expect(nativeMethods, isNot(contains('dispose')));
+
+        final completedEnvelope = const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('onPlaybackState', {'state': 'completed'}),
+        );
+        await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(
+          androidDubChannel.name,
+          completedEnvelope,
+          (_) {},
+        );
+        expect(shortsCompleted, 1);
+
+        // Shorts is the active owner, so its dispose DOES release native resources.
+        await shortsEngine.dispose();
+        expect(nativeMethods.where((m) => m == 'dispose').length, 1);
+      }, _RealLoopbackHttpOverrides());
+    });
+
+    test('Android pause during in-flight playFile pauses immediately once playFile completes', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+
+        server.listen((HttpRequest req) async {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.set('content-type', 'audio/mpeg')
+            ..add(const <int>[0x49, 0x44, 0x33, 0x03, 0x00, 0x04]);
+          await req.response.close();
+        });
+
+        final playFileEntered = Completer<void>();
+        final playFileGate = Completer<void>();
+        final nativeSequence = <String>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(androidDubChannel, (MethodCall call) async {
+          nativeSequence.add(call.method);
+          if (call.method == 'playFile') {
+            if (!playFileEntered.isCompleted) playFileEntered.complete();
+            await playFileGate.future;
+            return null;
+          }
+          if (call.method == 'pause') return true;
+          return null;
+        });
+
+        final engine = IoAiDubbingEngine(useAndroidNativeChannelOverride: true);
+        addTearDown(engine.dispose);
+
+        final playFuture = engine.playUrl(
+          'http://127.0.0.1:${server.port}/race.mp3',
+          rate: 1.0,
+          preservePitch: true,
+          volume: 1.0,
+        );
+        await playFileEntered.future;
+
+        // Pause fires while playFile is still awaiting platform completion.
+        await engine.pause();
+        playFileGate.complete();
+        await playFuture;
+
+        // Post-await guard must issue a native pause after playFile finishes.
+        expect(nativeSequence.first, 'playFile');
+        expect(nativeSequence.last, 'pause');
+        expect(nativeSequence.where((m) => m == 'pause').length, greaterThanOrEqualTo(2));
+      }, _RealLoopbackHttpOverrides());
+    });
   });
 }

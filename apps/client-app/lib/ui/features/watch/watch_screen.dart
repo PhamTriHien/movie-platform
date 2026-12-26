@@ -99,6 +99,8 @@ class WatchScreen extends StatefulWidget {
     this.episodeId,
     this.offlineId,
     this.initialPartyCode,
+    this.initialResumeSeconds,
+    this.initialSourceId,
     required this.catalogRepository,
     required this.playbackRepository,
     required this.offlineRepository,
@@ -119,6 +121,8 @@ class WatchScreen extends StatefulWidget {
   final String? episodeId;
   final String? offlineId;
   final String? initialPartyCode;
+  final int? initialResumeSeconds;
+  final String? initialSourceId;
   final CatalogRepository catalogRepository;
   final PlaybackRepository playbackRepository;
   final OfflineRepository offlineRepository;
@@ -140,6 +144,7 @@ class WatchScreen extends StatefulWidget {
 
 class _WatchScreenState extends State<WatchScreen> {
   late WatchViewModel _viewModel;
+  GlobalKey _videoSurfaceKey = GlobalKey();
   _WatchOverlayPanel _activePanel = _WatchOverlayPanel.none;
   final ValueNotifier<IconData?> _centerFlashIconNotifier =
       ValueNotifier<IconData?>(null);
@@ -271,6 +276,8 @@ class _WatchScreenState extends State<WatchScreen> {
       initialEpisodeId: widget.episodeId,
       offlineId: widget.offlineId,
       initialPartyCode: widget.initialPartyCode,
+      initialResumeSeconds: widget.initialResumeSeconds,
+      initialSourceId: widget.initialSourceId,
       catalogRepository: widget.catalogRepository,
       playbackRepository: widget.playbackRepository,
       offlineRepository: widget.offlineRepository,
@@ -322,15 +329,40 @@ class _WatchScreenState extends State<WatchScreen> {
       _cancelTvScrub();
       _canvasDragMode = _CanvasDragMode.none;
       _horizontalSeekTarget = null;
+      _videoSurfaceKey = GlobalKey();
       _viewModel = _createViewModel()..initialize();
       _viewModel.remoteStopRequestedNotifier
           .addListener(_onRemoteStopRequested);
-    } else if (widget.initialPartyCode != oldWidget.initialPartyCode) {
-      final code = widget.initialPartyCode?.trim().toUpperCase();
-      if (code != null &&
-          code.isNotEmpty &&
-          _viewModel.watchPartyRoom?.code != code) {
-        unawaited(_viewModel.joinWatchParty(code: code));
+    } else {
+      if (widget.initialPartyCode != oldWidget.initialPartyCode) {
+        final code = widget.initialPartyCode?.trim().toUpperCase();
+        if (code != null &&
+            code.isNotEmpty &&
+            _viewModel.watchPartyRoom?.code != code) {
+          unawaited(_viewModel.joinWatchParty(code: code));
+        }
+      }
+      final nextSourceId = widget.initialSourceId?.trim();
+      final sourceChanged =
+          widget.initialSourceId != oldWidget.initialSourceId &&
+              nextSourceId != null &&
+              nextSourceId.isNotEmpty &&
+              nextSourceId != _viewModel.selectedSourceId;
+      final nextResume = widget.initialResumeSeconds;
+      final resumeChanged =
+          widget.initialResumeSeconds != oldWidget.initialResumeSeconds &&
+              nextResume != null &&
+              nextResume > 0;
+      if (sourceChanged) {
+        unawaited(
+          _viewModel.switchServer(nextSourceId).then((_) {
+            if (mounted && resumeChanged) {
+              unawaited(_viewModel.seekTo(Duration(seconds: nextResume)));
+            }
+          }),
+        );
+      } else if (resumeChanged) {
+        unawaited(_viewModel.seekTo(Duration(seconds: nextResume)));
       }
     }
   }
@@ -1095,6 +1127,7 @@ class _WatchScreenState extends State<WatchScreen> {
                 if (PlatformInfo.isWeb)
                   RepaintBoundary(
                     child: _viewModel.playerEngine.buildVideoView(
+                      key: _videoSurfaceKey,
                       fit: _viewModel.fitMode.boxFit,
                       subtitleStyle: _viewModel.subtitleStyle,
                     ),
@@ -1199,6 +1232,7 @@ class _WatchScreenState extends State<WatchScreen> {
   Widget _buildPictureInPictureView(BuildContext context) {
     final videoSurface = RepaintBoundary(
       child: _viewModel.playerEngine.buildVideoView(
+        key: _videoSurfaceKey,
         fit: _viewModel.fitMode.boxFit,
         subtitleStyle: _viewModel.subtitleStyle,
       ),
@@ -1319,6 +1353,7 @@ class _WatchScreenState extends State<WatchScreen> {
                         children: [
                           RepaintBoundary(
                             child: _viewModel.playerEngine.buildVideoView(
+                              key: _videoSurfaceKey,
                               fit: _viewModel.fitMode.boxFit,
                               subtitleStyle: _viewModel.subtitleStyle,
                             ),

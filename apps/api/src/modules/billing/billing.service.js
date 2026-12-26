@@ -656,26 +656,55 @@ export async function toggleAdminVoucher({ adminUserId, voucherId, isActive }) {
   return updated;
 }
 
-async function consumeVoucherUsage({ voucherId, userId, orderCode, discountVnd }) {
-  if (!voucherId) return;
+export async function consumeVoucherUsage(
+  { voucherId, userId, orderCode, discountVnd },
+  { client = null } = {}
+) {
+  if (!voucherId) return { consumed: false };
   if (env.hasDatabaseUrl) {
-    await withTransaction(async (client) => {
-      await client.query(
-        `UPDATE movie.vouchers SET used_count = used_count + 1, updated_at = now() WHERE id = $1`,
+    const runConsume = async (txClient) => {
+      const updateRes = await txClient.query(
+        `UPDATE movie.vouchers
+         SET used_count = used_count + 1, updated_at = now()
+         WHERE id = $1
+           AND is_active = true
+           AND (expires_at IS NULL OR expires_at > now())
+           AND (max_uses IS NULL OR used_count < max_uses)
+         RETURNING id`,
         [voucherId]
       );
-      await client.query(
+      if (updateRes.rowCount === 0) {
+        throw new HttpError(409, 'Voucher usage limit reached', 'Conflict');
+      }
+      await txClient.query(
         `INSERT INTO movie.voucher_redemptions (voucher_id, user_id, order_code, discount_vnd)
          VALUES ($1, $2, $3, $4)`,
         [voucherId, userId, orderCode, discountVnd]
       );
-    });
-    return;
+    };
+    if (client) {
+      await runConsume(client);
+    } else {
+      await withTransaction(runConsume);
+    }
+    return { consumed: true };
   }
 
   await billingLocalStore.mutate((state) => {
-    const voucher = (Array.isArray(state.vouchers) ? state.vouchers : []).find((v) => v.id === voucherId);
-    if (voucher) voucher.usedCount = (voucher.usedCount || 0) + 1;
+    const voucher = (Array.isArray(state.vouchers) ? state.vouchers : []).find(
+      (v) => v.id === voucherId
+    );
+    if (
+      !voucher ||
+      !voucher.isActive ||
+      (voucher.expiresAt && Date.parse(voucher.expiresAt) <= Date.now()) ||
+      (voucher.maxUses !== null &&
+        voucher.maxUses !== undefined &&
+        (Number(voucher.usedCount) || 0) >= voucher.maxUses)
+    ) {
+      throw new HttpError(409, 'Voucher usage limit reached', 'Conflict');
+    }
+    voucher.usedCount = (Number(voucher.usedCount) || 0) + 1;
     if (!Array.isArray(state.redemptions)) state.redemptions = [];
     state.redemptions.push({
       id: crypto.randomUUID(),
@@ -686,6 +715,62 @@ async function consumeVoucherUsage({ voucherId, userId, orderCode, discountVnd }
       redeemedAt: new Date().toISOString(),
     });
     return true;
+  });
+  return { consumed: true };
+}
+
+export async function releaseVoucherUsage(voucherId, { orderCode = null, client = null } = {}) {
+  if (!voucherId) return { released: false };
+  if (env.hasDatabaseUrl) {
+    const runRelease = async (txClient) => {
+      if (orderCode !== null && orderCode !== undefined) {
+        const deleted = await txClient.query(
+          `DELETE FROM movie.voucher_redemptions
+           WHERE voucher_id = $1 AND order_code = $2
+           RETURNING id`,
+          [voucherId, orderCode]
+        );
+        if (deleted.rowCount === 0) {
+          return { released: false };
+        }
+      }
+      const updated = await txClient.query(
+        `UPDATE movie.vouchers
+         SET used_count = GREATEST(used_count - 1, 0), updated_at = now()
+         WHERE id = $1
+         RETURNING id, used_count`,
+        [voucherId]
+      );
+      return {
+        released: updated.rowCount > 0,
+        usedCount: updated.rows[0]?.used_count ?? null,
+      };
+    };
+    if (client) {
+      return runRelease(client);
+    }
+    return withTransaction(runRelease);
+  }
+
+  return billingLocalStore.mutate((state) => {
+    if (orderCode !== null && orderCode !== undefined) {
+      if (!Array.isArray(state.redemptions)) state.redemptions = [];
+      const idx = state.redemptions.findIndex(
+        (r) => r.voucherId === voucherId && Number(r.orderCode) === Number(orderCode)
+      );
+      if (idx === -1) {
+        return { released: false };
+      }
+      state.redemptions.splice(idx, 1);
+    }
+    const voucher = (Array.isArray(state.vouchers) ? state.vouchers : []).find(
+      (v) => v.id === voucherId
+    );
+    if (!voucher) {
+      return { released: false };
+    }
+    voucher.usedCount = Math.max(0, (Number(voucher.usedCount) || 0) - 1);
+    return { released: true, usedCount: voucher.usedCount };
   });
 }
 
@@ -760,33 +845,38 @@ export async function createPayosCheckout({
   });
 
   if (env.hasDatabaseUrl) {
-    const insertResult = await query(
-      `INSERT INTO movie.payment_transactions (
-         user_id, plan_id, provider, order_code, provider_tx_id, idempotency_key,
-         amount_vnd, currency, status, checkout_url, qr_code
-       )
-       VALUES ($1, $2, 'payos', $3, $4, $5, $6, 'VND', 'pending', $7, $8)
-       RETURNING id, order_code, amount_vnd, checkout_url, qr_code`,
-      [
-        userId,
-        plan.id,
-        paymentLink.orderCode,
-        paymentLink.paymentLinkId,
-        idempotencyKey,
-        paymentLink.amountVnd,
-        paymentLink.checkoutUrl,
-        paymentLink.qrCode,
-      ]
-    );
-    if (appliedVoucher) {
-      await consumeVoucherUsage({
-        voucherId: appliedVoucher.voucherId,
-        userId,
-        orderCode: paymentLink.orderCode,
-        discountVnd: appliedVoucher.discountVnd,
-      });
-    }
-    const row = insertResult.rows[0];
+    const row = await withTransaction(async (client) => {
+      if (appliedVoucher) {
+        await consumeVoucherUsage(
+          {
+            voucherId: appliedVoucher.voucherId,
+            userId,
+            orderCode: paymentLink.orderCode,
+            discountVnd: appliedVoucher.discountVnd,
+          },
+          { client }
+        );
+      }
+      const insertResult = await client.query(
+        `INSERT INTO movie.payment_transactions (
+           user_id, plan_id, provider, order_code, provider_tx_id, idempotency_key,
+           amount_vnd, currency, status, checkout_url, qr_code
+         )
+         VALUES ($1, $2, 'payos', $3, $4, $5, $6, 'VND', 'pending', $7, $8)
+         RETURNING id, order_code, amount_vnd, checkout_url, qr_code`,
+        [
+          userId,
+          plan.id,
+          paymentLink.orderCode,
+          paymentLink.paymentLinkId,
+          idempotencyKey,
+          paymentLink.amountVnd,
+          paymentLink.checkoutUrl,
+          paymentLink.qrCode,
+        ]
+      );
+      return insertResult.rows[0];
+    });
     return {
       transactionId: row.id,
       orderCode: Number(row.order_code),
@@ -796,6 +886,15 @@ export async function createPayosCheckout({
       checkoutUrl: row.checkout_url,
       qrCode: row.qr_code ?? null,
     };
+  }
+
+  if (appliedVoucher) {
+    await consumeVoucherUsage({
+      voucherId: appliedVoucher.voucherId,
+      userId,
+      orderCode: paymentLink.orderCode,
+      discountVnd: appliedVoucher.discountVnd,
+    });
   }
 
   const txId = crypto.randomUUID();
@@ -810,6 +909,7 @@ export async function createPayosCheckout({
       provider: 'payos',
       orderCode: paymentLink.orderCode,
       amountVnd: paymentLink.amountVnd,
+      voucherId: appliedVoucher?.voucherId ?? null,
       status: 'pending',
       checkoutUrl: paymentLink.checkoutUrl,
       qrCode: paymentLink.qrCode ?? null,
@@ -818,15 +918,6 @@ export async function createPayosCheckout({
     });
     return true;
   });
-
-  if (appliedVoucher) {
-    await consumeVoucherUsage({
-      voucherId: appliedVoucher.voucherId,
-      userId,
-      orderCode: paymentLink.orderCode,
-      discountVnd: appliedVoucher.discountVnd,
-    });
-  }
 
   return {
     transactionId: txId,
@@ -1061,31 +1152,36 @@ export async function createTitleRentalCheckout({
   });
 
   if (env.hasDatabaseUrl) {
-    const res = await query(
-      `INSERT INTO movie.title_rentals (
-         user_id, title_slug, order_code, amount_vnd, rental_hours, status, checkout_url, qr_code
-       )
-       VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)
-       RETURNING id, order_code, amount_vnd, rental_hours, checkout_url, qr_code`,
-      [
-        userId,
-        cleanSlug,
-        paymentLink.orderCode,
-        paymentLink.amountVnd,
-        DEFAULT_RENTAL_HOURS,
-        paymentLink.checkoutUrl,
-        paymentLink.qrCode,
-      ]
-    );
-    if (appliedVoucher) {
-      await consumeVoucherUsage({
-        voucherId: appliedVoucher.voucherId,
-        userId,
-        orderCode: paymentLink.orderCode,
-        discountVnd: appliedVoucher.discountVnd,
-      });
-    }
-    const row = res.rows[0];
+    const row = await withTransaction(async (client) => {
+      if (appliedVoucher) {
+        await consumeVoucherUsage(
+          {
+            voucherId: appliedVoucher.voucherId,
+            userId,
+            orderCode: paymentLink.orderCode,
+            discountVnd: appliedVoucher.discountVnd,
+          },
+          { client }
+        );
+      }
+      const res = await client.query(
+        `INSERT INTO movie.title_rentals (
+           user_id, title_slug, order_code, amount_vnd, rental_hours, status, checkout_url, qr_code
+         )
+         VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)
+         RETURNING id, order_code, amount_vnd, rental_hours, checkout_url, qr_code`,
+        [
+          userId,
+          cleanSlug,
+          paymentLink.orderCode,
+          paymentLink.amountVnd,
+          DEFAULT_RENTAL_HOURS,
+          paymentLink.checkoutUrl,
+          paymentLink.qrCode,
+        ]
+      );
+      return res.rows[0];
+    });
     return {
       transactionId: row.id,
       orderCode: Number(row.order_code),
@@ -1098,6 +1194,15 @@ export async function createTitleRentalCheckout({
     };
   }
 
+  if (appliedVoucher) {
+    await consumeVoucherUsage({
+      voucherId: appliedVoucher.voucherId,
+      userId,
+      orderCode: paymentLink.orderCode,
+      discountVnd: appliedVoucher.discountVnd,
+    });
+  }
+
   const rentalId = crypto.randomUUID();
   await billingLocalStore.mutate((state) => {
     if (!Array.isArray(state.rentals)) state.rentals = [];
@@ -1107,6 +1212,7 @@ export async function createTitleRentalCheckout({
       titleSlug: cleanSlug,
       orderCode: paymentLink.orderCode,
       amountVnd: paymentLink.amountVnd,
+      voucherId: appliedVoucher?.voucherId ?? null,
       rentalHours: DEFAULT_RENTAL_HOURS,
       status: 'pending',
       checkoutUrl: paymentLink.checkoutUrl,
@@ -1116,15 +1222,6 @@ export async function createTitleRentalCheckout({
     });
     return true;
   });
-
-  if (appliedVoucher) {
-    await consumeVoucherUsage({
-      voucherId: appliedVoucher.voucherId,
-      userId,
-      orderCode: paymentLink.orderCode,
-      discountVnd: appliedVoucher.discountVnd,
-    });
-  }
 
   return {
     transactionId: rentalId,
@@ -1138,6 +1235,25 @@ export async function createTitleRentalCheckout({
   };
 }
 
+function classifyPayosWebhookOutcome(payload, data) {
+  const rawStatus = String(data?.status || payload?.status || '').trim().toLowerCase();
+  const isExplicitFailure =
+    rawStatus === 'failed' ||
+    rawStatus === 'cancelled' ||
+    rawStatus === 'canceled' ||
+    rawStatus === 'expired';
+  if (payload.success === true && data.code === '00' && !isExplicitFailure) {
+    return { isPaid: true, failureStatus: null };
+  }
+  if (rawStatus === 'cancelled' || rawStatus === 'canceled') {
+    return { isPaid: false, failureStatus: 'canceled' };
+  }
+  if (rawStatus === 'expired') {
+    return { isPaid: false, failureStatus: 'expired' };
+  }
+  return { isPaid: false, failureStatus: 'failed' };
+}
+
 export async function processPayosWebhook(payload) {
   if (!payosProvider.verifyWebhookSignature(payload)) {
     throw new HttpError(401, 'Invalid PayOS webhook signature', 'Unauthorized');
@@ -1149,21 +1265,34 @@ export async function processPayosWebhook(payload) {
     throw new HttpError(400, 'Invalid PayOS webhook orderCode');
   }
 
-  const isPaid = payload.success === true && data.code === '00';
+  const { isPaid, failureStatus } = classifyPayosWebhookOutcome(payload, data);
+  const pgTxFailureStatus = failureStatus === 'canceled' ? 'canceled' : 'failed';
+  const pgRentalFailureStatus = failureStatus === 'expired' ? 'expired' : 'canceled';
 
   if (!env.hasDatabaseUrl) {
     let paidUserId = null;
     let paidTitle = null;
+    let voucherToRelease = null;
 
     await billingLocalStore.mutate((state) => {
       if (!Array.isArray(state.transactions)) state.transactions = [];
       if (!Array.isArray(state.subscriptions)) state.subscriptions = [];
       if (!Array.isArray(state.rentals)) state.rentals = [];
+      if (!Array.isArray(state.redemptions)) state.redemptions = [];
+
+      const findReservedVoucher = (record) => {
+        const redemption = state.redemptions.find((r) => Number(r.orderCode) === orderCode);
+        const voucherId = redemption?.voucherId || record?.voucherId || null;
+        return voucherId ? { voucherId, hasRedemption: Boolean(redemption) } : null;
+      };
 
       const tx = state.transactions.find((t) => Number(t.orderCode) === orderCode);
       if (tx && tx.status !== 'paid') {
         if (!isPaid) {
-          tx.status = 'failed';
+          if (tx.status === 'pending') {
+            tx.status = failureStatus;
+            voucherToRelease = findReservedVoucher(tx);
+          }
           return true;
         }
         if (Number(data.amount) !== tx.amountVnd) {
@@ -1205,7 +1334,8 @@ export async function processPayosWebhook(payload) {
       const rental = state.rentals.find((r) => Number(r.orderCode) === orderCode);
       if (rental && rental.status === 'pending') {
         if (!isPaid) {
-          rental.status = 'canceled';
+          rental.status = pgRentalFailureStatus;
+          voucherToRelease = findReservedVoucher(rental);
           return true;
         }
         if (Number(data.amount) !== rental.amountVnd) {
@@ -1219,6 +1349,12 @@ export async function processPayosWebhook(payload) {
       }
       return true;
     });
+
+    if (voucherToRelease) {
+      await releaseVoucherUsage(voucherToRelease.voucherId, {
+        orderCode: voucherToRelease.hasRedemption ? orderCode : null,
+      });
+    }
 
     if (paidUserId && paidTitle) {
       await createNotification({
@@ -1236,6 +1372,18 @@ export async function processPayosWebhook(payload) {
   let notifyBody = null;
 
   await withTransaction(async (client) => {
+    const releaseOrderVouchers = async () => {
+      const redemptions = await client.query(
+        `SELECT voucher_id
+         FROM movie.voucher_redemptions
+         WHERE order_code = $1`,
+        [orderCode]
+      );
+      for (const row of redemptions.rows) {
+        await releaseVoucherUsage(row.voucher_id, { orderCode, client });
+      }
+    };
+
     const txResult = await client.query(
       `SELECT
          pt.id,
@@ -1259,12 +1407,16 @@ export async function processPayosWebhook(payload) {
       }
 
       if (!isPaid) {
+        if (tx.status !== 'pending') {
+          return;
+        }
         await client.query(
           `UPDATE movie.payment_transactions
-           SET status = 'failed', raw_webhook = $2::jsonb
+           SET status = $2, raw_webhook = $3::jsonb
            WHERE id = $1`,
-          [tx.id, JSON.stringify(payload)]
+          [tx.id, pgTxFailureStatus, JSON.stringify(payload)]
         );
+        await releaseOrderVouchers();
         return;
       }
 
@@ -1358,9 +1510,14 @@ export async function processPayosWebhook(payload) {
     }
 
     if (!isPaid) {
-      await client.query(`UPDATE movie.title_rentals SET status = 'canceled', updated_at = now() WHERE id = $1`, [
-        rental.id,
-      ]);
+      if (rental.status !== 'pending') {
+        return;
+      }
+      await client.query(
+        `UPDATE movie.title_rentals SET status = $2, updated_at = now() WHERE id = $1`,
+        [rental.id, pgRentalFailureStatus]
+      );
+      await releaseOrderVouchers();
       return;
     }
 

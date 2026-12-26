@@ -47,7 +47,13 @@ import {
   renewPlaybackSession,
   serveSignedEmbedFrame,
 } from './playback.service.js';
-import { clearHlsPrewarmCache } from './hls-prewarm.cache.js';
+import { resetRateLimitersForTests } from '../../common/security.middleware.js';
+import {
+  MAX_PLAYLIST_BYTES,
+  clearHlsPrewarmCache,
+  getOrFetchPlaylist,
+  getOrFetchSegment,
+} from './hls-prewarm.cache.js';
 import { submitSkipMarkers } from './skip-markers.service.js';
 import { saveStoryBibleGlossary } from './story-bible-store.service.js';
 import { clearSubtitleCaches, storeCustomVtt } from './subtitle.service.js';
@@ -2125,5 +2131,152 @@ test('v1.0.29: Redis heartbeat skips double Postgres write until completion, act
     env.playbackSigningSecret = origSecret;
     env.phimApiBaseUrl = origPhimApi;
     await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('hls-prewarm strips disguised PNG/JPEG prefixes on octet-stream/empty MIME segments, rejects oversized .m3u8 manifests, and /v1/devices uses dedicated limiter', async () => {
+  const origLookup = dns.lookup;
+  const origFetch = globalThis.fetch;
+  const origSecret = env.playbackSigningSecret;
+  env.playbackSigningSecret = 'test-prewarm-cap-secret-32bytes!';
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  clearHlsPrewarmCache();
+  resetRateLimitersForTests();
+
+  try {
+    const tsPayload = Buffer.alloc(188 * 3, 0xaa);
+    tsPayload[0] = 0x47;
+    tsPayload[188] = 0x47;
+    tsPayload[376] = 0x47;
+
+    const pngPrefix = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('IEND', 'ascii'),
+      Buffer.from([0xae, 0x42, 0x60, 0x82]),
+    ]);
+    const jpegPrefix = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+
+    const pngDisguised = Buffer.concat([pngPrefix, tsPayload]);
+    const jpegDisguised = Buffer.concat([jpegPrefix, tsPayload]);
+
+    const fakeFetch = async (url) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/seg/png-octet.ts') {
+        return {
+          finalUrl: url,
+          response: new Response(pngDisguised, {
+            status: 200,
+            headers: { 'content-type': 'application/octet-stream' },
+          }),
+        };
+      }
+      if (parsed.pathname === '/seg/jpeg-binary.ts') {
+        return {
+          finalUrl: url,
+          response: new Response(jpegDisguised, {
+            status: 200,
+            headers: { 'content-type': 'binary/octet-stream' },
+          }),
+        };
+      }
+      if (parsed.pathname === '/seg/png-empty-mime.ts') {
+        const res = new Response(pngDisguised, { status: 200 });
+        res.headers.delete('content-type');
+        return { finalUrl: url, response: res };
+      }
+      if (parsed.pathname === '/hls/oversized-stream.m3u8') {
+        const chunkSize = 512 * 1024;
+        const totalChunks = Math.ceil((MAX_PLAYLIST_BYTES + 1024) / chunkSize);
+        let sent = 0;
+        const hugeStream = new ReadableStream({
+          pull(controller) {
+            if (sent === 0) {
+              controller.enqueue(Buffer.from('#EXTM3U\n'));
+            }
+            if (sent >= totalChunks) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(Buffer.alloc(chunkSize, 0x23));
+            sent += 1;
+          },
+        });
+        return {
+          finalUrl: url,
+          response: new Response(hugeStream, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          }),
+        };
+      }
+      return { finalUrl: url, response: new Response('not found', { status: 404 }) };
+    };
+
+    const octetSeg = await getOrFetchSegment({
+      url: 'https://cdn.example.com/seg/png-octet.ts',
+      fetchFn: fakeFetch,
+    });
+    assert.ok(octetSeg);
+    assert.equal(octetSeg.contentType, 'video/mp2t');
+    assert.equal(Buffer.compare(octetSeg.body, tsPayload), 0);
+
+    const binarySeg = await getOrFetchSegment({
+      url: 'https://cdn.example.com/seg/jpeg-binary.ts',
+      fetchFn: fakeFetch,
+    });
+    assert.ok(binarySeg);
+    assert.equal(binarySeg.contentType, 'video/mp2t');
+    assert.equal(Buffer.compare(binarySeg.body, tsPayload), 0);
+
+    const emptyMimeSeg = await getOrFetchSegment({
+      url: 'https://cdn.example.com/seg/png-empty-mime.ts',
+      fetchFn: fakeFetch,
+    });
+    assert.ok(emptyMimeSeg);
+    assert.equal(emptyMimeSeg.contentType, 'video/mp2t');
+    assert.equal(Buffer.compare(emptyMimeSeg.body, tsPayload), 0);
+
+    await assert.rejects(
+      () =>
+        getOrFetchPlaylist({
+          url: 'https://cdn.example.com/hls/oversized-stream.m3u8',
+          fetchFn: fakeFetch,
+        }),
+      (err) => err instanceof HttpError && err.statusCode === 413
+    );
+
+    // proxyHlsRequest also rejects oversized .m3u8 manifests with 413
+    globalThis.fetch = async (url) => {
+      const out = await fakeFetch(url);
+      return out.response;
+    };
+    const oversizedToken = signHlsProxyToken({
+      url: 'https://cdn.example.com/hls/oversized-stream.m3u8',
+      sessionId: 'sess-huge-m3u8',
+      episodeId: 'ep-huge-m3u8',
+    });
+    await assert.rejects(
+      () => proxyHlsRequest({ token: oversizedToken }),
+      (err) => err instanceof HttpError && err.statusCode === 413
+    );
+
+    // /v1/devices uses dedicated 120 req/min limiter independent of /v1/auth (35 req/min)
+    const app = createApp();
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const devRes = await origFetch(`${baseUrl}/v1/devices`);
+      assert.equal(devRes.headers.get('ratelimit-limit'), '120');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    clearHlsPrewarmCache();
+    resetRateLimitersForTests();
+    dns.lookup = origLookup;
+    globalThis.fetch = origFetch;
+    env.playbackSigningSecret = origSecret;
   }
 });

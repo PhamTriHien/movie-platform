@@ -245,4 +245,152 @@ void main() {
     expect(args['outlineEnabled'], isFalse);
     expect(args['bottomOffset'], 48.0);
   });
+
+  test('re-hydrates recreated PlatformView at current position with cached settings',
+      () async {
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    const sub = SubtitleTrack(
+      id: 'sub-vi',
+      languageCode: 'vi',
+      label: 'Tiếng Việt',
+      format: 'vtt',
+      url: 'https://cdn.example.com/subs/vi.vtt',
+      isDefault: false,
+    );
+    const style = SubtitleStyleConfig(
+      fontSize: 24.0,
+      colorHex: 0xFFFFFFFF,
+      backgroundOpacity: 0.5,
+      outlineEnabled: true,
+      bottomOffset: 32.0,
+    );
+
+    await engine.load(
+      const PlayerMediaSource(
+        uri: 'https://cdn.example.com/hls/ep1/master.m3u8',
+        streamType: 'hls',
+        initialPosition: Duration(seconds: 10),
+        autoPlay: true,
+        title: 'Phim Thử Nghiệm',
+      ),
+    );
+    await engine.setVolume(0.65);
+    await engine.setPlaybackSpeed(1.25);
+    await engine.setSubtitleStyle(style);
+    await engine.setAudioEnhancement('boost');
+    await engine.setFitMode(VideoFitMode.cover);
+    await engine.setAspectRatioPreset('21:9');
+    await engine.selectSubtitle(sub);
+    await engine.setSubtitleDelay(1.5);
+    await engine.pause();
+
+    final encoded = const StandardMethodCodec().encodeSuccessEnvelope({
+      'status': 'paused',
+      'positionMs': 125000,
+      'durationMs': 600000,
+    });
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+      'com.movieplatform/media3_player_events_1',
+      encoded,
+      (_) {},
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    expect(engine.currentSnapshot.position, const Duration(seconds: 125));
+
+    engine.onPlatformViewCreated(2);
+    await engine.flushForTesting();
+
+    final calls2 = recordedByView[2]!;
+    final methods2 = calls2.map((c) => c.method).toList();
+    expect(methods2, contains('load'));
+    expect(methods2, contains('setVolume'));
+    expect(methods2, contains('setSpeed'));
+    expect(methods2, contains('setSubtitleStyle'));
+    expect(methods2, contains('setAudioEnhancement'));
+    expect(methods2, contains('setResizeMode'));
+    expect(methods2, contains('setAspectRatioPreset'));
+    expect(methods2, contains('selectSubtitle'));
+    expect(methods2, contains('setSubtitleDelay'));
+
+    final loadIdx = methods2.indexOf('load');
+    final subIdx = methods2.indexOf('selectSubtitle');
+    final delayIdx = methods2.indexOf('setSubtitleDelay');
+    final fitIdx = methods2.indexOf('setResizeMode');
+    final aspectIdx = methods2.indexOf('setAspectRatioPreset');
+    expect(subIdx, greaterThan(loadIdx));
+    expect(delayIdx, greaterThan(loadIdx));
+    expect(aspectIdx, greaterThan(fitIdx));
+
+    final loadArgs = Map<String, dynamic>.from(
+      calls2.singleWhere((c) => c.method == 'load').arguments as Map,
+    );
+    expect(loadArgs['uri'], 'https://cdn.example.com/hls/ep1/master.m3u8');
+    expect(loadArgs['initialPositionMs'], 125000);
+    expect(loadArgs['autoPlay'], isFalse);
+
+    final delayArgs = Map<String, dynamic>.from(
+      calls2.singleWhere((c) => c.method == 'setSubtitleDelay').arguments as Map,
+    );
+    expect(delayArgs['delayMs'], 1500);
+
+    final volArgs = Map<String, dynamic>.from(
+      calls2.singleWhere((c) => c.method == 'setVolume').arguments as Map,
+    );
+    expect(volArgs['volume'], 0.65);
+
+    final speedArgs = Map<String, dynamic>.from(
+      calls2.singleWhere((c) => c.method == 'setSpeed').arguments as Map,
+    );
+    expect(speedArgs['speed'], 1.25);
+  });
+
+  test('re-hydration preserves external subtitle and playing autoPlay state',
+      () async {
+    final engine = AndroidMedia3PlayerEngine();
+    addTearDown(engine.dispose);
+    engine.onPlatformViewCreated(1);
+    await engine.flushForTesting();
+
+    const extSub = SubtitleTrack(
+      id: 'ai-vi',
+      languageCode: 'vi',
+      label: 'AI Vietsub',
+      format: 'vtt',
+      url: 'https://cdn.example.com/subs/ai_vi.vtt',
+      isDefault: true,
+    );
+
+    await engine.load(
+      const PlayerMediaSource(
+        uri: 'https://cdn.example.com/hls/ep2/master.m3u8',
+        streamType: 'hls',
+        initialPosition: Duration(seconds: 30),
+        autoPlay: false,
+      ),
+    );
+    await engine.addExternalSubtitle(extSub);
+    await engine.play();
+
+    engine.onPlatformViewCreated(2);
+    await engine.flushForTesting();
+
+    final calls2 = recordedByView[2]!;
+    final loadArgs = Map<String, dynamic>.from(
+      calls2.singleWhere((c) => c.method == 'load').arguments as Map,
+    );
+    expect(loadArgs['initialPositionMs'], 30000);
+    expect(loadArgs['autoPlay'], isTrue);
+    final extCall =
+        calls2.singleWhere((c) => c.method == 'addExternalSubtitle');
+    expect(
+      Map<String, dynamic>.from(extCall.arguments as Map)['url'],
+      'https://cdn.example.com/subs/ai_vi.vtt',
+    );
+  });
 }

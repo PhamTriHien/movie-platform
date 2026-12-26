@@ -49,6 +49,40 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   String? _pendingAspectRatioPreset;
   bool? _pendingSetPrimary;
 
+  PlayerMediaSource? _lastLoadedSource;
+  double? _lastVolume;
+  double? _lastPlaybackSpeed;
+  bool _hasLastSubtitleSelection = false;
+  SubtitleTrack? _lastSubtitleTrack;
+  bool _lastSubtitleWasExternal = false;
+  int? _lastSubtitleDelayMs;
+  SubtitleStyleConfig? _lastSubtitleStyle;
+  String? _lastAudioEnhancement;
+  String? _lastAspectRatioPreset;
+  VideoFitMode? _lastFitMode;
+  bool _aspectPresetAppliedLast = false;
+  String? _lastVideoQualityId;
+  String? _lastAudioTrackId;
+  bool _lastDesiredPlaying = false;
+  bool _hasReceivedNativePosition = false;
+
+  bool get _hasPendingCommands =>
+      _pendingLoad != null ||
+      _pendingPlayAfterLoad != null ||
+      _pendingSeekAfterLoad != null ||
+      _pendingVolume != null ||
+      _pendingSpeed != null ||
+      _pendingAudioEnhancementMode != null ||
+      _hasPendingSelectSubtitle ||
+      _pendingExternalSubtitle != null ||
+      _pendingSubtitleStyle != null ||
+      _pendingSubtitleDelaySeconds != null ||
+      _pendingVideoQualityId != null ||
+      _pendingAudioTrackId != null ||
+      _pendingFitMode != null ||
+      _pendingAspectRatioPreset != null ||
+      _pendingSetPrimary != null;
+
   @override
   PlayerSnapshot get currentSnapshot => _snapshot;
 
@@ -74,6 +108,10 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     if (_disposed) return;
     if (_viewId == viewId && _methodChannel != null) return;
 
+    final hadPreviousView = _viewId != null;
+    final shouldRehydrate =
+        hadPreviousView && !_hasPendingCommands && _lastLoadedSource != null;
+
     _viewId = viewId;
     final methodChannel = MethodChannel('$_methodChannelPrefix$viewId');
     final eventChannel = EventChannel('$_eventChannelPrefix$viewId');
@@ -81,7 +119,9 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     _eventChannel = eventChannel;
 
     unawaited(_bindEventStream(eventChannel, viewId));
-    final flushFuture = _flushPendingCommands(methodChannel, viewId);
+    final flushFuture = shouldRehydrate
+        ? _rehydrateView(methodChannel, viewId)
+        : _flushPendingCommands(methodChannel, viewId);
     _pendingFlush = flushFuture;
     unawaited(
       flushFuture.whenComplete(() {
@@ -237,6 +277,103 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     }
   }
 
+  Future<void> _rehydrateView(
+    MethodChannel channel,
+    int expectedViewId,
+  ) async {
+    final source = _lastLoadedSource;
+    if (source == null) return;
+
+    bool stale() => _disposed || _viewId != expectedViewId;
+
+    if (_lastSubtitleStyle != null) {
+      if (stale()) return;
+      await _invokeSubtitleStyle(channel, _lastSubtitleStyle!);
+    }
+    if (_lastAudioEnhancement != null) {
+      if (stale()) return;
+      await _invokeAudioEnhancement(channel, _lastAudioEnhancement!);
+    }
+    if (_aspectPresetAppliedLast) {
+      if (_lastFitMode != null) {
+        if (stale()) return;
+        await channel.invokeMethod<void>('setResizeMode', {
+          'mode': _lastFitMode!.name,
+        });
+      }
+      if (_lastAspectRatioPreset != null) {
+        if (stale()) return;
+        await _invokeAspectRatioPreset(channel, _lastAspectRatioPreset!);
+      }
+    } else {
+      if (_lastAspectRatioPreset != null) {
+        if (stale()) return;
+        await _invokeAspectRatioPreset(channel, _lastAspectRatioPreset!);
+      }
+      if (_lastFitMode != null) {
+        if (stale()) return;
+        await channel.invokeMethod<void>('setResizeMode', {
+          'mode': _lastFitMode!.name,
+        });
+      }
+    }
+    if (_lastVolume != null) {
+      if (stale()) return;
+      await channel.invokeMethod<void>('setVolume', {
+        'volume': _lastVolume!,
+      });
+    }
+    if (_lastPlaybackSpeed != null) {
+      if (stale()) return;
+      await channel.invokeMethod<void>('setSpeed', {
+        'speed': _lastPlaybackSpeed!,
+      });
+    }
+
+    if (stale()) return;
+    final resumePosition = _hasReceivedNativePosition ||
+            _snapshot.position > Duration.zero
+        ? _snapshot.position
+        : source.initialPosition;
+    final rehydratedSource = source.copyWith(
+      initialPosition: resumePosition,
+      autoPlay: _lastDesiredPlaying,
+    );
+    await _invokeLoad(channel, rehydratedSource);
+
+    if (_hasLastSubtitleSelection) {
+      if (stale()) return;
+      if (_lastSubtitleWasExternal && _lastSubtitleTrack != null) {
+        await _invokeAddExternalSubtitle(
+          channel,
+          _lastSubtitleTrack!,
+          resetDelay: false,
+        );
+      } else {
+        await _invokeSelectSubtitle(
+          channel,
+          _lastSubtitleTrack,
+          resetDelay: false,
+        );
+      }
+    }
+    final delayMs = _lastSubtitleDelayMs;
+    if (delayMs != null && delayMs != 0) {
+      if (stale()) return;
+      await _invokeSubtitleDelay(channel, delayMs / 1000.0);
+    }
+    if (_lastVideoQualityId != null && _lastVideoQualityId != 'auto') {
+      if (stale()) return;
+      await _invokeSelectVideoQuality(channel, _lastVideoQualityId!);
+    }
+    if (_lastAudioTrackId != null) {
+      if (stale()) return;
+      await channel.invokeMethod<void>('selectAudioTrack', {
+        'trackId': _lastAudioTrackId!,
+      });
+    }
+  }
+
   void _clearPendingQueue() {
     _pendingLoad = null;
     _pendingPlayAfterLoad = null;
@@ -369,6 +506,15 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     if (_disposed) return;
     await initialize();
     _bufferProfile = source.bufferProfile.wireValue;
+    _lastLoadedSource = source;
+    _lastDesiredPlaying = source.autoPlay;
+    _hasLastSubtitleSelection = false;
+    _lastSubtitleTrack = null;
+    _lastSubtitleWasExternal = false;
+    _lastSubtitleDelayMs = 0;
+    _lastVideoQualityId = null;
+    _lastAudioTrackId = null;
+    _hasReceivedNativePosition = false;
     _emit(
       _snapshot.copyWith(
         status: PlayerStatus.loading,
@@ -403,6 +549,7 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> play() async {
+    if (!_disposed) _lastDesiredPlaying = true;
     final channel = await _readyChannel();
     if (channel == null) {
       if (!_disposed) _pendingPlayAfterLoad = true;
@@ -413,6 +560,7 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> pause() async {
+    if (!_disposed) _lastDesiredPlaying = false;
     final channel = await _readyChannel();
     if (channel == null) {
       if (!_disposed) _pendingPlayAfterLoad = false;
@@ -435,6 +583,7 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> setPlaybackSpeed(double speed) async {
+    if (!_disposed) _lastPlaybackSpeed = speed;
     _emit(_snapshot.copyWith(playbackSpeed: speed));
     final channel = await _readyChannel();
     if (channel == null) {
@@ -449,6 +598,7 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   @override
   Future<void> setVolume(double volume) async {
     final normalized = volume.clamp(0.0, 1.0);
+    if (!_disposed) _lastVolume = normalized;
     _emit(_snapshot.copyWith(volume: normalized));
     final channel = await _readyChannel();
     if (channel == null) {
@@ -480,6 +630,7 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       'loudness' || 'night' || 'boost' => normalized,
       _ => 'normal',
     };
+    if (!_disposed) _lastAudioEnhancement = safeMode;
     final channel = await _readyChannel();
     if (channel == null) {
       if (!_disposed) _pendingAudioEnhancementMode = safeMode;
@@ -493,6 +644,14 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     SubtitleTrack? track, {
     bool resetDelay = false,
   }) async {
+    if (!_disposed) {
+      _hasLastSubtitleSelection = true;
+      _lastSubtitleTrack = track;
+      _lastSubtitleWasExternal = false;
+      if (resetDelay) {
+        _lastSubtitleDelayMs = 0;
+      }
+    }
     final channel = await _readyChannel();
     if (channel == null) {
       if (!_disposed) {
@@ -510,6 +669,14 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     SubtitleTrack track, {
     bool resetDelay = false,
   }) async {
+    if (!_disposed) {
+      _hasLastSubtitleSelection = true;
+      _lastSubtitleTrack = track;
+      _lastSubtitleWasExternal = true;
+      if (resetDelay) {
+        _lastSubtitleDelayMs = 0;
+      }
+    }
     final channel = await _readyChannel();
     if (channel == null) {
       if (!_disposed) {
@@ -523,6 +690,7 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> setSubtitleStyle(SubtitleStyleConfig style) async {
+    if (!_disposed) _lastSubtitleStyle = style;
     final channel = await _readyChannel();
     if (channel == null) {
       if (!_disposed) _pendingSubtitleStyle = style;
@@ -533,6 +701,9 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> setSubtitleDelay(double delaySeconds) async {
+    if (!_disposed) {
+      _lastSubtitleDelayMs = (delaySeconds.clamp(-10.0, 10.0) * 1000).round();
+    }
     final channel = await _readyChannel();
     if (channel == null) {
       if (!_disposed) _pendingSubtitleDelaySeconds = delaySeconds;
@@ -545,6 +716,7 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
   Future<void> selectVideoQuality(String qualityId) async {
     final maxHeight = qualityId == 'auto' ? null : int.tryParse(qualityId);
     final resolvedId = maxHeight == null ? 'auto' : '$maxHeight';
+    if (!_disposed) _lastVideoQualityId = resolvedId;
     _emit(_snapshot.copyWith(selectedQualityId: resolvedId));
     final channel = await _readyChannel();
     if (channel == null) {
@@ -556,6 +728,7 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> selectAudioTrack(String trackId) async {
+    if (!_disposed) _lastAudioTrackId = trackId;
     _emit(_snapshot.copyWith(selectedAudioTrackId: trackId));
     final channel = await _readyChannel();
     if (channel == null) {
@@ -569,6 +742,10 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
 
   @override
   Future<void> setFitMode(VideoFitMode mode) async {
+    if (!_disposed) {
+      _lastFitMode = mode;
+      _aspectPresetAppliedLast = false;
+    }
     final channel = await _readyChannel();
     if (channel == null) {
       if (!_disposed) _pendingFitMode = mode;
@@ -586,6 +763,10 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
       '16:9' || '4:3' || '21:9' || 'zoom' => normalized,
       _ => 'default',
     };
+    if (!_disposed) {
+      _lastAspectRatioPreset = safePreset;
+      _aspectPresetAppliedLast = true;
+    }
     final channel = await _readyChannel();
     if (channel == null) {
       if (!_disposed) _pendingAspectRatioPreset = safePreset;
@@ -651,6 +832,9 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
     if (_disposed) return;
     _disposed = true;
     _clearPendingQueue();
+    _lastLoadedSource = null;
+    _lastSubtitleTrack = null;
+    _hasLastSubtitleSelection = false;
     await _eventSubscription?.cancel();
     _eventSubscription = null;
     final channel = _methodChannel;
@@ -671,6 +855,9 @@ class AndroidMedia3PlayerEngine implements AppPlayerEngine {
 
     final statusName = event['status'] as String?;
     final positionMs = (event['positionMs'] as num?)?.toInt();
+    if (positionMs != null) {
+      _hasReceivedNativePosition = true;
+    }
     final durationMs = (event['durationMs'] as num?)?.toInt();
     final bufferedMs = (event['bufferedMs'] as num?)?.toInt();
     final speed = (event['speed'] as num?)?.toDouble();

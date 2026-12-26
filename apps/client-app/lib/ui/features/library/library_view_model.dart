@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
@@ -9,7 +8,6 @@ import '../../../data/repositories/offline_repository.dart';
 import '../../../data/repositories/playback_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
-import '../../../data/services/api_client.dart';
 import '../../../domain/models/offline_models.dart';
 import '../../../domain/models/title_models.dart';
 import '../../../domain/models/user_collection.dart';
@@ -119,6 +117,7 @@ class LibraryViewModel extends ChangeNotifier {
   bool isPurgingExpired = false;
   bool isResumingPendingQueue = false;
   final Set<String> _retryingDownloadIds = <String>{};
+  final Set<String> _cancellingDownloadIds = <String>{};
   final Map<String, ContinueWatchingItem> _pendingDismissContinue =
       <String, ContinueWatchingItem>{};
   bool _disposed = false;
@@ -131,6 +130,9 @@ class LibraryViewModel extends ChangeNotifier {
 
   bool isRetryingDownload(String recordId) =>
       _retryingDownloadIds.contains(recordId);
+
+  bool isCancellingDownload(String recordId) =>
+      _cancellingDownloadIds.contains(recordId);
 
   List<ContinueWatchingItem> get filteredWatchHistory {
     final query = historySearchQuery.trim();
@@ -650,56 +652,7 @@ class LibraryViewModel extends ChangeNotifier {
             completed: true,
           );
         }
-        return null;
       }
-
-      if (_authSession.isSignedIn) {
-        final httpClient = http.Client();
-        try {
-          final apiClient = ApiClient(
-            baseUrlProvider: () => _authSession.apiBaseUrl,
-            tokenProvider: _authSession.getValidAccessToken,
-            httpClient: httpClient,
-          );
-          final profileId =
-              profileRepository?.activeProfileId ?? ViewerProfile.defaultProfileId;
-          await apiClient.putJson(
-            '/v1/activity/progress',
-            body: {
-              'profileId': profileId,
-              'episodeId': completedItem.episodeId,
-              if (completedItem.titleId.isNotEmpty)
-                'titleId': completedItem.titleId,
-              if (completedItem.titleSlug.isNotEmpty)
-                'titleSlug': completedItem.titleSlug,
-              if (completedItem.episodeSlug.isNotEmpty)
-                'episodeSlug': completedItem.episodeSlug,
-              if (completedItem.title.isNotEmpty) 'title': completedItem.title,
-              if (completedItem.episodeTitle.isNotEmpty)
-                'episodeTitle': completedItem.episodeTitle,
-              if (completedItem.posterUrl != null &&
-                  completedItem.posterUrl!.isNotEmpty)
-                'posterUrl': completedItem.posterUrl,
-              if (completedItem.backdropUrl != null &&
-                  completedItem.backdropUrl!.isNotEmpty)
-                'backdropUrl': completedItem.backdropUrl,
-              if (completedItem.posterAspect != null &&
-                  completedItem.posterAspect!.isNotEmpty)
-                'posterAspect': completedItem.posterAspect,
-              'positionSeconds': completedItem.positionSeconds,
-              'durationSeconds': completedItem.durationSeconds,
-              'completed': true,
-            },
-          );
-          await _catalogRepository.fetchWatchHistory(includeRemote: true);
-          activityBus?.notifyWatchProgressChanged();
-        } finally {
-          httpClient.close();
-        }
-        return null;
-      }
-
-      await _catalogRepository.removeLocalContinueWatching(item.episodeId);
       return null;
     } catch (e) {
       return formatUserError(e);
@@ -741,8 +694,30 @@ class LibraryViewModel extends ChangeNotifier {
     await refreshDownloads();
   }
 
-  void cancelDownload(String episodeId) {
-    _offlineRepository.cancelDownload(episodeId);
+  Future<void> cancelDownload(
+    String episodeId, {
+    LocalOfflineRecord? record,
+  }) async {
+    final lockKey = record?.id ?? episodeId;
+    if (_cancellingDownloadIds.contains(lockKey)) return;
+    _cancellingDownloadIds.add(lockKey);
+    if (!_disposed) {
+      notifyListeners();
+    }
+    try {
+      _offlineRepository.cancelDownload(episodeId);
+      if (record != null) {
+        await _offlineRepository.removeDownload(record);
+      }
+      if (!_disposed) {
+        await refreshDownloads();
+      }
+    } finally {
+      _cancellingDownloadIds.remove(lockKey);
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
   }
 
   Future<void> pauseDownload(String episodeId) {

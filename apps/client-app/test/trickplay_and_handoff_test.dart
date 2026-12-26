@@ -538,8 +538,21 @@ sheet-zero.webp#xywh=0,0,0,90
               'status': 'ready',
               'trickplayUrl':
                   'http://localhost:4000/v1/playback/trickplay/${'a' * 40}/storyboard.vtt',
+              'statusUrl':
+                  '/v1/playback/trickplay/${'a' * 40}/status',
               'sheetCount': 1,
               'tileCount': 2,
+            });
+          }
+          if (request.method == 'GET' &&
+              request.url.path ==
+                  '/v1/playback/trickplay/${'a' * 40}/status') {
+            return _jsonResp({
+              'cacheId': 'a' * 40,
+              'status': 'ready',
+              'trickplayUrl':
+                  '/v1/playback/trickplay/${'a' * 40}/storyboard.vtt',
+              'tileCount': 12,
             });
           }
           if (request.method == 'GET' &&
@@ -643,6 +656,19 @@ sheet-zero.webp#xywh=0,0,0,90
         expect(generated.tileCount, 2);
         expect(
           generated.trickplayUrl,
+          'https://stream.example.com/v1/playback/trickplay/${'a' * 40}/storyboard.vtt',
+        );
+        expect(
+          generated.statusUrl,
+          'https://stream.example.com/v1/playback/trickplay/${'a' * 40}/status',
+        );
+
+        final polledStatus = await repo.getTrickplayStatus('a' * 40);
+        expect(polledStatus.cacheId, 'a' * 40);
+        expect(polledStatus.status, 'ready');
+        expect(polledStatus.tileCount, 12);
+        expect(
+          polledStatus.trickplayUrl,
           'https://stream.example.com/v1/playback/trickplay/${'a' * 40}/storyboard.vtt',
         );
 
@@ -998,6 +1024,53 @@ sheet-zero.webp#xywh=0,0,0,90
         repo.connectToRoom(code: 'SYNC01', name: 'Viewer', isHost: false),
         throwsStateError,
       );
+    });
+
+    test('emits reconnecting event immediately with attempt and delaySeconds before retry timer fires', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      WebSocket? serverWs;
+      server.listen((request) async {
+        if (request.uri.path == '/v1/watch-party/ws') {
+          serverWs = await WebSocketTransformer.upgrade(request);
+        } else {
+          request.response.statusCode = 404;
+          await request.response.close();
+        }
+      });
+      addTearDown(() async {
+        await serverWs?.close();
+        await server.close(force: true);
+      });
+
+      final apiClient = ApiClient(baseUrl: 'http://127.0.0.1:${server.port}');
+      final repo = WatchPartyRepository(apiClient: apiClient);
+      addTearDown(repo.dispose);
+
+      final stream = await repo.connectToRoom(
+        code: 'RECON1',
+        name: 'Host',
+        isHost: true,
+      );
+      final reconnectingCompleter = Completer<dynamic>();
+      final sub = stream.listen((event) {
+        if (event.type == 'reconnecting' && !reconnectingCompleter.isCompleted) {
+          reconnectingCompleter.complete(event);
+        }
+      });
+      addTearDown(sub.cancel);
+
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(repo.isConnected, isTrue);
+
+      // Force-drop server socket and assert reconnecting fires well before 2s timer.
+      await serverWs!.close();
+      final event = await reconnectingCompleter.future.timeout(
+        const Duration(milliseconds: 500),
+      );
+      expect(event.type, 'reconnecting');
+      expect(event.reconnectAttempt, 1);
+      expect(event.reconnectDelaySeconds, 2);
+      expect(repo.isConnected, isFalse);
     });
   });
 }

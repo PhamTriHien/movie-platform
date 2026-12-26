@@ -77,6 +77,11 @@ export function createApp() {
       (req.method === 'GET' && req.path.startsWith('/oauth/sessions/')) ||
       (req.method === 'DELETE' && req.path.startsWith('/oauth/sessions/')),
   });
+  const devicesRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 120,
+    keyPrefix: 'devices',
+  });
   const writeRateLimiter = createRateLimiter({
     windowMs: 60_000,
     max: 45,
@@ -135,6 +140,7 @@ export function createApp() {
         pathOnly.startsWith('/playback/subtitles/cached') ||
         pathOnly.startsWith('/shorts/prewarm') ||
         (isGet && pathOnly.startsWith('/playback/subtitles/auto-generate')) ||
+        (isGet && pathOnly.startsWith('/playback/trickplay/')) ||
         original.startsWith('/v1/health') ||
         original.startsWith('/v1/billing/webhooks') ||
         original.startsWith('/v1/catalog/image-proxy') ||
@@ -144,7 +150,8 @@ export function createApp() {
         original.startsWith('/v1/playback/subtitles/vtt') ||
         original.startsWith('/v1/playback/subtitles/cached') ||
         original.startsWith('/v1/shorts/prewarm') ||
-        (isGet && original.startsWith('/v1/playback/subtitles/auto-generate'))
+        (isGet && original.startsWith('/v1/playback/subtitles/auto-generate')) ||
+        (isGet && original.startsWith('/v1/playback/trickplay/'))
       );
     },
   });
@@ -162,6 +169,7 @@ export function createApp() {
     skip: (req) => {
       const pathOnly = req.path || '';
       const original = req.originalUrl || '';
+      const isGet = req.method === 'GET';
       return (
         pathOnly.startsWith('/health') ||
         pathOnly.startsWith('/billing/webhooks') ||
@@ -171,6 +179,7 @@ export function createApp() {
         pathOnly.startsWith('/playback/ai-dub/tts') ||
         pathOnly.startsWith('/playback/subtitles/vtt') ||
         pathOnly.startsWith('/playback/subtitles/cached') ||
+        (isGet && pathOnly.startsWith('/playback/trickplay/')) ||
         pathOnly.startsWith('/events/stream') ||
         original.startsWith('/v1/health') ||
         original.startsWith('/v1/billing/webhooks') ||
@@ -180,6 +189,7 @@ export function createApp() {
         original.startsWith('/v1/playback/ai-dub/tts') ||
         original.startsWith('/v1/playback/subtitles/vtt') ||
         original.startsWith('/v1/playback/subtitles/cached') ||
+        (isGet && original.startsWith('/v1/playback/trickplay/')) ||
         original.startsWith('/v1/events/stream')
       );
     },
@@ -207,13 +217,14 @@ export function createApp() {
 
   app.use('/v1/health', healthRouter);
   app.use('/v1/auth', authRateLimiter, authRouter);
-  app.use('/v1/devices', authRateLimiter, devicesRouter);
+  app.use('/v1/devices', devicesRateLimiter, devicesRouter);
   app.use('/v1/catalog/image-proxy', imageProxyLimiter);
   app.use('/v1/catalog', catalogRouter);
   app.use('/v1/search', searchRouter);
   app.post('/v1/playback/subtitles/vietsub', aiPostLimiter);
   app.post('/v1/playback/subtitles/auto-generate', aiPostLimiter);
   app.post('/v1/playback/ai-dub/cues', aiPostLimiter);
+  app.post('/v1/playback/trickplay/generate', aiPostLimiter);
   app.get('/v1/playback/ai-dub/tts', aiTtsLimiter);
   app.use('/v1/playback', playbackRouter);
   app.use('/v1/billing', writeRateLimiter, billingRouter);

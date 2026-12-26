@@ -16,17 +16,14 @@ class TrickplaySpriteCache {
 
   final LinkedHashMap<String, ImageInfo> _entries =
       LinkedHashMap<String, ImageInfo>();
-  final Map<String, Future<ImageInfo?>> _inFlight =
-      <String, Future<ImageInfo?>>{};
+  final Map<String, List<Completer<ImageInfo?>>> _inFlight =
+      <String, List<Completer<ImageInfo?>>>{};
 
   ImageInfo? getSync(String sheetUrl) {
     final existing = _entries.remove(sheetUrl);
     if (existing == null) return null;
-    if (existing.image.debugDisposed) {
-      return null;
-    }
     _entries[sheetUrl] = existing;
-    return existing;
+    return existing.clone();
   }
 
   Future<ImageInfo?> load(
@@ -37,38 +34,44 @@ class TrickplaySpriteCache {
     if (cached != null) {
       return Future<ImageInfo?>.value(cached);
     }
-    final existingFuture = _inFlight[sheetUrl];
-    if (existingFuture != null) {
-      return existingFuture;
+    final completer = Completer<ImageInfo?>();
+    final existingWaiters = _inFlight[sheetUrl];
+    if (existingWaiters != null) {
+      existingWaiters.add(completer);
+      return completer.future;
     }
 
-    final completer = Completer<ImageInfo?>();
+    final waiters = <Completer<ImageInfo?>>[completer];
+    _inFlight[sheetUrl] = waiters;
+
     late final ImageStream stream;
     late final ImageStreamListener listener;
     var resolved = false;
 
-    void finish(ImageInfo? value) {
+    void finish(ImageInfo? sourceInfo) {
       if (resolved) return;
       resolved = true;
       stream.removeListener(listener);
       _inFlight.remove(sheetUrl);
-      if (!completer.isCompleted) {
-        completer.complete(value);
+      for (final waiter in waiters) {
+        if (!waiter.isCompleted) {
+          waiter.complete(sourceInfo?.clone());
+        }
       }
     }
 
     listener = ImageStreamListener(
       (ImageInfo info, bool _) {
-        final cloned = info.clone();
+        final cachedClone = info.clone();
         final previous = _entries.remove(sheetUrl);
         previous?.dispose();
-        _entries[sheetUrl] = cloned;
+        _entries[sheetUrl] = cachedClone;
         while (_entries.length > maxCachedSheets) {
           final oldestKey = _entries.keys.first;
           final evicted = _entries.remove(oldestKey);
           evicted?.dispose();
         }
-        finish(cloned);
+        finish(info);
       },
       onError: (_, _) {
         finish(null);
@@ -78,12 +81,13 @@ class TrickplaySpriteCache {
     try {
       final provider = NetworkImage(sheetUrl, headers: headers);
       stream = provider.resolve(ImageConfiguration.empty);
-      _inFlight[sheetUrl] = completer.future;
       stream.addListener(listener);
     } catch (_) {
       _inFlight.remove(sheetUrl);
-      if (!completer.isCompleted) {
-        completer.complete(null);
+      for (final waiter in waiters) {
+        if (!waiter.isCompleted) {
+          waiter.complete(null);
+        }
       }
     }
 
@@ -113,7 +117,7 @@ class _TrickplayTilePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (image.debugDisposed || size.isEmpty) return;
+    if (size.isEmpty) return;
     canvas.drawImageRect(
       image,
       srcRect,
@@ -164,12 +168,20 @@ class TrickplayPreviewCard extends StatefulWidget {
 
 class _TrickplayPreviewCardState extends State<TrickplayPreviewCard> {
   String? _requestedSheetUrl;
+  String? _resolvedSheetUrl;
   ImageInfo? _resolvedInfo;
 
   TrickplayCue? get _activeCue {
     if (widget.cues.isEmpty) return null;
     final posSec = widget.position.inMilliseconds / 1000.0;
     return findTrickplayCueAt(widget.cues, posSec);
+  }
+
+  void _replaceResolvedInfo(ImageInfo? nextInfo, String? nextUrl) {
+    final previous = _resolvedInfo;
+    _resolvedInfo = nextInfo;
+    _resolvedSheetUrl = nextUrl;
+    previous?.dispose();
   }
 
   @override
@@ -188,32 +200,47 @@ class _TrickplayPreviewCardState extends State<TrickplayPreviewCard> {
     }
   }
 
+  @override
+  void dispose() {
+    _requestedSheetUrl = null;
+    _replaceResolvedInfo(null, null);
+    super.dispose();
+  }
+
   void _syncCueImage() {
     final cue = _activeCue;
     if (cue == null || cue.sheetUrl.isEmpty) {
       _requestedSheetUrl = null;
-      _resolvedInfo = null;
+      _replaceResolvedInfo(null, null);
       return;
     }
 
     final url = cue.sheetUrl;
+    if (_resolvedSheetUrl == url && _resolvedInfo != null) {
+      _requestedSheetUrl = url;
+      return;
+    }
+
     final cached = TrickplaySpriteCache.instance.getSync(url);
     if (cached != null) {
       _requestedSheetUrl = url;
-      _resolvedInfo = cached;
+      _replaceResolvedInfo(cached, url);
       return;
     }
 
     if (_requestedSheetUrl == url) return;
     _requestedSheetUrl = url;
-    _resolvedInfo = null;
+    _replaceResolvedInfo(null, null);
     unawaited(
       TrickplaySpriteCache.instance
           .load(url, headers: widget.imageHeaders)
           .then((info) {
-        if (!mounted || _requestedSheetUrl != url || info == null) return;
+        if (!mounted || _requestedSheetUrl != url || info == null) {
+          info?.dispose();
+          return;
+        }
         setState(() {
-          _resolvedInfo = info;
+          _replaceResolvedInfo(info, url);
         });
       }),
     );
@@ -223,11 +250,9 @@ class _TrickplayPreviewCardState extends State<TrickplayPreviewCard> {
   Widget build(BuildContext context) {
     final colors = AppThemeColors.of(context);
     final cue = _activeCue;
-    final imageInfo = (cue != null &&
-            _resolvedInfo != null &&
-            !_resolvedInfo!.image.debugDisposed)
+    final imageInfo = (cue != null && _resolvedSheetUrl == cue.sheetUrl)
         ? _resolvedInfo
-        : (cue != null ? TrickplaySpriteCache.instance.getSync(cue.sheetUrl) : null);
+        : null;
 
     final formattedTime = formatDurationShort(widget.position.inSeconds);
     final delta = widget.deltaLabel?.trim();

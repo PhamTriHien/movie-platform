@@ -9,6 +9,7 @@ import 'core/bootstrap/platform_bootstrap.dart';
 import 'core/platform/platform_info.dart';
 import 'domain/models/viewer_profile.dart';
 import 'ui/app_router.dart';
+import 'ui/core/app_shell.dart';
 import 'ui/core/app_theme.dart';
 import 'ui/core/tv_focus_utils.dart';
 import 'ui/core/user_error_formatter.dart';
@@ -710,7 +711,11 @@ class _MoviePlatformAppState extends State<MoviePlatformApp>
         return ListenableBuilder(
           listenable: widget.dependencies.profileRepository,
           builder: (context, _) {
-            final content = child ?? const SizedBox.shrink();
+            final content = GlobalOverlayHost(
+              dependencies: widget.dependencies,
+              router: _router,
+              child: child ?? const SizedBox.shrink(),
+            );
             if (!_shouldShowProfileGate()) {
               return content;
             }

@@ -542,9 +542,15 @@ class _HeroSlide extends StatelessWidget {
                     runSpacing: 8,
                     children: [
                       FilledButton.icon(
-                        onPressed: onPlayNow,
-                        icon: const Icon(Icons.play_arrow_rounded),
-                        label: const Text('Phát ngay'),
+                        onPressed: title.isUpcoming ? onOpenDetail : onPlayNow,
+                        icon: Icon(
+                          title.isUpcoming
+                              ? Icons.info_outline_rounded
+                              : Icons.play_arrow_rounded,
+                        ),
+                        label: Text(
+                          title.isUpcoming ? 'Xem chi tiết' : 'Phát ngay',
+                        ),
                       ),
                       ValueListenableBuilder<String?>(
                         valueListenable: loadingTrailerSlug,
@@ -565,11 +571,12 @@ class _HeroSlide extends StatelessWidget {
                           );
                         },
                       ),
-                      OutlinedButton.icon(
-                        onPressed: onOpenDetail,
-                        icon: const Icon(Icons.info_outline),
-                        label: const Text('Chi tiết'),
-                      ),
+                      if (!title.isUpcoming)
+                        OutlinedButton.icon(
+                          onPressed: onOpenDetail,
+                          icon: const Icon(Icons.info_outline),
+                          label: const Text('Chi tiết'),
+                        ),
                       ValueListenableBuilder<int>(
                         valueListenable: watchlistVersion,
                         builder: (context, _, _) {

@@ -13,7 +13,8 @@ import {
   getInternalWatchPartyRoom,
   verifyWatchPartyHostToken,
 } from './watch-party.service.js';
-import { attachWatchPartyWebSocketServer } from './watch-party.ws.js';
+import { env } from '../../config/env.js';
+import { attachWatchPartyWebSocketServer, resolveUpgradeClientIp } from './watch-party.ws.js';
 
 function waitMs(ms) {
   return new Promise((resolve) => {
@@ -536,6 +537,95 @@ test('Watch Party 2.0 enforces per-IP WebSocket upgrade rate limiter with HTTP 4
     assert.equal(rejected.statusCode, 429);
     assert.ok(Number(rejected.retryAfter) >= 1);
   } finally {
+    for (const ws of sockets) {
+      ws.close();
+    }
+    clearWatchPartyRoomsForTests();
+    wsBridge.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Watch Party 2.0 ignores spoofed leftmost X-Forwarded-For values using trustProxy hop count', async () => {
+  clearWatchPartyRoomsForTests();
+  const originalTrustProxy = env.trustProxy;
+  const created = createWatchPartyRoom({
+    titleSlug: 'xff-rate-limit-movie',
+    episodeId: 'ep-1',
+  });
+
+  const server = http.createServer();
+  const wsBridge = attachWatchPartyWebSocketServer(server, {
+    maxUpgradesPerMinute: 2,
+    upgradeWindowMs: 60_000,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const sockets = [];
+  try {
+    env.trustProxy = 1;
+    assert.equal(
+      resolveUpgradeClientIp({
+        headers: { 'x-forwarded-for': '1.1.1.1, 203.0.113.5' },
+        socket: { remoteAddress: '127.0.0.1' },
+      }),
+      '203.0.113.5'
+    );
+    assert.equal(
+      resolveUpgradeClientIp({
+        headers: { 'x-forwarded-for': '2.2.2.2, 203.0.113.5' },
+        socket: { remoteAddress: '127.0.0.1' },
+      }),
+      '203.0.113.5'
+    );
+
+    env.trustProxy = 2;
+    assert.equal(
+      resolveUpgradeClientIp({
+        headers: { 'x-forwarded-for': '9.9.9.9, 203.0.113.5, 10.0.0.1' },
+        socket: { remoteAddress: '127.0.0.1' },
+      }),
+      '203.0.113.5'
+    );
+
+    env.trustProxy = false;
+    assert.equal(
+      resolveUpgradeClientIp({
+        headers: { 'x-forwarded-for': '1.1.1.1, 203.0.113.5' },
+        socket: { remoteAddress: '198.51.100.7' },
+      }),
+      '198.51.100.7'
+    );
+
+    env.trustProxy = 1;
+    for (const spoofedLeft of ['1.1.1.1', '2.2.2.2']) {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${created.code}&name=Spoof`,
+        { headers: { 'x-forwarded-for': `${spoofedLeft}, 203.0.113.5` } }
+      );
+      await new Promise((resolve, reject) => {
+        ws.on('open', resolve);
+        ws.on('error', reject);
+      });
+      sockets.push(ws);
+    }
+
+    const blocked = await new Promise((resolve) => {
+      const overflow = new WebSocket(
+        `ws://127.0.0.1:${port}/v1/watch-party/ws?code=${created.code}&name=SpoofBlocked`,
+        { headers: { 'x-forwarded-for': '3.3.3.3, 203.0.113.5' } }
+      );
+      overflow.on('unexpected-response', (_req, res) => {
+        resolve({ statusCode: res.statusCode, retryAfter: res.headers['retry-after'] });
+      });
+      overflow.on('error', () => {});
+    });
+
+    assert.equal(blocked.statusCode, 429);
+    assert.ok(Number(blocked.retryAfter) >= 1);
+  } finally {
+    env.trustProxy = originalTrustProxy;
     for (const ws of sockets) {
       ws.close();
     }

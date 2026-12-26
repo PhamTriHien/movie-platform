@@ -155,7 +155,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _handleOpenHeroTrailer(TitleSummary title) async {
-    if (_loadingTrailerSlug.value == title.slug) return;
+    if (!mounted || _loadingTrailerSlug.value == title.slug) return;
     if (title is TitleDetail &&
         title.trailerUrl != null &&
         title.trailerUrl!.trim().isNotEmpty) {
@@ -180,10 +180,16 @@ class _HomeScreenState extends State<HomeScreen> {
           apiBaseUrl: widget.authSession.apiBaseUrl,
         );
       } else {
-        await context.push(buildTitleRoute(title.slug));
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text('Phim này chưa có trailer'),
+            ),
+          );
       }
     } finally {
-      if (_loadingTrailerSlug.value == title.slug) {
+      if (mounted && _loadingTrailerSlug.value == title.slug) {
         _loadingTrailerSlug.value = null;
       }
     }
@@ -334,7 +340,11 @@ class _HomeScreenState extends State<HomeScreen> {
                               isSaved: _viewModel.isInWatchlist,
                               onToggleSave: _viewModel.toggleWatchlist,
                               onPlayNow: (title) {
-                                context.push(buildWatchRoute(title.slug));
+                                context.push(
+                                  title.isUpcoming
+                                      ? buildTitleRoute(title.slug)
+                                      : buildWatchRoute(title.slug),
+                                );
                               },
                               onOpenTrailer: _handleOpenHeroTrailer,
                               onOpenDetail: (title) {

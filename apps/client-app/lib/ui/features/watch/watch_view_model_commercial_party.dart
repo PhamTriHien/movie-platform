@@ -576,6 +576,8 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     watchPartyIsHost = isHost;
     watchPartySelfClientId = null;
     watchPartyUnreadCountNotifier.value = 0;
+    watchPartyReconnectAttempt = null;
+    watchPartyReconnectDelaySeconds = null;
     watchPartyConnectionState = WatchPartyConnectionState.connecting;
 
     final stream = await repo.connectToRoom(
@@ -585,6 +587,8 @@ extension WatchViewModelCommercialParty on WatchViewModel {
       hostToken: isHost ? _watchPartyHostToken : null,
     );
     watchPartyConnectionState = WatchPartyConnectionState.connected;
+    watchPartyReconnectAttempt = null;
+    watchPartyReconnectDelaySeconds = null;
     _watchPartySub = stream.listen(_onWatchPartyEvent);
     if (watchPartyIsHost) {
       _startWatchPartyHostSyncTimer();
@@ -616,6 +620,8 @@ extension WatchViewModelCommercialParty on WatchViewModel {
       watchPartyConnectionState = repo.isConnected
           ? WatchPartyConnectionState.connected
           : WatchPartyConnectionState.disconnected;
+      watchPartyReconnectAttempt = null;
+      watchPartyReconnectDelaySeconds = null;
       if (watchPartyConnectionState == WatchPartyConnectionState.connected &&
           watchPartyIsHost) {
         _startWatchPartyHostSyncTimer();
@@ -639,6 +645,8 @@ extension WatchViewModelCommercialParty on WatchViewModel {
       case 'room_snapshot':
       case 'room_state':
         watchPartyConnectionState = WatchPartyConnectionState.connected;
+        watchPartyReconnectAttempt = null;
+        watchPartyReconnectDelaySeconds = null;
         watchPartyErrorMessage = null;
         if (event.room != null) {
           watchPartyRoom = event.room;
@@ -716,6 +724,8 @@ extension WatchViewModelCommercialParty on WatchViewModel {
         watchPartyIsHost = false;
         watchPartySelfClientId = null;
         watchPartyConnectionState = WatchPartyConnectionState.disconnected;
+        watchPartyReconnectAttempt = null;
+        watchPartyReconnectDelaySeconds = null;
         watchPartyUnreadCountNotifier.value = 0;
         _watchPartyHostToken = null;
         _syncingWatchPartyEpisodeId = null;
@@ -726,7 +736,17 @@ extension WatchViewModelCommercialParty on WatchViewModel {
         _showPlayerNotice(reason);
         _notifyStateChanged();
       case 'state_sync':
+        final wasNotConnected =
+            watchPartyConnectionState != WatchPartyConnectionState.connected;
         watchPartyConnectionState = WatchPartyConnectionState.connected;
+        watchPartyReconnectAttempt = null;
+        watchPartyReconnectDelaySeconds = null;
+        if (wasNotConnected) {
+          if (watchPartyIsHost) {
+            _startWatchPartyHostSyncTimer();
+          }
+          _notifyStateChanged();
+        }
         if (!watchPartyIsHost &&
             watchPartySyncEnabled &&
             event.state != null) {
@@ -742,6 +762,14 @@ extension WatchViewModelCommercialParty on WatchViewModel {
             _notifyStateChanged();
           }
         }
+      case 'reconnecting':
+        _stopWatchPartyHostSyncTimer();
+        if (watchPartyRoom != null) {
+          watchPartyConnectionState = WatchPartyConnectionState.reconnecting;
+          watchPartyReconnectAttempt = event.reconnectAttempt;
+          watchPartyReconnectDelaySeconds = event.reconnectDelaySeconds;
+          _notifyStateChanged();
+        }
       case 'error':
         watchPartyErrorMessage = event.errorMessage;
         if (watchPartyRoom != null &&
@@ -751,6 +779,8 @@ extension WatchViewModelCommercialParty on WatchViewModel {
         _notifyStateChanged();
       case 'disconnected':
         _stopWatchPartyHostSyncTimer();
+        watchPartyReconnectAttempt = null;
+        watchPartyReconnectDelaySeconds = null;
         if (watchPartyRoom != null) {
           watchPartyConnectionState = WatchPartyConnectionState.disconnected;
         }
@@ -773,7 +803,7 @@ extension WatchViewModelCommercialParty on WatchViewModel {
         return;
       }
     }
-    _applyRemotePlaybackControls(state);
+    unawaited(_applyRemotePlaybackControls(state));
   }
 
   Future<void> _syncRemoteWatchPartyEpisode(
@@ -783,7 +813,7 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     try {
       await switchEpisode(matchingEp);
       if (_disposed || !watchPartySyncEnabled) return;
-      _applyRemotePlaybackControls(state);
+      await _applyRemotePlaybackControls(state);
     } finally {
       if (_syncingWatchPartyEpisodeId == matchingEp.id) {
         _syncingWatchPartyEpisodeId = null;
@@ -791,9 +821,22 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     }
   }
 
-  void _applyRemotePlaybackControls(WatchPartyStateSnapshot state) {
-    if ((playerSnapshot.playbackSpeed - state.playbackRate).abs() > 0.05) {
-      _playerEngine.setPlaybackSpeed(state.playbackRate);
+  Future<void> _applyRemotePlaybackControls(
+    WatchPartyStateSnapshot state,
+  ) async {
+    final speedChanged =
+        (playerSnapshot.playbackSpeed - state.playbackRate).abs() > 0.05;
+    if (speedChanged) {
+      await _playerEngine.setPlaybackSpeed(state.playbackRate);
+      if (_disposed) return;
+      if (isAiDubbingEnabled) {
+        final activeVoice = _activeSpokenVoice ?? aiDubVoice;
+        await _aiDubbingEngine.setRate(
+          _computeStableAiDubRate(state.playbackRate, activeVoice),
+          preservePitch: activeVoice.preservePitch,
+        );
+        if (_disposed) return;
+      }
     }
     var projectedPosition = state.positionSeconds;
     final serverMs = state.serverTimeMs;
@@ -809,15 +852,42 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     }
     final currentSeconds = playerSnapshot.position.inMilliseconds / 1000.0;
     final diff = (currentSeconds - projectedPosition).abs();
-    if (diff > 1.5) {
-      _playerEngine.seekTo(
-        Duration(milliseconds: (projectedPosition * 1000).round()),
-      );
+    final targetPosition = Duration(
+      milliseconds: math.max(0, (projectedPosition * 1000).round()),
+    );
+    final didSeek = diff > 1.5;
+    if (didSeek) {
+      if (isAiDubbingEnabled || isPreviewingAiDubVoice) {
+        _resetAiDubCursorForSeek();
+        _lastObservedPosition = targetPosition;
+      }
+      await _playerEngine.seekTo(targetPosition);
+      if (_disposed) return;
+      if (isAiDubbingEnabled && _aiDubCues.isNotEmpty) {
+        _prefetchUpcomingAiDubCues(
+          overridePositionSeconds: targetPosition.inMilliseconds / 1000.0,
+        );
+      }
     }
+    var playStateChanged = false;
     if (state.playing && !playerSnapshot.isPlaying) {
-      _playerEngine.play();
+      playStateChanged = true;
+      await _playerEngine.play();
+      if (_disposed) return;
     } else if (!state.playing && playerSnapshot.isPlaying) {
-      _playerEngine.pause();
+      playStateChanged = true;
+      await _playerEngine.pause();
+      if (_disposed) return;
+    }
+    if (playStateChanged) {
+      _syncWindowMediaAndPipState(forceMetadata: true);
+    }
+    if (didSeek || speedChanged || playStateChanged) {
+      _syncWindowMediaPositionState(
+        force: true,
+        overridePosition: didSeek ? targetPosition : null,
+        overridePlaybackRate: state.playing ? state.playbackRate : 0.0,
+      );
     }
   }
 
@@ -883,6 +953,8 @@ extension WatchViewModelCommercialParty on WatchViewModel {
     watchPartyIsHost = false;
     watchPartySelfClientId = null;
     watchPartyErrorMessage = null;
+    watchPartyReconnectAttempt = null;
+    watchPartyReconnectDelaySeconds = null;
     watchPartyConnectionState = WatchPartyConnectionState.disconnected;
     watchPartyUnreadCountNotifier.value = 0;
     _watchPartyHostToken = null;

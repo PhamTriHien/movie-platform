@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { HttpError } from '../../common/errors.js';
+import { readBufferWithLimit } from '../../common/ssrf.js';
 import {
   extractFirstHlsSegmentUrls,
   extractHlsPrimaryVariantUrl,
@@ -9,6 +10,7 @@ import {
 } from '../../integrations/video-provider/external-hls.provider.js';
 
 export const MAX_PLAYLIST_ENTRIES = 96;
+export const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
 export const PLAYLIST_TTL_MS = 120_000;
 export const MAX_SEGMENT_ENTRIES = 32;
 export const MAX_SEGMENT_CACHE_BYTES = 24 * 1024 * 1024;
@@ -17,6 +19,13 @@ export const SEGMENT_TTL_MS = 90_000;
 export const MAX_PREWARM_CONCURRENCY = 4;
 
 const RANGE_HEADER_RE = /^bytes=(?:\d+-\d*|-\d+)$/;
+const BINARY_DISGUISED_MIME_TYPES = new Set([
+  '',
+  'application/octet-stream',
+  'binary/octet-stream',
+  'application/binary',
+  'unknown/unknown',
+]);
 
 const playlistCache = new Map();
 const segmentCache = new Map();
@@ -101,7 +110,8 @@ function normalizeSegmentEntry(entry, nowMs = Date.now()) {
   let acceptRanges = typeof entry.acceptRanges === 'string' ? entry.acceptRanges : null;
   let contentRange = typeof entry.contentRange === 'string' ? entry.contentRange : null;
 
-  if (contentType.toLowerCase().startsWith('image/')) {
+  const mimeType = contentType.toLowerCase().split(';')[0].trim();
+  if (mimeType.startsWith('image/') || BINARY_DISGUISED_MIME_TYPES.has(mimeType)) {
     const tsOffset = findDisguisedMpegTsOffset(body);
     if (tsOffset !== -1) {
       // Copy past the image wrapper so the retained Buffer frees the disguised prefix bytes.
@@ -159,37 +169,6 @@ function raceWithAbort(promise, signal) {
       }
     );
   });
-}
-
-async function readBufferWithLimit(response, maxBytes) {
-  if (response.body && typeof response.body.getReader === 'function') {
-    const reader = response.body.getReader();
-    const chunks = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        if (!value || value.byteLength === 0) {
-          continue;
-        }
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          return null;
-        }
-        chunks.push(Buffer.from(value));
-      }
-    } finally {
-      reader.releaseLock?.();
-    }
-    return Buffer.concat(chunks, total);
-  }
-
-  const buf = Buffer.from(await response.arrayBuffer());
-  return buf.byteLength > maxBytes ? null : buf;
 }
 
 async function runWithPrewarmSlot(task) {
@@ -283,7 +262,8 @@ export function getOrFetchPlaylist({
     if (!response.ok) {
       throw new HttpError(502, `Upstream HLS origin returned HTTP ${response.status}`, 'Bad Gateway');
     }
-    const manifestText = await response.text();
+    const manifestBuf = await readBufferWithLimit(response, MAX_PLAYLIST_BYTES);
+    const manifestText = manifestBuf.toString('utf8');
     const entry = {
       finalUrl,
       manifestText,
@@ -405,7 +385,15 @@ export function getOrFetchSegment({
         : null);
     const contentRange = response.headers?.get?.('content-range') || null;
 
-    const rawBuf = await readBufferWithLimit(response, MAX_SINGLE_SEGMENT_BYTES);
+    let rawBuf;
+    try {
+      rawBuf = await readBufferWithLimit(response, MAX_SINGLE_SEGMENT_BYTES);
+    } catch (err) {
+      if (err instanceof HttpError && err.statusCode === 413) {
+        return null;
+      }
+      throw err;
+    }
     if (!rawBuf) {
       return null;
     }

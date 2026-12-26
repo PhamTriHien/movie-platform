@@ -8,6 +8,7 @@ import { HttpError } from '../../common/errors.js';
 import { assertSafeExternalUrl } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
 import { sanitizeUpstreamHeaders } from '../../integrations/video-provider/external-hls.provider.js';
+import { verifyHlsProxyToken } from './playback-token.service.js';
 import { formatVttTimestamp } from './subtitle-vtt.util.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -32,6 +33,7 @@ const VOLATILE_STREAM_PARAMS = new Set([
 ]);
 
 const jobsByCacheId = new Map();
+const activeTrickplayProcs = new Set();
 const jobQueue = [];
 let activeWorkers = 0;
 let customSpawner = null;
@@ -125,6 +127,45 @@ function buildTrickplayUrl(cacheId, apiPublicUrl) {
     ''
   );
   return `${base}/v1/playback/trickplay/${cacheId}/storyboard.vtt`;
+}
+
+function buildTrickplayStatusUrl(cacheId, apiPublicUrl) {
+  const base = String(apiPublicUrl || env.apiPublicUrl || 'http://localhost:4000').replace(
+    /\/+$/,
+    ''
+  );
+  return `${base}/v1/playback/trickplay/${cacheId}/status`;
+}
+
+function unwrapSignedHlsProxyUrl(rawUrl, fallbackHeaders = null) {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    return { streamUrl: '', headers: fallbackHeaders };
+  }
+  let parsed = null;
+  try {
+    parsed = trimmed.startsWith('/')
+      ? new URL(trimmed, 'http://localhost')
+      : new URL(trimmed);
+  } catch {
+    return { streamUrl: trimmed, headers: fallbackHeaders };
+  }
+  if (!parsed.pathname.endsWith('/v1/playback/hls-proxy') || !parsed.searchParams.has('token')) {
+    return { streamUrl: trimmed, headers: fallbackHeaders };
+  }
+  const token = parsed.searchParams.get('token') || '';
+  const claims = verifyHlsProxyToken(token);
+  if (!claims?.url || typeof claims.url !== 'string') {
+    throw new HttpError(401, 'Playback token missing target URL', 'Unauthorized');
+  }
+  const mergedHeaders = {
+    ...(fallbackHeaders && typeof fallbackHeaders === 'object' ? fallbackHeaders : {}),
+    ...(claims.headers && typeof claims.headers === 'object' ? claims.headers : {}),
+  };
+  return {
+    streamUrl: claims.url.trim(),
+    headers: Object.keys(mergedHeaders).length > 0 ? mergedHeaders : null,
+  };
 }
 
 async function readDiskMeta(cacheId) {
@@ -227,6 +268,7 @@ export async function pruneTrickplayDiskCache({
         continue;
       }
       await fsp.rm(item.fullDir, { recursive: true, force: true }).catch(() => {});
+      jobsByCacheId.delete(item.name);
       totalBytes = Math.max(0, totalBytes - item.bytes);
       remaining -= 1;
       evicted += 1;
@@ -239,11 +281,13 @@ export async function pruneTrickplayDiskCache({
 }
 
 function formatJobResponse(job, apiPublicUrl) {
-  const ready = job.status === 'ready';
+  const resolvedPublicUrl = apiPublicUrl || job.apiPublicUrl;
   return {
     cacheId: job.cacheId,
     status: job.status,
-    trickplayUrl: ready ? buildTrickplayUrl(job.cacheId, apiPublicUrl || job.apiPublicUrl) : null,
+    trickplayUrl:
+      job.status === 'error' ? null : buildTrickplayUrl(job.cacheId, resolvedPublicUrl),
+    statusUrl: buildTrickplayStatusUrl(job.cacheId, resolvedPublicUrl),
     sheetCount: job.sheetCount || 0,
     tileCount: job.tileCount || 0,
     ...(job.error ? { error: job.error } : {}),
@@ -301,7 +345,10 @@ function runTrickplayJob(job) {
       clearTimeout(timeoutId);
       timeoutId = null;
     }
-    job.process = null;
+    if (job.process) {
+      activeTrickplayProcs.delete(job.process);
+      job.process = null;
+    }
     if (ok) {
       job.status = 'ready';
       job.sheetCount = Number(parsed?.sheetCount || 0);
@@ -320,6 +367,7 @@ function runTrickplayJob(job) {
   try {
     proc = spawnTrickplayWorker(job);
     job.process = proc;
+    activeTrickplayProcs.add(proc);
   } catch (err) {
     void finish(false, null, err?.message || 'Failed to spawn trickplay worker');
     return;
@@ -351,10 +399,12 @@ function runTrickplayJob(job) {
   }
 
   proc.on('error', (err) => {
+    activeTrickplayProcs.delete(proc);
     void finish(false, null, err?.message || 'Trickplay worker error');
   });
 
   proc.on('close', (code) => {
+    activeTrickplayProcs.delete(proc);
     let parsed = null;
     const lines = stdoutBuf
       .split(/\r?\n/)
@@ -403,13 +453,16 @@ export async function startTrickplayJob({
     throw new HttpError(400, 'streamUrl is required');
   }
 
-  await assertSafeExternalUrl(cleanUrl);
+  const unwrapped = unwrapSignedHlsProxyUrl(cleanUrl, headers);
+  const effectiveStreamUrl = unwrapped.streamUrl;
+  const effectiveHeaders = unwrapped.headers;
+  await assertSafeExternalUrl(effectiveStreamUrl);
 
   const parsedInterval = Number(intervalSeconds);
   const safeInterval = Number.isFinite(parsedInterval)
     ? Math.max(2, Math.min(60, Math.round(parsedInterval)))
     : 10;
-  const cacheId = computeTrickplayCacheId(cleanEp, cleanUrl);
+  const cacheId = computeTrickplayCacheId(cleanEp, effectiveStreamUrl);
   const resolvedApiPublicUrl = apiPublicUrl || env.apiPublicUrl;
 
   const diskHit = await readDiskMeta(cacheId);
@@ -417,7 +470,7 @@ export async function startTrickplayJob({
     const cachedJob = {
       cacheId,
       episodeId: cleanEp,
-      streamUrl: cleanUrl,
+      streamUrl: effectiveStreamUrl,
       status: 'ready',
       sheetCount: diskHit.sheetCount,
       tileCount: diskHit.tileCount,
@@ -429,8 +482,12 @@ export async function startTrickplayJob({
   }
 
   const existing = jobsByCacheId.get(cacheId);
-  if (existing && (existing.status === 'processing' || existing.status === 'queued' || existing.status === 'ready')) {
-    return formatJobResponse(existing, resolvedApiPublicUrl);
+  if (existing) {
+    if (existing.status === 'ready') {
+      jobsByCacheId.delete(cacheId);
+    } else if (existing.status === 'processing' || existing.status === 'queued') {
+      return formatJobResponse(existing, resolvedApiPublicUrl);
+    }
   }
 
   if (activeWorkers >= MAX_CONCURRENT_TRICKPLAY_JOBS && jobQueue.length >= MAX_QUEUED_TRICKPLAY_JOBS) {
@@ -445,8 +502,8 @@ export async function startTrickplayJob({
   const job = {
     cacheId,
     episodeId: cleanEp,
-    streamUrl: cleanUrl,
-    headers: sanitizeUpstreamHeaders(headers),
+    streamUrl: effectiveStreamUrl,
+    headers: sanitizeUpstreamHeaders(effectiveHeaders),
     intervalSeconds: safeInterval,
     outputDir,
     apiPublicUrl: resolvedApiPublicUrl,
@@ -467,6 +524,13 @@ export async function getTrickplayStatus(cacheId, { apiPublicUrl = env.apiPublic
   const safeId = validateTrickplayCacheId(cacheId);
   const existing = jobsByCacheId.get(safeId);
   if (existing) {
+    if (existing.status === 'ready') {
+      const diskHit = await readDiskMeta(safeId);
+      if (!diskHit) {
+        jobsByCacheId.delete(safeId);
+        throw new HttpError(404, 'Trickplay storyboard not found');
+      }
+    }
     return formatJobResponse(existing, apiPublicUrl);
   }
   const diskHit = await readDiskMeta(safeId);
@@ -475,6 +539,7 @@ export async function getTrickplayStatus(cacheId, { apiPublicUrl = env.apiPublic
       cacheId: safeId,
       status: 'ready',
       trickplayUrl: buildTrickplayUrl(safeId, apiPublicUrl),
+      statusUrl: buildTrickplayStatusUrl(safeId, apiPublicUrl),
       sheetCount: diskHit.sheetCount,
       tileCount: diskHit.tileCount,
     };
@@ -518,13 +583,40 @@ export function _setTrickplayWorkerSpawnerForTests(spawner) {
   customSpawner = typeof spawner === 'function' ? spawner : null;
 }
 
-export function clearTrickplayJobsForTests() {
-  for (const job of jobsByCacheId.values()) {
-    try {
-      job.process?.kill?.();
-    } catch {}
-  }
-  jobsByCacheId.clear();
+export function shutdownTrickplayWorkers() {
   jobQueue.length = 0;
+  for (const proc of Array.from(activeTrickplayProcs)) {
+    activeTrickplayProcs.delete(proc);
+    try {
+      proc.kill?.('SIGTERM');
+    } catch {
+      try {
+        proc.kill?.();
+      } catch {}
+    }
+  }
+  for (const job of jobsByCacheId.values()) {
+    if (job.process) {
+      const proc = job.process;
+      job.process = null;
+      activeTrickplayProcs.delete(proc);
+      try {
+        proc.kill?.('SIGTERM');
+      } catch {
+        try {
+          proc.kill?.();
+        } catch {}
+      }
+    }
+    if (job.status === 'queued' || job.status === 'processing') {
+      job.status = 'error';
+      job.error = 'Trickplay worker shutdown';
+    }
+  }
   activeWorkers = 0;
+}
+
+export function clearTrickplayJobsForTests() {
+  shutdownTrickplayWorkers();
+  jobsByCacheId.clear();
 }

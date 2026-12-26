@@ -434,6 +434,9 @@ class ShortsViewModel extends ChangeNotifier {
       if (_isAiDubPaused && _isAiDubSpeaking && _canPlayAudio) {
         _isAiDubPaused = false;
         unawaited(_aiDubbingEngine?.resume());
+        if (isAiEnabled && isAiDubAudioEnabled && !isMuted) {
+          unawaited(_setDucked(true));
+        }
       }
     } else if (snapshot.status == PlayerStatus.paused) {
       if (_isAiDubSpeaking && !_isAiDubPaused) {

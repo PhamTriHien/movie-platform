@@ -621,6 +621,8 @@ class WatchPartyWsEvent {
     this.newHostName,
     this.reason,
     this.reaction,
+    this.reconnectAttempt,
+    this.reconnectDelaySeconds,
   });
 
   final String type;
@@ -639,6 +641,8 @@ class WatchPartyWsEvent {
   final String? newHostName;
   final String? reason;
   final WatchPartyReaction? reaction;
+  final int? reconnectAttempt;
+  final int? reconnectDelaySeconds;
 
   factory WatchPartyWsEvent.fromJson(Map<String, dynamic> json) {
     final type = json['type']?.toString() ?? '';
@@ -689,6 +693,10 @@ class WatchPartyWsEvent {
       newHostName: json['newHostName']?.toString(),
       reason: json['reason']?.toString(),
       reaction: type == 'reaction' ? WatchPartyReaction.fromJson(json) : null,
+      reconnectAttempt: (json['attempt'] as num?)?.toInt() ??
+          (json['reconnectAttempt'] as num?)?.toInt(),
+      reconnectDelaySeconds: (json['delaySeconds'] as num?)?.toInt() ??
+          (json['reconnectDelaySeconds'] as num?)?.toInt(),
     );
   }
 }

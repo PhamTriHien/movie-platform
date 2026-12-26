@@ -66,5 +66,8 @@ class DesktopOfflineVault {
 
   Future<int> calculateEpisodeSizeBytes(String episodeId) async => 0;
 
+  Future<int> pruneOrphanVaultDirectories(Set<String> validEpisodeIds) async =>
+      0;
+
   void dispose() {}
 }

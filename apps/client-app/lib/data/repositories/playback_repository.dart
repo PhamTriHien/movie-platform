@@ -711,8 +711,14 @@ class PlaybackRepository {
     }
   }
 
-  Future<({String cacheId, String status, String? trickplayUrl, int tileCount})>
-      requestTrickplay({
+  Future<
+      ({
+        String cacheId,
+        String status,
+        String? trickplayUrl,
+        String? statusUrl,
+        int tileCount,
+      })> requestTrickplay({
     required String episodeId,
     required String streamUrl,
     Map<String, String>? headers,
@@ -732,12 +738,58 @@ class PlaybackRepository {
     final map = json is Map<String, dynamic>
         ? json
         : Map<String, dynamic>.from(json as Map);
+    final cacheId = map['cacheId']?.toString().trim() ?? '';
     final rawUrl = map['trickplayUrl']?.toString().trim();
     final resolvedUrl = (rawUrl != null && rawUrl.isNotEmpty)
         ? _apiClient.resolveApiUrl(rawUrl)
         : null;
+    final rawStatusUrl = map['statusUrl']?.toString().trim();
+    final String? resolvedStatusUrl;
+    if (rawStatusUrl != null && rawStatusUrl.isNotEmpty) {
+      resolvedStatusUrl = _apiClient.resolveApiUrl(rawStatusUrl);
+    } else if (cacheId.isNotEmpty) {
+      resolvedStatusUrl = _apiClient.resolveApiUrl(
+        '/v1/playback/trickplay/${Uri.encodeComponent(cacheId)}/status',
+      );
+    } else {
+      resolvedStatusUrl = null;
+    }
     return (
-      cacheId: map['cacheId']?.toString() ?? '',
+      cacheId: cacheId,
+      status: map['status']?.toString() ?? 'queued',
+      trickplayUrl: resolvedUrl,
+      statusUrl: resolvedStatusUrl,
+      tileCount: (map['tileCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Future<({String cacheId, String status, String? trickplayUrl, int tileCount})>
+      getTrickplayStatus(String cacheId) async {
+    final cleanCacheId = cacheId.trim();
+    if (cleanCacheId.isEmpty) {
+      return (
+        cacheId: '',
+        status: 'error',
+        trickplayUrl: null,
+        tileCount: 0,
+      );
+    }
+    final json = await _apiClient.getJson(
+      '/v1/playback/trickplay/${Uri.encodeComponent(cleanCacheId)}/status',
+      timeout: const Duration(seconds: 15),
+    );
+    final map = json is Map<String, dynamic>
+        ? json
+        : Map<String, dynamic>.from(json as Map);
+    final rawUrl = map['trickplayUrl']?.toString().trim();
+    final resolvedUrl = (rawUrl != null && rawUrl.isNotEmpty)
+        ? _apiClient.resolveApiUrl(rawUrl)
+        : null;
+    final resolvedCacheId = map['cacheId']?.toString().trim();
+    return (
+      cacheId: (resolvedCacheId != null && resolvedCacheId.isNotEmpty)
+          ? resolvedCacheId
+          : cleanCacheId,
       status: map['status']?.toString() ?? 'queued',
       trickplayUrl: resolvedUrl,
       tileCount: (map['tileCount'] as num?)?.toInt() ?? 0,

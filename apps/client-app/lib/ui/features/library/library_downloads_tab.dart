@@ -337,10 +337,14 @@ extension _LibraryDownloadsTab on _LibraryScreenState {
                   )
                 else if (isDownloading)
                   TextButton.icon(
-                    onPressed: () {
-                      _viewModel.cancelDownload(record.episodeId);
-                      _viewModel.removeDownload(record);
-                    },
+                    onPressed: _viewModel.isCancellingDownload(record.id)
+                        ? null
+                        : () async {
+                            await _viewModel.cancelDownload(
+                              record.episodeId,
+                              record: record,
+                            );
+                          },
                     icon: const Icon(Icons.close, size: 16),
                     label: const Text('Hủy'),
                   )
@@ -357,12 +361,14 @@ extension _LibraryDownloadsTab on _LibraryScreenState {
                     icon: const Icon(Icons.play_arrow_rounded),
                     label: const Text('Phát'),
                   ),
-                const SizedBox(width: 4),
-                IconButton(
-                  tooltip: 'Xóa bản tải',
-                  onPressed: () => _viewModel.removeDownload(record),
-                  icon: const Icon(Icons.delete_outline),
-                ),
+                if (!isDownloading) ...[
+                  const SizedBox(width: 4),
+                  IconButton(
+                    tooltip: 'Xóa bản tải',
+                    onPressed: () => _viewModel.removeDownload(record),
+                    icon: const Icon(Icons.delete_outline),
+                  ),
+                ],
               ],
             ),
             if (isDownloading) ...[

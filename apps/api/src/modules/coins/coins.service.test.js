@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { env } from '../../config/env.js';
+import { closePool } from '../../database/db.js';
 import {
   clearAggregatorCache,
   getAggregatedTitleBySlug,
@@ -515,6 +517,264 @@ test('canonicalTitleSlug matches coin unlocks and title rentals across nc:/vs: m
     env.nguoncBaseUrl = originalNguoncBase;
     env.vsmovBaseUrl = originalVsmovBase;
     env.ophimBaseUrl = originalOphimBase;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function buildPgMsg(typeChar, payloadBuf) {
+  const len = 4 + payloadBuf.length;
+  const buf = Buffer.alloc(1 + len);
+  buf[0] = typeChar.charCodeAt(0);
+  buf.writeInt32BE(len, 1);
+  payloadBuf.copy(buf, 5);
+  return buf;
+}
+
+function buildPgRowDesc(columns) {
+  const parts = [Buffer.alloc(2)];
+  parts[0].writeInt16BE(columns.length, 0);
+  for (const col of columns) {
+    const nameBuf = Buffer.from(`${col}\0`, 'utf8');
+    const meta = Buffer.alloc(18);
+    meta.writeInt32BE(25, 6);
+    meta.writeInt16BE(-1, 10);
+    meta.writeInt32BE(-1, 12);
+    parts.push(nameBuf, meta);
+  }
+  return buildPgMsg('T', Buffer.concat(parts));
+}
+
+function buildPgDataRow(values) {
+  const parts = [Buffer.alloc(2)];
+  parts[0].writeInt16BE(values.length, 0);
+  for (const val of values) {
+    if (val === null || val === undefined) {
+      const lenBuf = Buffer.alloc(4);
+      lenBuf.writeInt32BE(-1, 0);
+      parts.push(lenBuf);
+    } else {
+      const raw = Buffer.from(String(val), 'utf8');
+      const lenBuf = Buffer.alloc(4);
+      lenBuf.writeInt32BE(raw.length, 0);
+      parts.push(lenBuf, raw);
+    }
+  }
+  return buildPgMsg('D', Buffer.concat(parts));
+}
+
+function startMockCoinsPgServer(onQuery) {
+  const server = net.createServer((socket) => {
+    let startupDone = false;
+    let buffer = Buffer.alloc(0);
+    let pendingSql = '';
+    let pendingResult = null;
+
+    socket.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length > 0) {
+        if (!startupDone) {
+          if (buffer.length < 4) return;
+          const len = buffer.readInt32BE(0);
+          if (buffer.length < len) return;
+          const code = len >= 8 ? buffer.readInt32BE(4) : 0;
+          buffer = buffer.subarray(len);
+          if (code === 80877103) {
+            socket.write(Buffer.from('N', 'ascii'));
+            continue;
+          }
+          startupDone = true;
+          const authOk = Buffer.alloc(4);
+          authOk.writeInt32BE(0, 0);
+          socket.write(
+            Buffer.concat([buildPgMsg('R', authOk), buildPgMsg('Z', Buffer.from('I', 'ascii'))])
+          );
+          continue;
+        }
+        if (buffer.length < 5) return;
+        const msgType = String.fromCharCode(buffer[0]);
+        const msgLen = buffer.readInt32BE(1);
+        if (buffer.length < 1 + msgLen) return;
+        const body = buffer.subarray(5, 1 + msgLen);
+        buffer = buffer.subarray(1 + msgLen);
+
+        if (msgType === 'Q') {
+          const sql = body.toString('utf8').replace(/\0+$/, '');
+          const res = onQuery(sql) || { tag: 'OK' };
+          socket.write(
+            Buffer.concat([
+              buildPgMsg('C', Buffer.from(`${res.tag || 'OK'}\0`, 'utf8')),
+              buildPgMsg('Z', Buffer.from('I', 'ascii')),
+            ])
+          );
+        } else if (msgType === 'P') {
+          const firstNull = body.indexOf(0);
+          const secondNull = body.indexOf(0, firstNull + 1);
+          pendingSql = body.subarray(firstNull + 1, secondNull).toString('utf8');
+          socket.write(buildPgMsg('1', Buffer.alloc(0)));
+        } else if (msgType === 'B') {
+          socket.write(buildPgMsg('2', Buffer.alloc(0)));
+        } else if (msgType === 'D') {
+          pendingResult = onQuery(pendingSql) || { tag: 'SELECT 0' };
+          if (pendingResult.columns?.length) {
+            socket.write(buildPgRowDesc(pendingResult.columns));
+          } else {
+            socket.write(buildPgMsg('n', Buffer.alloc(0)));
+          }
+        } else if (msgType === 'E') {
+          const res = pendingResult || { tag: 'SELECT 0' };
+          const frames = [];
+          for (const row of res.rows || []) frames.push(buildPgDataRow(row));
+          frames.push(buildPgMsg('C', Buffer.from(`${res.tag || 'SELECT 0'}\0`, 'utf8')));
+          socket.write(Buffer.concat(frames));
+        } else if (msgType === 'S') {
+          pendingResult = null;
+          socket.write(buildPgMsg('Z', Buffer.from('I', 'ascii')));
+        } else if (msgType === 'X') {
+          socket.end();
+        }
+      }
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  });
+}
+
+test('unlockEpisodeWithCoins locks coin_wallets FOR UPDATE before checking episode_unlocks and stays idempotent under concurrent unlocks', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'movie-coins-lock-order-'));
+  const originalDataDir = env.dataDir;
+  const originalHasDb = env.hasDatabaseUrl;
+  const originalDbUrl = env.databaseUrl;
+  const originalSupabaseRest = env.supabaseRestEnabled;
+
+  env.dataDir = tmpDir;
+  env.hasDatabaseUrl = false;
+  env.supabaseRestEnabled = false;
+
+  try {
+    // 1. Concurrent local unlocks for the same episode charge coins strictly once
+    const userId = 'concurrent-unlock-user';
+    for (let i = 0; i < 2; i += 1) {
+      const ad = await startAdReward({ userId, minWatchSecondsOverride: 1 });
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      await completeAdReward({ userId, tokenId: ad.tokenId });
+    }
+
+    const [first, second] = await Promise.all([
+      unlockEpisodeWithCoins({
+        userId,
+        titleSlug: 'race-series',
+        episodeId: 'race-ep-5',
+        episodeNumber: 5,
+      }),
+      unlockEpisodeWithCoins({
+        userId,
+        titleSlug: 'race-series',
+        episodeId: 'race-ep-5',
+        episodeNumber: 5,
+      }),
+    ]);
+
+    assert.equal(first.unlocked, true);
+    assert.equal(second.unlocked, true);
+    assert.equal(first.coinsSpent + second.coinsSpent, 20);
+    assert.deepEqual([first.alreadyUnlocked, second.alreadyUnlocked].sort(), [false, true]);
+    const summaryAfter = await getWalletSummary({ userId });
+    assert.equal(summaryAfter.balance, 20);
+
+    // 2. Postgres SQL path acquires FOR UPDATE wallet lock strictly BEFORE checking episode_unlocks
+    const queryOrder = [];
+    let hasUnlockRow = false;
+    let walletBalance = 60;
+    const { server, port } = await startMockCoinsPgServer((sql) => {
+      queryOrder.push(sql);
+      if (sql.includes('INSERT INTO movie.coin_wallets')) {
+        return { tag: 'INSERT 0 1' };
+      }
+      if (sql.includes('FROM movie.coin_wallets') && sql.includes('FOR UPDATE')) {
+        return {
+          columns: ['actor_key', 'balance', 'lifetime_earned', 'lifetime_spent', 'daily_checkin_date', 'streak_days'],
+          rows: [['user:pg-lock-user', String(walletBalance), '60', '0', null, '0']],
+          tag: 'SELECT 1',
+        };
+      }
+      if (sql.includes('SELECT id FROM movie.episode_unlocks')) {
+        return hasUnlockRow
+          ? { columns: ['id'], rows: [['unlock-existing-1']], tag: 'SELECT 1' }
+          : { columns: ['id'], rows: [], tag: 'SELECT 0' };
+      }
+      if (sql.includes('UPDATE movie.coin_wallets')) {
+        walletBalance -= 20;
+        return { tag: 'UPDATE 1' };
+      }
+      if (sql.includes('INSERT INTO movie.episode_unlocks')) {
+        hasUnlockRow = true;
+        return { tag: 'INSERT 0 1' };
+      }
+      if (sql.includes('INSERT INTO movie.coin_transactions')) {
+        return { tag: 'INSERT 0 1' };
+      }
+      if (sql.includes('FROM movie.coin_wallets')) {
+        return {
+          columns: ['actor_key', 'balance', 'lifetime_earned', 'lifetime_spent', 'daily_checkin_date', 'streak_days'],
+          rows: [['user:pg-lock-user', String(walletBalance), '60', String(60 - walletBalance), null, '0']],
+          tag: 'SELECT 1',
+        };
+      }
+      if (sql.includes('FROM movie.coin_transactions') || sql.includes('FROM movie.episode_unlocks')) {
+        return { columns: ['count'], rows: [['0']], tag: 'SELECT 1' };
+      }
+      return { tag: 'OK' };
+    });
+
+    try {
+      await closePool();
+      env.databaseUrl = `postgres://test:test@127.0.0.1:${port}/test?sslmode=disable`;
+      env.hasDatabaseUrl = true;
+
+      const pgFirst = await unlockEpisodeWithCoins({
+        userId: 'pg-lock-user',
+        titleSlug: 'lock-order-drama',
+        episodeId: 'pg-ep-4',
+        episodeNumber: 4,
+      });
+      assert.equal(pgFirst.unlocked, true);
+      assert.equal(pgFirst.alreadyUnlocked, false);
+      assert.equal(pgFirst.coinsSpent, 20);
+
+      const lockIdx = queryOrder.findIndex(
+        (sql) => sql.includes('FROM movie.coin_wallets') && sql.includes('FOR UPDATE')
+      );
+      const checkIdx = queryOrder.findIndex((sql) => sql.includes('SELECT id FROM movie.episode_unlocks'));
+      assert.ok(lockIdx >= 0, 'Expected SELECT ... FROM movie.coin_wallets ... FOR UPDATE');
+      assert.ok(checkIdx >= 0, 'Expected SELECT id FROM movie.episode_unlocks');
+      assert.ok(
+        lockIdx < checkIdx,
+        `Expected wallet FOR UPDATE lock (index ${lockIdx}) before episode_unlocks check (index ${checkIdx})`
+      );
+
+      // Second call sees existing unlock under the wallet lock and skips deduction
+      const beforeSecondLen = queryOrder.length;
+      const pgSecond = await unlockEpisodeWithCoins({
+        userId: 'pg-lock-user',
+        titleSlug: 'lock-order-drama',
+        episodeId: 'pg-ep-4',
+        episodeNumber: 4,
+      });
+      assert.equal(pgSecond.alreadyUnlocked, true);
+      assert.equal(pgSecond.coinsSpent, 0);
+      assert.equal(walletBalance, 40);
+      const secondQueries = queryOrder.slice(beforeSecondLen);
+      assert.equal(secondQueries.some((sql) => sql.includes('UPDATE movie.coin_wallets')), false);
+    } finally {
+      await closePool();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    env.dataDir = originalDataDir;
+    env.hasDatabaseUrl = originalHasDb;
+    env.databaseUrl = originalDbUrl;
+    env.supabaseRestEnabled = originalSupabaseRest;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

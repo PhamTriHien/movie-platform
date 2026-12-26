@@ -1073,6 +1073,17 @@ export async function unlockEpisodeWithCoins({
 
   if (env.hasDatabaseUrl) {
     const res = await withTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO movie.coin_wallets (actor_key, user_id, device_fingerprint)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (actor_key) DO NOTHING`,
+        [actor.actorKey, actor.userId, actor.deviceFingerprint]
+      );
+      const wRes = await client.query(
+        `SELECT * FROM movie.coin_wallets WHERE actor_key = $1 FOR UPDATE`,
+        [actor.actorKey]
+      );
+
       const existing = await client.query(
         `SELECT id FROM movie.episode_unlocks
          WHERE actor_key = $1
@@ -1090,16 +1101,6 @@ export async function unlockEpisodeWithCoins({
         return { unlocked: true, episodeId: cleanEp, alreadyUnlocked: true, coinsSpent: 0 };
       }
 
-      await client.query(
-        `INSERT INTO movie.coin_wallets (actor_key, user_id, device_fingerprint)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (actor_key) DO NOTHING`,
-        [actor.actorKey, actor.userId, actor.deviceFingerprint]
-      );
-      const wRes = await client.query(
-        `SELECT * FROM movie.coin_wallets WHERE actor_key = $1 FOR UPDATE`,
-        [actor.actorKey]
-      );
       const wallet = wRes.rows[0];
       const balance = Number(wallet.balance);
       if (balance < EPISODE_UNLOCK_COST_COINS) {

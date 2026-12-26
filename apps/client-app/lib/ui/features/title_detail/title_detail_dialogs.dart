@@ -341,7 +341,7 @@ extension _TitleDetailDialogs on _TitleDetailScreenState {
   Future<void> _handleShare(TitleDetail detail) async {
     final shareText = kIsWeb
         ? '${Uri.base.origin}${buildTitleRoute(detail.slug)}'
-        : 'movieplatform://title/${detail.slug}';
+        : 'movieplatform://title/${Uri.encodeComponent(detail.slug)}';
     await Clipboard.setData(ClipboardData(text: shareText));
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(

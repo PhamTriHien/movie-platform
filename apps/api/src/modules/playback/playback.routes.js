@@ -39,8 +39,10 @@ import {
   serveSignedSubtitleVtt,
 } from './subtitle.service.js';
 import {
+  getTrickplayStatus,
   resolveTrickplayAsset,
   startTrickplayJob,
+  validateTrickplayCacheId,
   validateTrickplaySheetIndex,
 } from './trickplay.service.js';
 
@@ -86,6 +88,10 @@ export function resolveRequestPublicUrl(req) {
   } catch {
     return env.apiPublicUrl;
   }
+}
+
+function resolveSubtitleJobOwnerKey(req) {
+  return req.user?.id || req.ip || 'anon';
 }
 
 function parseSubtitleContextFromQuery(query = {}) {
@@ -451,6 +457,15 @@ playbackRouter.post('/trickplay/generate', optionalAuth, async (req, res) => {
   return res.json(result);
 });
 
+playbackRouter.get('/trickplay/:cacheId/status', optionalAuth, async (req, res) => {
+  const cacheId = validateTrickplayCacheId(req.params.cacheId);
+  const result = await getTrickplayStatus(cacheId, {
+    apiPublicUrl: resolveRequestPublicUrl(req),
+  });
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json(result);
+});
+
 playbackRouter.get('/trickplay/:cacheId/storyboard.vtt', async (req, res) => {
   const { buffer, contentType } = await resolveTrickplayAsset(
     req.params.cacheId,
@@ -518,6 +533,7 @@ playbackRouter.post('/subtitles/vietsub', optionalAuth, async (req, res) => {
       titleSlug: body.titleSlug ?? null,
       context: body.context ?? null,
       startSeconds: Number(body.startSeconds) || 0,
+      ownerKey: resolveSubtitleJobOwnerKey(req),
     });
     return res.json(result);
   }
@@ -542,7 +558,7 @@ playbackRouter.post('/subtitles/auto-generate', optionalAuth, async (req, res) =
     apiPublicUrl: resolveRequestPublicUrl(req),
     titleSlug: body.titleSlug ?? null,
     context: body.context ?? null,
-    ownerKey: req.user?.id || req.ip || 'anonymous',
+    ownerKey: resolveSubtitleJobOwnerKey(req),
   });
   return res.json(result);
 });
@@ -555,7 +571,7 @@ playbackRouter.get('/subtitles/auto-generate/:jobId', async (req, res) => {
 });
 
 playbackRouter.delete('/subtitles/auto-generate/:jobId', optionalAuth, async (req, res) => {
-  const ownerKey = req.user?.id || req.ip || 'anonymous';
+  const ownerKey = resolveSubtitleJobOwnerKey(req);
   const result = cancelAutoSubtitleJob(req.params.jobId, { ownerKey });
   return res.json(result);
 });
@@ -620,6 +636,7 @@ playbackRouter.post('/ai-dub/cues', optionalAuth, async (req, res) => {
     progressive: Boolean(body.progressive),
     startSeconds: Number(body.startSeconds) || 0,
     apiPublicUrl: resolveRequestPublicUrl(req),
+    ownerKey: resolveSubtitleJobOwnerKey(req),
   });
   return res.json(result);
 });

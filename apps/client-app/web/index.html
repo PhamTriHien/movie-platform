@@ -159,6 +159,11 @@
       window.__movieSwUpdateReady = true;
       window.dispatchEvent(new CustomEvent('movie-sw-update-ready'));
     }
+    function triggerSwReload() {
+      if (swReloading) return;
+      swReloading = true;
+      window.location.reload();
+    }
     window.__movieApplySwUpdate = function () {
       swUpdateRequested = true;
       if (waitingSw) {
@@ -172,17 +177,22 @@
           if (reg && reg.waiting) {
             waitingSw = reg.waiting;
             reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          } else {
+            triggerSwReload();
           }
-        }).catch(function () {});
+        }).catch(function () {
+          triggerSwReload();
+        });
+        return true;
       }
-      return Boolean(waitingSw);
+      triggerSwReload();
+      return true;
     };
     if ('serviceWorker' in navigator) {
       var hadController = Boolean(navigator.serviceWorker.controller);
       navigator.serviceWorker.addEventListener('controllerchange', function () {
-        if (swReloading || (!hadController && !swUpdateRequested)) return;
-        swReloading = true;
-        window.location.reload();
+        if (!hadController && !swUpdateRequested) return;
+        triggerSwReload();
       });
       window.addEventListener('load', function () {
         navigator.serviceWorker.register('./sw.js').then(function (reg) {

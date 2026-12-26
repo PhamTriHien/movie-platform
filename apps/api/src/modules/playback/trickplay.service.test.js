@@ -14,6 +14,8 @@ import { HttpError } from '../../common/errors.js';
 import { env } from '../../config/env.js';
 import { clearAggregatorCache } from '../../integrations/video-provider/multi-source.aggregator.js';
 import { clearPhimApiCache, getLiveTitleBySlug } from '../../integrations/video-provider/phimapi.live.js';
+import { resetRateLimitersForTests } from '../../common/security.middleware.js';
+import { signHlsProxyToken } from './playback-token.service.js';
 import { createPlaybackSession } from './playback.service.js';
 import {
   _setTrickplayWorkerSpawnerForTests,
@@ -24,6 +26,7 @@ import {
   getTrickplayStatus,
   pruneTrickplayDiskCache,
   resolveTrickplayAsset,
+  shutdownTrickplayWorkers,
   startTrickplayJob,
   validateTrickplayCacheId,
   validateTrickplaySheetIndex,
@@ -369,6 +372,52 @@ test('Python trickplay_worker helpers format VTT, select segments, strip disguis
     'png_wrapped = b"\\x89PNG\\r\\n\\x1a\\nIEND\\xaeB`\\x82" + bytes(ts)',
     'assert mod.strip_disguised_image_prefix(png_wrapped) == bytes(ts)',
     '',
+    'for blocked in ("http://224.0.0.1/stream.m3u8", "http://[::ffff:224.0.0.1]/stream.m3u8", "http://127.0.0.1/a.m3u8", "http://0.0.0.0/a.m3u8"):',
+    '    try:',
+    '        mod.assert_safe_url(blocked)',
+    '        raise AssertionError(f"Expected ValueError for {blocked}")',
+    '    except ValueError:',
+    '        pass',
+    '',
+    'orig_assert_safe = mod.assert_safe_url',
+    'orig_probe = mod._safe_probe_request',
+    'orig_av = mod.av',
+    'try:',
+    '    mod.assert_safe_url = lambda u: u if "127.0.0.1" not in u else (_ for _ in ()).throw(ValueError("Blocked non-public address 127.0.0.1"))',
+    '    mod._safe_probe_request = lambda u, m, h, t, s: (200, "https://cdn.example/play/abc123", "application/octet-stream", b"#EXTM3U\\n#EXT-X-VERSION:3\\n")',
+    '    is_hls, final_url = mod.detect_hls_stream("https://cdn.example/play/abc123", {})',
+    '    assert is_hls is True and final_url == "https://cdn.example/play/abc123"',
+    '    mod._safe_probe_request = lambda u, m, h, t, s: (200, "https://cdn.example/video/123", "video/mp4", bytes([0, 0, 0, 24]) + b"ftypmp42")',
+    '    is_hls_mp4, final_mp4 = mod.detect_hls_stream("https://cdn.example/video/123", {})',
+    '    assert is_hls_mp4 is False and final_mp4 == "https://cdn.example/video/123"',
+    '    captured_opts = {}',
+    '    class _FakeAv:',
+    '        time_base = 1000000',
+    '        @staticmethod',
+    '        def open(url, options=None):',
+    '            captured_opts["url"] = url',
+    '            captured_opts["options"] = dict(options or {})',
+    '            raise RuntimeError("stop_after_opts")',
+    '    mod.av = _FakeAv',
+    '    mod._safe_probe_request = lambda u, m, h, t, s: (200, "https://cdn2.example/final.mp4", "video/mp4", b"")',
+    '    try:',
+    '        mod.extract_direct_media_tiles("https://cdn1.example/redir", {"Referer": "https://src.example"}, 10.0, 160, 90, 10)',
+    '    except RuntimeError as exc:',
+    '        assert str(exc) == "stop_after_opts"',
+    '    assert captured_opts["url"] == "https://cdn2.example/final.mp4"',
+    '    assert captured_opts["options"].get("follow_redirects") == "0"',
+    '    captured_opts.clear()',
+    '    mod._safe_probe_request = lambda u, m, h, t, s: (200, "http://127.0.0.1/internal.mp4", "video/mp4", b"")',
+    '    try:',
+    '        mod.extract_direct_media_tiles("https://cdn1.example/ssrf", {}, 10.0, 160, 90, 10)',
+    '        raise AssertionError("Expected ValueError on loopback redirect")',
+    '    except ValueError:',
+    '        assert captured_opts == {}',
+    'finally:',
+    '    mod.assert_safe_url = orig_assert_safe',
+    '    mod._safe_probe_request = orig_probe',
+    '    mod.av = orig_av',
+    '',
     'wrote_sheets = False',
     'if mod.Image is not None:',
     '    out_dir = tempfile.mkdtemp(prefix="tp_py_test_")',
@@ -400,4 +449,230 @@ test('Python trickplay_worker helpers format VTT, select segments, strip disguis
   });
   const parsed = JSON.parse(rawOut.trim());
   assert.equal(parsed.ok, true);
+});
+
+test('trickplay unwraps signed hls-proxy URLs, exposes deterministic trickplayUrl/statusUrl, serves /status, evicts stale memory entries, and shuts down workers', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'trickplay-live-fix-test-'));
+  const origDataDir = env.dataDir;
+  const origLookup = dns.lookup;
+  const origSecret = env.playbackSigningSecret;
+
+  env.dataDir = tempDir;
+  env.playbackSigningSecret = 'test-trickplay-live-fix-secret-32b';
+  clearTrickplayJobsForTests();
+  resetRateLimitersForTests();
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  const spawned = [];
+  _setTrickplayWorkerSpawnerForTests((_bin, args, job) => {
+    const proc = createFakeProc();
+    proc.killSignals = [];
+    proc.kill = (sig) => {
+      proc.killed = true;
+      proc.killSignals.push(sig || 'DEFAULT');
+      proc.emit('close', 1);
+    };
+    spawned.push({ proc, args, job });
+    return proc;
+  });
+
+  try {
+    const upstreamUrl = 'https://cdn.example.com/hls/live-ep.m3u8?token=ephemeral';
+    const signedToken = signHlsProxyToken({
+      url: upstreamUrl,
+      headers: { referer: 'https://source.example/', origin: 'https://source.example' },
+      sessionId: 'sess-tp-unwrap',
+      episodeId: 'ep-proxy',
+    });
+    const localhostProxyUrl = `http://127.0.0.1:4000/v1/playback/hls-proxy?token=${encodeURIComponent(signedToken)}`;
+    const expectedCacheId = computeTrickplayCacheId('ep-proxy', upstreamUrl);
+
+    // Signed localhost proxy URL unwraps to upstream URL + headers without SSRF 403
+    const job1 = await startTrickplayJob({
+      episodeId: 'ep-proxy',
+      streamUrl: localhostProxyUrl,
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(job1.cacheId, expectedCacheId);
+    assert.equal(job1.status, 'processing');
+    assert.equal(
+      job1.trickplayUrl,
+      `https://api.example.test/v1/playback/trickplay/${expectedCacheId}/storyboard.vtt`
+    );
+    assert.equal(
+      job1.statusUrl,
+      `https://api.example.test/v1/playback/trickplay/${expectedCacheId}/status`
+    );
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].job.streamUrl, upstreamUrl);
+    assert.equal(spawned[0].job.headers.referer, 'https://source.example/');
+    assert.equal(spawned[0].job.headers.origin, 'https://source.example');
+
+    // Relative proxy path deduplicates to the exact same job
+    const job1Dup = await startTrickplayJob({
+      episodeId: 'ep-proxy',
+      streamUrl: `/v1/playback/hls-proxy?token=${encodeURIComponent(signedToken)}`,
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(job1Dup.cacheId, expectedCacheId);
+    assert.equal(spawned.length, 1);
+
+    // Signed proxy token wrapping a private IP is still blocked by SSRF
+    const privateToken = signHlsProxyToken({
+      url: 'http://127.0.0.1/private.m3u8',
+      sessionId: 'sess-ssrf',
+      episodeId: 'ep-ssrf-wrapped',
+    });
+    await assert.rejects(
+      () =>
+        startTrickplayJob({
+          episodeId: 'ep-ssrf-wrapped',
+          streamUrl: `http://127.0.0.1:4000/v1/playback/hls-proxy?token=${encodeURIComponent(privateToken)}`,
+        }),
+      (err) => err instanceof HttpError && err.statusCode === 403
+    );
+
+    // Tampered proxy token rejects with 401
+    await assert.rejects(
+      () =>
+        startTrickplayJob({
+          episodeId: 'ep-bad-tok',
+          streamUrl: 'http://127.0.0.1:4000/v1/playback/hls-proxy?token=tampered.signature',
+        }),
+      (err) => err instanceof HttpError && err.statusCode === 401
+    );
+
+    // Fill concurrency cap and check queued job returns deterministic trickplayUrl & statusUrl
+    const job2 = await startTrickplayJob({
+      episodeId: 'ep-2',
+      streamUrl: 'https://cdn.example.com/hls/ep2.m3u8',
+      apiPublicUrl: 'https://api.example.test',
+    });
+    const job3 = await startTrickplayJob({
+      episodeId: 'ep-3',
+      streamUrl: 'https://cdn.example.com/hls/ep3.m3u8',
+      apiPublicUrl: 'https://api.example.test',
+    });
+    assert.equal(job2.status, 'processing');
+    assert.equal(job3.status, 'queued');
+    assert.equal(
+      job3.trickplayUrl,
+      `https://api.example.test/v1/playback/trickplay/${job3.cacheId}/storyboard.vtt`
+    );
+    assert.equal(
+      job3.statusUrl,
+      `https://api.example.test/v1/playback/trickplay/${job3.cacheId}/status`
+    );
+
+    // HTTP routes: GET /v1/playback/trickplay/:cacheId/status, aiPostLimiter on /generate, skip generalApiLimiter on GET
+    const app = createApp();
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const expectedPublicBase = env.hasExplicitApiPublicUrl
+      ? String(env.apiPublicUrl || '').replace(/\/+$/, '')
+      : baseUrl;
+    try {
+      const procStatusRes = await fetch(`${baseUrl}/v1/playback/trickplay/${job1.cacheId}/status`);
+      assert.equal(procStatusRes.status, 200);
+      assert.equal(procStatusRes.headers.get('cache-control'), 'no-store');
+      assert.equal(procStatusRes.headers.get('ratelimit-limit'), null);
+      const procStatusJson = await procStatusRes.json();
+      assert.equal(procStatusJson.status, 'processing');
+      assert.equal(
+        procStatusJson.trickplayUrl,
+        `${expectedPublicBase}/v1/playback/trickplay/${job1.cacheId}/storyboard.vtt`
+      );
+      assert.equal(
+        procStatusJson.statusUrl,
+        `${expectedPublicBase}/v1/playback/trickplay/${job1.cacheId}/status`
+      );
+
+      const queuedStatusRes = await fetch(`${baseUrl}/v1/playback/trickplay/${job3.cacheId}/status`);
+      assert.equal(queuedStatusRes.status, 200);
+      const queuedStatusJson = await queuedStatusRes.json();
+      assert.equal(queuedStatusJson.status, 'queued');
+
+      const badIdRes = await fetch(`${baseUrl}/v1/playback/trickplay/invalid-id/status`);
+      assert.equal(badIdRes.status, 400);
+
+      const missingIdRes = await fetch(`${baseUrl}/v1/playback/trickplay/${'f'.repeat(40)}/status`);
+      assert.equal(missingIdRes.status, 404);
+
+      const genLimiterRes = await fetch(`${baseUrl}/v1/playback/trickplay/generate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ episodeId: 'ep-proxy', streamUrl: localhostProxyUrl }),
+      });
+      assert.equal(genLimiterRes.status, 200);
+      assert.equal(genLimiterRes.headers.get('ratelimit-limit'), '15');
+
+      // Finish jobs 1 and 2 on disk
+      for (const idx of [0, 1]) {
+        const targetDir = spawned[idx].job.outputDir;
+        await fs.mkdir(targetDir, { recursive: true });
+        await fs.writeFile(path.join(targetDir, 'storyboard.vtt'), 'WEBVTT\n\n');
+        await fs.writeFile(path.join(targetDir, 'sheet-0.webp'), Buffer.alloc(512, idx + 1));
+        await fs.writeFile(path.join(targetDir, 'meta.json'), JSON.stringify({ sheetCount: 1, tileCount: 5 }));
+        spawned[idx].proc.stdout.write(`${JSON.stringify({ ok: true, sheetCount: 1, tileCount: 5 })}\n`);
+        spawned[idx].proc.emit('close', 0);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      // Finish job 3 as well
+      const dir3 = spawned[2].job.outputDir;
+      await fs.mkdir(dir3, { recursive: true });
+      await fs.writeFile(path.join(dir3, 'storyboard.vtt'), 'WEBVTT\n\n');
+      await fs.writeFile(path.join(dir3, 'sheet-0.webp'), Buffer.alloc(512, 3));
+      await fs.writeFile(path.join(dir3, 'meta.json'), JSON.stringify({ sheetCount: 1, tileCount: 6 }));
+      spawned[2].proc.stdout.write(`${JSON.stringify({ ok: true, sheetCount: 1, tileCount: 6 })}\n`);
+      spawned[2].proc.emit('close', 0);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      // Make job1 directory oldest so prune evicts job1 specifically
+      const oldTime = new Date(Date.now() - 60_000);
+      await fs.utimes(spawned[0].job.outputDir, oldTime, oldTime);
+
+      const pruned = await pruneTrickplayDiskCache({ maxEpisodes: 2, maxBytes: 1024 * 1024 });
+      assert.equal(pruned.evicted, 1);
+
+      // Evicted entry must also be removed from jobsByCacheId -> status returns 404
+      await assert.rejects(
+        () => getTrickplayStatus(job1.cacheId),
+        (err) => err instanceof HttpError && err.statusCode === 404
+      );
+      const evictedStatusRes = await fetch(`${baseUrl}/v1/playback/trickplay/${job1.cacheId}/status`);
+      assert.equal(evictedStatusRes.status, 404);
+
+      // Externally deleted disk directory invalidates stale in-memory ready state
+      await fs.rm(spawned[1].job.outputDir, { recursive: true, force: true });
+      await assert.rejects(
+        () => getTrickplayStatus(job2.cacheId),
+        (err) => err instanceof HttpError && err.statusCode === 404
+      );
+      const regenerated = await startTrickplayJob({
+        episodeId: 'ep-2',
+        streamUrl: 'https://cdn.example.com/hls/ep2.m3u8',
+        apiPublicUrl: 'https://api.example.test',
+      });
+      assert.equal(regenerated.status, 'processing');
+      assert.equal(spawned.length, 4);
+
+      // Graceful shutdown terminates active trickplay worker processes with SIGTERM
+      shutdownTrickplayWorkers();
+      assert.equal(spawned[3].proc.killed, true);
+      assert.ok(spawned[3].proc.killSignals.includes('SIGTERM'));
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    _setTrickplayWorkerSpawnerForTests(null);
+    clearTrickplayJobsForTests();
+    resetRateLimitersForTests();
+    dns.lookup = origLookup;
+    env.dataDir = origDataDir;
+    env.playbackSigningSecret = origSecret;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
 });

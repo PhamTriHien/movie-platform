@@ -76,6 +76,11 @@ function parseValidIsoTimestamp(raw) {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
+export function isPermanentPgRowError(err) {
+  const code = typeof err?.code === 'string' ? err.code.trim().toUpperCase() : '';
+  return /^22[0-9A-Z]{3}$/.test(code) || /^23[0-9A-Z]{3}$/.test(code);
+}
+
 function validateProgressEntry(field, rawJson) {
   let item;
   try {
@@ -257,8 +262,12 @@ export async function runFlushWatchProgressJob({
       }
     }
 
+    let abortedOnTransientError = false;
     const validGroups = Array.from(dedupedByKey.values());
     for (let i = 0; i < validGroups.length; i += UPSERT_CHUNK_SIZE) {
+      if (abortedOnTransientError) {
+        break;
+      }
       const chunkGroups = validGroups.slice(i, i + UPSERT_CHUNK_SIZE);
       const chunkRecords = chunkGroups.map((g) => g.record);
       try {
@@ -269,6 +278,13 @@ export async function runFlushWatchProgressJob({
           processedEntries.push(...group.rawEntries);
         }
       } catch (batchErr) {
+        if (!isPermanentPgRowError(batchErr)) {
+          console.warn(
+            `Transient DB error during batched watch-progress upsert (${batchErr?.code || batchErr?.message || batchErr}); preserving remaining Redis entries.`
+          );
+          abortedOnTransientError = true;
+          break;
+        }
         console.warn(
           `Batched watch-progress upsert failed (${batchErr?.message || batchErr}); retrying ${chunkGroups.length} rows individually.`
         );
@@ -279,10 +295,18 @@ export async function runFlushWatchProgressJob({
             });
             processedEntries.push(...group.rawEntries);
           } catch (rowErr) {
-            console.warn(
-              `Skipping invalid watch-progress row (${group.record.userId}:${group.record.episodeId}): ${rowErr?.message || rowErr}`
-            );
-            processedEntries.push(...group.rawEntries);
+            if (isPermanentPgRowError(rowErr)) {
+              console.warn(
+                `Skipping invalid watch-progress row (${group.record.userId}:${group.record.episodeId}) [${rowErr.code}]: ${rowErr?.message || rowErr}`
+              );
+              processedEntries.push(...group.rawEntries);
+            } else {
+              console.warn(
+                `Transient DB error while flushing watch-progress row (${group.record.userId}:${group.record.episodeId}) [${rowErr?.code || 'UNKNOWN'}]: ${rowErr?.message || rowErr}; preserving remaining Redis entries.`
+              );
+              abortedOnTransientError = true;
+              break;
+            }
           }
         }
       }

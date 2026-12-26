@@ -291,6 +291,9 @@ class WatchPartyRepository {
       },
       onDone: () {
         if (epoch != _connectionEpoch) return;
+        if (identical(_socket, ws)) {
+          _socket = null;
+        }
         _stopClockSync();
         if (_disposed ||
             _manuallyDisconnected ||
@@ -329,6 +332,13 @@ class WatchPartyRepository {
         : _reconnectDelays.length - 1;
     final delay = _reconnectDelays[delayIndex];
     _reconnectAttempts += 1;
+    controller.add(
+      WatchPartyWsEvent(
+        type: 'reconnecting',
+        reconnectAttempt: _reconnectAttempts,
+        reconnectDelaySeconds: delay.inSeconds,
+      ),
+    );
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(delay, () async {
       if (_disposed ||

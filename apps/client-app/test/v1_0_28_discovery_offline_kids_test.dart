@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -13,6 +14,7 @@ import 'package:movie_client_app/data/services/api_client.dart';
 import 'package:movie_client_app/data/services/local_offline_db.dart';
 import 'package:movie_client_app/data/services/secure_key_value_store.dart';
 import 'package:movie_client_app/domain/models/auth_models.dart';
+import 'package:movie_client_app/domain/models/offline_models.dart';
 import 'package:movie_client_app/domain/models/title_models.dart';
 import 'package:movie_client_app/domain/ports/auth_session_port.dart';
 import 'package:movie_client_app/offline/desktop_offline_vault.dart';
@@ -773,5 +775,274 @@ void main() {
       expect(vm.isBlockedByKidsMode, isTrue);
       expect(vm.detail, isNull);
     });
+
+    test(
+      'Android authorizeAndDownload persists downloading row before native enqueue, deletes row on enqueue failure, and keeps Vietsub on smart/resumed downloads & prunes desktop orphans',
+      () async {
+        final subServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => subServer.close(force: true));
+        subServer.listen((request) async {
+          if (request.uri.path == '/subs/ep2.srt') {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..write('1\n00:00:01,000 --> 00:00:04,000\nVietsub Tập 2\n');
+          } else if (request.uri.path == '/subs/ep3.vtt') {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..write('WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nVietsub Tập 3\n');
+          } else {
+            request.response.statusCode = HttpStatus.notFound;
+          }
+          await request.response.close();
+        });
+
+        final mockApi = MockClient((request) async {
+          if (request.url.path == '/v1/offline/authorize') {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            final epId = body['episodeId'] as String;
+            return _jsonResponse({
+              'id': 'dl-$epId',
+              'episodeId': epId,
+              'deviceId': 'dev-1',
+              'drmMode': body['drmMode'] ?? 'desktop_aes256',
+              'licenseExpiresAt': DateTime.utc(2030, 1, 1).toIso8601String(),
+              'status': 'active',
+              'manifestUrl':
+                  'http://127.0.0.1:${originServer.port}/$epId/media.m3u8',
+              'createdAt': DateTime.utc(2026, 1, 1).toIso8601String(),
+            });
+          }
+          if (request.url.path == '/v1/playback/subtitles/episode/ep-2') {
+            return _jsonResponse({
+              'subtitles': [
+                {
+                  'id': 'sub-en',
+                  'languageCode': 'en',
+                  'label': 'English',
+                  'format': 'vtt',
+                  'url': 'http://127.0.0.1:${subServer.port}/subs/ep2.srt',
+                  'isDefault': false,
+                },
+                {
+                  'id': 'sub-vi',
+                  'languageCode': 'vi',
+                  'label': 'Tiếng Việt',
+                  'format': 'srt',
+                  'url': 'http://127.0.0.1:${subServer.port}/subs/ep2.srt',
+                  'isDefault': true,
+                },
+              ],
+            });
+          }
+          if (request.url.path == '/v1/playback/subtitles/episode/ep-3') {
+            return _jsonResponse({
+              'subtitles': [
+                {
+                  'id': 'sub-vi-3',
+                  'languageCode': 'vi',
+                  'label': 'Tiếng Việt',
+                  'format': 'vtt',
+                  'url': 'http://127.0.0.1:${subServer.port}/subs/ep3.vtt',
+                  'isDefault': true,
+                },
+              ],
+            });
+          }
+          if (request.url.path == '/v1/offline/downloads') {
+            return _jsonResponse(const <dynamic>[]);
+          }
+          return _jsonResponse({}, statusCode: 404);
+        });
+
+        LocalOfflineRecord? rowDuringEnqueue;
+        var shouldFailEnqueue = false;
+        final fakeBridge = _TestAndroidOfflineBridge(
+          onEnqueue: (id) async {
+            rowDuringEnqueue = await db.getById(id);
+            if (shouldFailEnqueue) {
+              throw StateError('native enqueue failed');
+            }
+            return AndroidMedia3OfflineDownloadResult(
+              id: id,
+              localManifestPath: 'https://cdn.example/$id.m3u8',
+              status: 'queued',
+              progressPercent: 0,
+            );
+          },
+        );
+        addTearDown(fakeBridge.dispose);
+
+        final androidRepo = OfflineRepository(
+          apiClient: ApiClient(
+            baseUrl: 'http://localhost:4000',
+            httpClient: mockApi,
+          ),
+          authSession: _FakeAuthSession(),
+          localDb: db,
+          desktopVault: vault,
+          androidBridge: fakeBridge,
+          isUnmeteredNetworkCheck: () async => true,
+          isAndroidOverride: true,
+        );
+        addTearDown(androidRepo.dispose);
+
+        const ep1 = EpisodeItem(
+          id: 'ep-1',
+          slug: 'tap-1',
+          episodeNumber: 1,
+          title: 'Tập 1',
+          durationSeconds: 1200,
+          isFreePreview: true,
+          drmProtected: false,
+        );
+        const ep2 = EpisodeItem(
+          id: 'ep-2',
+          slug: 'tap-2',
+          episodeNumber: 2,
+          title: 'Tập 2',
+          durationSeconds: 1200,
+          isFreePreview: true,
+          drmProtected: false,
+        );
+        const ep3 = EpisodeItem(
+          id: 'ep-3',
+          slug: 'tap-3',
+          episodeNumber: 3,
+          title: 'Tập 3',
+          durationSeconds: 1200,
+          isFreePreview: true,
+          drmProtected: false,
+        );
+        const title = TitleDetail(
+          id: 't-sub',
+          slug: 'phim-vietsub',
+          type: TitleType.series,
+          title: 'Phim Vietsub',
+          genres: [],
+          seasons: [],
+          episodes: [ep1, ep2, ep3],
+        );
+
+        // 1. Pre-enqueue SQLite row exists BEFORE native enqueue returns; failure cleans it up.
+        shouldFailEnqueue = true;
+        await expectLater(
+          androidRepo.authorizeAndDownload(title: title, episode: ep1),
+          throwsStateError,
+        );
+        expect(rowDuringEnqueue, isNotNull);
+        expect(rowDuringEnqueue!.status, OfflineDownloadStatus.downloading);
+        expect(rowDuringEnqueue!.progressPercent, 0);
+        expect(await db.getById('dl-ep-1'), isNull);
+
+        // 2. Successful Android enqueue retains pre-persisted row and attaches detected .srt subtitle.
+        shouldFailEnqueue = false;
+        rowDuringEnqueue = null;
+        final savedAndroid = await androidRepo.authorizeAndDownload(
+          title: title,
+          episode: ep2,
+          subtitleUrl: 'http://127.0.0.1:${subServer.port}/subs/ep2.srt',
+          subtitleLanguage: 'vi',
+          subtitleLabel: 'Tiếng Việt',
+        );
+        expect(rowDuringEnqueue, isNotNull);
+        expect(rowDuringEnqueue!.status, OfflineDownloadStatus.downloading);
+        expect(savedAndroid.localSubtitlePath, endsWith('subtitle_vi.srt'));
+        expect(savedAndroid.subtitleLanguage, 'vi');
+        await db.deleteDownload(savedAndroid.id);
+
+        // 3. Desktop smart download & resumePendingDownloadQueue automatically download Vietsub subtitles,
+        //    and syncAndListDownloads prunes orphan vault directories.
+        final desktopRepo = OfflineRepository(
+          apiClient: ApiClient(
+            baseUrl: 'http://localhost:4000',
+            httpClient: mockApi,
+          ),
+          authSession: _FakeAuthSession(),
+          localDb: db,
+          desktopVault: vault,
+          androidBridge: AndroidMedia3OfflineBridge(),
+          isUnmeteredNetworkCheck: () async => true,
+          isAndroidOverride: false,
+        );
+        addTearDown(desktopRepo.dispose);
+
+        await desktopRepo.handleSmartDownloadOnCompleted(
+          completedEpisodeId: 'ep-1',
+          nextEpisode: ep2,
+          titleDetail: title,
+        );
+        final smartRec = await db.getByEpisodeId('ep-2');
+        expect(smartRec, isNotNull);
+        expect(smartRec!.localSubtitlePath, endsWith('subtitle_vi.srt'));
+        expect(smartRec.subtitleLanguage, 'vi');
+        expect(smartRec.subtitleLabel, 'Tiếng Việt');
+
+        await db.setSetting(
+          'pending_download_queue_v1',
+          jsonEncode([
+            PendingDownloadQueueEntry(
+              episodeId: 'ep-3',
+              titleSlug: title.slug,
+              titleName: title.title,
+              episodeTitle: ep3.title,
+              queuedAt: DateTime.utc(2026, 6, 1),
+            ).toJson(),
+          ]),
+        );
+        final resumed = await desktopRepo.resumePendingDownloadQueue();
+        expect(resumed, 1);
+        final resumedRec = await db.getByEpisodeId('ep-3');
+        expect(resumedRec, isNotNull);
+        expect(resumedRec!.localSubtitlePath, endsWith('subtitle_vi.vtt'));
+        expect(resumedRec.subtitleLanguage, 'vi');
+
+        final orphanDir = Directory(p.join(tempDir.path, 'ep-crashed-orphan'));
+        await orphanDir.create(recursive: true);
+        await File(p.join(orphanDir.path, 'seg_00000.enc')).writeAsBytes([1, 2]);
+        await desktopRepo.syncAndListDownloads();
+        expect(await orphanDir.exists(), isFalse);
+        expect(await Directory(p.join(tempDir.path, 'ep-2')).exists(), isTrue);
+        expect(await Directory(p.join(tempDir.path, 'ep-3')).exists(), isTrue);
+      },
+    );
   });
+}
+
+class _TestAndroidOfflineBridge extends AndroidMedia3OfflineBridge {
+  _TestAndroidOfflineBridge({required this.onEnqueue});
+
+  final Future<AndroidMedia3OfflineDownloadResult> Function(String id)
+      onEnqueue;
+  final StreamController<AndroidMedia3OfflineProgressEvent> _controller =
+      StreamController<AndroidMedia3OfflineProgressEvent>.broadcast();
+
+  @override
+  Stream<AndroidMedia3OfflineProgressEvent> get progressStream =>
+      _controller.stream;
+
+  @override
+  Future<AndroidMedia3OfflineDownloadResult> enqueueDownload({
+    required String id,
+    required String manifestUrl,
+    required String title,
+    String streamType = 'hls',
+    String? drmLicenseUrl,
+    String? drmToken,
+    int? maxHeight,
+  }) =>
+      onEnqueue(id);
+
+  @override
+  Future<bool> setWifiOnly(bool enabled) async => enabled;
+
+  @override
+  Future<void> removeDownload(String id) async {}
+
+  @override
+  Future<List<AndroidMedia3OfflineDownloadResult>> listDownloads() async =>
+      const [];
+
+  void dispose() {
+    _controller.close();
+  }
 }

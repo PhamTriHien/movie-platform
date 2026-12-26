@@ -122,7 +122,9 @@ class _TitleCardState extends State<TitleCard> {
   }
 
   void _showHoverPreview() {
-    if (!mounted || !_hovered.value) return;
+    if (!mounted || !_hovered.value || !TickerMode.valuesOf(context).enabled) return;
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
     HoverPreviewController.instance.show(
       owner: _previewOwner,
       anchorContext: context,
@@ -485,7 +487,9 @@ class _TitleCardState extends State<TitleCard> {
                                     ),
                                   ),
                                   child: Icon(
-                                    Icons.play_arrow_rounded,
+                                    title.isUpcoming
+                                        ? Icons.info_outline_rounded
+                                        : Icons.play_arrow_rounded,
                                     color: primaryColor,
                                     size: 28,
                                   ),

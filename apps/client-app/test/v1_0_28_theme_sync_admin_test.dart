@@ -1110,5 +1110,90 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
     });
+
+    test('AdminDiagnosticsSnapshot parses per-route httpRouteMetrics in single fetchAdminDiagnostics call',
+        () async {
+      var requestCount = 0;
+      final mockClient = MockClient((request) async {
+        requestCount += 1;
+        if (request.url.path == '/v1/admin/diagnostics') {
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({
+              'status': 'ok',
+              'uptimeSeconds': 900,
+              'memory': {'rssMb': 90.0, 'heapUsedMb': 42.0},
+              'checks': const {},
+              'providers': const [],
+              'httpMetrics': {
+                'requests': 200,
+                'errors4xx': 3,
+                'errors5xx': 1,
+                'errorRate': 0.02,
+                'avgMs': 38.5,
+                'p95Ms': 180,
+                'routes': [
+                  {
+                    'route': 'GET /v1/catalog/home',
+                    'count': 120,
+                    'errorCount': 0,
+                    'avgMs': 24.2,
+                    'p95Ms': 65,
+                  },
+                  {
+                    'route': 'POST /v1/playback/session',
+                    'count': 80,
+                    'errorCount': 4,
+                    'avgMs': 61.8,
+                    'p95Ms': 210,
+                  },
+                ],
+              },
+              'hlsPrewarm': const {},
+              'sse': const {},
+              'activePlaybackLeases': 2,
+            })),
+            200,
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        return http.Response('Not Found', 404);
+      });
+
+      final auth = _TestAuthSession();
+      final api =
+          ApiClient(baseUrl: 'http://localhost:4000', httpClient: mockClient);
+      final commercial = CommercialRepository(apiClient: api, authSession: auth);
+
+      final snapshot = await commercial.fetchAdminDiagnostics();
+      expect(requestCount, 1);
+      expect(snapshot.httpRouteMetrics, hasLength(2));
+      expect(snapshot.httpRouteMetrics[0].route, 'GET /v1/catalog/home');
+      expect(snapshot.httpRouteMetrics[0].p95Ms, 65);
+      expect(snapshot.httpRouteMetrics[1].route, 'POST /v1/playback/session');
+      expect(snapshot.httpRouteMetrics[1].errorCount, 4);
+      expect(snapshot.httpRouteMetrics[1].p95Ms, 210);
+
+      // Also verify http.routes payload shape is supported directly.
+      final fromHttpBlock = AdminDiagnosticsSnapshot.fromJson({
+        'status': 'ok',
+        'uptimeSeconds': 10,
+        'http': {
+          'requests': 10,
+          'p95Ms': 95,
+          'routes': [
+            {
+              'route': 'GET /v1/search',
+              'count': 10,
+              'errorCount': 0,
+              'avgMs': 19.0,
+              'p95Ms': 95,
+            },
+          ],
+        },
+      });
+      expect(fromHttpBlock.httpMetrics.p95Ms, 95);
+      expect(fromHttpBlock.httpRouteMetrics, hasLength(1));
+      expect(fromHttpBlock.httpRouteMetrics.single.route, 'GET /v1/search');
+    });
   });
 }

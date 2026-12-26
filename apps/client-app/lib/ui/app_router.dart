@@ -2,12 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../core/app_dependencies.dart';
-import '../data/repositories/playback_repository.dart';
-import '../domain/models/title_models.dart';
+import '../data/repositories/watch_party_repository.dart';
 import 'core/app_motion.dart';
 import 'core/app_shell.dart';
 import 'core/app_theme.dart';
 import 'core/app_transitions.dart';
+import 'core/user_error_formatter.dart';
 import 'features/account/account_screen.dart';
 import 'features/admin/admin_screen.dart' deferred as admin_screen_lib;
 import 'features/home/home_screen.dart';
@@ -216,75 +216,142 @@ int? parseWatchResumeSeconds(Map<String, String> queryParameters) {
   return parsed.round();
 }
 
-class _WatchResumeSeedBridge extends StatefulWidget {
-  const _WatchResumeSeedBridge({
-    required this.slug,
-    required this.episodeId,
-    required this.resumeSeconds,
-    required this.playbackRepository,
-    required this.childBuilder,
+class _WatchPartyDeepLinkResolver extends StatefulWidget {
+  const _WatchPartyDeepLinkResolver({
+    required this.code,
+    required this.watchPartyRepository,
+    this.fallbackSlug,
+    this.fallbackEpisodeId,
+    this.sourceId,
+    this.resumeSeconds,
   });
 
-  final String slug;
-  final String episodeId;
-  final int resumeSeconds;
-  final PlaybackRepository playbackRepository;
-  final WidgetBuilder childBuilder;
+  final String code;
+  final WatchPartyRepository watchPartyRepository;
+  final String? fallbackSlug;
+  final String? fallbackEpisodeId;
+  final String? sourceId;
+  final int? resumeSeconds;
 
   @override
-  State<_WatchResumeSeedBridge> createState() => _WatchResumeSeedBridgeState();
+  State<_WatchPartyDeepLinkResolver> createState() =>
+      _WatchPartyDeepLinkResolverState();
 }
 
-class _WatchResumeSeedBridgeState extends State<_WatchResumeSeedBridge> {
-  bool _seeded = false;
+class _WatchPartyDeepLinkResolverState
+    extends State<_WatchPartyDeepLinkResolver> {
+  String? _errorMessage;
+  bool _isResolving = true;
 
   @override
   void initState() {
     super.initState();
-    _seedResumePosition();
+    _resolve();
   }
 
-  Future<void> _seedResumePosition() async {
-    try {
-      await widget.playbackRepository.saveLocalWatchProgress(
-        ContinueWatchingItem(
-          episodeId: widget.episodeId,
-          titleId: '',
-          titleSlug: widget.slug,
-          episodeSlug: '',
-          title: '',
-          episodeTitle: '',
-          positionSeconds: widget.resumeSeconds,
-          durationSeconds: 0,
-          completed: false,
-          updatedAt: DateTime.now().toUtc(),
-        ),
-      );
-    } catch (_) {}
+  Future<void> _resolve() async {
     if (mounted) {
-      setState(() => _seeded = true);
+      setState(() {
+        _isResolving = true;
+        _errorMessage = null;
+      });
+    }
+    try {
+      final room = await widget.watchPartyRepository.fetchRoom(widget.code);
+      if (!mounted) return;
+      final slug = room.titleSlug.trim().isNotEmpty
+          ? room.titleSlug.trim()
+          : (widget.fallbackSlug?.trim() ?? '');
+      if (slug.isEmpty) {
+        setState(() {
+          _isResolving = false;
+          _errorMessage = 'Không tìm thấy phim cho phòng xem chung này.';
+        });
+        return;
+      }
+      final resolvedEpisodeId = room.episodeId.trim().isNotEmpty
+          ? room.episodeId.trim()
+          : widget.fallbackEpisodeId;
+      final resolvedCode = room.code.trim().isNotEmpty
+          ? room.code.trim().toUpperCase()
+          : widget.code;
+      final target = buildWatchRoute(
+        slug,
+        episodeId: resolvedEpisodeId,
+        partyCode: resolvedCode,
+        sourceId: widget.sourceId,
+        resumeSeconds: widget.resumeSeconds,
+      );
+      context.pushReplacement(target);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isResolving = false;
+        _errorMessage = formatUserError(e);
+      });
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    if (!_seeded) {
-      final colors = AppThemeColors.of(context);
-      return ColoredBox(
-        color: colors.background,
-        child: Center(
+    final colors = AppThemeColors.of(context);
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    if (_isResolving) {
+      return Scaffold(
+        backgroundColor: colors.background,
+        body: Center(
           child: SizedBox(
             width: 28,
             height: 28,
             child: CircularProgressIndicator(
               strokeWidth: 2.5,
-              color: Theme.of(context).colorScheme.primary,
+              color: colorScheme.primary,
             ),
           ),
         ),
       );
     }
-    return widget.childBuilder(context);
+    return Scaffold(
+      backgroundColor: colors.background,
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.groups_outlined,
+                size: 48,
+                color: textTheme.bodySmall?.color,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                _errorMessage ?? 'Không thể tham gia phòng xem chung.',
+                textAlign: TextAlign.center,
+                style: textTheme.bodyMedium,
+              ),
+              const SizedBox(height: 18),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  OutlinedButton(
+                    onPressed: _resolve,
+                    child: const Text('Thử lại'),
+                  ),
+                  FilledButton(
+                    onPressed: () => context.go('/'),
+                    child: const Text('Về Trang chủ'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -312,6 +379,44 @@ String? normalizeDeepLinkUri(Uri uri) {
     if (segments.length >= 2 && segments[0] == 'person') {
       final targetPath = buildPersonRoute(segments[1]);
       return uri.hasQuery ? '$targetPath?${uri.query}' : targetPath;
+    }
+
+    if (segments.length >= 2 && segments[0] == 'shorts') {
+      final shortId = segments[1].trim();
+      final params = <String, String>{
+        ...uri.queryParameters,
+        if (shortId.isNotEmpty) 'shortId': shortId,
+      };
+      return params.isEmpty
+          ? '/shorts'
+          : Uri(path: '/shorts', queryParameters: params).toString();
+    }
+
+    if (segments.isNotEmpty && segments[0] == 'party') {
+      final rawCode = segments.length >= 2
+          ? segments[1]
+          : (uri.queryParameters['code'] ?? '');
+      final code = rawCode.trim().toUpperCase();
+      if (code.isNotEmpty) {
+        final slug =
+            (uri.queryParameters['slug'] ?? uri.queryParameters['title'] ?? '')
+                .trim();
+        if (slug.isNotEmpty) {
+          return buildWatchRoute(
+            slug,
+            episodeId: uri.queryParameters['episodeId'],
+            sourceId: uri.queryParameters['sourceId'],
+            partyCode: code,
+            resumeSeconds: parseWatchResumeSeconds(uri.queryParameters),
+          );
+        }
+        final remainingQuery = Map<String, String>.from(uri.queryParameters)
+          ..remove('code');
+        final basePath = '/party/${Uri.encodeComponent(code)}';
+        return remainingQuery.isEmpty
+            ? basePath
+            : Uri(path: basePath, queryParameters: remainingQuery).toString();
+      }
     }
 
     if (segments.length == 1 && segments[0] == 'downloads') {
@@ -380,6 +485,16 @@ String? normalizeDeepLinkUri(Uri uri) {
   if (segments.length >= 2 && segments[0] == 'xem') {
     final targetPath = buildWatchRoute(segments[1]);
     return uri.hasQuery ? '$targetPath?${uri.query}' : targetPath;
+  }
+  if (segments.length >= 2 && segments[0] == 'shorts') {
+    final shortId = segments[1].trim();
+    final params = <String, String>{
+      ...uri.queryParameters,
+      if (shortId.isNotEmpty) 'shortId': shortId,
+    };
+    return params.isEmpty
+        ? '/shorts'
+        : Uri(path: '/shorts', queryParameters: params).toString();
   }
 
   if (cleanPath != rawPath) {
@@ -589,6 +704,7 @@ GoRouter createAppRouter(
                       catalogRepository: deps.catalogRepository,
                       offlineRepository: deps.offlineRepository,
                       authSession: deps.authRepository,
+                      playbackRepository: deps.playbackRepository,
                       profileRepository: deps.profileRepository,
                       userSyncRepository: deps.userSyncRepository,
                       activityBus: deps.activityBus,
@@ -769,6 +885,25 @@ GoRouter createAppRouter(
         },
       ),
       GoRoute(
+        path: '/party/:code',
+        parentNavigatorKey: rootNavigatorKey,
+        pageBuilder: (context, state) {
+          final code = state.pathParameters['code']!.trim().toUpperCase();
+          return buildDetailTransitionPage(
+            key: state.pageKey,
+            child: _WatchPartyDeepLinkResolver(
+              code: code,
+              watchPartyRepository: deps.watchPartyRepository,
+              fallbackSlug: state.uri.queryParameters['slug'],
+              fallbackEpisodeId: state.uri.queryParameters['episodeId'],
+              sourceId: state.uri.queryParameters['sourceId'],
+              resumeSeconds:
+                  parseWatchResumeSeconds(state.uri.queryParameters),
+            ),
+          );
+        },
+      ),
+      GoRoute(
         path: '/watch/:slug',
         parentNavigatorKey: rootNavigatorKey,
         pageBuilder: (context, state) {
@@ -776,13 +911,21 @@ GoRouter createAppRouter(
           final episodeId = state.uri.queryParameters['episodeId'];
           final offlineId = state.uri.queryParameters['offlineId'];
           final initialPartyCode = state.uri.queryParameters['party'];
+          final sourceId = state.uri.queryParameters['sourceId'];
           final resumeSeconds =
               parseWatchResumeSeconds(state.uri.queryParameters);
-          Widget buildWatch(BuildContext _) => watch_screen_lib.WatchScreen(
+          return buildCinemaPlayerTransitionPage(
+            key: state.pageKey,
+            child: _DeferredScreenLoader(
+              libraryKey: 'watch',
+              loadLibrary: watch_screen_lib.loadLibrary,
+              builder: (_) => watch_screen_lib.WatchScreen(
                 slug: slug,
                 episodeId: episodeId,
                 offlineId: offlineId,
                 initialPartyCode: initialPartyCode,
+                initialResumeSeconds: resumeSeconds,
+                initialSourceId: sourceId,
                 catalogRepository: deps.catalogRepository,
                 playbackRepository: deps.playbackRepository,
                 offlineRepository: deps.offlineRepository,
@@ -796,25 +939,8 @@ GoRouter createAppRouter(
                 coinRepository: deps.coinRepository,
                 activityBus: deps.activityBus,
                 profileRepository: deps.profileRepository,
-              );
-          final shouldSeedResume = resumeSeconds != null &&
-              resumeSeconds >= 5 &&
-              episodeId != null &&
-              episodeId.trim().isNotEmpty;
-          return buildCinemaPlayerTransitionPage(
-            key: state.pageKey,
-            child: _DeferredScreenLoader(
-              libraryKey: 'watch',
-              loadLibrary: watch_screen_lib.loadLibrary,
-              builder: (watchContext) => shouldSeedResume
-                  ? _WatchResumeSeedBridge(
-                      slug: slug,
-                      episodeId: episodeId.trim(),
-                      resumeSeconds: resumeSeconds,
-                      playbackRepository: deps.playbackRepository,
-                      childBuilder: buildWatch,
-                    )
-                  : buildWatch(watchContext),
+                realtimeEventsService: deps.realtimeEventsService,
+              ),
             ),
           );
         },

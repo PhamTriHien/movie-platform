@@ -29,11 +29,16 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   static const MethodChannel _androidDubChannel = MethodChannel(
     'com.movieplatform/android_dub_audio',
   );
+  static int _nextInstanceId = 1;
+  static int? _activeAndroidChannelOwnerId;
 
+  final int _instanceId = _nextInstanceId++;
   final bool? _useAndroidNativeChannelOverride;
 
   bool get _useAndroidNativeChannel =>
       _useAndroidNativeChannelOverride ?? PlatformInfo.isAndroid;
+
+  bool get _ownsAndroidChannel => _activeAndroidChannelOwnerId == _instanceId;
 
   mk.Player? _player;
   StreamSubscription<bool>? _completedSub;
@@ -84,10 +89,14 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   }
 
   void _ensureAndroidChannel() {
-    if (_disposed || _androidChannelInitialized) return;
+    if (_disposed) return;
+    if (_androidChannelInitialized && _ownsAndroidChannel) return;
+    _activeAndroidChannelOwnerId = _instanceId;
     _androidChannelInitialized = true;
     _androidDubChannel.setMethodCallHandler((MethodCall call) async {
-      if (_disposed || call.method != 'onPlaybackState') return;
+      if (_disposed || !_ownsAndroidChannel || call.method != 'onPlaybackState') {
+        return;
+      }
       final args = call.arguments;
       if (args is! Map) return;
       final state = args['state']?.toString();
@@ -492,6 +501,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
           _handlePlaybackCompleted();
           return;
         }
+        _ensureAndroidChannel();
         _activePlayingFilePath = cached.filePath;
         _flushPendingDeletes(keepPath: cached.filePath);
         await _androidDubChannel.invokeMethod<void>('playFile', {
@@ -499,6 +509,33 @@ class IoAiDubbingEngine implements AiDubbingEngine {
           'volume': volume.clamp(0.0, 1.0),
           'speed': _effectiveClientRate(),
         });
+        if (_disposed || token != _playToken) {
+          if (!_disposed && _activeToken == 0 && _ownsAndroidChannel) {
+            try {
+              await _androidDubChannel.invokeMethod<void>('stop');
+            } catch (_) {}
+          }
+          return;
+        }
+        if (_isPaused) {
+          if (_ownsAndroidChannel) {
+            _androidPausedMidCue = true;
+            try {
+              final paused =
+                  await _androidDubChannel.invokeMethod<bool>('pause');
+              if (paused != true) {
+                await _androidDubChannel.invokeMethod<void>('stop');
+                _androidPausedMidCue = false;
+              }
+            } catch (_) {
+              try {
+                await _androidDubChannel.invokeMethod<void>('stop');
+              } catch (_) {}
+              _androidPausedMidCue = false;
+            }
+          }
+          return;
+        }
       } catch (_) {
         if (_disposed || token != _playToken) return;
         final errorCb = _onError;
@@ -523,11 +560,23 @@ class IoAiDubbingEngine implements AiDubbingEngine {
       _activePlayingFilePath = cached.filePath;
       _flushPendingDeletes(keepPath: cached.filePath);
       await desktopPlayer.open(mk.Media(mediaTarget), play: !_isPaused);
-      if (!_disposed && token == _playToken && !_isPaused) {
-        final startedCb = _onPlaybackStarted;
-        _onPlaybackStarted = null;
-        startedCb?.call();
+      if (_disposed || token != _playToken) {
+        if (!_disposed && _activeToken == 0) {
+          try {
+            await desktopPlayer.stop();
+          } catch (_) {}
+        }
+        return;
       }
+      if (_isPaused) {
+        try {
+          await desktopPlayer.pause();
+        } catch (_) {}
+        return;
+      }
+      final startedCb = _onPlaybackStarted;
+      _onPlaybackStarted = null;
+      startedCb?.call();
     } catch (_) {
       if (_disposed || token != _playToken) return;
       final errorCb = _onError;
@@ -576,6 +625,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   Future<void> setVolume(double volume) async {
     final safe = volume.clamp(0.0, 1.0);
     if (_useAndroidNativeChannel) {
+      if (!_ownsAndroidChannel) return;
       try {
         await _androidDubChannel.invokeMethod<void>('setVolume', {
           'volume': safe,
@@ -590,6 +640,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   Future<void> setRate(double rate, {required bool preservePitch}) async {
     _baseRate = rate.clamp(0.5, 2.5);
     if (_useAndroidNativeChannel) {
+      if (!_ownsAndroidChannel) return;
       try {
         await _androidDubChannel.invokeMethod<void>('setSpeed', {
           'speed': _effectiveClientRate(),
@@ -608,6 +659,7 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   Future<void> pause() async {
     _isPaused = true;
     if (_useAndroidNativeChannel) {
+      if (!_ownsAndroidChannel) return;
       if (_activeToken != 0 && _activeToken == _playToken) {
         _androidPausedMidCue = true;
       }
@@ -629,6 +681,10 @@ class IoAiDubbingEngine implements AiDubbingEngine {
   Future<void> resume() async {
     _isPaused = false;
     if (_useAndroidNativeChannel) {
+      if (!_ownsAndroidChannel) {
+        _androidPausedMidCue = false;
+        return;
+      }
       if (_androidPausedMidCue &&
           _activeToken != 0 &&
           _activeToken == _playToken) {
@@ -661,9 +717,11 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     _onPlaybackStarted = null;
     _activePlayingFilePath = null;
     if (_useAndroidNativeChannel) {
-      try {
-        await _androidDubChannel.invokeMethod<void>('stop');
-      } catch (_) {}
+      if (_ownsAndroidChannel) {
+        try {
+          await _androidDubChannel.invokeMethod<void>('stop');
+        } catch (_) {}
+      }
     } else {
       await _player?.stop();
     }
@@ -678,9 +736,18 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     await _errorSub?.cancel();
     _errorSub = null;
     if (_useAndroidNativeChannel) {
-      try {
-        await _androidDubChannel.invokeMethod<void>('dispose');
-      } catch (_) {}
+      if (_ownsAndroidChannel) {
+        if (_androidChannelInitialized) {
+          _androidChannelInitialized = false;
+          _androidDubChannel.setMethodCallHandler(null);
+        }
+        _activeAndroidChannelOwnerId = null;
+        try {
+          await _androidDubChannel.invokeMethod<void>('dispose');
+        } catch (_) {}
+      } else {
+        _androidChannelInitialized = false;
+      }
     } else {
       await _player?.dispose();
       _player = null;
@@ -712,13 +779,18 @@ class IoAiDubbingEngine implements AiDubbingEngine {
     await _errorSub?.cancel();
     _errorSub = null;
     if (_useAndroidNativeChannel) {
-      if (_androidChannelInitialized) {
+      if (_ownsAndroidChannel) {
+        if (_androidChannelInitialized) {
+          _androidChannelInitialized = false;
+          _androidDubChannel.setMethodCallHandler(null);
+        }
+        _activeAndroidChannelOwnerId = null;
+        try {
+          await _androidDubChannel.invokeMethod<void>('dispose');
+        } catch (_) {}
+      } else {
         _androidChannelInitialized = false;
-        _androidDubChannel.setMethodCallHandler(null);
       }
-      try {
-        await _androidDubChannel.invokeMethod<void>('dispose');
-      } catch (_) {}
     } else {
       await _player?.dispose();
       _player = null;

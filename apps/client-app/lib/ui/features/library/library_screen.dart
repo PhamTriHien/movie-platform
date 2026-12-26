@@ -8,6 +8,7 @@ import '../../../core/platform/platform_info.dart';
 import '../../../core/user_activity_bus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/offline_repository.dart';
+import '../../../data/repositories/playback_repository.dart';
 import '../../../data/repositories/profile_repository.dart';
 import '../../../data/repositories/user_sync_repository.dart';
 import '../../../domain/models/offline_models.dart';
@@ -37,6 +38,7 @@ class LibraryScreen extends StatefulWidget {
     required this.catalogRepository,
     required this.offlineRepository,
     required this.authSession,
+    this.playbackRepository,
     this.profileRepository,
     this.userSyncRepository,
     this.activityBus,
@@ -46,6 +48,7 @@ class LibraryScreen extends StatefulWidget {
   final CatalogRepository catalogRepository;
   final OfflineRepository offlineRepository;
   final AuthSessionPort authSession;
+  final PlaybackRepository? playbackRepository;
   final ProfileRepository? profileRepository;
   final UserSyncRepository? userSyncRepository;
   final UserActivityBus? activityBus;
@@ -81,6 +84,7 @@ class _LibraryScreenState extends State<LibraryScreen>
       catalogRepository: widget.catalogRepository,
       offlineRepository: widget.offlineRepository,
       authSession: widget.authSession,
+      playbackRepository: widget.playbackRepository,
       profileRepository: widget.profileRepository,
       userSyncRepository: widget.userSyncRepository,
       activityBus: widget.activityBus,

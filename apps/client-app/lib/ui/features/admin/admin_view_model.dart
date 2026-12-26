@@ -1,8 +1,6 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 
 import '../../../data/repositories/billing_repository.dart';
 import '../../../data/repositories/catalog_repository.dart';
@@ -15,69 +13,8 @@ import '../../../domain/models/title_models.dart';
 import '../../../domain/ports/auth_session_port.dart';
 import '../../core/user_error_formatter.dart';
 
-class AdminHttpRouteMetric {
-  const AdminHttpRouteMetric({
-    required this.route,
-    required this.count,
-    required this.errorCount,
-    required this.avgMs,
-    required this.p95Ms,
-  });
-
-  final String route;
-  final int count;
-  final int errorCount;
-  final double avgMs;
-  final int p95Ms;
-
-  factory AdminHttpRouteMetric.fromJson(Map<String, dynamic> json) {
-    return AdminHttpRouteMetric(
-      route: (json['route'] ?? '').toString(),
-      count: (json['count'] as num?)?.toInt() ?? 0,
-      errorCount: (json['errorCount'] as num?)?.toInt() ?? 0,
-      avgMs: (json['avgMs'] as num?)?.toDouble() ?? 0.0,
-      p95Ms: (json['p95Ms'] as num?)?.round() ?? 0,
-    );
-  }
-
-  static List<AdminHttpRouteMetric> parseFromDiagnosticsPayload(Object? raw) {
-    if (raw is! Map) return const [];
-    final map =
-        raw is Map<String, dynamic> ? raw : Map<String, dynamic>.from(raw);
-    Object? rawRoutes;
-    final httpBlock = map['http'];
-    if (httpBlock is Map && httpBlock['routes'] is List) {
-      rawRoutes = httpBlock['routes'];
-    }
-    if (rawRoutes == null) {
-      final httpMetricsBlock = map['httpMetrics'];
-      if (httpMetricsBlock is Map && httpMetricsBlock['routes'] is List) {
-        rawRoutes = httpMetricsBlock['routes'];
-      }
-    }
-    if (rawRoutes == null) {
-      final diagBlock = map['diagnostics'];
-      if (diagBlock is Map) {
-        final nestedHttp = diagBlock['http'] ?? diagBlock['httpMetrics'];
-        if (nestedHttp is Map && nestedHttp['routes'] is List) {
-          rawRoutes = nestedHttp['routes'];
-        }
-      }
-    }
-    if (rawRoutes is! List) return const [];
-    return rawRoutes
-        .whereType<Map>()
-        .map(
-          (entry) => AdminHttpRouteMetric.fromJson(
-            entry is Map<String, dynamic>
-                ? entry
-                : Map<String, dynamic>.from(entry),
-          ),
-        )
-        .where((item) => item.route.isNotEmpty)
-        .toList(growable: false);
-  }
-}
+export '../../../data/repositories/commercial_repository.dart'
+    show AdminHttpRouteMetric;
 
 class AdminViewModel extends ChangeNotifier {
   AdminViewModel({
@@ -132,8 +69,6 @@ class AdminViewModel extends ChangeNotifier {
 
   final Set<int> _loadedTabs = <int>{};
   final Set<int> _loadingTabs = <int>{};
-  http.Client? _routeMetricsClient;
-  int _routeMetricsEpoch = 0;
   bool _disposed = false;
 
   bool get hasMoreReviews => reviews.length < totalReviews;
@@ -386,6 +321,7 @@ class AdminViewModel extends ChangeNotifier {
       final snapshot = await comm.fetchAdminDiagnostics();
       if (_disposed) return;
       diagnostics = snapshot;
+      httpRouteMetrics = snapshot.httpRouteMetrics;
       diagnosticsError = null;
       _loadedTabs.add(tabDiagnostics);
       if (fetchRouteMetrics != null) {
@@ -395,8 +331,6 @@ class AdminViewModel extends ChangeNotifier {
             httpRouteMetrics = routes;
           }
         });
-      } else {
-        unawaited(_refreshHttpRouteMetricsInBackground());
       }
     } catch (e) {
       if (_disposed) return;
@@ -409,40 +343,6 @@ class AdminViewModel extends ChangeNotifier {
           notifyListeners();
         }
       }
-    }
-  }
-
-  Future<void> _refreshHttpRouteMetricsInBackground() async {
-    if (_disposed || !_authSession.isSignedIn) return;
-    final epoch = ++_routeMetricsEpoch;
-    _routeMetricsClient?.close();
-    final client = http.Client();
-    _routeMetricsClient = client;
-
-    try {
-      final token = await _authSession.getValidAccessToken();
-      if (_disposed || epoch != _routeMetricsEpoch) return;
-      final base = _authSession.apiBaseUrl.replaceAll(RegExp(r'/+$'), '');
-      final uri = Uri.tryParse('$base/v1/admin/diagnostics');
-      if (uri == null) return;
-      final headers = <String, String>{
-        'Accept': 'application/json',
-        if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
-      };
-      final response = await client.get(uri, headers: headers);
-      if (_disposed || epoch != _routeMetricsEpoch) return;
-      if (response.statusCode < 200 || response.statusCode >= 300) return;
-      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-      final parsed = AdminHttpRouteMetric.parseFromDiagnosticsPayload(decoded);
-      if (_disposed || epoch != _routeMetricsEpoch) return;
-      httpRouteMetrics = parsed;
-      notifyListeners();
-    } catch (_) {
-    } finally {
-      if (identical(_routeMetricsClient, client)) {
-        _routeMetricsClient = null;
-      }
-      client.close();
     }
   }
 
@@ -732,9 +632,6 @@ class AdminViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _routeMetricsEpoch += 1;
-    _routeMetricsClient?.close();
-    _routeMetricsClient = null;
     super.dispose();
   }
 }

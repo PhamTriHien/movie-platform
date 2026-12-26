@@ -12,6 +12,7 @@ import { warmUpHomeCatalog } from './integrations/video-provider/multi-source.ag
 import { shutdownNeuralTtsWorker } from './modules/playback/ai-dub.service.js';
 import { clearAsrSubtitleJobs, shutdownAsrWorker } from './modules/playback/asr-subtitle.service.js';
 import * as subtitleService from './modules/playback/subtitle.service.js';
+import { shutdownTrickplayWorkers } from './modules/playback/trickplay.service.js';
 import { attachWatchPartyWebSocketServer } from './modules/watch-party/watch-party.ws.js';
 
 const SHUTDOWN_FLUSH_TIMEOUT_MS = 5000;
@@ -62,7 +63,11 @@ async function shutdown(signal) {
   }, SHUTDOWN_FORCE_EXIT_MS).unref();
 
   clearInterval(homeWarmTimer);
-  closeAllSseConnections();
+  try {
+    await withBoundedTimeout(Promise.resolve(closeAllSseConnections()), SHUTDOWN_FLUSH_TIMEOUT_MS);
+  } catch {
+    // Ignore SSE cleanup errors during shutdown
+  }
   watchPartyWs.close();
 
   server.close(async () => {
@@ -70,6 +75,7 @@ async function shutdown(signal) {
       shutdownNeuralTtsWorker();
       shutdownAsrWorker();
       clearAsrSubtitleJobs();
+      shutdownTrickplayWorkers();
 
       const flushTasks = [
         flushAllJsonStores(),

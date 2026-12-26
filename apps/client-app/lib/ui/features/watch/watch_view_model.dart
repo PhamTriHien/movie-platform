@@ -35,6 +35,7 @@ import '../../../player/ai_dubbing_models.dart';
 import '../../../player/app_player_engine.dart';
 import '../../core/user_error_formatter.dart';
 import '../../core/vi_text_matcher.dart';
+import 'trickplay_preview_card.dart';
 
 part 'watch_view_model_subtitles_dub.dart';
 part 'watch_view_model_community.dart';
@@ -93,6 +94,8 @@ class WatchViewModel extends ChangeNotifier {
     this.initialEpisodeId,
     this.offlineId,
     this.initialPartyCode,
+    this.initialResumeSeconds,
+    this.initialSourceId,
     required this._catalogRepository,
     required this._playbackRepository,
     required this._offlineRepository,
@@ -150,6 +153,10 @@ class WatchViewModel extends ChangeNotifier {
   final String? initialEpisodeId;
   final String? offlineId;
   final String? initialPartyCode;
+  final int? initialResumeSeconds;
+  final String? initialSourceId;
+  bool _hasConsumedInitialResume = false;
+  bool _hasConsumedInitialSourceId = false;
 
   final CatalogRepository _catalogRepository;
   final PlaybackRepository _playbackRepository;
@@ -390,6 +397,8 @@ class WatchViewModel extends ChangeNotifier {
   bool isWatchPartyConnecting = false;
   WatchPartyConnectionState watchPartyConnectionState =
       WatchPartyConnectionState.disconnected;
+  int? watchPartyReconnectAttempt;
+  int? watchPartyReconnectDelaySeconds;
   final ValueNotifier<int> watchPartyUnreadCountNotifier =
       ValueNotifier<int>(0);
   int get watchPartyUnreadCount => watchPartyUnreadCountNotifier.value;
@@ -893,7 +902,11 @@ class WatchViewModel extends ChangeNotifier {
     }
   }
 
-  void _syncWindowMediaPositionState({bool force = false}) {
+  void _syncWindowMediaPositionState({
+    bool force = false,
+    Duration? overridePosition,
+    double? overridePlaybackRate,
+  }) {
     if (_disposed ||
         !capabilities.supportsNativeControls ||
         activeAdSlot != null ||
@@ -910,14 +923,15 @@ class WatchViewModel extends ChangeNotifier {
       return;
     }
     _lastMediaPositionSyncAt = now;
+    final effectivePos = overridePosition ?? playerSnapshot.position;
+    final effectiveRate = overridePlaybackRate ??
+        (playerSnapshot.isPlaying ? playerSnapshot.playbackSpeed : 0.0);
     unawaited(
       _windowControl
           .updateMediaPositionState(
             durationSeconds: durSec,
-            positionSeconds: playerSnapshot.position.inMilliseconds / 1000.0,
-            playbackRate: playerSnapshot.isPlaying
-                ? playerSnapshot.playbackSpeed
-                : 0.0,
+            positionSeconds: effectivePos.inMilliseconds / 1000.0,
+            playbackRate: effectiveRate,
           )
           .catchError((_) {}),
     );
@@ -1423,19 +1437,40 @@ class WatchViewModel extends ChangeNotifier {
     _isLoopSeeking = false;
     subtitleDelaySeconds = _savedDelaySecondsForEpisode(record.episodeId);
 
+    final prevVault = _vaultSession;
+    _vaultSession = null;
+    await prevVault?.close();
+    if (_disposed ||
+        (expectedEpoch != null && expectedEpoch != _playbackEpoch)) {
+      return;
+    }
+
     final prepared = await _offlineRepository.prepareOfflinePlayback(record);
     if (_disposed ||
         (expectedEpoch != null && expectedEpoch != _playbackEpoch)) {
       await prepared.vaultSession?.close();
       return;
     }
+    final staleVault = _vaultSession;
     _vaultSession = prepared.vaultSession;
+    if (staleVault != null && !identical(staleVault, prepared.vaultSession)) {
+      await staleVault.close();
+    }
     final localResume =
         await _playbackRepository.getLocalResumeSeconds(record.episodeId);
     if (_disposed ||
         (expectedEpoch != null && expectedEpoch != _playbackEpoch)) {
       return;
     }
+    final int? overrideInitialResume = (!_hasConsumedInitialResume &&
+            initialResumeSeconds != null &&
+            initialResumeSeconds! > 0)
+        ? initialResumeSeconds
+        : null;
+    if (overrideInitialResume != null) {
+      _hasConsumedInitialResume = true;
+    }
+    final resumeSeconds = overrideInitialResume ?? localResume;
 
     SubtitleTrack? offlineSub;
     final localSubPath = prepared.localSubtitlePath?.trim();
@@ -1465,7 +1500,7 @@ class WatchViewModel extends ChangeNotifier {
       selectedSubtitle = null;
     }
 
-    _pendingResumePosition = Duration(seconds: localResume);
+    _pendingResumePosition = Duration(seconds: resumeSeconds);
     _appliedDefaultQualityForEpisode = false;
     await _playerEngine.load(
       PlayerMediaSource(
@@ -1478,7 +1513,7 @@ class WatchViewModel extends ChangeNotifier {
         subtitles: (subtitlesEnabled && offlineSub != null)
             ? [offlineSub]
             : const [],
-        initialPosition: Duration(seconds: localResume),
+        initialPosition: Duration(seconds: resumeSeconds),
         title: record.titleName,
         subtitle: record.episodeTitle.trim().isNotEmpty
             ? record.episodeTitle.trim()
@@ -1631,8 +1666,15 @@ class WatchViewModel extends ChangeNotifier {
     unawaited(_onEpisodeChangedForCommunity(episode));
 
     try {
+      final cleanInitialSourceId =
+          !_hasConsumedInitialSourceId ? initialSourceId?.trim() : null;
+      final requestedSourceId =
+          (cleanInitialSourceId != null && cleanInitialSourceId.isNotEmpty)
+              ? cleanInitialSourceId
+              : null;
       final session = await _playbackRepository.createSession(
         episode.id,
+        sourceId: requestedSourceId,
         titleSlug: slug,
         preferredLanguage: settingsRepository?.current.preferredServerLanguage,
         forceTakeover: forceTakeover,
@@ -1645,6 +1687,7 @@ class WatchViewModel extends ChangeNotifier {
         );
         return;
       }
+      _hasConsumedInitialSourceId = true;
 
       await _checkAndPlayPreRollAd(episode);
       if (_disposed || epoch != _playbackEpoch) {
@@ -1669,9 +1712,18 @@ class WatchViewModel extends ChangeNotifier {
       final localResume =
           await _playbackRepository.getLocalResumeSeconds(episode.id);
       if (_disposed || epoch != _playbackEpoch) return;
-      final resumeSeconds = session.resumePositionSeconds > 0
-          ? session.resumePositionSeconds
-          : localResume;
+      final int? overrideInitialResume = (!_hasConsumedInitialResume &&
+              initialResumeSeconds != null &&
+              initialResumeSeconds! > 0)
+          ? initialResumeSeconds
+          : null;
+      if (overrideInitialResume != null) {
+        _hasConsumedInitialResume = true;
+      }
+      final resumeSeconds = overrideInitialResume ??
+          (session.resumePositionSeconds > 0
+              ? session.resumePositionSeconds
+              : localResume);
 
       _pendingResumePosition = Duration(seconds: resumeSeconds);
       await _loadSessionMedia(
@@ -1818,6 +1870,7 @@ class WatchViewModel extends ChangeNotifier {
   }) async {
     final episode = currentEpisode;
     if (episode == null || sourceId == selectedSourceId) return;
+    _hasConsumedInitialSourceId = true;
     if (!fromFailover) {
       _failedSourceIdsForEpisode.remove(sourceId);
     }
@@ -2425,6 +2478,7 @@ class WatchViewModel extends ChangeNotifier {
     _trickplayPollTimer = null;
     _requestedTrickplayEpisodeId = null;
     trickplayImageHeaders = null;
+    TrickplaySpriteCache.instance.clear();
     if (trickplayCuesNotifier.value.isNotEmpty) {
       trickplayCuesNotifier.value = const <TrickplayCue>[];
     }
@@ -2447,6 +2501,11 @@ class WatchViewModel extends ChangeNotifier {
     _trickplayPollTimer = null;
 
     Future<void> updateHeadersForUrl(String url) async {
+      final parsed = Uri.tryParse(url.trim());
+      if (parsed != null && parsed.path.contains('/v1/playback/trickplay/')) {
+        trickplayImageHeaders = null;
+        return;
+      }
       if (_shouldAttachAuthHeader(url)) {
         final token = await _authSession.getValidAccessToken();
         if (token != null && token.isNotEmpty) {
@@ -2477,6 +2536,13 @@ class WatchViewModel extends ChangeNotifier {
       return true;
     }
 
+    void unlatchEpisodeRequest() {
+      if (trickplayEpoch == _trickplayEpoch &&
+          _requestedTrickplayEpisodeId == session.episodeId) {
+        _requestedTrickplayEpisodeId = null;
+      }
+    }
+
     try {
       final existingUrl = session.trickplayUrl?.trim();
       if (existingUrl != null && existingUrl.isNotEmpty) {
@@ -2487,54 +2553,123 @@ class WatchViewModel extends ChangeNotifier {
           trickplayEpoch != _trickplayEpoch) {
         return;
       }
+      final sourceDirect = activeSource?.directManifestUrl.trim();
+      final sessionDirect = session.directManifestUrl.trim();
+      final rawTrickplayUrl = (sourceDirect != null && sourceDirect.isNotEmpty)
+          ? sourceDirect
+          : (sessionDirect.isNotEmpty ? sessionDirect : streamUri.trim());
+      final trickplayStreamUrl = _resolvePlayableUrl(rawTrickplayUrl);
       if (session.drm != null ||
           _requestedTrickplayEpisodeId == session.episodeId ||
-          (!streamUri.startsWith('http://') &&
-              !streamUri.startsWith('https://'))) {
+          (!trickplayStreamUrl.startsWith('http://') &&
+              !trickplayStreamUrl.startsWith('https://'))) {
         return;
       }
+      final sanitizedHeaders = <String, String>{
+        for (final entry in headers.entries)
+          if (entry.key.toLowerCase() != 'authorization')
+            entry.key: entry.value,
+      };
       _requestedTrickplayEpisodeId = session.episodeId;
       final generated = await _playbackRepository.requestTrickplay(
         episodeId: session.episodeId,
-        streamUrl: streamUri,
-        headers: headers.isNotEmpty ? headers : null,
+        streamUrl: trickplayStreamUrl,
+        headers: sanitizedHeaders.isNotEmpty ? sanitizedHeaders : null,
       );
       if (_disposed ||
           expectedEpoch != _playbackEpoch ||
           trickplayEpoch != _trickplayEpoch) {
         return;
       }
-      final resolvedUrl = generated.trickplayUrl?.trim();
-      if (resolvedUrl == null || resolvedUrl.isEmpty) return;
+      final initialUrl = generated.trickplayUrl?.trim();
       if (generated.status == 'ready') {
-        await fetchAndApply(resolvedUrl);
+        if (initialUrl == null ||
+            initialUrl.isEmpty ||
+            !(await fetchAndApply(initialUrl))) {
+          unlatchEpisodeRequest();
+        }
         return;
       }
-      var remainingAttempts = 4;
-      _trickplayPollTimer = Timer.periodic(
-        const Duration(seconds: 6),
-        (timer) async {
-          if (_disposed ||
-              expectedEpoch != _playbackEpoch ||
-              trickplayEpoch != _trickplayEpoch ||
-              remainingAttempts <= 0) {
-            timer.cancel();
-            return;
-          }
-          remainingAttempts -= 1;
-          try {
-            final ok = await fetchAndApply(resolvedUrl);
-            if (ok || remainingAttempts <= 0) {
-              timer.cancel();
+      if (generated.status == 'error') {
+        unlatchEpisodeRequest();
+        return;
+      }
+      final cacheId = generated.cacheId.trim();
+      if (cacheId.isEmpty) {
+        unlatchEpisodeRequest();
+        return;
+      }
+
+      const pollDelaysSeconds = <int>[
+        4,
+        6,
+        8,
+        10,
+        10,
+        10,
+        12,
+        12,
+        12,
+        12,
+        12,
+        12,
+      ];
+      var attempt = 0;
+
+      void scheduleNextPoll() {
+        if (_disposed ||
+            expectedEpoch != _playbackEpoch ||
+            trickplayEpoch != _trickplayEpoch) {
+          return;
+        }
+        if (attempt >= pollDelaysSeconds.length) {
+          unlatchEpisodeRequest();
+          return;
+        }
+        final delaySeconds = pollDelaysSeconds[attempt];
+        attempt += 1;
+        _trickplayPollTimer?.cancel();
+        _trickplayPollTimer = Timer(
+          Duration(seconds: delaySeconds),
+          () async {
+            _trickplayPollTimer = null;
+            if (_disposed ||
+                expectedEpoch != _playbackEpoch ||
+                trickplayEpoch != _trickplayEpoch) {
+              return;
             }
-          } catch (_) {
-            if (remainingAttempts <= 0) {
-              timer.cancel();
-            }
-          }
-        },
-      );
-    } catch (_) {}
+            try {
+              final st = await _playbackRepository.getTrickplayStatus(cacheId);
+              if (_disposed ||
+                  expectedEpoch != _playbackEpoch ||
+                  trickplayEpoch != _trickplayEpoch) {
+                return;
+              }
+              if (st.status == 'ready') {
+                final readyUrl = (st.trickplayUrl?.trim().isNotEmpty ?? false)
+                    ? st.trickplayUrl!.trim()
+                    : initialUrl;
+                if (readyUrl == null ||
+                    readyUrl.isEmpty ||
+                    !(await fetchAndApply(readyUrl))) {
+                  unlatchEpisodeRequest();
+                }
+                return;
+              }
+              if (st.status == 'error') {
+                unlatchEpisodeRequest();
+                return;
+              }
+            } catch (_) {}
+            scheduleNextPoll();
+          },
+        );
+      }
+
+      scheduleNextPoll();
+    } catch (_) {
+      unlatchEpisodeRequest();
+    }
   }
 
   Future<List<OnlineDevice>> listHandoffTargetDevices() async {
@@ -2876,7 +3011,7 @@ class WatchViewModel extends ChangeNotifier {
 
   Future<void> seekTo(Duration position) async {
     onUserInteraction();
-    if (isAiDubbingEnabled) {
+    if (isAiDubbingEnabled || isPreviewingAiDubVoice) {
       _resetAiDubCursorForSeek();
       _lastObservedPosition = position;
     }
@@ -3328,6 +3463,7 @@ class WatchViewModel extends ChangeNotifier {
     _statsTimer = null;
     _trickplayPollTimer?.cancel();
     _trickplayPollTimer = null;
+    TrickplaySpriteCache.instance.clear();
     _brightnessTrailingTimer?.cancel();
     _brightnessTrailingTimer = null;
     _volumeDragTrailingTimer?.cancel();

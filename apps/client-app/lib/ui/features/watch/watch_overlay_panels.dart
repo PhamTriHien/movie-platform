@@ -267,6 +267,18 @@ extension _WatchOverlayPanels on _WatchScreenState {
     );
   }
 
+  String _buildWatchPartyReconnectingLabel() {
+    final attempt = _viewModel.watchPartyReconnectAttempt;
+    final delay = _viewModel.watchPartyReconnectDelaySeconds;
+    if (attempt != null && attempt > 0 && delay != null && delay > 0) {
+      return 'Đang kết nối lại (lần $attempt, thử sau ${delay}s)...';
+    }
+    if (attempt != null && attempt > 0) {
+      return 'Đang kết nối lại (lần $attempt)...';
+    }
+    return 'Đang kết nối lại phòng xem chung...';
+  }
+
   Widget _buildWatchPartyPanelContent() {
     final colors = AppThemeColors.of(context);
     final room = _viewModel.watchPartyRoom;
@@ -386,7 +398,7 @@ extension _WatchOverlayPanels on _WatchScreenState {
                         Expanded(
                           child: Text(
                             connState == WatchPartyConnectionState.reconnecting
-                                ? 'Đang kết nối lại phòng xem chung...'
+                                ? _buildWatchPartyReconnectingLabel()
                                 : 'Mất kết nối phòng xem chung',
                             style: const TextStyle(
                               fontSize: 12,

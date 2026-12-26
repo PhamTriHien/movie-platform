@@ -1300,6 +1300,7 @@ export async function loadAiDubCues({
   progressive = false,
   startSeconds = 0,
   apiPublicUrl = 'http://localhost:4000',
+  ownerKey = null,
 } = {}) {
   let alreadyTranslated = false;
   if (translateToVi && typeof vttUrl === 'string' && vttUrl.trim()) {
@@ -1340,6 +1341,7 @@ export async function loadAiDubCues({
       context: context && typeof context === 'object' ? context : {},
       apiPublicUrl,
       startSeconds,
+      ownerKey,
     });
     const routed = assignMultiSpeakerVoices(res.cues, { storyBibleEntries });
     return {

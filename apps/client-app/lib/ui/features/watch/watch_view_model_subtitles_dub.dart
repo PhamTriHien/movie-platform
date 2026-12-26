@@ -1215,6 +1215,7 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
       text.replaceAll(WatchViewModel._wsRegex, ' ').trim().toLowerCase();
 
   void _resetAiDubCursorForSeek() {
+    final wasPreviewing = isPreviewingAiDubVoice;
     _aiDubPlaybackEpoch += 1;
     _isAiDubSpeaking = false;
     _activeSpokenCueKey = null;
@@ -1224,11 +1225,15 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
     _spokenCueKeys.clear();
     _isAiDubEnginePaused = false;
     _activeSpokenVoice = null;
+    isPreviewingAiDubVoice = false;
     aiDubActiveCueText = null;
     aiDubActiveSpeakerNotifier.value = null;
     _aiDubbingEngine.cancelPrefetches();
     unawaited(_aiDubbingEngine.stop());
     unawaited(_setOriginalAudioDucked(false));
+    if (wasPreviewing && !_disposed) {
+      _notifyStateChanged();
+    }
   }
 
   Future<void> unlockAiDubAudio() async {
@@ -1389,32 +1394,49 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
           return false;
         }
       }
-      final result = await _playbackRepository.fetchAiDubCuesProgressive(
-        vttUrl: localText != null ? null : trimmedUrl,
-        vttText: localText,
-        translateToVi: !isViTrack,
-        context: _buildSubtitleContext(),
-        startSeconds: playerSnapshot.position.inSeconds,
-      );
-      if (_disposed || epoch != _aiDubCueLoadEpoch || !isAiDubbingEnabled) {
-        return false;
+      final List<AiDubCue> cues;
+      SubtitleTrack? resolvedTrack;
+      AiSubtitleJobSnapshot? progJob;
+      if (localText != null && isViTrack) {
+        cues = parseSubtitleCues(localText)
+            .map(
+              (cue) => AiDubCue(
+                index: cue.index,
+                startSeconds: cue.startSeconds,
+                endSeconds: cue.endSeconds,
+                text: cue.text,
+              ),
+            )
+            .toList(growable: false);
+      } else {
+        final result = await _playbackRepository.fetchAiDubCuesProgressive(
+          vttUrl: localText != null ? null : trimmedUrl,
+          vttText: localText,
+          translateToVi: !isViTrack,
+          context: _buildSubtitleContext(),
+          startSeconds: playerSnapshot.position.inSeconds,
+        );
+        if (_disposed || epoch != _aiDubCueLoadEpoch || !isAiDubbingEnabled) {
+          return false;
+        }
+        cues = result.cues;
+        resolvedTrack = result.track;
+        progJob = result.progressiveJob;
       }
-      final cues = result.cues;
       _setAiDubCues(cues);
-      if (result.track != null && result.track!.url.isNotEmpty) {
-        final resolvedTrack = result.track!;
+      if (resolvedTrack != null && resolvedTrack.url.isNotEmpty) {
+        final nextTrack = resolvedTrack;
         externalSubtitles = [
           ...externalSubtitles.where(
-            (s) => s.id != resolvedTrack.id && s.url != resolvedTrack.url,
+            (s) => s.id != nextTrack.id && s.url != nextTrack.url,
           ),
-          resolvedTrack,
+          nextTrack,
         ];
-        selectedSubtitle = resolvedTrack;
-        _loadedDubCueUrl = resolvedTrack.url;
+        selectedSubtitle = nextTrack;
+        _loadedDubCueUrl = nextTrack.url;
       } else {
         _loadedDubCueUrl = track.url;
       }
-      final progJob = result.progressiveJob;
       if (progJob != null && !progJob.isTerminal) {
         _attachAiSubtitleJobPoller(progJob);
       }
@@ -1453,10 +1475,15 @@ extension WatchViewModelSubtitlesDub on WatchViewModel {
     onUserInteraction();
     _saveSettingsImmediate((s) => s.copyWith(aiDubVoice: voice.id));
     _aiDubbingEngine.cancelPrefetches();
-    await _aiDubbingEngine.setRate(
-      _computeStableAiDubRate(playerSnapshot.playbackSpeed, voice),
-      preservePitch: voice.preservePitch,
-    );
+    final activeVoice = _activeSpokenVoice;
+    final hasDifferentActiveSpeakerVoice =
+        multiSpeakerDubbing && activeVoice != null && activeVoice != voice;
+    if (!hasDifferentActiveSpeakerVoice) {
+      await _aiDubbingEngine.setRate(
+        _computeStableAiDubRate(playerSnapshot.playbackSpeed, voice),
+        preservePitch: voice.preservePitch,
+      );
+    }
     _scheduleDebouncedAiDubPrefetch();
     if (!_disposed) _notifyStateChanged();
   }

@@ -78,6 +78,7 @@ const DISK_FLUSH_DEBOUNCE_MS = 1500;
 const UPSTREAM_TIMEOUT_MS = 7000;
 const DISCOVERY_TIMEOUT_MS = 6000;
 const MAX_SUBTITLE_BYTES = 2 * 1024 * 1024;
+const MAX_HLS_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MAX_HLS_SUBTITLE_SEGMENTS = 2400;
 const MAX_HLS_SUBTITLE_TOTAL_BYTES = 16 * 1024 * 1024;
 export const MAX_TRANSLATE_CUES = 6000;
@@ -1841,7 +1842,8 @@ async function discoverHlsManifestSubtitles({
     if (!response.ok) {
       return [];
     }
-    const manifestText = await response.text();
+    const manifestBuf = await readBufferWithLimit(response, MAX_HLS_MANIFEST_BYTES);
+    const manifestText = manifestBuf.toString('utf8');
     if (!/^#EXTM3U\b/m.test(manifestText)) {
       return [];
     }

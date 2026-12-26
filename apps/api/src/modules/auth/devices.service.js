@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import * as redis from '../../cache/redis.js';
 import { HttpError } from '../../common/errors.js';
-import { listOnlineDevices, publishDeviceEvent } from '../../common/events.bus.js';
+import {
+  disconnectUserDeviceStreams,
+  listOnlineDevices,
+  publishDeviceEvent,
+} from '../../common/events.bus.js';
 import { createJsonStore } from '../../common/json-store.js';
 import { env } from '../../config/env.js';
 import { query, withTransaction } from '../../database/db.js';
@@ -66,43 +70,57 @@ function mapLocalDevice(record) {
 }
 
 export async function isDeviceRevoked({ userId, deviceFingerprint, accessToken = null } = {}) {
-  const normalizedFingerprint = typeof deviceFingerprint === 'string' ? deviceFingerprint.trim() : '';
-  if (!userId || !normalizedFingerprint) {
+  const normalizedIdentifier = typeof deviceFingerprint === 'string' ? deviceFingerprint.trim() : '';
+  if (!userId || !normalizedIdentifier) {
     return false;
   }
 
   if (isSupabaseRestEnabled() && accessToken) {
+    const restQuery = UUID_RE.test(normalizedIdentifier)
+      ? {
+          user_id: `eq.${userId}`,
+          or: `(device_fingerprint.eq.${normalizedIdentifier},id.eq.${normalizedIdentifier})`,
+          select: 'id,revoked_at',
+          limit: '5',
+        }
+      : {
+          user_id: `eq.${userId}`,
+          device_fingerprint: `eq.${normalizedIdentifier}`,
+          select: 'id,revoked_at',
+          limit: '1',
+        };
     const rows = await supabaseRestRequest('user_devices', {
       method: 'GET',
-      query: {
-        user_id: `eq.${userId}`,
-        device_fingerprint: `eq.${normalizedFingerprint}`,
-        select: 'id,revoked_at',
-        limit: '1',
-      },
+      query: restQuery,
       accessToken,
     });
-    const row = Array.isArray(rows) ? rows[0] : rows;
-    return Boolean(row && row.revoked_at !== null && row.revoked_at !== undefined);
+    const list = Array.isArray(rows) ? rows : rows ? [rows] : [];
+    return list.some((row) => row && row.revoked_at !== null && row.revoked_at !== undefined);
   }
 
   if (env.hasDatabaseUrl) {
     const res = await query(
       `SELECT revoked_at
        FROM movie.user_devices
-       WHERE user_id = $1 AND device_fingerprint = $2
+       WHERE user_id = $1
+         AND (device_fingerprint = $2 OR id::text = $2)
+         AND revoked_at IS NOT NULL
        LIMIT 1`,
-      [userId, normalizedFingerprint]
+      [userId, normalizedIdentifier]
     );
-    return res.rowCount > 0 && res.rows[0].revoked_at !== null;
+    return res.rowCount > 0;
   }
 
   const state = await devicesStore.read();
   const list = Array.isArray(state.devices) ? state.devices : [];
   const existing = list.find(
-    (item) => item.userId === userId && item.deviceFingerprint === normalizedFingerprint
+    (item) =>
+      item.userId === userId &&
+      (item.deviceFingerprint === normalizedIdentifier || item.id === normalizedIdentifier) &&
+      item.revokedAt !== null &&
+      item.revokedAt !== undefined
   );
-  return Boolean(existing && existing.revokedAt !== null && existing.revokedAt !== undefined);
+  return Boolean(existing);
 }
 
 export async function registerUserDevice({
@@ -342,6 +360,7 @@ export async function revokeUserDevice({ userId, deviceId, accessToken = null })
       throw new HttpError(404, 'Device not found');
     }
     const revokedFp = rows[0]?.device_fingerprint || '';
+    disconnectUserDeviceStreams(userId, [deviceId, revokedFp]);
     if (revokedFp) {
       releaseLiveLeasesForDevice(userId, revokedFp);
     }
@@ -363,6 +382,7 @@ export async function revokeUserDevice({ userId, deviceId, accessToken = null })
       device.revokedAt = new Date().toISOString();
       return device.deviceFingerprint || '';
     });
+    disconnectUserDeviceStreams(userId, [deviceId, revokedFp]);
     if (revokedFp) {
       releaseLiveLeasesForDevice(userId, revokedFp);
     }
@@ -385,6 +405,7 @@ export async function revokeUserDevice({ userId, deviceId, accessToken = null })
   }
 
   const revokedFp = result.rows[0]?.device_fingerprint || '';
+  disconnectUserDeviceStreams(userId, [deviceId, revokedFp]);
   if (revokedFp) {
     releaseLiveLeasesForDevice(userId, revokedFp);
   }
@@ -696,27 +717,27 @@ export async function sendDeviceRemoteCommand({
     throw new HttpError(400, 'Invalid remote command');
   }
 
+  const isNumericInput =
+    typeof value === 'number' || (typeof value === 'string' && value.trim() !== '');
   let normalizedValue = null;
   if (cleanCommand === 'seek') {
-    const parsed = Number(value);
-    if (value === null || value === undefined || !Number.isFinite(parsed) || parsed < 0) {
+    const parsed = isNumericInput ? Number(value) : Number.NaN;
+    if (!Number.isFinite(parsed) || parsed < 0) {
       throw new HttpError(400, 'seek command requires a non-negative numeric value');
     }
     normalizedValue = Math.round(parsed * 1000) / 1000;
   } else if (cleanCommand === 'seek_delta') {
-    const parsed = Number(value);
-    if (value === null || value === undefined || !Number.isFinite(parsed) || Math.abs(parsed) > 3600) {
+    const parsed = isNumericInput ? Number(value) : Number.NaN;
+    if (!Number.isFinite(parsed) || Math.abs(parsed) > 3600) {
       throw new HttpError(400, 'seek_delta command requires a finite numeric value within [-3600, 3600]');
     }
     normalizedValue = Math.round(parsed * 1000) / 1000;
   } else if (cleanCommand === 'volume') {
-    const parsed = Number(value);
-    if (value === null || value === undefined || !Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+    const parsed = isNumericInput ? Number(value) : Number.NaN;
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
       throw new HttpError(400, 'volume command requires a finite numeric value between 0 and 100');
     }
     normalizedValue = Math.round(parsed * 1000) / 1000;
-  } else if (value !== undefined && value !== null) {
-    normalizedValue = value;
   }
 
   const revoked = await isDeviceRevoked({

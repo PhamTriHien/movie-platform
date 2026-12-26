@@ -402,6 +402,47 @@ export function publishDeviceEvent(userId, targetDeviceId, eventType, payload) {
   return { delivered };
 }
 
+export function disconnectUserDeviceStreams(userId, deviceIds) {
+  const cleanUserId = typeof userId === 'string' ? userId.trim() : String(userId || '').trim();
+  if (!cleanUserId) {
+    return { disconnected: 0 };
+  }
+  const rawList = Array.isArray(deviceIds) ? deviceIds : [deviceIds];
+  const targetIds = new Set();
+  for (const candidate of rawList) {
+    const clean = sanitizeMetaString(candidate, 128);
+    if (clean) {
+      targetIds.add(clean);
+    }
+  }
+  if (targetIds.size === 0) {
+    return { disconnected: 0 };
+  }
+
+  const userStreams = streamsByUser.get(cleanUserId);
+  if (!userStreams || userStreams.size === 0) {
+    return { disconnected: 0 };
+  }
+
+  let disconnected = 0;
+  for (const record of Array.from(userStreams)) {
+    if (!record.deviceId || !targetIds.has(record.deviceId)) {
+      continue;
+    }
+    record.unsubscribe();
+    if (record.res && !record.res.writableEnded && !record.res.destroyed) {
+      try {
+        record.res.end();
+      } catch {
+        // Ignore already-closed stream errors during forced disconnect
+      }
+    }
+    disconnected += 1;
+  }
+
+  return { disconnected };
+}
+
 export function listOnlineDevices(userId) {
   const cleanUserId = typeof userId === 'string' ? userId.trim() : String(userId || '').trim();
   if (!cleanUserId) {
@@ -477,7 +518,7 @@ export function getActiveSseStats() {
 
 export const getSseStats = getActiveSseStats;
 
-export function closeAllSseConnections() {
+export async function closeAllSseConnections() {
   const allRecords = [];
   for (const userStreams of streamsByUser.values()) {
     for (const record of userStreams) {
@@ -501,35 +542,86 @@ export function closeAllSseConnections() {
   const activeChannels = Array.from(subscribedRedisChannels);
   subscribedRedisChannels.clear();
 
-  if (testRedisPubSub?.sub && activeChannels.length > 0) {
-    Promise.resolve(testRedisPubSub.sub.unsubscribe(...activeChannels)).catch(() => {});
+  const closeTasks = [];
+
+  if (testRedisPubSub?.sub) {
+    const testSub = testRedisPubSub.sub;
+    closeTasks.push(
+      (async () => {
+        if (activeChannels.length > 0 && typeof testSub.unsubscribe === 'function') {
+          await Promise.resolve(testSub.unsubscribe(...activeChannels)).catch(() => {});
+        }
+        if (typeof testSub.quit === 'function') {
+          await Promise.resolve(testSub.quit()).catch(() => {
+            try {
+              testSub.disconnect?.();
+            } catch {
+              // Ignore already-disconnected client
+            }
+          });
+        }
+      })()
+    );
+  }
+
+  if (testRedisPubSub?.pub && typeof testRedisPubSub.pub.quit === 'function') {
+    const testPub = testRedisPubSub.pub;
+    closeTasks.push(
+      Promise.resolve(testPub.quit()).catch(() => {
+        try {
+          testPub.disconnect?.();
+        } catch {
+          // Ignore already-disconnected client
+        }
+      })
+    );
   }
 
   if (redisSubClient) {
     const activeSub = redisSubClient;
     redisSubClient = null;
-    if (activeChannels.length > 0 && typeof activeSub.unsubscribe === 'function') {
-      Promise.resolve(activeSub.unsubscribe(...activeChannels)).catch(() => {});
-    }
-    Promise.resolve(activeSub.quit()).catch(() => {
-      try {
-        activeSub.disconnect();
-      } catch {
-        // Ignore already-disconnected client
-      }
-    });
+    closeTasks.push(
+      (async () => {
+        if (activeChannels.length > 0 && typeof activeSub.unsubscribe === 'function') {
+          await Promise.resolve(activeSub.unsubscribe(...activeChannels)).catch(() => {});
+        }
+        try {
+          if (typeof activeSub.quit === 'function') {
+            await activeSub.quit();
+          }
+        } catch {
+          try {
+            activeSub.disconnect?.();
+          } catch {
+            // Ignore already-disconnected client
+          }
+        }
+      })()
+    );
   }
 
   if (redisPubClient) {
     const activePub = redisPubClient;
     redisPubClient = null;
-    Promise.resolve(activePub.quit()).catch(() => {
-      try {
-        activePub.disconnect();
-      } catch {
-        // Ignore already-disconnected client
-      }
-    });
+    closeTasks.push(
+      (async () => {
+        try {
+          if (typeof activePub.quit === 'function') {
+            await activePub.quit();
+          }
+        } catch {
+          try {
+            activePub.disconnect?.();
+          } catch {
+            // Ignore already-disconnected client
+          }
+        }
+      })()
+    );
+  }
+
+  if (closeTasks.length > 0) {
+    await Promise.allSettled(closeTasks);
   }
 }
 

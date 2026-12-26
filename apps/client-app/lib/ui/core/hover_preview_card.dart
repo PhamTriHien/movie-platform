@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../domain/models/title_models.dart';
 import 'app_motion.dart';
@@ -10,14 +11,14 @@ import 'app_theme.dart';
 import 'fade_in_network_image.dart';
 import 'proxied_image_url.dart';
 
-class HoverPreviewController {
+class HoverPreviewController with WidgetsBindingObserver {
   HoverPreviewController._();
 
   static final HoverPreviewController instance = HoverPreviewController._();
 
   static const Duration _dismissGraceDelay = Duration(milliseconds: 140);
   static const double _viewportMargin = 12.0;
-  static const double _estimatedHeight = 296.0;
+  static const double _estimatedHeight = 396.0;
 
   OverlayEntry? _activeEntry;
   Object? _activeOwner;
@@ -25,6 +26,7 @@ class HoverPreviewController {
   final List<ScrollPosition> _scrollPositions = <ScrollPosition>[];
   Animation<double>? _routeAnimation;
   Animation<double>? _routeSecondaryAnimation;
+  bool _observingEvents = false;
   bool _pointerOnCard = false;
   bool _pointerOnPopover = false;
 
@@ -38,7 +40,9 @@ class HoverPreviewController {
     required VoidCallback onOpenDetail,
     required VoidCallback onWatchNow,
   }) {
-    if (!anchorContext.mounted) return;
+    if (!anchorContext.mounted || !TickerMode.valuesOf(anchorContext).enabled) return;
+    final route = ModalRoute.of(anchorContext);
+    if (route != null && !route.isCurrent) return;
     final overlay = Overlay.maybeOf(anchorContext, rootOverlay: true);
     if (overlay == null) return;
     final renderObject = anchorContext.findRenderObject();
@@ -59,9 +63,12 @@ class HoverPreviewController {
     final centeredLeft = anchorRect.center.dx - (popoverWidth / 2);
     final left = centeredLeft.clamp(_viewportMargin, maxLeft).toDouble();
 
+    final maxPopoverHeight =
+        math.max(120.0, viewport.height - (_viewportMargin * 2));
+    final effectiveHeight = math.min(_estimatedHeight, maxPopoverHeight);
     final maxTop = math.max(
       _viewportMargin,
-      viewport.height - _estimatedHeight - _viewportMargin,
+      viewport.height - effectiveHeight - _viewportMargin,
     );
     final preferredTop = anchorRect.top - 12.0;
     final top = preferredTop.clamp(_viewportMargin, maxTop).toDouble();
@@ -81,12 +88,17 @@ class HoverPreviewController {
       return true;
     });
 
-    final route = ModalRoute.of(anchorContext);
     if (route != null) {
       _routeAnimation = route.animation;
       _routeSecondaryAnimation = route.secondaryAnimation;
       _routeAnimation?.addStatusListener(_handleRouteAnimationStatus);
       _routeSecondaryAnimation?.addListener(_handleRouteSecondaryProgress);
+    }
+
+    if (!_observingEvents) {
+      WidgetsBinding.instance.addObserver(this);
+      HardwareKeyboard.instance.addHandler(_handleKeyEvent);
+      _observingEvents = true;
     }
 
     late final OverlayEntry entry;
@@ -96,17 +108,20 @@ class HoverPreviewController {
           left: left,
           top: top,
           width: popoverWidth,
-          child: HoverPreviewCard(
-            title: title,
-            onHoverChanged: (hovering) => setPopoverHovering(owner, hovering),
-            onOpenDetail: () {
-              dismiss(owner: owner);
-              onOpenDetail();
-            },
-            onWatchNow: () {
-              dismiss(owner: owner);
-              onWatchNow();
-            },
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxPopoverHeight),
+            child: HoverPreviewCard(
+              title: title,
+              onHoverChanged: (hovering) => setPopoverHovering(owner, hovering),
+              onOpenDetail: () {
+                dismiss(owner: owner);
+                onOpenDetail();
+              },
+              onWatchNow: () {
+                dismiss(owner: owner);
+                onWatchNow();
+              },
+            ),
           ),
         );
       },
@@ -163,10 +178,31 @@ class HoverPreviewController {
     }
   }
 
+  @override
+  void didChangeMetrics() {
+    dismiss();
+  }
+
+  bool _handleKeyEvent(KeyEvent event) {
+    if (_activeEntry == null) return false;
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.escape) {
+      dismiss();
+      return true;
+    }
+    return false;
+  }
+
   void dismiss({Object? owner}) {
     if (owner != null && !identical(_activeOwner, owner)) return;
     _dismissTimer?.cancel();
     _dismissTimer = null;
+
+    if (_observingEvents) {
+      WidgetsBinding.instance.removeObserver(this);
+      HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
+      _observingEvents = false;
+    }
 
     for (final pos in _scrollPositions) {
       pos.removeListener(_handleScrollChange);
@@ -307,9 +343,11 @@ class _HoverPreviewCardState extends State<HoverPreviewCard>
               color: colorScheme.primary.withValues(alpha: 0.45),
             ),
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+          child: SingleChildScrollView(
+            physics: const ClampingScrollPhysics(),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
@@ -598,7 +636,9 @@ class _HoverPreviewCardState extends State<HoverPreviewCard>
                       children: [
                         Expanded(
                           child: FilledButton.icon(
-                            onPressed: widget.onWatchNow,
+                            onPressed: title.isUpcoming
+                                ? widget.onOpenDetail
+                                : widget.onWatchNow,
                             style: FilledButton.styleFrom(
                               minimumSize: const Size(0, 36),
                               padding: const EdgeInsets.symmetric(
@@ -610,34 +650,44 @@ class _HoverPreviewCardState extends State<HoverPreviewCard>
                                 fontWeight: FontWeight.w700,
                               ),
                             ),
-                            icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                            label: const Text('Xem ngay'),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Tooltip(
-                          message: 'Chi tiết phim',
-                          child: OutlinedButton(
-                            onPressed: widget.onOpenDetail,
-                            style: OutlinedButton.styleFrom(
-                              minimumSize: const Size(36, 36),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 8,
-                              ),
-                            ),
-                            child: const Icon(
-                              Icons.info_outline_rounded,
+                            icon: Icon(
+                              title.isUpcoming
+                                  ? Icons.info_outline_rounded
+                                  : Icons.play_arrow_rounded,
                               size: 18,
                             ),
+                            label: Text(
+                              title.isUpcoming ? 'Xem chi tiết' : 'Xem ngay',
+                            ),
                           ),
                         ),
+                        if (!title.isUpcoming) ...[
+                          const SizedBox(width: 8),
+                          Tooltip(
+                            message: 'Chi tiết phim',
+                            child: OutlinedButton(
+                              onPressed: widget.onOpenDetail,
+                              style: OutlinedButton.styleFrom(
+                                minimumSize: const Size(36, 36),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 8,
+                                ),
+                              ),
+                              child: const Icon(
+                                Icons.info_outline_rounded,
+                                size: 18,
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ],
                 ),
               ),
             ],
+          ),
           ),
         ),
       ),

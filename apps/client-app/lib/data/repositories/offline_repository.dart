@@ -57,6 +57,9 @@ class PendingDownloadQueueEntry {
     required this.episodeTitle,
     this.posterUrl,
     this.maxHeight,
+    this.subtitleUrl,
+    this.subtitleLanguage,
+    this.subtitleLabel,
     required this.queuedAt,
   });
 
@@ -66,6 +69,9 @@ class PendingDownloadQueueEntry {
   final String episodeTitle;
   final String? posterUrl;
   final int? maxHeight;
+  final String? subtitleUrl;
+  final String? subtitleLanguage;
+  final String? subtitleLabel;
   final DateTime queuedAt;
 
   Map<String, dynamic> toJson() => {
@@ -75,10 +81,19 @@ class PendingDownloadQueueEntry {
         'episodeTitle': episodeTitle,
         'posterUrl': posterUrl,
         if (maxHeight != null && maxHeight! > 0) 'maxHeight': maxHeight,
+        if (subtitleUrl != null && subtitleUrl!.trim().isNotEmpty)
+          'subtitleUrl': subtitleUrl!.trim(),
+        if (subtitleLanguage != null && subtitleLanguage!.trim().isNotEmpty)
+          'subtitleLanguage': subtitleLanguage!.trim(),
+        if (subtitleLabel != null && subtitleLabel!.trim().isNotEmpty)
+          'subtitleLabel': subtitleLabel!.trim(),
         'queuedAt': queuedAt.toUtc().toIso8601String(),
       };
 
   factory PendingDownloadQueueEntry.fromJson(Map<String, dynamic> json) {
+    final rawSubUrl = json['subtitleUrl']?.toString().trim();
+    final rawSubLang = json['subtitleLanguage']?.toString().trim();
+    final rawSubLabel = json['subtitleLabel']?.toString().trim();
     return PendingDownloadQueueEntry(
       episodeId: (json['episodeId'] ?? '').toString(),
       titleSlug: (json['titleSlug'] ?? '').toString(),
@@ -86,6 +101,12 @@ class PendingDownloadQueueEntry {
       episodeTitle: (json['episodeTitle'] ?? '').toString(),
       posterUrl: json['posterUrl']?.toString(),
       maxHeight: (json['maxHeight'] as num?)?.toInt(),
+      subtitleUrl:
+          rawSubUrl != null && rawSubUrl.isNotEmpty ? rawSubUrl : null,
+      subtitleLanguage:
+          rawSubLang != null && rawSubLang.isNotEmpty ? rawSubLang : null,
+      subtitleLabel:
+          rawSubLabel != null && rawSubLabel.isNotEmpty ? rawSubLabel : null,
       queuedAt:
           DateTime.tryParse(json['queuedAt']?.toString() ?? '')?.toUtc() ??
               DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
@@ -101,8 +122,9 @@ class OfflineRepository {
     required this._desktopVault,
     required this._androidBridge,
     this.isUnmeteredNetworkCheck,
+    @visibleForTesting this.isAndroidOverride,
   }) {
-    if (PlatformInfo.isAndroid) {
+    if (_isAndroid) {
       _androidProgressSub = _androidBridge.progressStream.listen(
         _onAndroidProgressEvent,
       );
@@ -115,6 +137,9 @@ class OfflineRepository {
   final DesktopOfflineVault _desktopVault;
   final AndroidMedia3OfflineBridge _androidBridge;
   final Future<bool> Function()? isUnmeteredNetworkCheck;
+  final bool? isAndroidOverride;
+
+  bool get _isAndroid => isAndroidOverride ?? PlatformInfo.isAndroid;
 
   static const MethodChannel _windowControlsChannel = MethodChannel(
     'com.movieplatform/window_controls',
@@ -171,7 +196,7 @@ class OfflineRepository {
     if (override != null) {
       return override();
     }
-    if (!PlatformInfo.isAndroid) {
+    if (!_isAndroid) {
       return true;
     }
     try {
@@ -188,7 +213,7 @@ class OfflineRepository {
 
   Future<void> _enforceWifiOnlyGuard() async {
     final wifiOnly = await isWifiOnlyEnabled();
-    if (PlatformInfo.isAndroid) {
+    if (_isAndroid) {
       try {
         await _androidBridge.setWifiOnly(wifiOnly);
       } catch (_) {}
@@ -384,7 +409,7 @@ class OfflineRepository {
   Future<void> pauseDownload(String episodeId) async {
     final existing = activeDownloads.value[episodeId];
     if (existing == null || existing.isCancelling || existing.isPaused) return;
-    if (PlatformInfo.isAndroid) {
+    if (_isAndroid) {
       final downloadId = _androidDownloadIdsByEpisode[episodeId] ??
           (await _localDb.getByEpisodeId(episodeId))?.id;
       if (downloadId != null) {
@@ -402,7 +427,7 @@ class OfflineRepository {
   Future<void> resumeDownload(String episodeId) async {
     final existing = activeDownloads.value[episodeId];
     if (existing == null || existing.isCancelling || !existing.isPaused) return;
-    if (PlatformInfo.isAndroid) {
+    if (_isAndroid) {
       final downloadId = _androidDownloadIdsByEpisode[episodeId] ??
           (await _localDb.getByEpisodeId(episodeId))?.id;
       if (downloadId != null) {
@@ -431,7 +456,7 @@ class OfflineRepository {
     if (existing != null && !existing.isCancelling) {
       _setTask(existing.copyWith(isCancelling: true));
     }
-    if (PlatformInfo.isAndroid) {
+    if (_isAndroid) {
       final downloadId = _androidDownloadIdsByEpisode.remove(episodeId);
       if (downloadId != null) {
         _episodeIdsByAndroidDownload.remove(downloadId);
@@ -590,11 +615,29 @@ class OfflineRepository {
         seasons: const [],
         episodes: [episode],
       );
+      var resolvedSubUrl = entry.subtitleUrl?.trim();
+      var resolvedSubLang = entry.subtitleLanguage?.trim();
+      var resolvedSubLabel = entry.subtitleLabel?.trim();
+      if (resolvedSubUrl == null || resolvedSubUrl.isEmpty) {
+        final preferredSub = await _fetchPreferredEpisodeSubtitle(
+          episodeId: entry.episodeId,
+          titleSlug: entry.titleSlug,
+          titleDetail: title,
+        );
+        if (preferredSub != null) {
+          resolvedSubUrl = preferredSub.url;
+          resolvedSubLang = preferredSub.languageCode;
+          resolvedSubLabel = preferredSub.label;
+        }
+      }
       try {
         await authorizeAndDownload(
           title: title,
           episode: episode,
           maxHeight: maxHeight ?? entry.maxHeight,
+          subtitleUrl: resolvedSubUrl,
+          subtitleLanguage: resolvedSubLang,
+          subtitleLabel: resolvedSubLabel,
         );
         await _removeFromPendingQueue(entry.episodeId);
         resumed++;
@@ -609,10 +652,142 @@ class OfflineRepository {
     return resumed;
   }
 
+  static SubtitleTrack? selectPreferredSubtitleTrack(
+    List<SubtitleTrack> tracks,
+  ) {
+    final valid = tracks
+        .where((track) => track.url.trim().isNotEmpty)
+        .toList(growable: false);
+    if (valid.isEmpty) return null;
+    bool isVi(SubtitleTrack track) {
+      final lang = track.languageCode.trim().toLowerCase();
+      return lang == 'vi' || lang.startsWith('vi-') || lang == 'vie';
+    }
+
+    for (final track in valid) {
+      if (track.isDefault && isVi(track)) return track;
+    }
+    for (final track in valid) {
+      if (isVi(track)) return track;
+    }
+    for (final track in valid) {
+      if (track.isDefault) return track;
+    }
+    return valid.first;
+  }
+
+  SubtitleTrack? _extractMetadataSubtitle(
+    TitleDetail? titleDetail,
+    String episodeId,
+  ) {
+    if (titleDetail == null || titleDetail.seoMeta.isEmpty) return null;
+    Object? raw;
+    final perEpisode = titleDetail.seoMeta['episodeSubtitles'];
+    if (perEpisode is Map && perEpisode[episodeId] is List) {
+      raw = perEpisode[episodeId];
+    } else if (titleDetail.seoMeta['subtitles'] is List) {
+      raw = titleDetail.seoMeta['subtitles'];
+    }
+    if (raw is! List) return null;
+    final parsed = <SubtitleTrack>[];
+    for (final item in raw) {
+      if (item is! Map) continue;
+      try {
+        final track = SubtitleTrack.fromJson(Map<String, dynamic>.from(item));
+        final resolvedUrl = _apiClient.resolveApiUrl(track.url).trim();
+        if (resolvedUrl.isEmpty) continue;
+        parsed.add(
+          SubtitleTrack(
+            id: track.id,
+            languageCode: track.languageCode,
+            label: track.label,
+            format: track.format,
+            url: resolvedUrl,
+            isDefault: track.isDefault,
+          ),
+        );
+      } catch (_) {}
+    }
+    return selectPreferredSubtitleTrack(parsed);
+  }
+
+  Future<SubtitleTrack?> _fetchPreferredEpisodeSubtitle({
+    required String episodeId,
+    String? titleSlug,
+    TitleDetail? titleDetail,
+  }) async {
+    final fromMeta = _extractMetadataSubtitle(titleDetail, episodeId);
+    if (fromMeta != null) return fromMeta;
+    final cleanEpisodeId = episodeId.trim();
+    if (cleanEpisodeId.isEmpty) return null;
+    final params = <String, String>{};
+    final cleanSlug = (titleSlug ?? titleDetail?.slug)?.trim();
+    if (cleanSlug != null && cleanSlug.isNotEmpty) {
+      params['titleSlug'] = cleanSlug;
+    }
+    final titleText = titleDetail?.title.trim();
+    if (titleText != null && titleText.isNotEmpty) {
+      params['title'] = titleText;
+    }
+    final originalTitle = titleDetail?.originalTitle?.trim();
+    if (originalTitle != null && originalTitle.isNotEmpty) {
+      params['originalTitle'] = originalTitle;
+    }
+    final countryName = titleDetail?.countryName?.trim();
+    if (countryName != null && countryName.isNotEmpty) {
+      params['countryName'] = countryName;
+    }
+    if (titleDetail != null && titleDetail.genres.isNotEmpty) {
+      final joined = titleDetail.genres
+          .map((g) => g.name.trim())
+          .where((g) => g.isNotEmpty)
+          .join(',');
+      if (joined.isNotEmpty) {
+        params['genres'] = joined;
+      }
+    }
+    try {
+      final json = await _apiClient.getJson(
+        '/v1/playback/subtitles/episode/${Uri.encodeComponent(cleanEpisodeId)}',
+        queryParameters: params.isNotEmpty ? params : null,
+        timeout: const Duration(seconds: 10),
+      );
+      if (json is! Map) return null;
+      final raw = json['subtitles'];
+      if (raw is! List) return null;
+      final tracks = <SubtitleTrack>[];
+      for (final item in raw) {
+        if (item is! Map) continue;
+        try {
+          final parsed =
+              SubtitleTrack.fromJson(Map<String, dynamic>.from(item));
+          final resolvedUrl = _apiClient.resolveApiUrl(parsed.url).trim();
+          if (resolvedUrl.isEmpty) continue;
+          tracks.add(
+            SubtitleTrack(
+              id: parsed.id,
+              languageCode: parsed.languageCode,
+              label: parsed.label,
+              format: parsed.format,
+              url: resolvedUrl,
+              isDefault: parsed.isDefault,
+            ),
+          );
+        } catch (_) {}
+      }
+      return selectPreferredSubtitleTrack(tracks);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<bool> handleSmartDownloadOnCompleted({
     required String completedEpisodeId,
     EpisodeItem? nextEpisode,
     TitleDetail? titleDetail,
+    String? subtitleUrl,
+    String? subtitleLanguage,
+    String? subtitleLabel,
   }) async {
     if (PlatformInfo.isWeb) return false;
     var didAct = false;
@@ -640,7 +815,7 @@ class OfflineRepository {
     }
 
     final wifiOnly = await isWifiOnlyEnabled();
-    if (PlatformInfo.isAndroid) {
+    if (_isAndroid) {
       try {
         await _androidBridge.setWifiOnly(wifiOnly);
       } catch (_) {}
@@ -652,11 +827,29 @@ class OfflineRepository {
     try {
       final defaultMaxHeight =
           maxHeightForQuality(await getDefaultDownloadQuality());
+      var resolvedSubUrl = subtitleUrl?.trim();
+      var resolvedSubLang = subtitleLanguage?.trim();
+      var resolvedSubLabel = subtitleLabel?.trim();
+      if (resolvedSubUrl == null || resolvedSubUrl.isEmpty) {
+        final preferredSub = await _fetchPreferredEpisodeSubtitle(
+          episodeId: nextEpisode.id,
+          titleSlug: titleDetail.slug,
+          titleDetail: titleDetail,
+        );
+        if (preferredSub != null) {
+          resolvedSubUrl = preferredSub.url;
+          resolvedSubLang = preferredSub.languageCode;
+          resolvedSubLabel = preferredSub.label;
+        }
+      }
       await authorizeAndDownload(
         title: titleDetail,
         episode: nextEpisode,
         maxHeight: defaultMaxHeight,
         useDefaultQualityIfNull: false,
+        subtitleUrl: resolvedSubUrl,
+        subtitleLanguage: resolvedSubLang,
+        subtitleLabel: resolvedSubLabel,
       );
       return true;
     } catch (_) {
@@ -711,7 +904,7 @@ class OfflineRepository {
     try {
       final fingerprint = await _authSession.getOrCreateDeviceFingerprint();
       final platform = _authSession.getPlatformName();
-      final drmMode = PlatformInfo.isAndroid
+      final drmMode = _isAndroid
           ? OfflineDrmMode.widevineOffline
           : OfflineDrmMode.desktopAes256;
 
@@ -750,8 +943,30 @@ class OfflineRepository {
       int progressPercent = 0;
       OfflineDownloadStatus recordStatus = authItem.status;
       var keepActiveAfterReturn = false;
+      String? persistedAndroidRowId;
+      var androidEnqueued = false;
 
-      if (PlatformInfo.isAndroid) {
+      try {
+      if (_isAndroid) {
+        final initialRecord = LocalOfflineRecord(
+          id: authItem.id,
+          episodeId: episode.id,
+          titleSlug: title.slug,
+          titleName: title.title,
+          episodeTitle: episode.title,
+          posterUrl: title.posterUrl,
+          localManifestPath: manifestUrl,
+          drmMode: authItem.drmMode,
+          licenseExpiresAt: authItem.licenseExpiresAt,
+          status: OfflineDownloadStatus.downloading,
+          progressPercent: 0,
+          streamType: streamType,
+          drmLicenseUrl: authItem.drmLicenseUrl,
+          drmToken: authItem.drmToken,
+          createdAt: authItem.createdAt,
+        );
+        await _localDb.upsertDownload(initialRecord);
+        persistedAndroidRowId = authItem.id;
         _androidDownloadIdsByEpisode[episode.id] = authItem.id;
         _episodeIdsByAndroidDownload[authItem.id] = episode.id;
         final result = await _androidBridge.enqueueDownload(
@@ -763,12 +978,8 @@ class OfflineRepository {
           drmToken: authItem.drmToken,
           maxHeight: effectiveMaxHeight,
         );
+        androidEnqueued = true;
         if (_cancelledEpisodeIds.contains(episode.id)) {
-          _androidDownloadIdsByEpisode.remove(episode.id);
-          _episodeIdsByAndroidDownload.remove(authItem.id);
-          try {
-            await _androidBridge.removeDownload(authItem.id);
-          } catch (_) {}
           throw const DownloadCancelledException();
         }
         localManifestPath = result.localManifestPath.isNotEmpty
@@ -880,10 +1091,25 @@ class OfflineRepository {
         if (localSubtitlePath != null) {
           await _desktopVault.deleteLocalFile(localSubtitlePath);
         }
-        if (!PlatformInfo.isAndroid) {
+        if (!_isAndroid) {
           await _desktopVault.deleteEpisodeVault(episode.id);
         }
         throw const DownloadCancelledException();
+      }
+
+      if (_isAndroid && persistedAndroidRowId != null) {
+        final latest = await _localDb.getById(persistedAndroidRowId);
+        if (latest != null) {
+          if (latest.status == OfflineDownloadStatus.active ||
+              latest.status == OfflineDownloadStatus.failed) {
+            recordStatus = latest.status;
+            progressPercent = latest.progressPercent;
+            keepActiveAfterReturn = false;
+          } else if (latest.progressPercent > progressPercent) {
+            progressPercent = latest.progressPercent;
+          }
+          offlineKeySetId ??= latest.offlineKeySetId;
+        }
       }
 
       final normalizedSubLang = subtitleLanguage?.trim();
@@ -926,6 +1152,20 @@ class OfflineRepository {
         await _removeFromPendingQueue(episode.id);
       }
       return record;
+      } catch (err) {
+        if (persistedAndroidRowId != null &&
+            (!androidEnqueued || err is DownloadCancelledException)) {
+          if (androidEnqueued) {
+            try {
+              await _androidBridge.removeDownload(persistedAndroidRowId);
+            } catch (_) {}
+          }
+          try {
+            await _localDb.deleteDownload(persistedAndroidRowId);
+          } catch (_) {}
+        }
+        rethrow;
+      }
     } catch (_) {
       final downloadId = _androidDownloadIdsByEpisode.remove(episode.id);
       if (downloadId != null) {
@@ -974,7 +1214,7 @@ class OfflineRepository {
       }
     }
 
-    if (PlatformInfo.isAndroid) {
+    if (_isAndroid) {
       try {
         final nativeDownloads = await _androidBridge.listDownloads();
         final byId = {for (final item in nativeDownloads) item.id: item};
@@ -1026,7 +1266,19 @@ class OfflineRepository {
       }
     }
 
-    return _localDb.listDownloads();
+    final finalItems = await _localDb.listDownloads();
+    if (!PlatformInfo.isWeb && !_isAndroid) {
+      try {
+        final pendingEntries = await listPendingDownloadQueue();
+        final knownIds = <String>{
+          for (final item in finalItems) item.episodeId,
+          ...activeDownloads.value.keys,
+          for (final entry in pendingEntries) entry.episodeId,
+        };
+        await _desktopVault.pruneOrphanVaultDirectories(knownIds);
+      } catch (_) {}
+    }
+    return finalItems;
   }
 
   Future<LocalOfflineRecord?> getLocalDownloadById(String id) {
@@ -1052,7 +1304,7 @@ class OfflineRepository {
       );
     }
 
-    if (PlatformInfo.isAndroid) {
+    if (_isAndroid) {
       return PreparedOfflinePlayback(
         uri: record.localManifestPath,
         streamType: record.streamType,
@@ -1100,7 +1352,7 @@ class OfflineRepository {
     if (record.localSubtitlePath != null) {
       await _desktopVault.deleteLocalFile(record.localSubtitlePath);
     }
-    if (PlatformInfo.isAndroid) {
+    if (_isAndroid) {
       try {
         await _androidBridge.removeDownload(record.id);
       } catch (_) {}
@@ -1129,7 +1381,7 @@ class OfflineRepository {
       if (record.localSubtitlePath != null) {
         await _desktopVault.deleteLocalFile(record.localSubtitlePath);
       }
-      if (PlatformInfo.isAndroid) {
+      if (_isAndroid) {
         try {
           await _androidBridge.removeDownload(record.id);
         } catch (_) {}
@@ -1154,7 +1406,7 @@ class OfflineRepository {
     if (PlatformInfo.isWeb) {
       return 0;
     }
-    if (!PlatformInfo.isAndroid) {
+    if (!_isAndroid) {
       try {
         return await _desktopVault.calculateTotalVaultSizeBytes();
       } catch (_) {

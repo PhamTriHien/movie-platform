@@ -10,6 +10,7 @@ import re
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -95,6 +96,20 @@ def sanitize_headers(raw_headers):
     return clean
 
 
+def _is_blocked_ip(ip_obj):
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return (
+        ip_obj.is_multicast
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    )
+
+
 def assert_safe_url(raw_url):
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise ValueError('Empty stream URL')
@@ -120,7 +135,7 @@ def assert_safe_url(raw_url):
         ip_literal = None
 
     if ip_literal is not None:
-        if not ip_literal.is_global:
+        if _is_blocked_ip(ip_literal):
             raise ValueError(f'Blocked non-public address {hostname}')
         return parsed.geturl()
 
@@ -134,7 +149,7 @@ def assert_safe_url(raw_url):
 
     for _, _, _, _, sockaddr in addr_infos:
         ip_str = sockaddr[0].split('%', 1)[0]
-        if not ipaddress.ip_address(ip_str).is_global:
+        if _is_blocked_ip(ipaddress.ip_address(ip_str)):
             raise ValueError(f'Blocked non-public address {ip_str} for {hostname}')
 
     return parsed.geturl()
@@ -256,6 +271,120 @@ def safe_fetch_bytes(raw_url, headers, timeout_sec=15.0, retries=2, byterange=No
             if attempt < retries - 1:
                 time.sleep(0.3 * (attempt + 1))
     raise last_exc
+
+
+def _read_prefix_from_urllib3(resp, max_bytes):
+    if max_bytes <= 0:
+        return b''
+    chunks = []
+    total = 0
+    for chunk in resp.stream(min(max_bytes, 4096)):
+        if not chunk:
+            continue
+        need = max_bytes - total
+        if len(chunk) >= need:
+            chunks.append(chunk[:need])
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b''.join(chunks)
+
+
+def _safe_probe_request(validated_url, method, req_headers, timeout_sec, sniff_bytes):
+    if _HTTP_POOL is not None:
+        current_url = validated_url
+        for hop in range(5):
+            resp = _HTTP_POOL.request(
+                method,
+                current_url,
+                headers=req_headers,
+                redirect=False,
+                timeout=timeout_sec,
+                preload_content=False,
+            )
+            try:
+                if resp.status in _REDIRECT_STATUSES:
+                    location = resp.headers.get('Location')
+                    if not location or hop >= 4:
+                        raise urllib.error.HTTPError(
+                            current_url,
+                            resp.status,
+                            'Redirect failed',
+                            resp.headers,
+                            None,
+                        )
+                    current_url = assert_safe_url(urllib.parse.urljoin(current_url, location))
+                    continue
+                content_type = resp.headers.get('Content-Type') or ''
+                prefix = b''
+                if sniff_bytes > 0 and resp.status < 400:
+                    prefix = _read_prefix_from_urllib3(resp, sniff_bytes)
+                return resp.status, current_url, content_type, prefix
+            finally:
+                resp.close()
+                resp.release_conn()
+        raise ValueError('Too many redirects')
+
+    req = urllib.request.Request(validated_url, headers=req_headers, method=method)
+    try:
+        with _OPENER.open(req, timeout=timeout_sec) as resp:
+            final_url = assert_safe_url(resp.geturl())
+            content_type = resp.headers.get('Content-Type') or ''
+            prefix = resp.read(sniff_bytes) if sniff_bytes > 0 else b''
+            return getattr(resp, 'status', 200), final_url, content_type, prefix
+    except urllib.error.HTTPError as exc:
+        final_url = assert_safe_url(exc.geturl() or validated_url)
+        content_type = exc.headers.get('Content-Type') if exc.headers else ''
+        return exc.code, final_url, content_type or '', b''
+
+
+def resolve_safe_stream_url(raw_url, headers, timeout_sec=12.0, sniff_bytes=0):
+    validated = assert_safe_url(raw_url)
+    if sniff_bytes > 0:
+        range_headers = dict(headers)
+        range_headers['Range'] = f'bytes=0-{sniff_bytes - 1}'
+        status, final_url, content_type, prefix = _safe_probe_request(
+            validated, 'GET', range_headers, timeout_sec, sniff_bytes
+        )
+        if status in (400, 416, 501):
+            status, final_url, content_type, prefix = _safe_probe_request(
+                validated, 'GET', dict(headers), timeout_sec, sniff_bytes
+            )
+        return final_url, content_type, prefix
+
+    try:
+        status, final_url, content_type, _ = _safe_probe_request(
+            validated, 'HEAD', dict(headers), timeout_sec, 0
+        )
+        if status not in (400, 403, 405, 501):
+            return final_url, content_type, b''
+    except _RETRY_ERRORS:
+        pass
+
+    range_headers = dict(headers)
+    range_headers['Range'] = 'bytes=0-0'
+    _, final_url, content_type, _ = _safe_probe_request(
+        validated, 'GET', range_headers, timeout_sec, 0
+    )
+    return final_url, content_type, b''
+
+
+def detect_hls_stream(raw_url, headers, timeout_sec=12.0):
+    validated_url = assert_safe_url(raw_url)
+    if validated_url.split('?', 1)[0].lower().endswith('.m3u8'):
+        return True, validated_url
+    final_url, content_type, prefix = resolve_safe_stream_url(
+        validated_url, headers, timeout_sec=timeout_sec, sniff_bytes=1024
+    )
+    final_path_is_m3u8 = final_url.split('?', 1)[0].lower().endswith('.m3u8')
+    lower_ct = (content_type or '').split(';', 1)[0].strip().lower()
+    ct_is_hls = (
+        'mpegurl' in lower_ct
+        or lower_ct in ('application/x-mpegurl', 'application/vnd.apple.mpegurl')
+    )
+    prefix_text = prefix.decode('utf-8', 'ignore').lstrip('\ufeff \t\r\n')
+    content_is_hls = prefix_text.startswith('#EXTM3U')
+    return (final_path_is_m3u8 or ct_is_hls or content_is_hls), final_url
 
 
 def parse_attributes(attr_text):
@@ -498,29 +627,33 @@ def extract_hls_tiles(stream_url, headers, interval_sec, tile_width, tile_height
 
     key_cache = {}
     init_cache = {}
+    key_cache_lock = threading.Lock()
+    init_cache_lock = threading.Lock()
 
     def get_key_bytes(key_info):
         uri = key_info['uri']
-        if uri not in key_cache:
-            key_cache[uri] = safe_fetch_bytes(uri, headers, timeout_sec=10.0, max_bytes=4096)[0]
-        return key_cache[uri]
+        with key_cache_lock:
+            if uri not in key_cache:
+                key_cache[uri] = safe_fetch_bytes(uri, headers, timeout_sec=10.0, max_bytes=4096)[0]
+            return key_cache[uri]
 
     def get_init_bytes(init_info):
         init_key = (init_info['url'], init_info.get('byterange'))
-        if init_key not in init_cache:
-            fetched, _ = safe_fetch_bytes(
-                init_info['url'],
-                headers,
-                timeout_sec=12.0,
-                byterange=init_info.get('byterange'),
-                max_bytes=4 * 1024 * 1024,
-            )
-            if init_info.get('key') and init_info['key'].get('method') == 'AES-128':
-                k_bytes = get_key_bytes(init_info['key'])
-                iv_bytes = parse_iv(init_info['key'].get('iv'), 0)
-                fetched = decrypt_aes128(fetched, k_bytes, iv_bytes)
-            init_cache[init_key] = fetched
-        return init_cache[init_key]
+        with init_cache_lock:
+            if init_key not in init_cache:
+                fetched, _ = safe_fetch_bytes(
+                    init_info['url'],
+                    headers,
+                    timeout_sec=12.0,
+                    byterange=init_info.get('byterange'),
+                    max_bytes=4 * 1024 * 1024,
+                )
+                if init_info.get('key') and init_info['key'].get('method') == 'AES-128':
+                    k_bytes = get_key_bytes(init_info['key'])
+                    iv_bytes = parse_iv(init_info['key'].get('iv'), 0)
+                    fetched = decrypt_aes128(fetched, k_bytes, iv_bytes)
+                init_cache[init_key] = fetched
+            return init_cache[init_key]
 
     def fetch_tile(entry):
         target_ts, seg = entry
@@ -561,9 +694,14 @@ def extract_hls_tiles(stream_url, headers, interval_sec, tile_width, tile_height
 
 
 def extract_direct_media_tiles(stream_url, headers, interval_sec, tile_width, tile_height, max_tiles):
-    validated_url = assert_safe_url(stream_url)
+    resolved_url, _, _ = resolve_safe_stream_url(stream_url, headers, timeout_sec=12.0, sniff_bytes=0)
+    validated_url = assert_safe_url(resolved_url)
     header_blob = ''.join(f'{k}: {v}\r\n' for k, v in headers.items())
-    open_opts = {'rw_timeout': '15000000', 'headers': header_blob}
+    open_opts = {
+        'rw_timeout': '15000000',
+        'headers': header_blob,
+        'follow_redirects': '0',
+    }
 
     tiles = []
     total_duration = 0.0
@@ -742,13 +880,13 @@ def main(argv=None):
     headers = sanitize_headers(raw_headers)
 
     stream_url = str(args.stream_url or '').strip()
-    is_hls_hint = stream_url.split('?', 1)[0].lower().endswith('.m3u8')
+    is_hls, resolved_url = detect_hls_stream(stream_url, headers)
 
     tiles = None
     total_duration = 0.0
-    if is_hls_hint:
+    if is_hls:
         tiles, total_duration = extract_hls_tiles(
-            stream_url,
+            resolved_url,
             headers,
             interval_sec,
             tile_width,
@@ -758,7 +896,7 @@ def main(argv=None):
 
     if tiles is None:
         tiles, total_duration = extract_direct_media_tiles(
-            stream_url,
+            resolved_url,
             headers,
             interval_sec,
             tile_width,

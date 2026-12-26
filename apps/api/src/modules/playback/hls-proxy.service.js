@@ -1,4 +1,5 @@
 import { HttpError } from '../../common/errors.js';
+import { readBufferWithLimit } from '../../common/ssrf.js';
 import { env } from '../../config/env.js';
 import {
   DISGUISED_TS_MAX_PREFIX_BYTES,
@@ -10,6 +11,7 @@ import {
   rewriteHlsManifest,
 } from '../../integrations/video-provider/external-hls.provider.js';
 import {
+  MAX_PLAYLIST_BYTES,
   MAX_SINGLE_SEGMENT_BYTES,
   getCachedPlaylist,
   getCachedSegment,
@@ -468,7 +470,8 @@ export async function proxyHlsRequest({
       : response.headers.get('content-length') || null;
 
   if (isPlaylist) {
-    const manifestText = await response.text();
+    const manifestBuf = await readBufferWithLimit(response, MAX_PLAYLIST_BYTES);
+    const manifestText = manifestBuf.toString('utf8');
     maybeCachePlaylist(claims.url, claimHeaders, finalUrl, manifestText, {
       isShortProxy,
       cleanRange,

@@ -47,11 +47,39 @@ function isAllowedWsOrigin(rawOrigin) {
   return env.corsOrigins.some((origin) => origin.trim().replace(/\/+$/, '') === normalized);
 }
 
-function resolveUpgradeClientIp(request) {
-  if (env.trustProxy) {
-    const forwarded = request.headers?.['x-forwarded-for'];
+function resolveTrustedProxyHops(trustProxy) {
+  if (trustProxy === true) {
+    return 1;
+  }
+  if (typeof trustProxy === 'number') {
+    return Number.isInteger(trustProxy) && trustProxy >= 1 ? trustProxy : 0;
+  }
+  if (typeof trustProxy === 'string') {
+    const trimmed = trustProxy.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      return parsed >= 1 ? parsed : 0;
+    }
+    if (trimmed.length > 0 && trimmed.toLowerCase() !== 'false') {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+export function resolveUpgradeClientIp(request) {
+  const hops = resolveTrustedProxyHops(env.trustProxy);
+  if (hops >= 1) {
+    const rawForwarded = request.headers?.['x-forwarded-for'];
+    const forwarded = Array.isArray(rawForwarded) ? rawForwarded.join(',') : rawForwarded;
     if (typeof forwarded === 'string' && forwarded.trim()) {
-      return forwarded.split(',')[0].trim();
+      const parts = forwarded
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (parts.length > 0) {
+        return parts[Math.max(0, parts.length - hops)];
+      }
     }
   }
   return request.socket?.remoteAddress || 'unknown';
